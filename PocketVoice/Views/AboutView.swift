@@ -3,7 +3,8 @@ import SwiftUI
 struct AboutView: View {
     @EnvironmentObject private var appState: AppState
     @State private var cacheCleared = false
-    @State private var refreshToken = UUID()
+    @State private var voicesBytes: Int64 = 0
+    @State private var tempBytes: Int64 = 0
 
     var body: some View {
         NavigationStack {
@@ -19,10 +20,16 @@ struct AboutView: View {
                     }
                     .padding(.horizontal, 20)
                     .padding(.top, 16)
-                    .padding(.bottom, 96)
+                    .padding(.bottom, 24)
                 }
             }
             .navigationTitle("About")
+            .task {
+                await refreshStorage()
+            }
+            .onChange(of: appState.voiceStore.clonedVoices.count) { _, _ in
+                Task { await refreshStorage() }
+            }
         }
     }
 
@@ -69,15 +76,15 @@ struct AboutView: View {
                 storageRow(
                     icon: "person.wave.2.fill",
                     title: "Cloned voices",
-                    detail: "\(appState.voiceStore.clonedVoices.count) voices · \(formattedBytes(directoryBytes(AppDirectories.voices)))"
+                    detail: "\(appState.voiceStore.clonedVoices.count) voices · \(formattedBytes(voicesBytes))"
                 )
                 storageRow(
                     icon: "tray.fill",
                     title: "Temporary files",
-                    detail: formattedBytes(directoryBytes(FileManager.default.temporaryDirectory))
+                    detail: formattedBytes(tempBytes)
                 )
                 Button {
-                    clearTemporaryFiles()
+                    Task { await clearTemporaryFiles() }
                 } label: {
                     Label(cacheCleared ? "Temporary files cleared" : "Clear temporary files",
                           systemImage: cacheCleared ? "checkmark" : "trash")
@@ -86,12 +93,11 @@ struct AboutView: View {
                 }
                 .buttonStyle(.bordered)
                 .tint(Theme.accent)
-                .disabled(cacheCleared)
-                Text("Clearing temporary files never deletes your library, cloned voices, or the downloaded model.")
+                .disabled(cacheCleared && tempBytes == 0)
+                Text("Clearing temporary files skips active previews and unsaved clips, and never deletes your library, cloned voices, or the downloaded model.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            .id(refreshToken)
         }
     }
 
@@ -102,7 +108,7 @@ struct AboutView: View {
         case .preparing, .notPrepared:
             return "Downloading on first launch · several hundred MB"
         case .failed:
-            return "Download failed — retry from the Speak tab"
+            return "Download failed — tap Retry above"
         }
     }
 
@@ -169,33 +175,51 @@ struct AboutView: View {
         }
     }
 
-    private func directoryBytes(_ url: URL) -> Int64 {
-        guard let enumerator = FileManager.default.enumerator(
-            at: url,
-            includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey]
-        ) else { return 0 }
-        var total: Int64 = 0
-        for case let fileURL as URL in enumerator {
-            if let values = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
-               values.isRegularFile == true {
-                total += Int64(values.fileSize ?? 0)
-            }
+    private func refreshStorage() async {
+        let voicesURL = AppDirectories.voices
+        let tempURL = FileManager.default.temporaryDirectory
+        let (vBytes, tBytes) = await Task.detached(priority: .utility) {
+            (directoryBytes(at: voicesURL), directoryBytes(at: tempURL))
+        }.value
+        voicesBytes = vBytes
+        tempBytes = tBytes
+        if tBytes > 0 {
+            cacheCleared = false
         }
-        return total
     }
 
-    private func clearTemporaryFiles() {
+    private func clearTemporaryFiles() async {
+        let protected = appState.protectedTempURLs
         let temp = FileManager.default.temporaryDirectory
-        if let contents = try? FileManager.default.contentsOfDirectory(at: temp, includingPropertiesForKeys: nil) {
-            for url in contents {
-                try? FileManager.default.removeItem(at: url)
+        await Task.detached(priority: .utility) {
+            if let contents = try? FileManager.default.contentsOfDirectory(at: temp, includingPropertiesForKeys: nil) {
+                for url in contents {
+                    if !protected.contains(url.standardizedFileURL) {
+                        try? FileManager.default.removeItem(at: url)
+                    }
+                }
             }
-        }
+        }.value
+        await refreshStorage()
         cacheCleared = true
-        refreshToken = UUID()
     }
 
     private func formattedBytes(_ bytes: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
+}
+
+private func directoryBytes(at url: URL) -> Int64 {
+    guard let enumerator = FileManager.default.enumerator(
+        at: url,
+        includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey]
+    ) else { return 0 }
+    var total: Int64 = 0
+    for case let fileURL as URL in enumerator {
+        if let values = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+           values.isRegularFile == true {
+            total += Int64(values.fileSize ?? 0)
+        }
+    }
+    return total
 }

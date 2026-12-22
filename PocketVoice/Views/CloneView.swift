@@ -18,13 +18,12 @@ struct CloneView: View {
     private let suggestedScript = """
     The morning light came through the window as I made a cup of tea. \
     Outside, the street was quiet, and somewhere in the distance a train \
-    was passing. I have always liked this hour of the day, when everything \
-    feels calm and there is time to think before the world gets busy.
+    was passing.
     """
 
     private var durationIsUsable: Bool {
         guard let sampleDuration else { return false }
-        return sampleDuration >= 3 && sampleDuration <= 35
+        return sampleDuration >= 1
     }
 
     private var canSave: Bool {
@@ -66,11 +65,16 @@ struct CloneView: View {
                     }
                     .padding(.horizontal, 20)
                     .padding(.top, 16)
-                    .padding(.bottom, 96)
+                    .padding(.bottom, 24)
                     .animation(.spring(response: 0.35, dampingFraction: 0.85), value: sampleURL)
                 }
             }
             .navigationTitle("Clone")
+            .onAppear {
+                recorder.onAutoStop = { url, duration in
+                    replaceSample(url: url, duration: duration, name: "Recorded sample", isImported: false)
+                }
+            }
             .fileImporter(
                 isPresented: $isImporting,
                 allowedContentTypes: [.audio],
@@ -85,7 +89,7 @@ struct CloneView: View {
         VStack(alignment: .leading, spacing: 4) {
             Text("Clone a voice")
                 .font(.system(.title2, design: .rounded).weight(.bold))
-            Text("Record or import 5–30 seconds of clean speech. Cloning happens on this phone — the sample never leaves it.")
+            Text("Record or import 5–10 seconds of clean speech (longer clips use the first 10 s). Cloning happens on this phone — the sample never leaves it.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
         }
@@ -107,13 +111,14 @@ struct CloneView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
 
-                WaveformView(isActive: recorder.isRecording, color: .red)
+                WaveformView(isActive: recorder.isRecording, color: .red, level: recorder.level)
                     .frame(maxWidth: .infinity)
 
+                let displayedTime = recorder.isRecording ? recorder.elapsed : (sampleDuration ?? 0)
                 HStack {
-                    Text(timeString(recorder.isRecording ? recorder.elapsed : (sampleDuration ?? 0)))
+                    Text(timeString(displayedTime))
                         .font(.title3.monospacedDigit().weight(.semibold))
-                    Text("/ 0:30")
+                    Text("/ 0:10")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -124,7 +129,7 @@ struct CloneView: View {
                     }
                 }
                 .accessibilityElement(children: .combine)
-                .accessibilityLabel("Recording time \(timeString(recorder.elapsed)) of 30 seconds")
+                .accessibilityLabel("Recording time \(timeString(displayedTime)) of 10 seconds")
 
                 Button {
                     Task { await toggleRecording() }
@@ -162,7 +167,7 @@ struct CloneView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Import audio")
                         .font(.system(.headline, design: .rounded))
-                    Text("WAV, MP3, M4A and other formats, 5–30 seconds.")
+                    Text("WAV, MP3, M4A and other formats (first 10 s used).")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -188,9 +193,9 @@ struct CloneView: View {
                             .font(.subheadline.weight(.medium))
                             .lineLimit(1)
                         if let sampleDuration {
-                            Text("\(timeString(sampleDuration)) · \(durationIsUsable ? "good length" : "aim for 5–30 seconds")")
+                            Text(durationDescription(for: sampleDuration))
                                 .font(.caption)
-                                .foregroundStyle(durationIsUsable ? Color.secondary : Color.orange)
+                                .foregroundStyle(sampleDuration >= 5 && sampleDuration <= 10.5 ? Color.secondary : Color.orange)
                         }
                     }
                     Spacer()
@@ -240,17 +245,51 @@ struct CloneView: View {
 
     // MARK: - Actions
 
+    private static let maxImportBytes = 50_000_000
+
+    private func durationDescription(for duration: TimeInterval) -> String {
+        if duration < 1 {
+            return "\(timeString(duration)) · too short (need at least 1 s)"
+        }
+        if duration < 5 {
+            return "\(timeString(duration)) · short — aim for 5–10 s"
+        }
+        if duration > 10.5 {
+            return "\(timeString(duration)) · first 10 s will be used"
+        }
+        return "\(timeString(duration)) · good length"
+    }
+
+    private func replaceSample(url: URL, duration: TimeInterval?, name: String, isImported: Bool) {
+        if appState.player.playingKey == "clone-preview" {
+            appState.player.stop()
+        }
+        if let previous = sampleURL, previous != url {
+            try? FileManager.default.removeItem(at: previous)
+        }
+        sampleURL = url
+        appState.activeCloneURL = url
+        sampleDuration = duration
+        sampleName = name
+        // Require explicit consent for each new voice sample.
+        hasConsent = false
+        if voiceName.isEmpty { voiceName = "My Voice" }
+        if isImported && duration == nil {
+            errorMessage = "That file's duration couldn't be read. Try a WAV, MP3, or M4A file."
+        }
+    }
+
     private func toggleRecording() async {
         errorMessage = nil
         successMessage = nil
         if recorder.isRecording {
             if let result = recorder.stopRecording() {
-                sampleURL = result.url
-                sampleDuration = result.duration
-                sampleName = "Recorded sample"
-                if voiceName.isEmpty { voiceName = "My Voice" }
+                replaceSample(url: result.url, duration: result.duration, name: "Recorded sample", isImported: false)
             }
         } else {
+            if appState.player.isPlaying {
+                appState.player.stop()
+            }
             await recorder.startRecording()
         }
     }
@@ -264,17 +303,22 @@ struct CloneView: View {
             let accessed = picked.startAccessingSecurityScopedResource()
             defer { if accessed { picked.stopAccessingSecurityScopedResource() } }
             do {
-                // Copy into our sandbox so the file stays available.
-                let copy = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("import-\(UUID().uuidString).\(picked.pathExtension.isEmpty ? "audio" : picked.pathExtension)")
-                try FileManager.default.copyItem(at: picked, to: copy)
-                sampleURL = copy
-                sampleName = picked.lastPathComponent
-                sampleDuration = await audioDuration(of: copy)
-                if voiceName.isEmpty { voiceName = "My Voice" }
-                if sampleDuration == nil {
-                    errorMessage = "That file's duration couldn't be read. Try a WAV, MP3, or M4A file."
+                if let size = (try? picked.resourceValues(forKeys: [.fileSizeKey]).fileSize),
+                   size > Self.maxImportBytes {
+                    errorMessage = "That audio file is too large (maximum 50 MB). Trim it to ~10 seconds first."
+                    return
                 }
+                let ext = picked.pathExtension.isEmpty ? "wav" : picked.pathExtension
+                let copy = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("import-\(UUID().uuidString).\(ext)")
+                try FileManager.default.copyItem(at: picked, to: copy)
+                let duration = await audioDuration(of: copy)
+                guard let duration else {
+                    try? FileManager.default.removeItem(at: copy)
+                    errorMessage = "That file's duration couldn't be read. Try a WAV, MP3, or M4A file."
+                    return
+                }
+                replaceSample(url: copy, duration: duration, name: picked.lastPathComponent, isImported: true)
             } catch {
                 errorMessage = "Import failed: \(error.localizedDescription)"
             }
@@ -317,7 +361,14 @@ struct CloneView: View {
             appState.select(voice)
             successMessage = "“\(voice.name)” is ready — it's selected in Speak. The first clone may have downloaded the voice encoder; everything now works offline."
             // Reset for the next clone.
+            if appState.player.playingKey == "clone-preview" {
+                appState.player.stop()
+            }
+            if sampleURL != recorder.recordedURL {
+                try? FileManager.default.removeItem(at: sampleURL)
+            }
             self.sampleURL = nil
+            appState.activeCloneURL = nil
             sampleDuration = nil
             sampleName = ""
             voiceName = ""

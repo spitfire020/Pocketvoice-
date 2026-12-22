@@ -10,7 +10,7 @@ import MediaPlayer
 @MainActor
 final class AudioPlayer: NSObject, ObservableObject {
     struct QueueItem: Identifiable, Equatable {
-        var id: String { key }
+        let id = UUID()
         var url: URL
         var key: String
         var title: String
@@ -23,26 +23,52 @@ final class AudioPlayer: NSObject, ObservableObject {
     @Published private(set) var nowPlayingSubtitle: String?
     @Published private(set) var currentTime: TimeInterval = 0
     @Published private(set) var duration: TimeInterval = 0
-    @Published private(set) var queue: [QueueItem] = []
+    @Published private(set) var queue: [QueueItem] = [] {
+        didSet { updateRemoteCommandAvailability() }
+    }
     @Published var playbackRate: Float = 1.0 {
-        didSet { player?.rate = playbackRate }
+        didSet {
+            let clamped = min(max(0.5, playbackRate), 2.0)
+            if clamped != playbackRate {
+                playbackRate = clamped
+                return
+            }
+            player?.rate = playbackRate
+            if player != nil {
+                updateNowPlayingInfo()
+            }
+        }
     }
     @Published private(set) var sleepTimerEndsAt: Date?
     @Published var errorMessage: String?
 
-    /// Called periodically with (key, position) so the library can persist
+    var currentURL: URL? { currentItem?.url }
+
+    /// Called periodically with (key, position, force) so the library can persist
     /// resume positions. Wired up by AppState.
-    var onPositionUpdate: ((String, TimeInterval) -> Void)?
+    var onPositionUpdate: ((String, TimeInterval, Bool) -> Void)?
 
     private var player: AVAudioPlayer?
     private var currentItem: QueueItem?
     private var progressTimer: Timer?
     private var sleepTimer: Timer?
     private var lastReportedSecond = -1
+    private var wasPlayingBeforeInterruption = false
+    private var sessionObservers: [NSObjectProtocol] = []
 
     override init() {
         super.init()
         configureRemoteCommands()
+        observeAudioSession()
+        updateRemoteCommandAvailability()
+    }
+
+    deinit {
+        progressTimer?.invalidate()
+        sleepTimer?.invalidate()
+        for observer in sessionObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
 
     // MARK: - Playback
@@ -54,18 +80,22 @@ final class AudioPlayer: NSObject, ObservableObject {
 
     func toggle(url: URL, key: String? = nil, title: String? = nil, subtitle: String? = nil, startAt: TimeInterval = 0) {
         let resolvedKey = key ?? url.absoluteString
-        if playingKey == resolvedKey, player != nil {
+        if playingKey == resolvedKey, currentItem?.url == url, player != nil {
             if isPlaying { pause() } else { resume() }
         } else {
             play(url: url, key: resolvedKey, title: title, subtitle: subtitle, startAt: startAt)
         }
     }
 
+    private func activatePlaybackSession() throws {
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(.playback, mode: .spokenAudio)
+        try session.setActive(true)
+    }
+
     private func start(_ item: QueueItem, startAt: TimeInterval) {
         do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .spokenAudio)
-            try session.setActive(true)
+            try activatePlaybackSession()
 
             let player = try AVAudioPlayer(contentsOf: item.url)
             player.delegate = self
@@ -76,8 +106,10 @@ final class AudioPlayer: NSObject, ObservableObject {
             }
             guard player.play() else {
                 errorMessage = "Playback could not start."
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
                 return
             }
+            errorMessage = nil
             self.player = player
             currentItem = item
             isPlaying = true
@@ -96,22 +128,36 @@ final class AudioPlayer: NSObject, ObservableObject {
 
     func resume() {
         guard let player else { return }
-        player.rate = playbackRate
-        player.play()
-        isPlaying = true
-        startProgressTimer()
-        updateNowPlayingInfo()
+        do {
+            try activatePlaybackSession()
+            player.rate = playbackRate
+            guard player.play() else {
+                errorMessage = "Playback could not resume."
+                isPlaying = false
+                return
+            }
+            errorMessage = nil
+            isPlaying = true
+            startProgressTimer()
+            updateNowPlayingInfo()
+        } catch {
+            errorMessage = "Playback could not resume: \(error.localizedDescription)"
+            isPlaying = false
+        }
     }
 
     func pause() {
         player?.pause()
         isPlaying = false
+        stopProgressTimer()
         reportPosition(force: true)
         updateNowPlayingInfo()
     }
 
-    func stop() {
-        reportPosition(force: true)
+    func stop(persistPosition: Bool = true) {
+        if persistPosition {
+            reportPosition(force: true)
+        }
         player?.stop()
         player = nil
         currentItem = nil
@@ -121,9 +167,11 @@ final class AudioPlayer: NSObject, ObservableObject {
         nowPlayingSubtitle = nil
         currentTime = 0
         duration = 0
-        progressTimer?.invalidate()
-        progressTimer = nil
+        wasPlayingBeforeInterruption = false
+        stopProgressTimer()
+        setSleepTimer(minutes: nil)
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     func seek(to time: TimeInterval) {
@@ -135,7 +183,8 @@ final class AudioPlayer: NSObject, ObservableObject {
     }
 
     func skip(by seconds: TimeInterval) {
-        seek(to: currentTime + seconds)
+        let base = player?.currentTime ?? currentTime
+        seek(to: base + seconds)
     }
 
     // MARK: - Queue
@@ -150,6 +199,10 @@ final class AudioPlayer: NSObject, ObservableObject {
 
     func removeFromQueue(_ item: QueueItem) {
         queue.removeAll { $0.id == item.id }
+    }
+
+    func removeFromQueue(key: String) {
+        queue.removeAll { $0.key == key }
     }
 
     func playNextInQueue() {
@@ -173,6 +226,7 @@ final class AudioPlayer: NSObject, ObservableObject {
             Task { @MainActor in
                 self?.pause()
                 self?.sleepTimerEndsAt = nil
+                self?.sleepTimer = nil
             }
         }
     }
@@ -180,7 +234,7 @@ final class AudioPlayer: NSObject, ObservableObject {
     // MARK: - Progress / resume
 
     private func startProgressTimer() {
-        progressTimer?.invalidate()
+        stopProgressTimer()
         progressTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, let player = self.player else { return }
@@ -190,17 +244,78 @@ final class AudioPlayer: NSObject, ObservableObject {
         }
     }
 
+    private func stopProgressTimer() {
+        progressTimer?.invalidate()
+        progressTimer = nil
+    }
+
     private func reportPosition(force: Bool) {
         guard let key = playingKey, let player else { return }
         let second = Int(player.currentTime)
         guard force || second != lastReportedSecond else { return }
         lastReportedSecond = second
-        onPositionUpdate?(key, player.currentTime)
+        onPositionUpdate?(key, player.currentTime, force)
+    }
+
+    // MARK: - Audio session notifications
+
+    private func observeAudioSession() {
+        let center = NotificationCenter.default
+        let interruption = center.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] notification in
+            let info = notification.userInfo
+            let rawType = info?[AVAudioSessionInterruptionTypeKey] as? UInt
+            let rawOptions = info?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            Task { @MainActor in
+                guard let self, let rawType,
+                      let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
+                switch type {
+                case .began:
+                    self.wasPlayingBeforeInterruption = self.isPlaying
+                    if self.isPlaying {
+                        self.pause()
+                    }
+                case .ended:
+                    let options = AVAudioSession.InterruptionOptions(rawValue: rawOptions)
+                    if self.wasPlayingBeforeInterruption && options.contains(.shouldResume) {
+                        self.resume()
+                    }
+                    self.wasPlayingBeforeInterruption = false
+                @unknown default:
+                    break
+                }
+            }
+        }
+        let routeChange = center.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] notification in
+            let rawReason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            Task { @MainActor in
+                guard let self, let rawReason,
+                      let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason) else { return }
+                if reason == .oldDeviceUnavailable && self.isPlaying {
+                    self.pause()
+                }
+            }
+        }
+        sessionObservers = [interruption, routeChange]
     }
 
     // MARK: - Lock screen / Control Centre
 
+    private func updateRemoteCommandAvailability() {
+        let center = MPRemoteCommandCenter.shared()
+        center.nextTrackCommand.isEnabled = !queue.isEmpty
+        center.changePlaybackPositionCommand.isEnabled = player != nil
+    }
+
     private func updateNowPlayingInfo() {
+        updateRemoteCommandAvailability()
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: nowPlayingTitle ?? "PocketVoice",
             MPMediaItemPropertyArtist: nowPlayingSubtitle ?? "PocketVoice",
@@ -257,10 +372,10 @@ extension AudioPlayer: AVAudioPlayerDelegate {
         Task { @MainActor in
             // Finished clips resume from the start next time.
             if let key = self.playingKey {
-                self.onPositionUpdate?(key, 0)
+                self.onPositionUpdate?(key, 0, true)
             }
             if self.queue.isEmpty {
-                self.stop()
+                self.stop(persistPosition: false)
             } else {
                 self.playNextInQueue()
             }
@@ -270,7 +385,7 @@ extension AudioPlayer: AVAudioPlayerDelegate {
     nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
         Task { @MainActor in
             self.errorMessage = "This audio file could not be played."
-            self.stop()
+            self.stop(persistPosition: false)
         }
     }
 }

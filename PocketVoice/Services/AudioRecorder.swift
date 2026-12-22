@@ -13,8 +13,12 @@ final class AudioRecorder: ObservableObject {
 
     @Published private(set) var isRecording = false
     @Published private(set) var elapsed: TimeInterval = 0
+    @Published private(set) var level: Float = 0
     @Published private(set) var permission: PermissionState = .unknown
     @Published var errorMessage: String?
+
+    /// Called when the recorder hits `maxDuration` and stops automatically.
+    var onAutoStop: ((URL, TimeInterval) -> Void)?
 
     /// URL of the most recent finished recording, if any.
     private(set) var recordedURL: URL?
@@ -22,7 +26,8 @@ final class AudioRecorder: ObservableObject {
     private var recorder: AVAudioRecorder?
     private var timer: Timer?
 
-    static let maxDuration: TimeInterval = 30
+    /// Matches FluidAudio v0.18.8's `mimi_encoderv2` fixed 10 s input window.
+    static let maxDuration: TimeInterval = 10
 
     func requestPermission() async -> Bool {
         let granted = await AVAudioApplication.requestRecordPermission()
@@ -31,10 +36,16 @@ final class AudioRecorder: ObservableObject {
     }
 
     func startRecording() async {
+        guard !isRecording else { return }
         errorMessage = nil
         guard await requestPermission() else {
             errorMessage = "Microphone access is off. Enable it in Settings > Privacy & Security > Microphone, or import an audio file instead."
             return
+        }
+
+        if let previous = recordedURL {
+            try? FileManager.default.removeItem(at: previous)
+            recordedURL = nil
         }
 
         let url = FileManager.default.temporaryDirectory
@@ -56,26 +67,39 @@ final class AudioRecorder: ObservableObject {
             let recorder = try AVAudioRecorder(url: url, settings: settings)
             recorder.isMeteringEnabled = true
             guard recorder.record(forDuration: Self.maxDuration) else {
+                try? FileManager.default.removeItem(at: url)
+                try? session.setActive(false, options: .notifyOthersOnDeactivation)
                 errorMessage = "Recording could not start. Please try again."
                 return
             }
             self.recorder = recorder
             recordedURL = url
             elapsed = 0
+            level = 0
             isRecording = true
 
             timer?.invalidate()
-            timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+            timer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
                 Task { @MainActor in
                     guard let self, let recorder = self.recorder else { return }
-                    self.elapsed = recorder.currentTime
                     if !recorder.isRecording && self.isRecording {
-                        // Hit the 30 s cap.
+                        let finalURL = self.recordedURL
+                        let finalDuration = self.elapsed > 0 ? self.elapsed : Self.maxDuration
                         self.finishRecording()
+                        if let finalURL {
+                            self.onAutoStop?(finalURL, finalDuration)
+                        }
+                        return
                     }
+                    self.elapsed = recorder.currentTime
+                    recorder.updateMeters()
+                    let power = recorder.averagePower(forChannel: 0)
+                    self.level = max(0, min(1, (power + 50) / 50))
                 }
             }
         } catch {
+            try? FileManager.default.removeItem(at: url)
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             errorMessage = "Recording failed: \(error.localizedDescription)"
         }
     }
@@ -84,8 +108,9 @@ final class AudioRecorder: ObservableObject {
     @discardableResult
     func stopRecording() -> (url: URL, duration: TimeInterval)? {
         guard let url = recordedURL else { return nil }
-        let duration = elapsed
+        let duration = max(recorder?.currentTime ?? 0, elapsed)
         finishRecording()
+        elapsed = duration
         return (url, duration)
     }
 
@@ -94,6 +119,7 @@ final class AudioRecorder: ObservableObject {
         recorder = nil
         timer?.invalidate()
         timer = nil
+        level = 0
         isRecording = false
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
@@ -105,6 +131,7 @@ final class AudioRecorder: ObservableObject {
         }
         recordedURL = nil
         elapsed = 0
+        level = 0
         errorMessage = nil
     }
 }

@@ -27,7 +27,9 @@ struct LibraryView: View {
     @State private var renameText = ""
     @State private var clipToExport: LibraryClip?
     @State private var regeneratingID: UUID?
+    @State private var clipToDelete: LibraryClip?
     @State private var errorMessage: String?
+    @State private var noticeMessage: String?
 
     private var visibleClips: [LibraryClip] {
         var clips = appState.libraryStore.clips
@@ -68,6 +70,15 @@ struct LibraryView: View {
                         .pickerStyle(.segmented)
                         .accessibilityLabel("Library filter")
 
+                        if let noticeMessage {
+                            Label(noticeMessage, systemImage: "info.circle.fill")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .padding(12)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Theme.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
+                        }
+
                         if let errorMessage {
                             ErrorBanner(message: errorMessage)
                         }
@@ -88,7 +99,7 @@ struct LibraryView: View {
                     }
                     .padding(.horizontal, 20)
                     .padding(.top, 16)
-                    .padding(.bottom, 96)
+                    .padding(.bottom, 24)
                 }
             }
             .navigationTitle("Library")
@@ -120,6 +131,24 @@ struct LibraryView: View {
                 }
                 Button("Cancel", role: .cancel) { clipToRename = nil }
             }
+            .confirmationDialog(
+                "Delete this clip?",
+                isPresented: Binding(
+                    get: { clipToDelete != nil },
+                    set: { if !$0 { clipToDelete = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("Delete clip", role: .destructive) {
+                    if let clipToDelete {
+                        appState.deleteClip(clipToDelete)
+                    }
+                    clipToDelete = nil
+                }
+                Button("Cancel", role: .cancel) { clipToDelete = nil }
+            } message: {
+                Text("This removes the saved text and offline audio from your library.")
+            }
             .fileExporter(
                 isPresented: Binding(
                     get: { clipToExport != nil },
@@ -127,8 +156,11 @@ struct LibraryView: View {
                 ),
                 document: clipToExport.map { WAVFileDocument(url: appState.libraryStore.url(for: $0)) },
                 contentType: .wav,
-                defaultFilename: clipToExport?.displayTitle ?? "PocketVoice clip"
-            ) { _ in
+                defaultFilename: sanitizedFilename(clipToExport?.displayTitle ?? "PocketVoice clip")
+            ) { result in
+                if case .failure(let error) = result {
+                    errorMessage = "Could not save file: \(error.localizedDescription)"
+                }
                 clipToExport = nil
             }
         }
@@ -174,7 +206,7 @@ struct LibraryView: View {
         return Card {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .top, spacing: 12) {
-                    VoiceAvatar(name: clip.voiceName, size: 42)
+                    VoiceAvatar(name: clip.voiceName, size: 42, isCloned: clip.voiceID != nil)
                     VStack(alignment: .leading, spacing: 3) {
                         Text(clip.displayTitle)
                             .font(.system(.headline, design: .rounded))
@@ -216,15 +248,17 @@ struct LibraryView: View {
                             .padding(.vertical, 4)
                             .background(Color.secondary.opacity(0.12), in: Capsule())
                     }
-                    if clip.lastPosition > 5 && clip.isDownloaded {
+                    if clip.lastPosition > 1 && clip.isDownloaded {
                         Text("Resume at \(timeString(clip.lastPosition))")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Text(formattedBytes(appState.libraryStore.fileSize(of: clip)))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                    if let size = appState.libraryStore.fileSize(of: clip) {
+                        Text(formattedBytes(size))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 HStack(spacing: 10) {
@@ -306,15 +340,13 @@ struct LibraryView: View {
                         }
                         if clip.isDownloaded {
                             Button(role: .destructive) {
-                                if isCurrent { appState.player.stop() }
-                                appState.libraryStore.deleteDownload(clip)
+                                appState.deleteClipDownload(clip)
                             } label: {
                                 Label("Delete downloaded copy", systemImage: "arrow.down.circle.dotted")
                             }
                         }
                         Button(role: .destructive) {
-                            if isCurrent { appState.player.stop() }
-                            appState.libraryStore.delete(clip)
+                            clipToDelete = clip
                         } label: {
                             Label("Delete clip", systemImage: "trash")
                         }
@@ -350,19 +382,49 @@ struct LibraryView: View {
         appState.libraryStore.setDuration(clip, seconds: seconds)
     }
 
-    /// Regenerates a deleted download from the stored text and voice.
+    private func resolveVoice(for clip: LibraryClip) -> (voice: VoiceProfile, usedFallback: Bool) {
+        if let presetID = clip.voicePresetID,
+           let preset = PresetVoices.all.first(where: { $0.presetID == presetID }) {
+            return (preset, false)
+        }
+        if let voiceID = clip.voiceID,
+           let cloned = appState.voiceStore.clonedVoices.first(where: { $0.id == voiceID }) {
+            return (cloned, false)
+        }
+        // Fallback by name only for legacy clips created before voiceID/voicePresetID were saved.
+        if clip.voiceID == nil && clip.voicePresetID == nil,
+           let match = appState.voiceStore.allVoices.first(where: { $0.name == clip.voiceName }) {
+            return (match, false)
+        }
+        return (PresetVoices.defaultVoice, true)
+    }
+
+    /// Regenerates a deleted download from the stored text and original voice.
     private func regenerate(_ clip: LibraryClip) async {
         errorMessage = nil
+        noticeMessage = nil
         regeneratingID = clip.id
         defer { regeneratingID = nil }
-        let voice = appState.voiceStore.allVoices.first(where: { $0.name == clip.voiceName })
-            ?? PresetVoices.defaultVoice
+        let resolved = resolveVoice(for: clip)
         do {
-            let wavData = try await appState.engine.synthesizeLong(text: clip.text, voice: voice) { _, _ in }
-            try appState.libraryStore.restoreDownload(clip, wavData: wavData)
+            let wavData = try await appState.engine.synthesizeLong(text: clip.text, voice: resolved.voice) { _, _ in }
+            let restored = try appState.libraryStore.restoreDownload(clip, wavData: wavData)
+            if restored && resolved.usedFallback {
+                noticeMessage = "The original voice “\(clip.voiceName)” is no longer available, so this clip was regenerated with \(resolved.voice.name)."
+            }
         } catch {
             errorMessage = "Couldn't regenerate this clip: \(error.localizedDescription)"
         }
+    }
+
+    private func sanitizedFilename(_ raw: String) -> String {
+        let forbidden = CharacterSet(charactersIn: "/:\\?%*|\"<>")
+        let cleaned = raw
+            .components(separatedBy: forbidden)
+            .joined(separator: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.isEmpty { return "PocketVoice clip" }
+        return String(cleaned.prefix(80))
     }
 
     private func formattedBytes(_ bytes: Int64) -> String {
@@ -382,17 +444,28 @@ struct LibraryView: View {
 struct WAVFileDocument: FileDocument {
     static var readableContentTypes: [UTType] { [.wav] }
 
-    var data: Data
+    var url: URL?
+    var data: Data?
 
     init(url: URL) {
-        data = (try? Data(contentsOf: url)) ?? Data()
+        self.url = url
     }
 
     init(configuration: ReadConfiguration) throws {
-        data = configuration.file.regularFileContents ?? Data()
+        guard let contents = configuration.file.regularFileContents else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        data = contents
     }
 
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
-        FileWrapper(regularFileWithContents: data)
+        if let data {
+            return FileWrapper(regularFileWithContents: data)
+        }
+        guard let url else {
+            throw CocoaError(.fileNoSuchFile)
+        }
+        let fileData = try Data(contentsOf: url)
+        return FileWrapper(regularFileWithContents: fileData)
     }
 }

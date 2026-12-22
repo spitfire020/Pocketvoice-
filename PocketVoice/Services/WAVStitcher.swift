@@ -49,31 +49,62 @@ enum TextChunker {
         return result
     }
 
+    private static let abbreviations: Set<String> = [
+        "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "etc", "e.g", "i.e",
+    ]
+
     private static func splitSentences(_ paragraph: String) -> [String] {
         var sentences: [String] = []
         var current = ""
-        var previous: Character = " "
-        for character in paragraph {
-            current.append(character)
-            if (character == "." || character == "!" || character == "?")
-                && previous != "." {
-                sentences.append(current.trimmingCharacters(in: .whitespaces))
-                current = ""
+        let chars = Array(paragraph)
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            current.append(ch)
+            if ch == "." || ch == "!" || ch == "?" {
+                // Keep consecutive punctuation together (e.g. "?!", "...").
+                while i + 1 < chars.count, (chars[i + 1] == "." || chars[i + 1] == "!" || chars[i + 1] == "?") {
+                    i += 1
+                    current.append(chars[i])
+                }
+                // Keep closing quotes/brackets attached to the sentence.
+                while i + 1 < chars.count, "\"'”’)]".contains(chars[i + 1]) {
+                    i += 1
+                    current.append(chars[i])
+                }
+                let nextChar: Character? = (i + 1 < chars.count) ? chars[i + 1] : nil
+                let isDecimal = ch == "."
+                    && current.dropLast().last?.isNumber == true
+                    && nextChar?.isNumber == true
+                let isEndOrWhitespace = nextChar == nil || nextChar!.isWhitespace
+                let trailingWord = current
+                    .dropLast(current.reversed().prefix(while: { ".!?\"'”’)]".contains($0) }).count)
+                    .split(whereSeparator: { $0.isWhitespace })
+                    .last
+                    .map { $0.lowercased() } ?? ""
+                let isAbbreviation = ch == "." && abbreviations.contains(trailingWord)
+
+                if isEndOrWhitespace && !isDecimal && !isAbbreviation {
+                    let trimmed = current.trimmingCharacters(in: .whitespaces)
+                    if !trimmed.isEmpty {
+                        sentences.append(trimmed)
+                    }
+                    current = ""
+                }
             }
-            previous = character
+            i += 1
         }
         let tail = current.trimmingCharacters(in: .whitespaces)
         if !tail.isEmpty {
             sentences.append(tail)
         }
-        return sentences.filter { !$0.isEmpty }
+        return sentences
     }
 }
 
 /// Concatenates WAV files that share the same format (Pocket TTS output:
-/// 24 kHz mono). Parses the RIFF/fmt/data chunks rather than assuming a
-/// fixed 44-byte header. Returns nil if the inputs can't be stitched, in
-/// which case the caller falls back to a single synthesis call.
+/// 24 kHz mono) and exposes header-based duration inspection. Parses the
+/// RIFF/fmt/data chunks rather than assuming a fixed 44-byte header.
 enum WAVStitcher {
     private struct WAVInfo {
         var audioFormat: UInt16
@@ -81,6 +112,14 @@ enum WAVStitcher {
         var sampleRate: UInt32
         var bitsPerSample: UInt16
         var pcm: Data
+    }
+
+    static func duration(of wavData: Data) -> TimeInterval? {
+        guard let info = parse(wavData) else { return nil }
+        let bytesPerSample = Int(info.channels) * Int(info.bitsPerSample) / 8
+        let byteRate = Double(info.sampleRate) * Double(bytesPerSample)
+        guard byteRate > 0 else { return nil }
+        return Double(info.pcm.count) / byteRate
     }
 
     static func stitch(_ wavFiles: [Data]) -> Data? {
@@ -107,17 +146,20 @@ enum WAVStitcher {
         return makeWAV(pcm: pcm, format: first)
     }
 
-    private static func parse(_ data: Data) -> WAVInfo? {
-        guard data.count > 44,
-              data.prefix(4) == Data("RIFF".utf8),
+    private static func parse(_ raw: Data) -> WAVInfo? {
+        // Rebase onto a zero-based Data slice so integer offsets never trap.
+        let data = raw.startIndex == 0 ? raw : Data(raw)
+        guard data.count >= 44,
+              data[0..<4] == Data("RIFF".utf8),
               data[8..<12] == Data("WAVE".utf8) else {
             return nil
         }
 
-        var format: UInt16 = 1
-        var channels: UInt16 = 1
-        var sampleRate: UInt32 = 24_000
-        var bitsPerSample: UInt16 = 16
+        var sawFmt = false
+        var format: UInt16 = 0
+        var channels: UInt16 = 0
+        var sampleRate: UInt32 = 0
+        var bitsPerSample: UInt16 = 0
         var pcm: Data?
 
         var offset = 12
@@ -132,6 +174,7 @@ enum WAVStitcher {
                 channels = readUInt16(data, at: chunkStart + 2)
                 sampleRate = readUInt32(data, at: chunkStart + 4)
                 bitsPerSample = readUInt16(data, at: chunkStart + 14)
+                sawFmt = true
             } else if chunkID == "data" {
                 pcm = data.subdata(in: chunkStart..<chunkStart + chunkSize)
             }
@@ -139,7 +182,7 @@ enum WAVStitcher {
             offset = chunkStart + chunkSize + (chunkSize % 2)
         }
 
-        guard let pcm else { return nil }
+        guard sawFmt, channels > 0, sampleRate > 0, bitsPerSample > 0, let pcm else { return nil }
         return WAVInfo(
             audioFormat: format,
             channels: channels,
@@ -149,13 +192,17 @@ enum WAVStitcher {
         )
     }
 
-    private static func makeWAV(pcm: Data, format: WAVInfo) -> Data {
+    private static func makeWAV(pcm: Data, format: WAVInfo) -> Data? {
+        guard let riffSize = UInt32(exactly: 36 + pcm.count),
+              let dataSize = UInt32(exactly: pcm.count) else {
+            return nil
+        }
         var data = Data()
         let byteRate = format.sampleRate * UInt32(format.channels) * UInt32(format.bitsPerSample) / 8
         let blockAlign = format.channels * format.bitsPerSample / 8
 
         data.append(Data("RIFF".utf8))
-        data.appendUInt32(UInt32(36 + pcm.count))
+        data.appendUInt32(riffSize)
         data.append(Data("WAVE".utf8))
         data.append(Data("fmt ".utf8))
         data.appendUInt32(16)
@@ -166,7 +213,7 @@ enum WAVStitcher {
         data.appendUInt16(blockAlign)
         data.appendUInt16(format.bitsPerSample)
         data.append(Data("data".utf8))
-        data.appendUInt32(UInt32(pcm.count))
+        data.appendUInt32(dataSize)
         data.append(pcm)
         return data
     }

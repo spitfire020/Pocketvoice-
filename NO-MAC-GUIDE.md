@@ -32,9 +32,9 @@ Cost: **₹0**. Limit: with a free Apple ID the installed app expires every
 6. First launch downloads the Pocket TTS English model (~766 MB) —
    use Wi-Fi. After that the app works fully offline.
 
-If the build fails, open the failed step's log, copy the error, and send
-it to Muse — fixes are usually one-liners, and the two least-certain
-FluidAudio API calls are isolated in `PocketVoice/Services/TTSEngine.swift`.
+If the build fails, open the failed step's log, copy the error, and check
+`PocketVoice/Services/TTSEngine.swift` — fixes are usually one-liners, and
+all FluidAudio API calls are isolated in that single file.
 
 ## Route 2 — Apple Developer Program ($99/year) + cloud CI / TestFlight
 

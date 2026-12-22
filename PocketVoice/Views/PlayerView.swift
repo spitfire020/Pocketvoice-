@@ -9,7 +9,7 @@ struct PlayerView: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.dismiss) private var dismiss
     @State private var scrubPosition: Double?
-    @State private var sleepMinutes: Int?
+    @State private var scrubClipKey: String?
 
     private let speeds: [Float] = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
 
@@ -38,6 +38,10 @@ struct PlayerView: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") { dismiss() }
                 }
+            }
+            .onChange(of: appState.player.playingKey) { _, _ in
+                scrubPosition = nil
+                scrubClipKey = nil
             }
         }
         .presentationDetents([.medium, .large])
@@ -78,9 +82,14 @@ struct PlayerView: View {
                 ),
                 in: 0...max(appState.player.duration, 1)
             ) { editing in
-                if !editing, let scrubPosition {
-                    appState.player.seek(to: scrubPosition)
-                    self.scrubPosition = nil
+                if editing {
+                    scrubClipKey = appState.player.playingKey
+                } else {
+                    if let scrubPosition, scrubClipKey == appState.player.playingKey {
+                        appState.player.seek(to: scrubPosition)
+                    }
+                    scrubPosition = nil
+                    scrubClipKey = nil
                 }
             }
             .tint(Theme.accent)
@@ -159,9 +168,9 @@ struct PlayerView: View {
             .accessibilityLabel("Playback speed \(speedLabel(appState.player.playbackRate))")
 
             Menu {
-                Button("Off") { setSleep(nil) }
+                Button("Off") { appState.player.setSleepTimer(minutes: nil) }
                 ForEach([5, 10, 15, 30, 45, 60], id: \.self) { minutes in
-                    Button("\(minutes) minutes") { setSleep(minutes) }
+                    Button("\(minutes) minutes") { appState.player.setSleepTimer(minutes: minutes) }
                 }
             } label: {
                 Label(sleepLabel, systemImage: "moon.zzz.fill")
@@ -183,10 +192,12 @@ struct PlayerView: View {
         Card {
             VStack(alignment: .leading, spacing: 10) {
                 SectionTitle(title: "Up next")
-                ForEach(appState.player.queue) { item in
+                ForEach(Array(appState.player.queue.enumerated()), id: \.element.id) { index, item in
                     HStack(spacing: 10) {
-                        Image(systemName: "line.3.horizontal")
+                        Text("\(index + 1)")
+                            .font(.caption.monospacedDigit().weight(.semibold))
                             .foregroundStyle(.secondary)
+                            .frame(width: 18, alignment: .leading)
                         Text(item.title)
                             .font(.subheadline)
                             .lineLimit(1)
@@ -207,19 +218,22 @@ struct PlayerView: View {
 
     private var sleepLabel: String {
         if let ends = appState.player.sleepTimerEndsAt {
-            let remaining = max(0, Int(ends.timeIntervalSinceNow / 60) + 1)
+            let seconds = ends.timeIntervalSinceNow
+            if seconds <= 0 { return "<1m" }
+            let remaining = Int(ceil(seconds / 60))
             return "\(remaining)m"
         }
         return "Sleep"
     }
 
-    private func setSleep(_ minutes: Int?) {
-        sleepMinutes = minutes
-        appState.player.setSleepTimer(minutes: minutes)
-    }
-
     private func speedLabel(_ speed: Float) -> String {
-        speed == 1.0 ? "1×" : String(format: "%.2g×", speed)
+        let rounded = (speed * 100).rounded() / 100
+        if rounded == rounded.rounded() {
+            return String(format: "%.0f×", rounded)
+        }
+        let formatted = String(format: "%.2f", rounded)
+        let trimmed = formatted.replacingOccurrences(of: "0+$", with: "", options: .regularExpression)
+        return "\(trimmed)×"
     }
 
     private func timeString(_ seconds: TimeInterval) -> String {
