@@ -1,0 +1,113 @@
+import Foundation
+
+/// A voice the user can speak with: either a Pocket TTS preset or a clone
+/// created on this device.
+struct VoiceProfile: Identifiable, Codable, Equatable, Hashable {
+    enum Kind: String, Codable {
+        case preset
+        case cloned
+    }
+
+    var id: UUID
+    var name: String
+    var kind: Kind
+    /// Pocket TTS preset identifier, e.g. "alba". Nil for cloned voices.
+    var presetID: String?
+    /// File name (inside Documents/Voices) of the reference recording. Cloned only.
+    var referenceFilename: String?
+    /// File name (inside Documents/Voices) of the saved PocketTtsVoiceData. Cloned only.
+    var voiceDataFilename: String?
+    var createdAt: Date
+
+    var isCloned: Bool { kind == .cloned }
+
+    static func preset(id: String, name: String) -> VoiceProfile {
+        // Deterministic UUIDs are not needed; presets are rebuilt each launch
+        // and matched by presetID, so a fresh UUID is fine.
+        VoiceProfile(
+            id: UUID(),
+            name: name,
+            kind: .preset,
+            presetID: id,
+            referenceFilename: nil,
+            voiceDataFilename: nil,
+            createdAt: Date(timeIntervalSince1970: 0)
+        )
+    }
+}
+
+/// Commercially usable Pocket TTS preset voices (CC BY 4.0 or CC0 recordings).
+/// The upstream `cosette` (Expresso) and `jean` (EARS) voices are
+/// CC BY-NC 4.0 (non-commercial) and are deliberately excluded, as are
+/// voices whose recording licence Kyutai does not state.
+enum PresetVoices {
+    static let all: [VoiceProfile] = [
+        .preset(id: "alba", name: "Alba"),
+        .preset(id: "anna", name: "Anna"),
+        .preset(id: "azelma", name: "Azelma"),
+        .preset(id: "bill_boerst", name: "Bill Boerst"),
+        .preset(id: "caro_davy", name: "Caro Davy"),
+        .preset(id: "charles", name: "Charles"),
+        .preset(id: "eponine", name: "Eponine"),
+        .preset(id: "eve", name: "Eve"),
+        .preset(id: "fantine", name: "Fantine"),
+        .preset(id: "george", name: "George"),
+        .preset(id: "jane", name: "Jane"),
+        .preset(id: "javert", name: "Javert"),
+        .preset(id: "marius", name: "Marius"),
+        .preset(id: "mary", name: "Mary"),
+        .preset(id: "michael", name: "Michael"),
+        .preset(id: "paul", name: "Paul"),
+        .preset(id: "peter_yearsley", name: "Peter Yearsley"),
+        .preset(id: "stuart_bell", name: "Stuart Bell"),
+        .preset(id: "vera", name: "Vera"),
+    ]
+
+    static var defaultVoice: VoiceProfile { all[0] }
+}
+
+/// One generated clip saved in the library.
+struct LibraryClip: Identifiable, Codable, Equatable {
+    var id: UUID
+    var text: String
+    var voiceName: String
+    /// File name inside Documents/Library.
+    var filename: String
+    var createdAt: Date
+    /// Set when the text was extracted from a web page.
+    var sourceURL: String?
+    var sourceTitle: String?
+    /// Custom display title; falls back to sourceTitle / text preview.
+    var title: String?
+    var isFavourite: Bool = false
+    /// True while the WAV file is stored on-device for offline listening.
+    /// Deleting the download keeps the metadata (and text) so the clip can
+    /// be regenerated later.
+    var isDownloaded: Bool = true
+    var durationSeconds: Double?
+    /// Saved playback position for resume.
+    var lastPosition: Double = 0
+
+    var displayTitle: String {
+        if let title, !title.isEmpty { return title }
+        if let sourceTitle, !sourceTitle.isEmpty { return sourceTitle }
+        let preview = text.prefix(60)
+        return preview.count < text.count ? preview + "…" : String(preview)
+    }
+}
+
+/// Shared locations inside the app's Documents directory.
+enum AppDirectories {
+    static var documents: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    }
+
+    static var voices: URL { documents.appendingPathComponent("Voices", isDirectory: true) }
+    static var library: URL { documents.appendingPathComponent("Library", isDirectory: true) }
+
+    static func ensureCreated() {
+        for url in [voices, library] {
+            try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        }
+    }
+}

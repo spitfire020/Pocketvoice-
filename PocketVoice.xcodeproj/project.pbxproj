@@ -1,0 +1,336 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		CE7A35DCE676C0AEEAAE7B8D /* PocketVoiceApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B4C579DEAB8C97D248DE6658 /* PocketVoiceApp.swift */; };
+		82FDB5029E6F8623BBAF7240 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 48E0F96C682DC1558B12A4D3 /* ContentView.swift */; };
+		7FCA99F642FA2B3B5E5281AC /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = C22586ABB49CABC9DB8DB398 /* Models.swift */; };
+		9AFD3D94695262A170E2297F /* DesignSystem.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C4C0C0BA9D0CCFCE690C27E /* DesignSystem.swift */; };
+		3491CAFC30A749A8FD88794C /* TTSEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02917BB95567B64F03B4DA72 /* TTSEngine.swift */; };
+		5EDFE3D26AC867EB8262AF14 /* AudioRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4B803936CF5AB88652D62FBD /* AudioRecorder.swift */; };
+		DD3928DC30A871FED27B10D8 /* AudioPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 15A948D7CEDBDF20A29600AB /* AudioPlayer.swift */; };
+		702B24F0B42591BE84A223F8 /* Stores.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA0EDD6EF9F014A1F9F1E803 /* Stores.swift */; };
+		5CCD20710274115763AB5298 /* ArticleExtractor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1E7113D06C9BC87252E6F8D5 /* ArticleExtractor.swift */; };
+		74CA6C809B2B80CBC4020EF3 /* WAVStitcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = 602F602C4EF05A021BCE1584 /* WAVStitcher.swift */; };
+		18453E80CCD26C1528DB9FAF /* SpeakView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 52D473868472A09DEC7FE155 /* SpeakView.swift */; };
+		B6817D4C5191E0900AE33814 /* CloneView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 776542092AF75B4030212856 /* CloneView.swift */; };
+		89F304E69E793B680FC288DB /* VoicesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1282F844F2A999F49D8CE24F /* VoicesView.swift */; };
+		AA2460F6BFA3BB134EFBADC0 /* LibraryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EC4FE78CF3BA4820EB58B582 /* LibraryView.swift */; };
+		D7CF671E0515E22660B704B8 /* AboutView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 43E964B4B05E14E2D0DD1C90 /* AboutView.swift */; };
+		D6357E6D44167A160EE3BB49 /* PlayerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4B999AD3E6E86E514C447F71 /* PlayerView.swift */; };
+		A6070B9CF28E71610AA267AE /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A790BB479B2477E3A634A1EB /* Assets.xcassets */; };
+		70E2D22D181D98587D326D83 /* FluidAudio in Frameworks */ = {isa = PBXBuildFile; productRef = 049C6438C9FC554EC1B45D0C /* FluidAudio */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		B4C579DEAB8C97D248DE6658 /* PocketVoiceApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PocketVoiceApp.swift; sourceTree = "<group>"; };
+		48E0F96C682DC1558B12A4D3 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		C22586ABB49CABC9DB8DB398 /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
+		4C4C0C0BA9D0CCFCE690C27E /* DesignSystem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesignSystem.swift; sourceTree = "<group>"; };
+		02917BB95567B64F03B4DA72 /* TTSEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TTSEngine.swift; sourceTree = "<group>"; };
+		4B803936CF5AB88652D62FBD /* AudioRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioRecorder.swift; sourceTree = "<group>"; };
+		15A948D7CEDBDF20A29600AB /* AudioPlayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioPlayer.swift; sourceTree = "<group>"; };
+		BA0EDD6EF9F014A1F9F1E803 /* Stores.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Stores.swift; sourceTree = "<group>"; };
+		1E7113D06C9BC87252E6F8D5 /* ArticleExtractor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArticleExtractor.swift; sourceTree = "<group>"; };
+		602F602C4EF05A021BCE1584 /* WAVStitcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WAVStitcher.swift; sourceTree = "<group>"; };
+		52D473868472A09DEC7FE155 /* SpeakView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeakView.swift; sourceTree = "<group>"; };
+		776542092AF75B4030212856 /* CloneView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloneView.swift; sourceTree = "<group>"; };
+		1282F844F2A999F49D8CE24F /* VoicesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoicesView.swift; sourceTree = "<group>"; };
+		EC4FE78CF3BA4820EB58B582 /* LibraryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryView.swift; sourceTree = "<group>"; };
+		43E964B4B05E14E2D0DD1C90 /* AboutView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AboutView.swift; sourceTree = "<group>"; };
+		4B999AD3E6E86E514C447F71 /* PlayerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerView.swift; sourceTree = "<group>"; };
+		A790BB479B2477E3A634A1EB /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		F5BF48AA40CAD7891EB709FC /* PocketVoice.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = PocketVoice.app; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		46CDC4CDB43E086B85035267 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				70E2D22D181D98587D326D83 /* FluidAudio in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		0BE22E29474101102732C952 /* PocketVoice */ = {
+			isa = PBXGroup;
+			children = (
+				B4C579DEAB8C97D248DE6658 /* PocketVoiceApp.swift */,
+				48E0F96C682DC1558B12A4D3 /* ContentView.swift */,
+				C22586ABB49CABC9DB8DB398 /* Models.swift */,
+				4C4C0C0BA9D0CCFCE690C27E /* DesignSystem.swift */,
+				CBCFB23939A77E6D684058C2 /* Services */,
+				A6A6EB8B14DB5784B2AFD2B5 /* Views */,
+				A790BB479B2477E3A634A1EB /* Assets.xcassets */,
+			);
+			path = PocketVoice;
+			sourceTree = "<group>";
+		};
+		CBCFB23939A77E6D684058C2 /* Services */ = {
+			isa = PBXGroup;
+			children = (
+				02917BB95567B64F03B4DA72 /* TTSEngine.swift */,
+				4B803936CF5AB88652D62FBD /* AudioRecorder.swift */,
+				15A948D7CEDBDF20A29600AB /* AudioPlayer.swift */,
+				BA0EDD6EF9F014A1F9F1E803 /* Stores.swift */,
+				1E7113D06C9BC87252E6F8D5 /* ArticleExtractor.swift */,
+				602F602C4EF05A021BCE1584 /* WAVStitcher.swift */,
+			);
+			path = Services;
+			sourceTree = "<group>";
+		};
+		A6A6EB8B14DB5784B2AFD2B5 /* Views */ = {
+			isa = PBXGroup;
+			children = (
+				52D473868472A09DEC7FE155 /* SpeakView.swift */,
+				776542092AF75B4030212856 /* CloneView.swift */,
+				1282F844F2A999F49D8CE24F /* VoicesView.swift */,
+				EC4FE78CF3BA4820EB58B582 /* LibraryView.swift */,
+				43E964B4B05E14E2D0DD1C90 /* AboutView.swift */,
+				4B999AD3E6E86E514C447F71 /* PlayerView.swift */,
+			);
+			path = Views;
+			sourceTree = "<group>";
+		};
+		2F0DD196A61CB4F095765836 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				F5BF48AA40CAD7891EB709FC /* PocketVoice.app */,
+			);
+			sourceTree = "<group>";
+		};
+		A45C494344EA780B34B0A189 /*  */ = {
+			isa = PBXGroup;
+			children = (
+				0BE22E29474101102732C952 /* PocketVoice */,
+				2F0DD196A61CB4F095765836 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		42AEFBAE01D2DFD981F7DA7D /* PocketVoice */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 131C91FC1E90729A35CFB80B /* Build configuration list for PBXNativeTarget "PocketVoice" */;
+			buildPhases = (
+				77D28C97D4EFB8FA7E431B10 /* Sources */,
+				46CDC4CDB43E086B85035267 /* Frameworks */,
+				900FCFD7923E3F7D03EF975B /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = PocketVoice;
+			packageProductDependencies = (
+				049C6438C9FC554EC1B45D0C /* FluidAudio */,
+			);
+			productName = PocketVoice;
+			productReference = F5BF48AA40CAD7891EB709FC /* PocketVoice.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		46F86FAA6BBF9AC94A7E4595 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1600;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					42AEFBAE01D2DFD981F7DA7D = {
+						CreatedOnToolsVersion = 16.0;
+					};
+				};
+			};
+			buildConfigurationList = 9EBC893F3F7384400E8E9AF0 /* Build configuration list for PBXProject "PocketVoice" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = A45C494344EA780B34B0A189;
+			packageReferences = (
+				B74840E76FC593BE088D50F8 /* XCRemoteSwiftPackageReference "FluidAudio" */,
+			);
+			productRefGroup = 2F0DD196A61CB4F095765836 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				42AEFBAE01D2DFD981F7DA7D /* PocketVoice */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		900FCFD7923E3F7D03EF975B /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A6070B9CF28E71610AA267AE /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		77D28C97D4EFB8FA7E431B10 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				CE7A35DCE676C0AEEAAE7B8D /* PocketVoiceApp.swift in Sources */,
+				82FDB5029E6F8623BBAF7240 /* ContentView.swift in Sources */,
+				7FCA99F642FA2B3B5E5281AC /* Models.swift in Sources */,
+				9AFD3D94695262A170E2297F /* DesignSystem.swift in Sources */,
+				3491CAFC30A749A8FD88794C /* TTSEngine.swift in Sources */,
+				5EDFE3D26AC867EB8262AF14 /* AudioRecorder.swift in Sources */,
+				DD3928DC30A871FED27B10D8 /* AudioPlayer.swift in Sources */,
+				702B24F0B42591BE84A223F8 /* Stores.swift in Sources */,
+				5CCD20710274115763AB5298 /* ArticleExtractor.swift in Sources */,
+				74CA6C809B2B80CBC4020EF3 /* WAVStitcher.swift in Sources */,
+				18453E80CCD26C1528DB9FAF /* SpeakView.swift in Sources */,
+				B6817D4C5191E0900AE33814 /* CloneView.swift in Sources */,
+				89F304E69E793B680FC288DB /* VoicesView.swift in Sources */,
+				AA2460F6BFA3BB134EFBADC0 /* LibraryView.swift in Sources */,
+				D7CF671E0515E22660B704B8 /* AboutView.swift in Sources */,
+				D6357E6D44167A160EE3BB49 /* PlayerView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		06DB87319F2818D2126BDA3E /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				SWIFT_VERSION = 5.0;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+			};
+			name = Debug;
+		};
+		EAEC4ABA75D5863313556F12 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				SWIFT_VERSION = 5.0;
+				SWIFT_COMPILATION_MODE = wholemodule;
+			};
+			name = Release;
+		};
+		5A74FC82BF2D15BE2BAF50FA /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_PREVIEWS = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UIBackgroundModes = (
+					audio,
+				);
+				INFOPLIST_KEY_NSMicrophoneUsageDescription = "PocketVoice records a short sample of your voice so it can clone it on this device. Recordings never leave your phone.";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = UIInterfaceOrientationPortrait;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.example.PocketVoice;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		4842AF08D66D23922A80D7D5 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_PREVIEWS = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UIBackgroundModes = (
+					audio,
+				);
+				INFOPLIST_KEY_NSMicrophoneUsageDescription = "PocketVoice records a short sample of your voice so it can clone it on this device. Recordings never leave your phone.";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = UIInterfaceOrientationPortrait;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.example.PocketVoice;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		9EBC893F3F7384400E8E9AF0 /* Build configuration list for PBXProject "PocketVoice" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				06DB87319F2818D2126BDA3E /* Debug */,
+				EAEC4ABA75D5863313556F12 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		131C91FC1E90729A35CFB80B /* Build configuration list for PBXNativeTarget "PocketVoice" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				5A74FC82BF2D15BE2BAF50FA /* Debug */,
+				4842AF08D66D23922A80D7D5 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		B74840E76FC593BE088D50F8 /* XCRemoteSwiftPackageReference "FluidAudio" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/FluidInference/FluidAudio.git";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 0.17.7;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		049C6438C9FC554EC1B45D0C /* FluidAudio */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = B74840E76FC593BE088D50F8 /* XCRemoteSwiftPackageReference "FluidAudio" */;
+			productName = FluidAudio;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = 46F86FAA6BBF9AC94A7E4595 /* Project object */;
+}

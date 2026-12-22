@@ -1,0 +1,42 @@
+# XcodeGen fallback: `xcodegen generate` recreates PocketVoice.xcodeproj.
+# The committed .xcodeproj is primary; use this only if it gets corrupted.
+name: PocketVoice
+options:
+  bundleIdPrefix: com.example
+  deploymentTarget:
+    iOS: "18.0"
+packages:
+  FluidAudio:
+    url: https://github.com/FluidInference/FluidAudio.git
+    from: 0.17.7
+targets:
+  PocketVoice:
+    type: application
+    platform: iOS
+    sources:
+      - PocketVoice
+    dependencies:
+      - package: FluidAudio
+        product: FluidAudio
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.PocketVoice
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: ""
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+    info:
+      path: PocketVoice/Info.plist
+      properties:
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UIBackgroundModes:
+          - audio
+        NSMicrophoneUsageDescription: PocketVoice records a short sample of your voice so it can clone it on this device. Recordings never leave your phone.
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait

@@ -1,0 +1,155 @@
+import SwiftUI
+
+struct VoicesView: View {
+    @EnvironmentObject private var appState: AppState
+    @State private var previewingKey: String?
+    @State private var errorMessage: String?
+    @State private var voiceToDelete: VoiceProfile?
+
+    private let previewSentence = "Hello! This is how I sound reading your text aloud."
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                AppBackground()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        if let errorMessage {
+                            ErrorBanner(message: errorMessage)
+                        }
+
+                        SectionTitle(
+                            title: "My cloned voices",
+                            subtitle: appState.voiceStore.clonedVoices.isEmpty
+                                ? "Clone your voice in the Clone tab."
+                                : "Stored only on this phone."
+                        )
+                        if appState.voiceStore.clonedVoices.isEmpty {
+                            Card {
+                                EmptyStateView(
+                                    systemImage: "person.wave.2.fill",
+                                    title: "No cloned voices yet",
+                                    message: "Record 5–30 seconds in the Clone tab and your voice will appear here."
+                                )
+                            }
+                        } else {
+                            ForEach(appState.voiceStore.clonedVoices) { voice in
+                                voiceCard(voice)
+                            }
+                        }
+
+                        SectionTitle(
+                            title: "Preset voices",
+                            subtitle: "English voices included with Pocket TTS."
+                        )
+                        ForEach(PresetVoices.all) { voice in
+                            voiceCard(voice)
+                        }
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 16)
+                }
+            }
+            .navigationTitle("Voices")
+            .confirmationDialog(
+                "Delete this cloned voice?",
+                isPresented: Binding(
+                    get: { voiceToDelete != nil },
+                    set: { if !$0 { voiceToDelete = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("Delete voice", role: .destructive) {
+                    if let voiceToDelete {
+                        if appState.isSelected(voiceToDelete) {
+                            appState.select(PresetVoices.defaultVoice)
+                        }
+                        appState.voiceStore.delete(voiceToDelete)
+                    }
+                    voiceToDelete = nil
+                }
+                Button("Cancel", role: .cancel) { voiceToDelete = nil }
+            } message: {
+                Text("The reference recording and cloned voice data will be removed from this phone.")
+            }
+        }
+    }
+
+    private func voiceCard(_ voice: VoiceProfile) -> some View {
+        let selected = appState.isSelected(voice)
+        let previewKey = "voice-preview-\(voice.presetID ?? voice.id.uuidString)"
+        return Card {
+            HStack(spacing: 12) {
+                VoiceAvatar(name: voice.name, isCloned: voice.isCloned)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(voice.name)
+                        .font(.system(.headline, design: .rounded))
+                    Text(voice.isCloned ? "Cloned · on-device" : "Preset · English")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+
+                Button {
+                    Task { await preview(voice, key: previewKey) }
+                } label: {
+                    if previewingKey == previewKey {
+                        ProgressView()
+                            .frame(width: 28, height: 28)
+                    } else {
+                        Image(systemName: appState.player.isPlaying && appState.player.playingKey == previewKey
+                              ? "stop.circle.fill" : "play.circle.fill")
+                            .font(.title2)
+                            .foregroundStyle(Theme.accent)
+                    }
+                }
+                .accessibilityLabel("Preview \(voice.name)")
+
+                if selected {
+                    Label("Active", systemImage: "checkmark.circle.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.green)
+                } else {
+                    Button("Use") {
+                        appState.select(voice)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(Theme.accent)
+                    .accessibilityLabel("Use \(voice.name) as the active voice")
+                }
+
+                if voice.isCloned {
+                    Button(role: .destructive) {
+                        voiceToDelete = voice
+                    } label: {
+                        Image(systemName: "trash")
+                    }
+                    .accessibilityLabel("Delete \(voice.name)")
+                }
+            }
+        }
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                .stroke(selected ? Theme.accent.opacity(0.6) : Color.clear, lineWidth: 1.5)
+        )
+    }
+
+    private func preview(_ voice: VoiceProfile, key: String) async {
+        if appState.player.isPlaying && appState.player.playingKey == key {
+            appState.player.stop()
+            return
+        }
+        errorMessage = nil
+        previewingKey = key
+        defer { previewingKey = nil }
+        do {
+            let wavData = try await appState.engine.synthesize(text: previewSentence, voice: voice)
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("preview-\(key).wav")
+            try wavData.write(to: url, options: .atomic)
+            appState.player.play(url: url, key: key, title: "\(voice.name) preview")
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+}

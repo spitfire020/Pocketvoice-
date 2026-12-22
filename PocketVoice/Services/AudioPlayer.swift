@@ -1,0 +1,276 @@
+import AVFoundation
+import Foundation
+import MediaPlayer
+
+/// Playback engine: AVAudioPlayer plus lock-screen / Control Centre
+/// controls (MPNowPlayingInfoCenter + MPRemoteCommandCenter), playback
+/// speed, 15-second skips, scrubbing, a play-next queue, a sleep timer,
+/// and per-clip resume positions. Requires the `audio` background mode
+/// (set in the target's Info.plist build settings) for background playback.
+@MainActor
+final class AudioPlayer: NSObject, ObservableObject {
+    struct QueueItem: Identifiable, Equatable {
+        var id: String { key }
+        var url: URL
+        var key: String
+        var title: String
+        var subtitle: String?
+    }
+
+    @Published private(set) var isPlaying = false
+    @Published private(set) var playingKey: String?
+    @Published private(set) var nowPlayingTitle: String?
+    @Published private(set) var nowPlayingSubtitle: String?
+    @Published private(set) var currentTime: TimeInterval = 0
+    @Published private(set) var duration: TimeInterval = 0
+    @Published private(set) var queue: [QueueItem] = []
+    @Published var playbackRate: Float = 1.0 {
+        didSet { player?.rate = playbackRate }
+    }
+    @Published private(set) var sleepTimerEndsAt: Date?
+    @Published var errorMessage: String?
+
+    /// Called periodically with (key, position) so the library can persist
+    /// resume positions. Wired up by AppState.
+    var onPositionUpdate: ((String, TimeInterval) -> Void)?
+
+    private var player: AVAudioPlayer?
+    private var currentItem: QueueItem?
+    private var progressTimer: Timer?
+    private var sleepTimer: Timer?
+    private var lastReportedSecond = -1
+
+    override init() {
+        super.init()
+        configureRemoteCommands()
+    }
+
+    // MARK: - Playback
+
+    func play(url: URL, key: String? = nil, title: String? = nil, subtitle: String? = nil, startAt: TimeInterval = 0) {
+        let item = QueueItem(url: url, key: key ?? url.absoluteString, title: title ?? "PocketVoice", subtitle: subtitle)
+        start(item, startAt: startAt)
+    }
+
+    func toggle(url: URL, key: String? = nil, title: String? = nil, subtitle: String? = nil, startAt: TimeInterval = 0) {
+        let resolvedKey = key ?? url.absoluteString
+        if playingKey == resolvedKey, player != nil {
+            if isPlaying { pause() } else { resume() }
+        } else {
+            play(url: url, key: resolvedKey, title: title, subtitle: subtitle, startAt: startAt)
+        }
+    }
+
+    private func start(_ item: QueueItem, startAt: TimeInterval) {
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .spokenAudio)
+            try session.setActive(true)
+
+            let player = try AVAudioPlayer(contentsOf: item.url)
+            player.delegate = self
+            player.enableRate = true
+            player.rate = playbackRate
+            if startAt > 1, startAt < player.duration - 2 {
+                player.currentTime = startAt
+            }
+            guard player.play() else {
+                errorMessage = "Playback could not start."
+                return
+            }
+            self.player = player
+            currentItem = item
+            isPlaying = true
+            playingKey = item.key
+            nowPlayingTitle = item.title
+            nowPlayingSubtitle = item.subtitle
+            duration = player.duration
+            currentTime = player.currentTime
+            lastReportedSecond = -1
+            startProgressTimer()
+            updateNowPlayingInfo()
+        } catch {
+            errorMessage = "Playback failed: \(error.localizedDescription)"
+        }
+    }
+
+    func resume() {
+        guard let player else { return }
+        player.rate = playbackRate
+        player.play()
+        isPlaying = true
+        startProgressTimer()
+        updateNowPlayingInfo()
+    }
+
+    func pause() {
+        player?.pause()
+        isPlaying = false
+        reportPosition(force: true)
+        updateNowPlayingInfo()
+    }
+
+    func stop() {
+        reportPosition(force: true)
+        player?.stop()
+        player = nil
+        currentItem = nil
+        isPlaying = false
+        playingKey = nil
+        nowPlayingTitle = nil
+        nowPlayingSubtitle = nil
+        currentTime = 0
+        duration = 0
+        progressTimer?.invalidate()
+        progressTimer = nil
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+    }
+
+    func seek(to time: TimeInterval) {
+        guard let player else { return }
+        player.currentTime = min(max(0, time), player.duration)
+        currentTime = player.currentTime
+        reportPosition(force: true)
+        updateNowPlayingInfo()
+    }
+
+    func skip(by seconds: TimeInterval) {
+        seek(to: currentTime + seconds)
+    }
+
+    // MARK: - Queue
+
+    func playNext(_ item: QueueItem) {
+        queue.insert(item, at: 0)
+    }
+
+    func enqueue(_ item: QueueItem) {
+        queue.append(item)
+    }
+
+    func removeFromQueue(_ item: QueueItem) {
+        queue.removeAll { $0.id == item.id }
+    }
+
+    func playNextInQueue() {
+        guard !queue.isEmpty else {
+            stop()
+            return
+        }
+        start(queue.removeFirst(), startAt: 0)
+    }
+
+    // MARK: - Sleep timer
+
+    func setSleepTimer(minutes: Int?) {
+        sleepTimer?.invalidate()
+        sleepTimer = nil
+        sleepTimerEndsAt = nil
+        guard let minutes else { return }
+        let ends = Date().addingTimeInterval(TimeInterval(minutes * 60))
+        sleepTimerEndsAt = ends
+        sleepTimer = Timer.scheduledTimer(withTimeInterval: TimeInterval(minutes * 60), repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                self?.pause()
+                self?.sleepTimerEndsAt = nil
+            }
+        }
+    }
+
+    // MARK: - Progress / resume
+
+    private func startProgressTimer() {
+        progressTimer?.invalidate()
+        progressTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, let player = self.player else { return }
+                self.currentTime = player.currentTime
+                self.reportPosition(force: false)
+            }
+        }
+    }
+
+    private func reportPosition(force: Bool) {
+        guard let key = playingKey, let player else { return }
+        let second = Int(player.currentTime)
+        guard force || second != lastReportedSecond else { return }
+        lastReportedSecond = second
+        onPositionUpdate?(key, player.currentTime)
+    }
+
+    // MARK: - Lock screen / Control Centre
+
+    private func updateNowPlayingInfo() {
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: nowPlayingTitle ?? "PocketVoice",
+            MPMediaItemPropertyArtist: nowPlayingSubtitle ?? "PocketVoice",
+            MPMediaItemPropertyPlaybackDuration: duration,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(playbackRate) : 0,
+        ]
+        info[MPNowPlayingInfoPropertyMediaType] = MPNowPlayingInfoMediaType.audio.rawValue
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
+    private func configureRemoteCommands() {
+        let center = MPRemoteCommandCenter.shared()
+        center.playCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.resume() }
+            return .success
+        }
+        center.pauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.pause() }
+            return .success
+        }
+        center.togglePlayPauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                if self.isPlaying { self.pause() } else { self.resume() }
+            }
+            return .success
+        }
+        center.skipForwardCommand.preferredIntervals = [15]
+        center.skipForwardCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.skip(by: 15) }
+            return .success
+        }
+        center.skipBackwardCommand.preferredIntervals = [15]
+        center.skipBackwardCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.skip(by: -15) }
+            return .success
+        }
+        center.changePlaybackPositionCommand.addTarget { [weak self] event in
+            guard let event = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+            let position = event.positionTime
+            Task { @MainActor in self?.seek(to: position) }
+            return .success
+        }
+        center.nextTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.playNextInQueue() }
+            return .success
+        }
+    }
+}
+
+extension AudioPlayer: AVAudioPlayerDelegate {
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        Task { @MainActor in
+            // Finished clips resume from the start next time.
+            if let key = self.playingKey {
+                self.onPositionUpdate?(key, 0)
+            }
+            if self.queue.isEmpty {
+                self.stop()
+            } else {
+                self.playNextInQueue()
+            }
+        }
+    }
+
+    nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
+        Task { @MainActor in
+            self.errorMessage = "This audio file could not be played."
+            self.stop()
+        }
+    }
+}
