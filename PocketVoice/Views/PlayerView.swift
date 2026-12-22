@@ -144,7 +144,7 @@ struct PlayerView: View {
     private var optionsRow: some View {
         HStack(spacing: 14) {
             Menu {
-                Picker("Playback speed", selection: $appState.player.playbackRate) {
+                Picker("Playback speed", selection: Binding(get: { appState.player.playbackRate }, set: { appState.player.playbackRate = $0 })) {
                     ForEach(speeds, id: \.self) { speed in
                         Text(speedLabel(speed)).tag(speed)
                     }

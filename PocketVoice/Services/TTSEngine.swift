@@ -92,7 +92,7 @@ final class TTSEngine: ObservableObject {
             guard FileManager.default.fileExists(atPath: url.path) else {
                 throw EngineError.missingVoiceData
             }
-            let voiceData = try await manager.loadClonedVoice(from: url)
+            let voiceData = try manager.loadClonedVoice(from: url)
             return try await manager.synthesize(text: trimmed, voiceData: voiceData)
         }
     }
@@ -127,7 +127,7 @@ final class TTSEngine: ObservableObject {
     func cloneVoice(referenceURL: URL, savingTo voiceDataURL: URL) async throws {
         let manager = try await requireManager()
         let voiceData = try await manager.cloneVoice(from: referenceURL)
-        try await manager.saveClonedVoice(voiceData, to: voiceDataURL)
+        try manager.saveClonedVoice(voiceData, to: voiceDataURL)
     }
 
     enum EngineError: LocalizedError {
