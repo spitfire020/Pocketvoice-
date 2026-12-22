@@ -65,7 +65,8 @@ struct CloneView: View {
                         }
                     }
                     .padding(.horizontal, 20)
-                    .padding(.vertical, 16)
+                    .padding(.top, 16)
+                    .padding(.bottom, 96)
                     .animation(.spring(response: 0.35, dampingFraction: 0.85), value: sampleURL)
                 }
             }

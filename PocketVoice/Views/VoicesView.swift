@@ -47,7 +47,8 @@ struct VoicesView: View {
                         }
                     }
                     .padding(.horizontal, 20)
-                    .padding(.vertical, 16)
+                    .padding(.top, 16)
+                    .padding(.bottom, 96)
                 }
             }
             .navigationTitle("Voices")
