@@ -3,6 +3,7 @@ import SwiftUI
 struct VoicesView: View {
     @EnvironmentObject private var appState: AppState
     @State private var previewingKey: String?
+    @State private var previewTask: Task<Void, Never>?
     @State private var errorMessage: String?
     @State private var voiceToDelete: VoiceProfile?
 
@@ -29,7 +30,7 @@ struct VoicesView: View {
                                 EmptyStateView(
                                     systemImage: "person.wave.2.fill",
                                     title: "No cloned voices yet",
-                                    message: "Record 5–30 seconds in the Clone tab and your voice will appear here."
+                                    message: "Record 5–10 seconds in the Clone tab and your voice will appear here."
                                 )
                             }
                         } else {
@@ -48,7 +49,7 @@ struct VoicesView: View {
                     }
                     .padding(.horizontal, 20)
                     .padding(.top, 16)
-                    .padding(.bottom, 96)
+                    .padding(.bottom, 24)
                 }
             }
             .navigationTitle("Voices")
@@ -62,6 +63,10 @@ struct VoicesView: View {
             ) {
                 Button("Delete voice", role: .destructive) {
                     if let voiceToDelete {
+                        let key = "voice-preview-\(voiceToDelete.presetID ?? voiceToDelete.id.uuidString)"
+                        if appState.player.playingKey == key {
+                            appState.player.stop()
+                        }
                         if appState.isSelected(voiceToDelete) {
                             appState.select(PresetVoices.defaultVoice)
                         }
@@ -92,7 +97,7 @@ struct VoicesView: View {
                 Spacer()
 
                 Button {
-                    Task { await preview(voice, key: previewKey) }
+                    startPreview(voice, key: previewKey)
                 } label: {
                     if previewingKey == previewKey {
                         ProgressView()
@@ -135,22 +140,46 @@ struct VoicesView: View {
         )
     }
 
-    private func preview(_ voice: VoiceProfile, key: String) async {
+    private func startPreview(_ voice: VoiceProfile, key: String) {
+        let wasSynthesizingSame = previewingKey == key
+        previewTask?.cancel()
+        previewTask = nil
+        if wasSynthesizingSame {
+            previewingKey = nil
+            return
+        }
         if appState.player.isPlaying && appState.player.playingKey == key {
+            previewingKey = nil
             appState.player.stop()
             return
         }
         errorMessage = nil
         previewingKey = key
-        defer { previewingKey = nil }
+        previewTask = Task {
+            await preview(voice, key: key)
+        }
+    }
+
+    private func preview(_ voice: VoiceProfile, key: String) async {
+        defer {
+            if previewingKey == key {
+                previewingKey = nil
+            }
+        }
         do {
             let wavData = try await appState.engine.synthesize(text: previewSentence, voice: voice)
+            try Task.checkCancellation()
+            guard previewingKey == key else { return }
             let url = FileManager.default.temporaryDirectory
                 .appendingPathComponent("preview-\(key).wav")
             try wavData.write(to: url, options: .atomic)
             appState.player.play(url: url, key: key, title: "\(voice.name) preview")
+        } catch is CancellationError {
+            return
         } catch {
-            errorMessage = error.localizedDescription
+            if previewingKey == key {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 }

@@ -10,15 +10,23 @@ struct SpeakView: View {
     @State private var isExtracting = false
     @State private var extractedSource: ExtractedArticle?
     @State private var isGenerating = false
+    @State private var generationTask: Task<Void, Never>?
     @State private var chunkProgress: (done: Int, total: Int)?
     @State private var generatedURL: URL?
     @State private var generatedText = ""
     @State private var generatedVoiceName = ""
+    @State private var generatedVoiceID: UUID?
+    @State private var generatedVoicePresetID: String?
+    @State private var generatedVoiceIsCloned = false
+    @State private var generatedSourceURL: String?
+    @State private var generatedSourceTitle: String?
+    @State private var generatedSourceDomain: String?
     @State private var savedToLibrary = false
     @State private var errorMessage: String?
     @State private var isImportingText = false
 
     private let maxCharacters = ArticleExtractor.maxCharacters
+    private static let maxImportBytes = 2_000_000
 
     var body: some View {
         NavigationStack {
@@ -42,20 +50,26 @@ struct SpeakView: View {
                             isLoading: isGenerating,
                             isEnabled: !trimmedText.isEmpty && text.count <= maxCharacters
                         ) {
-                            Task { await generate() }
+                            startGeneration()
                         }
                         .accessibilityLabel(isGenerating ? "Generating speech" : "Generate speech")
 
-                        if let chunkProgress, chunkProgress.total > 1, isGenerating {
-                            VStack(alignment: .leading, spacing: 6) {
-                                ProgressView(
-                                    value: Double(chunkProgress.done),
-                                    total: Double(chunkProgress.total)
-                                )
-                                .tint(Theme.accent)
-                                Text("Generating part \(min(chunkProgress.done + 1, chunkProgress.total)) of \(chunkProgress.total)…")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                        if isGenerating {
+                            VStack(alignment: .leading, spacing: 8) {
+                                if let chunkProgress, chunkProgress.total > 1 {
+                                    ProgressView(
+                                        value: Double(chunkProgress.done),
+                                        total: Double(chunkProgress.total)
+                                    )
+                                    .tint(Theme.accent)
+                                    Text("Generating part \(min(chunkProgress.done + 1, chunkProgress.total)) of \(chunkProgress.total)…")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Button("Cancel generation", role: .destructive) {
+                                    generationTask?.cancel()
+                                }
+                                .font(.caption.weight(.semibold))
                             }
                             .transition(.opacity)
                         }
@@ -71,7 +85,7 @@ struct SpeakView: View {
                     }
                     .padding(.horizontal, 20)
                     .padding(.top, 16)
-                    .padding(.bottom, 96)
+                    .padding(.bottom, 24)
                     .animation(.spring(response: 0.35, dampingFraction: 0.85), value: generatedURL)
                     .animation(.easeInOut(duration: 0.25), value: isGenerating)
                 }
@@ -119,15 +133,29 @@ struct SpeakView: View {
             let accessed = picked.startAccessingSecurityScopedResource()
             defer { if accessed { picked.stopAccessingSecurityScopedResource() } }
             do {
-                var content = try String(contentsOf: picked, encoding: .utf8)
+                if let size = (try? picked.resourceValues(forKeys: [.fileSizeKey]).fileSize),
+                   size > Self.maxImportBytes {
+                    errorMessage = "That file is too large to import (maximum 2 MB)."
+                    return
+                }
+                let data = try Data(contentsOf: picked)
+                guard data.count <= Self.maxImportBytes else {
+                    errorMessage = "That file is too large to import (maximum 2 MB)."
+                    return
+                }
+                guard var content = String(data: data, encoding: .utf8)
+                    ?? String(data: data, encoding: .utf16)
+                    ?? String(data: data, encoding: .isoLatin1) else {
+                    errorMessage = "Couldn't decode that file as text."
+                    return
+                }
                 if content.count > maxCharacters {
                     content = String(content.prefix(maxCharacters))
                 }
+                clearGeneratedResult()
                 withAnimation {
                     text = content
                     extractedSource = nil
-                    generatedURL = nil
-                    savedToLibrary = false
                 }
             } catch {
                 errorMessage = "Couldn't read that file as text: \(error.localizedDescription)"
@@ -143,7 +171,7 @@ struct SpeakView: View {
 
     private var generateButtonTitle: String {
         if isGenerating { return "Generating…" }
-        return text.count > TextChunker.maxChunkCharacters ? "Generate long-form speech" : "Generate speech"
+        return trimmedText.count > TextChunker.maxChunkCharacters ? "Generate long-form speech" : "Generate speech"
     }
 
     // MARK: - Voice
@@ -306,11 +334,10 @@ struct SpeakView: View {
         defer { isExtracting = false }
         do {
             let article = try await ArticleExtractor.extract(from: raw)
+            clearGeneratedResult()
             withAnimation {
                 text = article.text
                 extractedSource = article
-                generatedURL = nil
-                savedToLibrary = false
             }
         } catch {
             errorMessage = error.localizedDescription
@@ -335,10 +362,13 @@ struct SpeakView: View {
                     .accessibilityLabel("Import text from a file")
                     if !text.isEmpty {
                         Button("Clear") {
+                            generationTask?.cancel()
+                            clearGeneratedResult()
                             withAnimation {
                                 text = ""
+                                urlText = ""
                                 extractedSource = nil
-                                generatedURL = nil
+                                errorMessage = nil
                             }
                         }
                         .font(.caption.weight(.semibold))
@@ -351,6 +381,8 @@ struct SpeakView: View {
                             .foregroundStyle(.tertiary)
                             .padding(.top, 8)
                             .padding(.leading, 5)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
                     }
                     TextEditor(text: $text)
                         .frame(minHeight: 150)
@@ -377,12 +409,12 @@ struct SpeakView: View {
         Card {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 12) {
-                    VoiceAvatar(name: generatedVoiceName, size: 40)
+                    VoiceAvatar(name: generatedVoiceName, size: 40, isCloned: generatedVoiceIsCloned)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Generated with \(generatedVoiceName)")
                             .font(.system(.headline, design: .rounded))
-                        if let extractedSource {
-                            Text(extractedSource.domain)
+                        if let generatedSourceDomain {
+                            Text(generatedSourceDomain)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -404,14 +436,14 @@ struct SpeakView: View {
                         appState.player.toggle(
                             url: url,
                             key: "speak-preview",
-                            title: extractedSource?.title ?? "Generated speech · \(generatedVoiceName)"
+                            title: generatedSourceTitle ?? "Generated speech · \(generatedVoiceName)"
                         )
                     } label: {
                         Label(
                             appState.player.isPlaying && appState.player.playingKey == "speak-preview"
-                                ? "Stop" : "Play",
+                                ? "Pause" : "Play",
                             systemImage: appState.player.isPlaying && appState.player.playingKey == "speak-preview"
-                                ? "stop.fill" : "play.fill"
+                                ? "pause.fill" : "play.fill"
                         )
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
@@ -445,6 +477,33 @@ struct SpeakView: View {
 
     // MARK: - Actions
 
+    private func startGeneration() {
+        generationTask?.cancel()
+        generationTask = Task {
+            await generate()
+        }
+    }
+
+    private func clearGeneratedResult() {
+        if appState.player.playingKey == "speak-preview" {
+            appState.player.stop()
+        }
+        if let generatedURL {
+            try? FileManager.default.removeItem(at: generatedURL)
+        }
+        generatedURL = nil
+        appState.activeSpeakURL = nil
+        generatedText = ""
+        generatedVoiceName = ""
+        generatedVoiceID = nil
+        generatedVoicePresetID = nil
+        generatedVoiceIsCloned = false
+        generatedSourceURL = nil
+        generatedSourceTitle = nil
+        generatedSourceDomain = nil
+        savedToLibrary = false
+    }
+
     private func generate() async {
         errorMessage = nil
         savedToLibrary = false
@@ -453,21 +512,33 @@ struct SpeakView: View {
         defer {
             isGenerating = false
             chunkProgress = nil
+            generationTask = nil
         }
 
+        let inputText = trimmedText
         let voice = appState.selectedVoice
+        let sourceSnapshot = extractedSource
         do {
-            let wavData = try await appState.engine.synthesizeLong(text: trimmedText, voice: voice) { done, total in
-                Task { @MainActor in
-                    chunkProgress = (done, total)
-                }
+            let wavData = try await appState.engine.synthesizeLong(text: inputText, voice: voice) { done, total in
+                chunkProgress = (done, total)
             }
+            try Task.checkCancellation()
             let url = FileManager.default.temporaryDirectory
                 .appendingPathComponent("pocketvoice-\(UUID().uuidString).wav")
             try wavData.write(to: url, options: .atomic)
+            clearGeneratedResult()
             generatedURL = url
-            generatedText = trimmedText
+            appState.activeSpeakURL = url
+            generatedText = inputText
             generatedVoiceName = voice.name
+            generatedVoiceID = voice.isCloned ? voice.id : nil
+            generatedVoicePresetID = voice.presetID
+            generatedVoiceIsCloned = voice.isCloned
+            generatedSourceURL = sourceSnapshot?.sourceURL.absoluteString
+            generatedSourceTitle = sourceSnapshot?.title
+            generatedSourceDomain = sourceSnapshot?.domain
+        } catch is CancellationError {
+            return
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -480,8 +551,10 @@ struct SpeakView: View {
                 wavData: wavData,
                 text: generatedText,
                 voiceName: generatedVoiceName,
-                sourceURL: extractedSource?.sourceURL.absoluteString,
-                sourceTitle: extractedSource?.title
+                voiceID: generatedVoiceID,
+                voicePresetID: generatedVoicePresetID,
+                sourceURL: generatedSourceURL,
+                sourceTitle: generatedSourceTitle
             )
             savedToLibrary = true
         } catch {

@@ -96,7 +96,9 @@ struct PrimaryButton: View {
         }
         .buttonStyle(PressableButtonStyle())
         .disabled(!isEnabled || isLoading)
-        .sensoryFeedback(.impact(weight: .medium), trigger: isLoading)
+        .sensoryFeedback(.impact(weight: .medium), trigger: isLoading) { _, newValue in
+            newValue
+        }
     }
 }
 
@@ -146,6 +148,8 @@ struct WaveformView: View {
     var isActive: Bool
     var color: Color = Theme.accent
     var barCount = 28
+    /// Optional normalized amplitude (0...1) for live microphone metering.
+    var level: Float? = nil
 
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isActive)) { timeline in
@@ -158,7 +162,7 @@ struct WaveformView: View {
                 }
             }
             .frame(height: 44)
-            .animation(.easeInOut(duration: 0.25), value: isActive)
+            .animation(.easeInOut(duration: 0.2), value: isActive)
         }
         .accessibilityHidden(true)
     }
@@ -167,7 +171,14 @@ struct WaveformView: View {
         guard isActive else { return 5 }
         let phase = Double(index) * 0.55
         let wave = sin(time * 6 + phase) * 0.5 + sin(time * 9.3 + phase * 1.7) * 0.3 + 0.8
-        return CGFloat(max(5, min(44, wave * 26)))
+        let amplitude: Double
+        if let level {
+            let clamped = Double(max(0, min(1, level)))
+            amplitude = 0.2 + clamped * 0.8
+        } else {
+            amplitude = 1.0
+        }
+        return CGFloat(max(5, min(44, wave * 26 * amplitude)))
     }
 }
 

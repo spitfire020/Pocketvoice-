@@ -10,6 +10,7 @@ final class VoiceStore: ObservableObject {
     private var metadataURL: URL {
         AppDirectories.voices.appendingPathComponent("voices.json")
     }
+    private var loadFailed = false
 
     init() {
         AppDirectories.ensureCreated()
@@ -47,12 +48,18 @@ final class VoiceStore: ObservableObject {
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
             clonedVoices = try decoder.decode([VoiceProfile].self, from: data)
+            loadFailed = false
         } catch {
+            loadFailed = true
             errorMessage = "Saved voices could not be loaded: \(error.localizedDescription)"
         }
     }
 
     private func save() {
+        if loadFailed {
+            backupCorruptFile(at: metadataURL)
+            loadFailed = false
+        }
         do {
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
@@ -69,7 +76,11 @@ final class VoiceStore: ObservableObject {
 @MainActor
 final class LibraryStore: ObservableObject {
     @Published private(set) var clips: [LibraryClip] = []
+    @Published private(set) var downloadedBytes: Int64 = 0
     @Published var errorMessage: String?
+
+    private var fileSizes: [UUID: Int64] = [:]
+    private var loadFailed = false
 
     private var metadataURL: URL {
         AppDirectories.library.appendingPathComponent("clips.json")
@@ -90,6 +101,8 @@ final class LibraryStore: ObservableObject {
         wavData: Data,
         text: String,
         voiceName: String,
+        voiceID: UUID? = nil,
+        voicePresetID: String? = nil,
         sourceURL: String? = nil,
         sourceTitle: String? = nil
     ) throws -> LibraryClip {
@@ -103,12 +116,17 @@ final class LibraryStore: ObservableObject {
             id: id,
             text: text,
             voiceName: voiceName,
+            voiceID: voiceID,
+            voicePresetID: voicePresetID,
             filename: filename,
             createdAt: Date(),
             sourceURL: sourceURL,
-            sourceTitle: sourceTitle
+            sourceTitle: sourceTitle,
+            durationSeconds: WAVStitcher.duration(of: wavData)
         )
         clips.insert(clip, at: 0)
+        fileSizes[id] = Int64(wavData.count)
+        recomputeDownloadedBytes()
         save()
         return clip
     }
@@ -117,6 +135,8 @@ final class LibraryStore: ObservableObject {
     func delete(_ clip: LibraryClip) {
         try? FileManager.default.removeItem(at: url(for: clip))
         clips.removeAll { $0.id == clip.id }
+        fileSizes.removeValue(forKey: clip.id)
+        recomputeDownloadedBytes()
         save()
     }
 
@@ -124,13 +144,27 @@ final class LibraryStore: ObservableObject {
     /// in the library so it can be regenerated for offline listening later.
     func deleteDownload(_ clip: LibraryClip) {
         try? FileManager.default.removeItem(at: url(for: clip))
+        fileSizes.removeValue(forKey: clip.id)
         update(clip.id) { $0.isDownloaded = false; $0.lastPosition = 0 }
+        recomputeDownloadedBytes()
     }
 
     /// Stores regenerated audio for a clip whose download was deleted.
-    func restoreDownload(_ clip: LibraryClip, wavData: Data) throws {
+    /// Returns false if the clip was removed while regenerating.
+    @discardableResult
+    func restoreDownload(_ clip: LibraryClip, wavData: Data) throws -> Bool {
+        guard clips.contains(where: { $0.id == clip.id }) else {
+            return false
+        }
         try wavData.write(to: url(for: clip), options: .atomic)
-        update(clip.id) { $0.isDownloaded = true }
+        fileSizes[clip.id] = Int64(wavData.count)
+        let duration = WAVStitcher.duration(of: wavData)
+        update(clip.id) {
+            $0.isDownloaded = true
+            if let duration { $0.durationSeconds = duration }
+        }
+        recomputeDownloadedBytes()
+        return true
     }
 
     func toggleFavourite(_ clip: LibraryClip) {
@@ -146,9 +180,8 @@ final class LibraryStore: ObservableObject {
     }
 
     func updatePosition(clipID: UUID, position: Double) {
-        // Avoid rewriting JSON every second while playing: only persist
-        // meaningful changes; AppState throttles calls further.
         guard let index = clips.firstIndex(where: { $0.id == clipID }) else { return }
+        guard clips[index].lastPosition != position else { return }
         clips[index].lastPosition = position
         save()
     }
@@ -159,16 +192,24 @@ final class LibraryStore: ObservableObject {
         save()
     }
 
-    /// Total bytes of downloaded clip audio on disk.
-    var downloadedBytes: Int64 {
-        clips.filter(\.isDownloaded).reduce(0) { total, clip in
-            let size = (try? FileManager.default.attributesOfItem(atPath: url(for: clip).path)[.size] as? NSNumber)?.int64Value ?? 0
-            return total + size
-        }
+    func fileSize(of clip: LibraryClip) -> Int64? {
+        guard clip.isDownloaded else { return nil }
+        return fileSizes[clip.id]
     }
 
-    func fileSize(of clip: LibraryClip) -> Int64 {
-        (try? FileManager.default.attributesOfItem(atPath: url(for: clip).path)[.size] as? NSNumber)?.int64Value ?? 0
+    private func refreshFileSizes() {
+        var sizes: [UUID: Int64] = [:]
+        for clip in clips where clip.isDownloaded {
+            if let size = (try? FileManager.default.attributesOfItem(atPath: url(for: clip).path)[.size] as? NSNumber)?.int64Value {
+                sizes[clip.id] = size
+            }
+        }
+        fileSizes = sizes
+        recomputeDownloadedBytes()
+    }
+
+    private func recomputeDownloadedBytes() {
+        downloadedBytes = clips.filter(\.isDownloaded).reduce(0) { $0 + (fileSizes[$1.id] ?? 0) }
     }
 
     private func load() {
@@ -178,12 +219,19 @@ final class LibraryStore: ObservableObject {
             decoder.dateDecodingStrategy = .iso8601
             clips = try decoder.decode([LibraryClip].self, from: data)
                 .sorted { $0.createdAt > $1.createdAt }
+            loadFailed = false
+            refreshFileSizes()
         } catch {
+            loadFailed = true
             errorMessage = "Your library could not be loaded: \(error.localizedDescription)"
         }
     }
 
     private func save() {
+        if loadFailed {
+            backupCorruptFile(at: metadataURL)
+            loadFailed = false
+        }
         do {
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
@@ -194,4 +242,12 @@ final class LibraryStore: ObservableObject {
             errorMessage = "Your library could not be saved: \(error.localizedDescription)"
         }
     }
+}
+
+private func backupCorruptFile(at url: URL) {
+    guard FileManager.default.fileExists(atPath: url.path) else { return }
+    let stamp = Int(Date().timeIntervalSince1970)
+    let backup = url.deletingLastPathComponent()
+        .appendingPathComponent("\(url.deletingPathExtension().lastPathComponent).corrupt-\(stamp).json")
+    try? FileManager.default.copyItem(at: url, to: backup)
 }

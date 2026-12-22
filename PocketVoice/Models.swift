@@ -71,6 +71,10 @@ struct LibraryClip: Identifiable, Codable, Equatable {
     var id: UUID
     var text: String
     var voiceName: String
+    /// Original cloned voice UUID (nil for presets or legacy clips).
+    var voiceID: UUID?
+    /// Original preset voice identifier, e.g. "alba" (nil for clones or legacy clips).
+    var voicePresetID: String?
     /// File name inside Documents/Library.
     var filename: String
     var createdAt: Date
@@ -88,11 +92,62 @@ struct LibraryClip: Identifiable, Codable, Equatable {
     /// Saved playback position for resume.
     var lastPosition: Double = 0
 
+    init(
+        id: UUID,
+        text: String,
+        voiceName: String,
+        voiceID: UUID? = nil,
+        voicePresetID: String? = nil,
+        filename: String,
+        createdAt: Date,
+        sourceURL: String? = nil,
+        sourceTitle: String? = nil,
+        title: String? = nil,
+        isFavourite: Bool = false,
+        isDownloaded: Bool = true,
+        durationSeconds: Double? = nil,
+        lastPosition: Double = 0
+    ) {
+        self.id = id
+        self.text = text
+        self.voiceName = voiceName
+        self.voiceID = voiceID
+        self.voicePresetID = voicePresetID
+        self.filename = filename
+        self.createdAt = createdAt
+        self.sourceURL = sourceURL
+        self.sourceTitle = sourceTitle
+        self.title = title
+        self.isFavourite = isFavourite
+        self.isDownloaded = isDownloaded
+        self.durationSeconds = durationSeconds
+        self.lastPosition = lastPosition
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        text = try container.decode(String.self, forKey: .text)
+        voiceName = try container.decode(String.self, forKey: .voiceName)
+        voiceID = try container.decodeIfPresent(UUID.self, forKey: .voiceID)
+        voicePresetID = try container.decodeIfPresent(String.self, forKey: .voicePresetID)
+        filename = try container.decode(String.self, forKey: .filename)
+        createdAt = try container.decode(Date.self, forKey: .createdAt)
+        sourceURL = try container.decodeIfPresent(String.self, forKey: .sourceURL)
+        sourceTitle = try container.decodeIfPresent(String.self, forKey: .sourceTitle)
+        title = try container.decodeIfPresent(String.self, forKey: .title)
+        isFavourite = try container.decodeIfPresent(Bool.self, forKey: .isFavourite) ?? false
+        isDownloaded = try container.decodeIfPresent(Bool.self, forKey: .isDownloaded) ?? true
+        durationSeconds = try container.decodeIfPresent(Double.self, forKey: .durationSeconds)
+        lastPosition = try container.decodeIfPresent(Double.self, forKey: .lastPosition) ?? 0
+    }
+
     var displayTitle: String {
         if let title, !title.isEmpty { return title }
         if let sourceTitle, !sourceTitle.isEmpty { return sourceTitle }
-        let preview = text.prefix(60)
-        return preview.count < text.count ? preview + "…" : String(preview)
+        let singleLine = text.split(whereSeparator: { $0.isNewline || $0.isWhitespace }).joined(separator: " ")
+        let preview = singleLine.prefix(60)
+        return preview.count < singleLine.count ? preview + "…" : String(preview)
     }
 }
 

@@ -14,14 +14,15 @@ generated audio never leave the phone.
   URLSession and readable text is extracted locally (scripts/nav/header/
   footer/forms stripped, `<article>`/`<main>` preferred, entities decoded).
   Review/edit the title + text before generating; the source domain is
-  shown and saved with the clip. Long articles are synthesised in
-  sentence-based chunks with per-chunk progress and stitched into one WAV.
+  shown and saved with the clip. Long articles stream in one continuous
+  pass with per-chunk progress, cancellation, and uniform loudness.
 - **Import text** from `.txt` / `.md` files, with word count and estimated
   listening time before generating.
-- **Clone** — record 5–30 s with a suggested script (animated level meter,
-  timer) or import an audio file; preview the sample, name the voice, and
-  tick the consent checkbox ("This is my voice or I have permission to
-  clone it") before saving. Cloning runs on-device.
+- **Clone** — record 5–10 s with a suggested script (live microphone level
+  meter, timer) or import an audio file (longer clips use the first 10 s);
+  preview the sample, name the voice, and tick the consent checkbox
+  ("This is my voice or I have permission to clone it") before saving.
+  Cloning runs on-device.
 - **Voices** — preset + cloned voice cards with gradient avatars, one-tap
   preview of each voice, active-voice selection, delete cloned voices.
 - **Library / offline listening** — every saved clip is a WAV in the app's
@@ -47,8 +48,8 @@ obviously needs the network for the page itself).
 ## Requirements
 
 - A **Mac with Xcode 16 or later** (Swift 6.0+ toolchain; FluidAudio is a
-  Swift 6.0 package). This project was authored on Linux and has **not**
-  been compiled — see "Verification status" below.
+  Swift 6.0 package) — or GitHub Actions macOS runners (see
+  `NO-MAC-GUIDE.md`).
 - An **iPhone running iOS 18 or later** for real use. The iOS Simulator has
   no Neural Engine; CoreML falls back to CPU/GPU there and may be slow or
   behave differently, so test on a physical device (developed with an
@@ -75,8 +76,9 @@ obviously needs the network for the page itself).
    **550 MB (int8) to 766 MB (fp16 default)** on disk, and a fresh download
    may pull both FlowLM variants before pruning; the voice-cloning encoder
    downloads separately on first clone. There is no documented progress
-   callback, so the app shows an indeterminate preparing state with retry
-   on failure. After that, everything is offline.
+   callback on `PocketTtsManager.initialize()`, so the app shows an
+   indeterminate preparing state with retry on failure. After that,
+   everything is offline.
 
 `project.yml` is an XcodeGen fallback (`brew install xcodegen &&
 xcodegen generate`) if the `.xcodeproj` ever needs regenerating; the
@@ -88,37 +90,37 @@ background mode).
 
 ## How cloning works
 
-Record or import 5–30 seconds of clean, single-speaker English. On save,
-PocketVoice copies the reference audio into `Documents/Voices/`, calls
-FluidAudio's `cloneVoice(from:)` (Mimi encoder → voice conditioning
+Record or import 5–10 seconds of clean, single-speaker English (FluidAudio's
+`mimi_encoderv2` has a fixed 10 s input window and truncates longer audio).
+On save, PocketVoice copies the reference audio into `Documents/Voices/`,
+calls FluidAudio's `cloneVoice(from:)` (Mimi encoder → voice conditioning
 embeddings), and persists the result with `saveClonedVoice(_:to:)`.
 Later synthesis loads it with `loadClonedVoice(from:)` and
-`synthesize(text:voiceData:)`. Reference audio, voice data, and metadata
-(`voices.json`) all stay in the app sandbox.
+`synthesize(text:voiceData:)` / `synthesizeStreaming(text:voiceData:)`.
+Reference audio, voice data, and metadata (`voices.json`) all stay in the
+app sandbox.
 
 ## FluidAudio API used
 
-Verified against the FluidAudio README and `Documentation/TTS/PocketTTS.md`
-(github.com/FluidInference/FluidAudio, checked 22 Dec 2026), and isolated
-in `PocketVoice/Services/TTSEngine.swift` — the only file importing
+Verified against FluidAudio `v0.18.8` source
+(github.com/FluidInference/FluidAudio), and isolated in
+`PocketVoice/Services/TTSEngine.swift` — the only file importing
 FluidAudio:
 
-- `PocketTtsManager(language: .english)` (an actor; language immutable)
+- `PocketTtsManager(language: .english)` (an actor; language immutable;
+  maps to `v2.1/english_2026-10`)
 - `try await manager.initialize()` — downloads + loads the English pack
-- `try await manager.synthesize(text:)` → 24 kHz WAV `Data`
+- `try await manager.synthesize(text:voice:)` → 24 kHz WAV `Data`
 - `try await manager.synthesize(text:voiceData:)` for cloned voices
+- `try await manager.synthesizeStreaming(text:voice:/voiceData:)` →
+  `AsyncThrowingStream<PocketTtsSynthesizer.AudioFrame, Error>` (used for
+  single-pass long-form generation with progress, cancellation, and one
+  loudness-normalization pass via `AudioWAV.data`)
 - `try await manager.cloneVoice(from: URL)` → `PocketTtsVoiceData`
-  (1–30 s sample; encoder auto-downloads on first clone)
-- `saveClonedVoice(_:to:)` / `loadClonedVoice(from:)`
+  (1–10 s used; encoder auto-downloads on first clone)
+- `nonisolated saveClonedVoice(_:to:)` / `nonisolated loadClonedVoice(from:)`
 
-Two details are less certain and marked in `TTSEngine.swift`: the
-`synthesize(text:voice:)` preset-voice label (docs show default-voice
-synthesis and `makeSession(voice:)`; manager source resolves
-`voice ?? defaultVoice`), and whether `saveClonedVoice`/`loadClonedVoice`
-need `await` (shown without in docs, but the manager is an actor; awaiting
-a non-async call is only a warning). If the resolved package version
-differs, fix those call sites in that one file. Minimum platform:
-FluidAudio requires iOS 17+; this app targets iOS 18.
+Minimum platform: FluidAudio requires iOS 17+; this app targets iOS 18.
 
 ## Known limitations
 
@@ -133,19 +135,15 @@ FluidAudio requires iOS 17+; this app targets iOS 18.
 - No download-progress percentage for the model (not exposed by the API).
 - App icon is a placeholder asset catalog (empty slots) — add artwork
   before distributing.
-- **Not yet compiled or run on device** — see below.
+- Built on GitHub Actions (Xcode 26.6 / iOS 26.5 SDK) against FluidAudio
+  `0.18.8`, not yet tested on a physical iPhone in this environment.
 
 ## Verification status
 
-Authored on Linux, where Xcode is unavailable, so this project has **not
-been compiled, run in the simulator, or tested on an iPhone**. What was
-verified: the FluidAudio API against its official docs (above); file-tree
-completeness; a script cross-checking that `project.pbxproj` references
-every source file exactly once and that every referenced file exists;
-balanced-brace/parenthesis sanity on all Swift files; no TODO/placeholder
-code outside the documented API uncertainty; and the zip contents list.
-Expect possible small compile fixes on first build in Xcode (most likely
-around the two API details flagged in `TTSEngine.swift`).
+GitHub Actions compiles unsigned Release `.ipa` builds on `macos-latest`
+(Xcode 26.6, FluidAudio `0.18.8`). Runtime behavior on a physical iPhone
+(model download, voice cloning quality, background playback, lock-screen
+controls, AirPlay) should still be smoke-tested on device after sideloading.
 
 ## Licences & attribution
 

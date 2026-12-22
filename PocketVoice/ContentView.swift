@@ -8,64 +8,125 @@ struct ContentView: View {
     var body: some View {
         TabView {
             SpeakView()
+                .nowPlayingBarInset(showPlayer: $showPlayer)
                 .tabItem { Label("Speak", systemImage: "text.bubble.fill") }
 
             CloneView()
+                .nowPlayingBarInset(showPlayer: $showPlayer)
                 .tabItem { Label("Clone", systemImage: "person.wave.2.fill") }
 
             VoicesView()
+                .nowPlayingBarInset(showPlayer: $showPlayer)
                 .tabItem { Label("Voices", systemImage: "person.2.wave.2.fill") }
 
             LibraryView()
+                .nowPlayingBarInset(showPlayer: $showPlayer)
                 .tabItem { Label("Library", systemImage: "folder.fill") }
 
             AboutView()
+                .nowPlayingBarInset(showPlayer: $showPlayer)
                 .tabItem { Label("About", systemImage: "info.circle.fill") }
         }
         .tint(Theme.accent)
-        .safeAreaInset(edge: .bottom) {
-            if appState.player.isPlaying {
-                NowPlayingBar()
-                    .onTapGesture { showPlayer = true }
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 4)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-        }
-        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: appState.player.isPlaying)
         .sheet(isPresented: $showPlayer) {
             PlayerView()
                 .environmentObject(appState)
         }
-        .fullScreenCover(isPresented: .constant(!hasSeenOnboarding)) {
+        .fullScreenCover(
+            isPresented: Binding(
+                get: { !hasSeenOnboarding },
+                set: { if !$0 { hasSeenOnboarding = true } }
+            )
+        ) {
             OnboardingView {
                 hasSeenOnboarding = true
             }
             .environmentObject(appState)
         }
+        .alert(
+            "Something went wrong",
+            isPresented: Binding(
+                get: { appState.activeServiceError != nil },
+                set: { if !$0 { appState.dismissActiveServiceError() } }
+            )
+        ) {
+            Button("OK", role: .cancel) {
+                appState.dismissActiveServiceError()
+            }
+        } message: {
+            Text(appState.activeServiceError ?? "")
+        }
     }
 }
 
-/// Mini now-playing bar shown above the tab bar during playback.
+private struct NowPlayingBarInset: ViewModifier {
+    @EnvironmentObject private var appState: AppState
+    @Binding var showPlayer: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .safeAreaInset(edge: .bottom) {
+                if appState.player.playingKey != nil {
+                    NowPlayingBar(onOpen: { showPlayer = true })
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 8)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .animation(.spring(response: 0.35, dampingFraction: 0.85), value: appState.player.playingKey != nil)
+    }
+}
+
+private extension View {
+    func nowPlayingBarInset(showPlayer: Binding<Bool>) -> some View {
+        modifier(NowPlayingBarInset(showPlayer: showPlayer))
+    }
+}
+
+/// Mini now-playing bar shown above the tab bar whenever a clip is loaded.
 struct NowPlayingBar: View {
     @EnvironmentObject private var appState: AppState
+    var onOpen: () -> Void
 
     var body: some View {
-        HStack(spacing: 12) {
-            WaveformView(isActive: appState.player.isPlaying, barCount: 12)
-                .frame(width: 54)
-            Text(appState.player.nowPlayingTitle ?? "Playing")
-                .font(.subheadline.weight(.medium))
-                .lineLimit(1)
-            Spacer()
+        HStack(spacing: 10) {
+            Button(action: onOpen) {
+                HStack(spacing: 12) {
+                    WaveformView(isActive: appState.player.isPlaying, barCount: 12)
+                        .frame(width: 48)
+                    Text(appState.player.nowPlayingTitle ?? "Playing")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Spacer()
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Now playing: \(appState.player.nowPlayingTitle ?? "Audio")")
+            .accessibilityHint("Opens full player")
+
             Button {
-                appState.player.stop()
+                if appState.player.isPlaying {
+                    appState.player.pause()
+                } else {
+                    appState.player.resume()
+                }
             } label: {
-                Image(systemName: "stop.circle.fill")
+                Image(systemName: appState.player.isPlaying ? "pause.circle.fill" : "play.circle.fill")
                     .font(.title2)
                     .foregroundStyle(Theme.accent)
             }
-            .accessibilityLabel("Stop playback")
+            .accessibilityLabel(appState.player.isPlaying ? "Pause playback" : "Resume playback")
+
+            Button {
+                appState.player.stop()
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.title3)
+                    .foregroundStyle(.secondary)
+            }
+            .accessibilityLabel("Close player")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
@@ -115,7 +176,7 @@ struct OnboardingView: View {
                         featureRow(
                             icon: "person.wave.2.fill",
                             title: "Clone your voice",
-                            message: "Record 5–30 seconds and PocketVoice learns your voice on-device."
+                            message: "Record 5–10 seconds and PocketVoice learns your voice on-device."
                         )
                         featureRow(
                             icon: "lock.shield.fill",
