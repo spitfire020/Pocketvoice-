@@ -8,6 +8,8 @@ import SwiftUI
 struct PlayerView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ScaledMetric(relativeTo: .title) private var artworkSize: CGFloat = 190
     @State private var scrubPosition: Double?
     @State private var scrubClipKey: String?
     @State private var docSearch = ""
@@ -25,7 +27,17 @@ struct PlayerView: View {
                         scrubber
                         transportControls
                         optionsRow
-                        if !appState.player.queue.isEmpty {
+                        Button {
+                appState.player.nextSentence()
+            } label: {
+                Image(systemName: "forward.end.fill")
+                    .font(.title3)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Next sentence")
+
+            if !appState.player.queue.isEmpty {
                             queueSection
                         }
                         if let clip = currentClip {
@@ -43,6 +55,9 @@ struct PlayerView: View {
                     Button("Done") { dismiss() }
                 }
             }
+            .onChange(of: appState.player.isPlaying) { _, playing in
+                AccessibilityAnnouncer.announce(playing ? "Playing" : "Paused")
+            }
             .onChange(of: appState.player.playingKey) { _, _ in
                 scrubPosition = nil
                 scrubClipKey = nil
@@ -52,13 +67,21 @@ struct PlayerView: View {
     }
 
     private var artwork: some View {
-        ZStack {
+        let seed = (appState.player.nowPlayingTitle ?? "") + (appState.player.nowPlayingSubtitle ?? "")
+        let initials = (appState.player.nowPlayingSubtitle ?? appState.player.nowPlayingTitle ?? "PV")
+            .split(separator: " ").prefix(2).compactMap { $0.first }.map(String.init).joined().uppercased()
+        return ZStack {
             RoundedRectangle(cornerRadius: 28, style: .continuous)
-                .fill(Theme.gradient)
-                .frame(width: 190, height: 190)
-                .shadow(color: Theme.accent.opacity(0.4), radius: 24, x: 0, y: 12)
-            WaveformView(isActive: appState.player.isPlaying, color: .white, barCount: 22)
-                .frame(width: 140)
+                .fill(Theme.orbGradient(seed: seed.isEmpty ? "PocketVoice" : seed))
+                .frame(width: min(artworkSize, 260), height: min(artworkSize, 260))
+                .shadow(color: Theme.accent.opacity(reduceMotion ? 0.15 : 0.4), radius: 24, x: 0, y: 12)
+            VStack(spacing: 14) {
+                Text(initials.isEmpty ? "PV" : initials)
+                    .font(.system(.largeTitle, design: .rounded).weight(.bold))
+                    .foregroundStyle(.white)
+                WaveformView(isActive: appState.player.isPlaying, color: .white, barCount: 22)
+                    .frame(width: 140)
+            }
         }
         .accessibilityHidden(true)
     }
@@ -68,7 +91,8 @@ struct PlayerView: View {
             Text(appState.player.nowPlayingTitle ?? "Nothing playing")
                 .font(.system(.title3, design: .rounded).weight(.bold))
                 .multilineTextAlignment(.center)
-                .lineLimit(3)
+                .lineLimit(nil)
+                .fixedSize(horizontal: false, vertical: true)
             if let subtitle = appState.player.nowPlayingSubtitle {
                 Text(subtitle)
                     .font(.subheadline)
@@ -97,7 +121,16 @@ struct PlayerView: View {
                 }
             }
             .tint(Theme.accent)
+            .frame(minHeight: 44)
             .accessibilityLabel("Playback position")
+            .accessibilityValue("\(timeString(scrubPosition ?? appState.player.currentTime)) of \(timeString(appState.player.duration)), \(timeString(max(0, appState.player.duration - (scrubPosition ?? appState.player.currentTime)))) remaining")
+            .accessibilityAdjustableAction { direction in
+                switch direction {
+                case .increment: appState.player.skip(by: 15)
+                case .decrement: appState.player.skip(by: -15)
+                @unknown default: break
+                }
+            }
             HStack {
                 Text(timeString(scrubPosition ?? appState.player.currentTime))
                 Spacer()
@@ -109,12 +142,23 @@ struct PlayerView: View {
     }
 
     private var transportControls: some View {
-        HStack(spacing: 34) {
+        HStack(spacing: 18) {
+            Button {
+                appState.player.previousSentence()
+            } label: {
+                Image(systemName: "backward.end.fill")
+                    .font(.title3)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Previous sentence")
             Button {
                 appState.player.skip(by: -15)
             } label: {
                 Image(systemName: "gobackward.15")
                     .font(.title)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
             .accessibilityLabel("Skip back 15 seconds")
 
@@ -138,6 +182,8 @@ struct PlayerView: View {
             } label: {
                 Image(systemName: "goforward.15")
                     .font(.title)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
             .accessibilityLabel("Skip forward 15 seconds")
 
@@ -167,6 +213,7 @@ struct PlayerView: View {
                     .font(.subheadline.weight(.semibold))
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
+                    .frame(minHeight: 44)
                     .background(.regularMaterial, in: Capsule())
             }
             .accessibilityLabel("Playback speed \(speedLabel(appState.player.playbackRate))")
@@ -174,19 +221,20 @@ struct PlayerView: View {
             Menu {
                 Button("Off") { appState.player.setSleepTimer(minutes: nil) }
                 ForEach([5, 10, 15, 30, 45, 60], id: \.self) { minutes in
-                    Button("\(minutes) minutes") { appState.player.setSleepTimer(minutes: minutes) }
+                    Button("\(minutes) minutes") { appState.player.setSleepTimer(minutes: minutes); AccessibilityAnnouncer.announce("Sleep timer set for \(minutes) minutes") }
                 }
             } label: {
                 Label(sleepLabel, systemImage: "moon.zzz.fill")
                     .font(.subheadline.weight(.semibold))
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
+                    .frame(minHeight: 44)
                     .background(.regularMaterial, in: Capsule())
             }
             .accessibilityLabel("Sleep timer \(sleepLabel)")
 
             AirPlayButton()
-                .frame(width: 44, height: 36)
+                .frame(width: 52, height: 44)
                 .background(.regularMaterial, in: Capsule())
                 .accessibilityLabel("AirPlay audio output")
         }
@@ -246,6 +294,8 @@ struct PlayerView: View {
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundStyle(.secondary)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
                         }
                         .accessibilityLabel("Remove \(item.title) from queue")
                     }
