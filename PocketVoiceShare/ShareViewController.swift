@@ -1,13 +1,29 @@
 import UIKit
 import UniformTypeIdentifiers
 
-/// Safari Share Extension that hands a shared URL or text to PocketVoice via the
-/// shared App Group container (the sanctioned iOS 18+ pattern), with a clipboard
-/// fallback if the App Group entitlement is unavailable when sideloaded.
+/// Safari Share Extension that hands a shared webpage, URL or text to the app.
+///
+/// Attachments handled, in order:
+/// 1. Webpage content (`public.html`, `public.xhtml`, `com.apple.webarchive`)
+///    when the host app (e.g. Safari) provides it — enabled by
+///    `NSExtensionActivationSupportsWebPageWithMaxCount` in Info.plist.
+///    Text is extracted here so paywalled / logged-in pages keep the content
+///    the user was actually looking at, instead of relying on a refetch.
+/// 2. `public.url` — the app fetches and extracts it (`pocketvoice://extract`).
+/// 3. `public.plain-text` (plus `attributedContentText` as a fallback).
+///
+/// The full payload is stashed in the shared App Group container (the
+/// sanctioned channel between extension and app); a length-capped copy rides
+/// the `pocketvoice://` deep link that opens the app, and the clipboard is
+/// the fallback if the App Group entitlement is missing.
 final class ShareViewController: UIViewController {
     private static let appGroupID = "group.com.vignesh.pocketvoice"
     private static let pendingURLKey = "pendingShareExtractURL"
     private static let pendingTextKey = "pendingShareSpeakText"
+    /// Deep-link payloads stay short: full text travels via the App Group.
+    private static let maxDeepLinkCharacters = 2_000
+    private static let maxDeepLinkEncodedLength = 6_000
+    private static let maxStoredCharacters = 200_000
 
     private let titleLabel = UILabel()
     private let statusLabel = UILabel()
@@ -24,159 +40,327 @@ final class ShareViewController: UIViewController {
 
     private func setupUI() {
         titleLabel.text = "Read with PocketVoice"
-        titleLabel.font = .systemFont(ofSize: 22, weight: .bold)
+        titleLabel.font = .preferredFont(forTextStyle: .headline)
         titleLabel.textAlignment = .center
-
         statusLabel.text = "Saving for PocketVoice…"
-        statusLabel.font = .preferredFont(forTextStyle: .body)
+        statusLabel.font = .preferredFont(forTextStyle: .subheadline)
         statusLabel.textColor = .secondaryLabel
-        statusLabel.numberOfLines = 0
         statusLabel.textAlignment = .center
-
+        statusLabel.numberOfLines = 0
         copyButton.setTitle("Copy again", for: .normal)
-        copyButton.titleLabel?.font = .preferredFont(forTextStyle: .headline)
         copyButton.isHidden = true
-        copyButton.addTarget(self, action: #selector(copyTapped), for: .touchUpInside)
-
-        var doneConfig = UIButton.Configuration.filled()
-        doneConfig.title = "Done"
-        doneConfig.baseBackgroundColor = UIColor(red: 0.45, green: 0.35, blue: 0.95, alpha: 1.0)
-        doneConfig.cornerStyle = .medium
-        doneButton.configuration = doneConfig
-        doneButton.addTarget(self, action: #selector(doneTapped), for: .touchUpInside)
-
+        copyButton.addTarget(self, action: #selector(copyFallback), for: .touchUpInside)
+        doneButton.setTitle("Done", for: .normal)
+        doneButton.addTarget(self, action: #selector(finish), for: .touchUpInside)
         let stack = UIStackView(arrangedSubviews: [titleLabel, statusLabel, copyButton, doneButton])
         stack.axis = .vertical
         stack.spacing = 16
-        stack.alignment = .center
         stack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(stack)
-
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: view.layoutMarginsGuide.leadingAnchor, constant: 16),
-            stack.trailingAnchor.constraint(equalTo: view.layoutMarginsGuide.trailingAnchor, constant: -16),
-            stack.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-            doneButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 140),
+            stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24),
+            stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24),
+            stack.centerYAnchor.constraint(equalTo: view.centerYAnchor)
         ])
     }
 
-    private func handleInputItems() async {
-        guard let items = extensionContext?.inputItems as? [NSExtensionItem] else {
-            statusLabel.text = "Nothing shareable was found."
-            return
-        }
-
-        let providers = items.flatMap { $0.attachments ?? [] }
-
-        for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
-            if let url = await loadURL(from: provider) {
-                store(urlString: url.absoluteString, text: nil)
-                return
-            }
-        }
-
-        for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
-            if let text = await loadText(from: provider) {
-                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if let url = URL(string: trimmed), url.scheme?.lowercased() == "https" {
-                    store(urlString: trimmed, text: nil)
-                } else if !trimmed.isEmpty {
-                    store(urlString: nil, text: String(trimmed.prefix(20_000)))
-                } else {
-                    statusLabel.text = "The shared text was empty."
-                }
-                return
-            }
-        }
-
-        statusLabel.text = "Share a web page link or text to read it in PocketVoice."
+    @objc private func copyFallback() {
+        if let fallbackCopyValue { UIPasteboard.general.string = fallbackCopyValue }
+        statusLabel.text = "Copied. Open PocketVoice and paste."
     }
 
-    private func store(urlString: String?, text: String?) {
-        // UserDefaults(suiteName:) can return non-nil even when the App Group entitlement
-        // is stripped during sideloading, so verify the shared container exists first.
-        if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: Self.appGroupID) != nil,
-           let defaults = UserDefaults(suiteName: Self.appGroupID) {
-            if let urlString {
-                defaults.set(urlString, forKey: Self.pendingURLKey)
-                defaults.removeObject(forKey: Self.pendingTextKey)
-                statusLabel.text = "Saved! Open PocketVoice and it will extract this article in the Speak tab."
-                fallbackCopyValue = urlString
-            } else if let text {
-                defaults.set(text, forKey: Self.pendingTextKey)
-                defaults.removeObject(forKey: Self.pendingURLKey)
-                statusLabel.text = "Saved! Open PocketVoice and the text will appear in the Speak tab."
-                fallbackCopyValue = text
-            }
-            copyButton.setTitle("Also copy", for: .normal)
-            copyButton.isHidden = false
-            openPocketVoice(urlString: urlString, text: text)
-            return
-        }
-
-        if let value = urlString ?? text {
-            UIPasteboard.general.string = value
-            fallbackCopyValue = value
-            statusLabel.text = "Copied! Open PocketVoice and paste it into the Speak tab."
-            copyButton.setTitle("Copy again", for: .normal)
-            copyButton.isHidden = false
-        }
-        openPocketVoice(urlString: urlString, text: text)
-    }
-
-    @objc private func copyTapped() {
-        if let fallbackCopyValue {
-            UIPasteboard.general.string = fallbackCopyValue
-            copyButton.setTitle("Copied!", for: .normal)
-        }
-    }
-
-    /// Attempts to open PocketVoice directly via its URL scheme.
-    /// iOS may refuse from a share extension; caller falls back to the
-    /// saved/clipboard flow already shown in the UI.
-    private func openPocketVoice(urlString: String?, text: String?) {
-        var components = URLComponents()
-        components.scheme = "pocketvoice"
-        if let urlString {
-            components.host = "extract"
-            components.queryItems = [URLQueryItem(name: "url", value: urlString)]
-        } else if let text {
-            components.host = "speak"
-            components.queryItems = [URLQueryItem(name: "text", value: String(text.prefix(2000)))]
-        } else { return }
-        guard let url = components.url else { return }
-        extensionContext?.open(url) { [weak self] opened in
-            if opened {
-                self?.extensionContext?.completeRequest(returningItems: nil)
-            }
-        }
-    }
-
-    @objc private func doneTapped() {
+    @objc private func finish() {
         extensionContext?.completeRequest(returningItems: nil)
     }
 
-    private func loadURL(from provider: NSItemProvider) async -> URL? {
-        await withCheckedContinuation { continuation in
-            provider.loadItem(forTypeIdentifier: UTType.url.identifier, options: nil) { item, _ in
-                if let url = item as? URL {
-                    continuation.resume(returning: url)
-                } else if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
-                    continuation.resume(returning: url)
-                } else if let text = item as? String, let url = URL(string: text) {
-                    continuation.resume(returning: url)
-                } else {
-                    continuation.resume(returning: nil)
+    // MARK: - Attachment handling
+
+    private func handleInputItems() async {
+        let items = (extensionContext?.inputItems as? [NSExtensionItem]) ?? []
+        let providers = items.flatMap { $0.attachments ?? [] }
+
+        // 1. Webpage / HTML content. Safari supplies this alongside the URL
+        //    when the activation rule supports webpages.
+        if let htmlText = await loadWebpageText(from: providers), htmlText.count >= 80 {
+            let urlString = await loadURLString(from: providers)
+            store(urlString: urlString, text: htmlText)
+            statusLabel.text = "Opening PocketVoice…"
+            openApp(text: htmlText)
+            return
+        }
+
+        // 2. URL: let the app fetch + extract (ArticleExtractor).
+        if let urlString = await loadURLString(from: providers) {
+            store(urlString: urlString, text: nil)
+            statusLabel.text = "Opening PocketVoice…"
+            openApp(urlString: urlString)
+            return
+        }
+
+        // 3. Plain text, then the item's attributed content text.
+        for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
+            if let item = await loadItem(from: provider, identifier: UTType.plainText.identifier),
+               let text = Self.text(fromLoadedItem: item), !text.isEmpty {
+                store(urlString: nil, text: text)
+                statusLabel.text = "Opening PocketVoice…"
+                openApp(text: text)
+                return
+            }
+        }
+        if let attributed = items.compactMap(\.attributedContentText).first?.string,
+           !attributed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            store(urlString: nil, text: attributed)
+            openApp(text: attributed)
+            return
+        }
+
+        statusLabel.text = "Nothing readable was shared."
+    }
+
+    private func loadURLString(from providers: [NSItemProvider]) async -> String? {
+        for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
+            if let item = await loadItem(from: provider, identifier: UTType.url.identifier) {
+                if let url = item as? URL, url.scheme == "http" || url.scheme == "https" {
+                    return url.absoluteString
                 }
+                if let string = item as? String,
+                   let url = URL(string: string), url.scheme == "http" || url.scheme == "https" {
+                    return url.absoluteString
+                }
+            }
+        }
+        return nil
+    }
+
+    /// `public.html` / `public.xhtml` / web-archive attachments, however the
+    /// host app packages them: Data, String, file URL, attributed string,
+    /// or a dictionary (Safari's webpage dictionary / web-archive plist).
+    private func loadWebpageText(from providers: [NSItemProvider]) async -> String? {
+        let identifiers = [UTType.html.identifier, "public.xhtml", UTType.webArchive.identifier]
+        for provider in providers {
+            for identifier in identifiers where provider.hasItemConformingToTypeIdentifier(identifier) {
+                if let item = await loadItem(from: provider, identifier: identifier),
+                   let html = Self.htmlString(fromLoadedItem: item),
+                   let text = Self.text(fromHTML: html) {
+                    return text
+                }
+                if let data = await loadData(from: provider, identifier: identifier),
+                   let html = Self.htmlString(fromData: data),
+                   let text = Self.text(fromHTML: html) {
+                    return text
+                }
+            }
+        }
+        return nil
+    }
+
+    private func loadItem(from provider: NSItemProvider, identifier: String) async -> NSSecureCoding? {
+        await withCheckedContinuation { continuation in
+            provider.loadItem(forTypeIdentifier: identifier, options: nil) { item, _ in
+                continuation.resume(returning: item)
             }
         }
     }
 
-    private func loadText(from provider: NSItemProvider) async -> String? {
+    private func loadData(from provider: NSItemProvider, identifier: String) async -> Data? {
         await withCheckedContinuation { continuation in
-            provider.loadItem(forTypeIdentifier: UTType.plainText.identifier, options: nil) { item, _ in
-                continuation.resume(returning: item as? String)
+            _ = provider.loadDataRepresentation(forTypeIdentifier: identifier) { data, _ in
+                continuation.resume(returning: data)
             }
+        }
+    }
+
+    private static func text(fromLoadedItem item: NSSecureCoding) -> String? {
+        if let string = item as? String { return string }
+        if let attributed = item as? NSAttributedString { return attributed.string }
+        if let data = item as? Data { return String(data: data, encoding: .utf8) }
+        return nil
+    }
+
+    private static func htmlString(fromLoadedItem item: NSSecureCoding) -> String? {
+        if let string = item as? String { return string }
+        if let attributed = item as? NSAttributedString { return attributed.string }
+        if let data = item as? Data { return htmlString(fromData: data) }
+        if let url = item as? URL, url.isFileURL,
+           let data = try? Data(contentsOf: url) { return htmlString(fromData: data) }
+        if let dictionary = item as? [String: Any] { return htmlString(fromDictionary: dictionary) }
+        if let dictionary = item as? NSDictionary {
+            return htmlString(fromDictionary: dictionary as? [String: Any] ?? [:])
+        }
+        return nil
+    }
+
+    private static func htmlString(fromData data: Data) -> String? {
+        if let plist = try? PropertyListSerialization.propertyList(from: data, format: nil),
+           let dictionary = plist as? [String: Any],
+           let html = htmlString(fromDictionary: dictionary) {
+            return html
+        }
+        for encoding in [String.Encoding.utf8, .utf16, .isoLatin1] {
+            if let string = String(data: data, encoding: encoding), string.contains("<") {
+                return string
+            }
+        }
+        return nil
+    }
+
+    /// Web-archive plists nest the page under WebMainResource/WebResourceData;
+    /// Safari's webpage dictionary uses its own keys. Search recursively for
+    /// the largest HTML-looking payload rather than hard-coding one shape.
+    private static func htmlString(fromDictionary dictionary: [String: Any]) -> String? {
+        var best: String?
+        func consider(_ candidate: String?) {
+            guard let candidate, candidate.contains("<") else { return }
+            if candidate.count > (best?.count ?? 0) { best = candidate }
+        }
+        func walk(_ value: Any) {
+            switch value {
+            case let string as String: consider(string)
+            case let data as Data: consider(htmlString(fromData: data))
+            case let dict as [String: Any]: dict.values.forEach(walk)
+            case let dict as NSDictionary: dict.allValues.forEach(walk)
+            case let array as [Any]: array.forEach(walk)
+            default: break
+            }
+        }
+        walk(dictionary)
+        return best
+    }
+
+    // MARK: - HTML to text (lightweight; app-side ArticleExtractor is the
+    // full readability pass for URL shares)
+
+    static func text(fromHTML html: String) -> String? {
+        var scope = html
+        for tag in ["article", "main"] {
+            if let inner = firstInnerHTML(tag: tag, in: scope), inner.count > 200 {
+                scope = inner
+                break
+            }
+        }
+        var working = replacing(#"<!--[\s\S]*?-->"#, in: scope, with: " ")
+        for tag in ["script", "style", "noscript", "svg", "nav", "header", "footer",
+                    "aside", "form", "button", "select", "textarea", "dialog", "figure"] {
+            working = replacing(#"<\s*"# + tag + #"\b[^>]*>[\s\S]*?</\s*"# + tag + #"\s*>"#,
+                                in: working, with: "\n\n")
+        }
+        working = replacing(#"(?i)<br\s*/?>"#, in: working, with: "\n")
+        working = replacing(#"(?i)</(p|h[1-6]|li|blockquote|pre|tr|div|section)>"#,
+                            in: working, with: "\n\n")
+        working = replacing(#"<[^>]+>"#, in: working, with: " ")
+        working = decodeEntities(working)
+
+        var seen = Set<String>()
+        var lines: [String] = []
+        for rawLine in working.components(separatedBy: .newlines) {
+            let line = rawLine.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+            guard line.count >= 2, !isBoilerplateLine(line) else { continue }
+            let key = line.lowercased()
+            guard seen.insert(key).inserted else { continue }
+            lines.append(line)
+        }
+        let text = String(lines.joined(separator: "\n\n").prefix(maxStoredCharacters))
+        return text.isEmpty ? nil : text
+    }
+
+    private static func isBoilerplateLine(_ line: String) -> Bool {
+        guard line.count < 120 else { return false }
+        let lower = line.lowercased()
+        let markers = ["cookie", "accept all", "privacy policy", "terms of use",
+                       "all rights reserved", "advertisement", "subscribe", "sign up",
+                       "follow us", "share this", "read more", "related articles",
+                       "skip to content", "copyright"]
+        return markers.contains { lower.contains($0) }
+    }
+
+    private static func firstInnerHTML(tag: String, in html: String) -> String? {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"<\s*"# + tag + #"\b[^>]*>([\s\S]*?)</\s*"# + tag + #"\s*>"#,
+            options: [.caseInsensitive]),
+              let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+              let range = Range(match.range(at: 1), in: html) else { return nil }
+        return String(html[range])
+    }
+
+    private static func replacing(_ pattern: String, in string: String, with template: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return string
+        }
+        return regex.stringByReplacingMatches(
+            in: string, range: NSRange(string.startIndex..., in: string), withTemplate: template)
+    }
+
+    private static func decodeEntities(_ string: String) -> String {
+        var result = string
+        let named = ["&nbsp;": " ", "&amp;": "&", "&lt;": "<", "&gt;": ">",
+                     "&quot;": "\"", "&#39;": "'", "&apos;": "'", "&rsquo;": "'",
+                     "&lsquo;": "'", "&rdquo;": "\"", "&ldquo;": "\"",
+                     "&mdash;": "—", "&ndash;": "–", "&hellip;": "…"]
+        for (entity, replacement) in named {
+            result = result.replacingOccurrences(of: entity, with: replacement)
+        }
+        if let regex = try? NSRegularExpression(pattern: #"&#(\d+);|&#x([0-9a-fA-F]+);"#) {
+            let matches = regex.matches(in: result, range: NSRange(result.startIndex..., in: result))
+            for match in matches.reversed() {
+                let decimal = Range(match.range(at: 1), in: result).flatMap { UInt32(result[$0]) }
+                let hex = Range(match.range(at: 2), in: result).flatMap { UInt32(result[$0], radix: 16) }
+                if let value = decimal ?? hex, let scalar = UnicodeScalar(value),
+                   let range = Range(match.range, in: result) {
+                    result.replaceSubrange(range, with: String(scalar))
+                }
+            }
+        }
+        return result
+    }
+
+    // MARK: - Hand-off to the app
+
+    private func store(urlString: String?, text: String?) {
+        let storedText = text.map { String($0.prefix(Self.maxStoredCharacters)) }
+        if let defaults = UserDefaults(suiteName: Self.appGroupID) {
+            defaults.set(urlString, forKey: Self.pendingURLKey)
+            defaults.set(storedText, forKey: Self.pendingTextKey)
+        }
+        // Clipboard fallback: if the App Group is unavailable or the deep
+        // link fails, the user can still paste into PocketVoice.
+        fallbackCopyValue = storedText ?? urlString
+        UIPasteboard.general.string = fallbackCopyValue
+        copyButton.isHidden = fallbackCopyValue == nil
+    }
+
+    private func openApp(urlString: String) {
+        var components = URLComponents()
+        components.scheme = "pocketvoice"
+        components.host = "extract"
+        components.queryItems = [URLQueryItem(name: "url", value: urlString)]
+        open(components)
+    }
+
+    private func openApp(text: String) {
+        var components = URLComponents()
+        components.scheme = "pocketvoice"
+        components.host = "speak"
+        components.queryItems = [URLQueryItem(name: "text", value: Self.cappedForDeepLink(text))]
+        open(components)
+    }
+
+    /// Cap by characters and by percent-encoded length (non-ASCII text
+    /// expands several-fold once encoded). URLComponents percent-encodes
+    /// the query value, so `&`, `=`, spaces etc. in the text are safe.
+    private static func cappedForDeepLink(_ text: String) -> String {
+        var capped = String(text.prefix(maxDeepLinkCharacters))
+        while capped.count > 100,
+              (capped.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)?.count ?? 0)
+                > maxDeepLinkEncodedLength {
+            capped = String(capped.dropLast(100))
+        }
+        return capped
+    }
+
+    private func open(_ components: URLComponents) {
+        guard let url = components.url else { finish(); return }
+        extensionContext?.open(url) { [weak self] opened in
+           DispatchQueue.main.async { if opened { self?.finish() } else { self?.statusLabel.text = "Saved. Open PocketVoice." } }
         }
     }
 }
