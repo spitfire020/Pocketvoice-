@@ -7,6 +7,8 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		AA10000330A749A8FD887903 /* CarPlaySceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA10000430A749A8FD887904 /* CarPlaySceneDelegate.swift */; };
+		AA10000130A749A8FD887901 /* BackgroundGeneration.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA10000230A749A8FD887902 /* BackgroundGeneration.swift */; };
 		CE7A35DCE676C0AEEAAE7B8D /* PocketVoiceApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B4C579DEAB8C97D248DE6658 /* PocketVoiceApp.swift */; };
 		82FDB5029E6F8623BBAF7240 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 48E0F96C682DC1558B12A4D3 /* ContentView.swift */; };
 		7FCA99F642FA2B3B5E5281AC /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = C22586ABB49CABC9DB8DB398 /* Models.swift */; };
@@ -56,6 +58,8 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		AA10000430A749A8FD887904 /* CarPlaySceneDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CarPlaySceneDelegate.swift; sourceTree = "<group>"; };
+		AA10000230A749A8FD887902 /* BackgroundGeneration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackgroundGeneration.swift; sourceTree = "<group>"; };
 		B4C579DEAB8C97D248DE6658 /* PocketVoiceApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PocketVoiceApp.swift; sourceTree = "<group>"; };
 		48E0F96C682DC1558B12A4D3 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		C22586ABB49CABC9DB8DB398 /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
@@ -129,6 +133,8 @@
 				BA0EDD6EF9F014A1F9F1E803 /* Stores.swift */,
 				1E7113D06C9BC87252E6F8D5 /* ArticleExtractor.swift */,
 				602F602C4EF05A021BCE1584 /* WAVStitcher.swift */,
+				AA10000430A749A8FD887904 /* CarPlaySceneDelegate.swift */,
+				AA10000230A749A8FD887902 /* BackgroundGeneration.swift */,
 				D0C1A0022B3C4D5E6F700002 /* DocumentImporter.swift */,
 			);
 			path = Services;
@@ -284,6 +290,8 @@
 				7FCA99F642FA2B3B5E5281AC /* Models.swift in Sources */,
 				9AFD3D94695262A170E2297F /* DesignSystem.swift in Sources */,
 				3491CAFC30A749A8FD88794C /* TTSEngine.swift in Sources */,
+				AA10000330A749A8FD887903 /* CarPlaySceneDelegate.swift in Sources */,
+				AA10000130A749A8FD887901 /* BackgroundGeneration.swift in Sources */,
 				5EDFE3D26AC867EB8262AF14 /* AudioRecorder.swift in Sources */,
 				DD3928DC30A871FED27B10D8 /* AudioPlayer.swift in Sources */,
 				9418F60E444A93EB704BA880 /* LiveStreamPlayer.swift in Sources */,

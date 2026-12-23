@@ -620,6 +620,7 @@ struct SpeakView: View {
         errorMessage = nil
         savedToLibrary = false
         isGenerating = true
+        BackgroundGeneration.shared.begin(title: extractedSource?.title ?? "Generated speech")
         chunkProgress = nil
         defer {
             isGenerating = false
@@ -662,6 +663,7 @@ struct SpeakView: View {
             // Clear only the old file/state; don't interrupt the live tail playback.
             clearGeneratedResult(stopLiveStream: false)
             generatedURL = url
+            BackgroundGeneration.shared.finish(success: true)
             appState.activeSpeakURL = url
             generatedText = inputText
             generatedVoiceName = voice.name
