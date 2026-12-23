@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 /// here is explicit storage management: downloaded clips are WAV files in
 /// the app's Documents folder, badged and counted, and play with no network.
 struct LibraryView: View {
-    @EnvironmentObject private var appState: AppState
+    @Environment(AppState.self) private var appState
 
     enum Filter: String, CaseIterable {
         case all = "All"
@@ -59,7 +59,7 @@ struct LibraryView: View {
             ZStack {
                 AppBackground()
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
+                    LazyVStack(alignment: .leading, spacing: 16) {
                         storageCard
 
                         Picker("Filter", selection: $filter) {
@@ -71,12 +71,24 @@ struct LibraryView: View {
                         .accessibilityLabel("Library filter")
 
                         if let noticeMessage {
-                            Label(noticeMessage, systemImage: "info.circle.fill")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .padding(12)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(Theme.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
+                            HStack(spacing: 10) {
+                                Image(systemName: "info.circle.fill")
+                                    .foregroundStyle(Theme.accent)
+                                Text(noticeMessage)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button {
+                                    self.noticeMessage = nil
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .accessibilityLabel("Dismiss notice")
+                            }
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Theme.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
                         }
 
                         if let errorMessage {
@@ -85,11 +97,21 @@ struct LibraryView: View {
 
                         if visibleClips.isEmpty {
                             Card {
-                                EmptyStateView(
-                                    systemImage: filter == .favourites ? "star.fill" : "folder.fill",
-                                    title: emptyTitle,
-                                    message: emptyMessage
-                                )
+                                VStack(spacing: 12) {
+                                    EmptyStateView(
+                                        systemImage: filter == .favourites ? "star.fill" : "folder.fill",
+                                        title: emptyTitle,
+                                        message: emptyMessage
+                                    )
+                                    if filter != .favourites && searchText.isEmpty {
+                                        Button("Go to Speak") {
+                                            appState.selectedTab = .speak
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .tint(Theme.accent)
+                                        .padding(.bottom, 12)
+                                    }
+                                }
                             }
                         } else {
                             ForEach(visibleClips) { clip in
@@ -259,6 +281,12 @@ struct LibraryView: View {
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
+                }
+
+                if clip.isDownloaded, clip.lastPosition > 1, let duration = clip.durationSeconds, duration > 0 {
+                    ProgressView(value: min(clip.lastPosition, duration), total: duration)
+                        .tint(Theme.accent)
+                        .accessibilityLabel("Playback progress \(Int((min(clip.lastPosition, duration) / duration * 100).rounded())) percent")
                 }
 
                 HStack(spacing: 10) {

@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct AboutView: View {
-    @EnvironmentObject private var appState: AppState
+    @Environment(AppState.self) private var appState
     @State private var cacheCleared = false
     @State private var voicesBytes: Int64 = 0
     @State private var tempBytes: Int64 = 0
@@ -68,6 +68,29 @@ struct AboutView: View {
                     title: "Pocket TTS model",
                     detail: modelDetail
                 )
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Model size & precision")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Picker(
+                        "Model precision",
+                        selection: Binding(
+                            get: { appState.engine.precision },
+                            set: { newValue in
+                                Task { await appState.engine.setPrecision(newValue) }
+                            }
+                        )
+                    ) {
+                        ForEach(TTSEngine.ModelPrecision.allCases) { option in
+                            Text(option.shortTitle).tag(option)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .accessibilityLabel("Model precision")
+                    Text("Compact (int8) saves ~217 MB on disk with minimal quality loss. Changing this reloads the model.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 storageRow(
                     icon: "arrow.down.circle.fill",
                     title: "Offline library",
@@ -104,9 +127,11 @@ struct AboutView: View {
     private var modelDetail: String {
         switch appState.engine.modelState {
         case .ready:
-            return "Downloaded · several hundred MB, managed by FluidAudio"
+            return "\(appState.engine.precision.title) · managed by FluidAudio"
         case .preparing, .notPrepared:
-            return "Downloading on first launch · several hundred MB"
+            return "Downloading \(appState.engine.precision.shortTitle)"
+        case .loading:
+            return "Loading CoreML models…"
         case .failed:
             return "Download failed — tap Retry above"
         }
@@ -189,12 +214,14 @@ struct AboutView: View {
     }
 
     private func clearTemporaryFiles() async {
-        let protected = appState.protectedTempURLs
+        let protectedPaths = appState.protectedTempURLs.map(\.path)
         let temp = FileManager.default.temporaryDirectory
         await Task.detached(priority: .utility) {
             if let contents = try? FileManager.default.contentsOfDirectory(at: temp, includingPropertiesForKeys: nil) {
                 for url in contents {
-                    if !protected.contains(url.standardizedFileURL) {
+                    let path = url.standardizedFileURL.path
+                    let isProtected = protectedPaths.contains { $0 == path || $0.hasPrefix(path + "/") }
+                    if !isProtected {
                         try? FileManager.default.removeItem(at: url)
                     }
                 }

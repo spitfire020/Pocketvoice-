@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct VoicesView: View {
-    @EnvironmentObject private var appState: AppState
+    @Environment(AppState.self) private var appState
     @State private var previewingKey: String?
     @State private var previewTask: Task<Void, Never>?
     @State private var errorMessage: String?
@@ -14,7 +14,7 @@ struct VoicesView: View {
             ZStack {
                 AppBackground()
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
+                    LazyVStack(alignment: .leading, spacing: 18) {
                         if let errorMessage {
                             ErrorBanner(message: errorMessage)
                         }
@@ -27,11 +27,19 @@ struct VoicesView: View {
                         )
                         if appState.voiceStore.clonedVoices.isEmpty {
                             Card {
-                                EmptyStateView(
-                                    systemImage: "person.wave.2.fill",
-                                    title: "No cloned voices yet",
-                                    message: "Record 5–10 seconds in the Clone tab and your voice will appear here."
-                                )
+                                VStack(spacing: 12) {
+                                    EmptyStateView(
+                                        systemImage: "person.wave.2.fill",
+                                        title: "No cloned voices yet",
+                                        message: "Record 5–10 seconds in the Clone tab and your voice will appear here."
+                                    )
+                                    Button("Clone a voice") {
+                                        appState.selectedTab = .clone
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(Theme.accent)
+                                    .padding(.bottom, 12)
+                                }
                             }
                         } else {
                             ForEach(appState.voiceStore.clonedVoices) { voice in
@@ -63,10 +71,11 @@ struct VoicesView: View {
             ) {
                 Button("Delete voice", role: .destructive) {
                     if let voiceToDelete {
-                        let key = "voice-preview-\(voiceToDelete.presetID ?? voiceToDelete.id.uuidString)"
+                        let key = previewKey(for: voiceToDelete)
                         if appState.player.playingKey == key {
                             appState.player.stop()
                         }
+                        try? FileManager.default.removeItem(at: previewCacheURL(for: key))
                         if appState.isSelected(voiceToDelete) {
                             appState.select(PresetVoices.defaultVoice)
                         }
@@ -81,9 +90,20 @@ struct VoicesView: View {
         }
     }
 
+    private func previewKey(for voice: VoiceProfile) -> String {
+        "voice-preview-\(voice.presetID ?? voice.id.uuidString)"
+    }
+
+    private func previewCacheURL(for key: String) -> URL {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        let dir = caches.appendingPathComponent("VoicePreviews", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("\(key).wav")
+    }
+
     private func voiceCard(_ voice: VoiceProfile) -> some View {
         let selected = appState.isSelected(voice)
-        let previewKey = "voice-preview-\(voice.presetID ?? voice.id.uuidString)"
+        let key = previewKey(for: voice)
         return Card {
             HStack(spacing: 12) {
                 VoiceAvatar(name: voice.name, isCloned: voice.isCloned)
@@ -97,13 +117,13 @@ struct VoicesView: View {
                 Spacer()
 
                 Button {
-                    startPreview(voice, key: previewKey)
+                    startPreview(voice, key: key)
                 } label: {
-                    if previewingKey == previewKey {
+                    if previewingKey == key {
                         ProgressView()
                             .frame(width: 28, height: 28)
                     } else {
-                        Image(systemName: appState.player.isPlaying && appState.player.playingKey == previewKey
+                        Image(systemName: appState.player.isPlaying && appState.player.playingKey == key
                               ? "stop.circle.fill" : "play.circle.fill")
                             .font(.title2)
                             .foregroundStyle(Theme.accent)
@@ -154,13 +174,18 @@ struct VoicesView: View {
             return
         }
         errorMessage = nil
+        let cachedURL = previewCacheURL(for: key)
+        if FileManager.default.fileExists(atPath: cachedURL.path) {
+            appState.player.play(url: cachedURL, key: key, title: "\(voice.name) preview")
+            return
+        }
         previewingKey = key
         previewTask = Task {
-            await preview(voice, key: key)
+            await preview(voice, key: key, cacheURL: cachedURL)
         }
     }
 
-    private func preview(_ voice: VoiceProfile, key: String) async {
+    private func preview(_ voice: VoiceProfile, key: String, cacheURL: URL) async {
         defer {
             if previewingKey == key {
                 previewingKey = nil
@@ -170,10 +195,8 @@ struct VoicesView: View {
             let wavData = try await appState.engine.synthesize(text: previewSentence, voice: voice)
             try Task.checkCancellation()
             guard previewingKey == key else { return }
-            let url = FileManager.default.temporaryDirectory
-                .appendingPathComponent("preview-\(key).wav")
-            try wavData.write(to: url, options: .atomic)
-            appState.player.play(url: url, key: key, title: "\(voice.name) preview")
+            try wavData.write(to: cacheURL, options: .atomic)
+            appState.player.play(url: cacheURL, key: key, title: "\(voice.name) preview")
         } catch is CancellationError {
             return
         } catch {

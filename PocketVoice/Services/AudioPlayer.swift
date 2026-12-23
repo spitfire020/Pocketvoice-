@@ -1,14 +1,16 @@
 import AVFoundation
 import Foundation
 import MediaPlayer
+import Observation
 
 /// Playback engine: AVAudioPlayer plus lock-screen / Control Centre
 /// controls (MPNowPlayingInfoCenter + MPRemoteCommandCenter), playback
 /// speed, 15-second skips, scrubbing, a play-next queue, a sleep timer,
 /// and per-clip resume positions. Requires the `audio` background mode
 /// (set in the target's Info.plist build settings) for background playback.
+@Observable
 @MainActor
-final class AudioPlayer: NSObject, ObservableObject {
+final class AudioPlayer: NSObject {
     struct QueueItem: Identifiable, Equatable {
         let id = UUID()
         var url: URL
@@ -17,16 +19,16 @@ final class AudioPlayer: NSObject, ObservableObject {
         var subtitle: String?
     }
 
-    @Published private(set) var isPlaying = false
-    @Published private(set) var playingKey: String?
-    @Published private(set) var nowPlayingTitle: String?
-    @Published private(set) var nowPlayingSubtitle: String?
-    @Published private(set) var currentTime: TimeInterval = 0
-    @Published private(set) var duration: TimeInterval = 0
-    @Published private(set) var queue: [QueueItem] = [] {
+    private(set) var isPlaying = false
+    private(set) var playingKey: String?
+    private(set) var nowPlayingTitle: String?
+    private(set) var nowPlayingSubtitle: String?
+    private(set) var currentTime: TimeInterval = 0
+    private(set) var duration: TimeInterval = 0
+    private(set) var queue: [QueueItem] = [] {
         didSet { updateRemoteCommandAvailability() }
     }
-    @Published var playbackRate: Float = 1.0 {
+    var playbackRate: Float = 1.0 {
         didSet {
             let clamped = min(max(0.5, playbackRate), 2.0)
             if clamped != playbackRate {
@@ -39,22 +41,22 @@ final class AudioPlayer: NSObject, ObservableObject {
             }
         }
     }
-    @Published private(set) var sleepTimerEndsAt: Date?
-    @Published var errorMessage: String?
+    private(set) var sleepTimerEndsAt: Date?
+    var errorMessage: String?
 
     var currentURL: URL? { currentItem?.url }
 
     /// Called periodically with (key, position, force) so the library can persist
     /// resume positions. Wired up by AppState.
-    var onPositionUpdate: ((String, TimeInterval, Bool) -> Void)?
+    @ObservationIgnored var onPositionUpdate: ((String, TimeInterval, Bool) -> Void)?
 
-    private var player: AVAudioPlayer?
-    private var currentItem: QueueItem?
-    private var progressTimer: Timer?
-    private var sleepTimer: Timer?
-    private var lastReportedSecond = -1
-    private var wasPlayingBeforeInterruption = false
-    private var sessionObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private var player: AVAudioPlayer?
+    @ObservationIgnored private var currentItem: QueueItem?
+    @ObservationIgnored private var progressTimer: Timer?
+    @ObservationIgnored private var sleepTimer: Timer?
+    @ObservationIgnored private var lastReportedSecond = -1
+    @ObservationIgnored private var wasPlayingBeforeInterruption = false
+    @ObservationIgnored private var sessionObservers: [NSObjectProtocol] = []
 
     override init() {
         super.init()

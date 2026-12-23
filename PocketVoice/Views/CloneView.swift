@@ -2,8 +2,8 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct CloneView: View {
-    @EnvironmentObject private var appState: AppState
-    @StateObject private var recorder = AudioRecorder()
+    @Environment(AppState.self) private var appState
+    @State private var recorder = AudioRecorder()
 
     @State private var sampleURL: URL?
     @State private var sampleDuration: TimeInterval?

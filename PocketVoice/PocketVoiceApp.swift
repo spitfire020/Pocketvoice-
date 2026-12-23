@@ -1,24 +1,35 @@
-import Combine
+import Observation
 import SwiftUI
+
+enum AppTab: Hashable {
+    case speak
+    case clone
+    case voices
+    case library
+    case about
+}
 
 /// Shared app state: the TTS engine, voice/library stores, player, and the
 /// currently selected voice. Everything runs on-device; there is no backend.
+@Observable
 @MainActor
-final class AppState: ObservableObject {
+final class AppState {
     let engine = TTSEngine()
     let voiceStore = VoiceStore()
     let libraryStore = LibraryStore()
     let player = AudioPlayer()
 
+    var selectedTab: AppTab = .speak
+
     /// Selected voice, persisted by preset ID or cloned-voice UUID string.
-    @Published var selectedVoiceKey: String {
+    var selectedVoiceKey: String {
         didSet { UserDefaults.standard.set(selectedVoiceKey, forKey: Self.selectedVoiceDefaultsKey) }
     }
 
     /// Temporary files currently referenced by active views so clearing temp
     /// files in About doesn't break Play, Save, or Share.
-    var activeSpeakURL: URL?
-    var activeCloneURL: URL?
+    @ObservationIgnored var activeSpeakURL: URL?
+    @ObservationIgnored var activeCloneURL: URL?
 
     var protectedTempURLs: Set<URL> {
         var urls: Set<URL> = []
@@ -33,28 +44,12 @@ final class AppState: ObservableObject {
 
     private static let selectedVoiceDefaultsKey = "selectedVoiceKey"
     private static let positionSaveInterval: TimeInterval = 10
-    private var cancellables = Set<AnyCancellable>()
-    private var lastSavedPositions: [UUID: TimeInterval] = [:]
+    @ObservationIgnored private var lastSavedPositions: [UUID: TimeInterval] = [:]
 
     init() {
         selectedVoiceKey = UserDefaults.standard.string(forKey: Self.selectedVoiceDefaultsKey)
             ?? PresetVoices.defaultVoice.presetID
             ?? "alba"
-
-        // Forward nested ObservableObject changes so views observing AppState
-        // re-render whenever engine, stores, or player state changes.
-        engine.objectWillChange
-            .sink { [weak self] _ in self?.objectWillChange.send() }
-            .store(in: &cancellables)
-        voiceStore.objectWillChange
-            .sink { [weak self] _ in self?.objectWillChange.send() }
-            .store(in: &cancellables)
-        libraryStore.objectWillChange
-            .sink { [weak self] _ in self?.objectWillChange.send() }
-            .store(in: &cancellables)
-        player.objectWillChange
-            .sink { [weak self] _ in self?.objectWillChange.send() }
-            .store(in: &cancellables)
 
         // Persist resume positions for library clips (key = clip UUID),
         // throttling periodic updates to avoid rewriting clips.json every second.
@@ -127,12 +122,12 @@ final class AppState: ObservableObject {
 
 @main
 struct PocketVoiceApp: App {
-    @StateObject private var appState = AppState()
+    @State private var appState = AppState()
 
     var body: some Scene {
         WindowGroup {
             ContentView()
-                .environmentObject(appState)
+                .environment(appState)
                 .task {
                     // First launch downloads the English model pack
                     // (several hundred MB); later launches just load it.

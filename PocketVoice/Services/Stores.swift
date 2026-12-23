@@ -1,16 +1,18 @@
 import Foundation
+import Observation
 
 /// Persists cloned voices (metadata JSON + reference audio + voice data
 /// files) in Documents/Voices. Preset voices are not stored.
+@Observable
 @MainActor
-final class VoiceStore: ObservableObject {
-    @Published private(set) var clonedVoices: [VoiceProfile] = []
-    @Published var errorMessage: String?
+final class VoiceStore {
+    private(set) var clonedVoices: [VoiceProfile] = []
+    var errorMessage: String?
 
     private var metadataURL: URL {
         AppDirectories.voices.appendingPathComponent("voices.json")
     }
-    private var loadFailed = false
+    @ObservationIgnored private var loadFailed = false
 
     init() {
         AppDirectories.ensureCreated()
@@ -73,14 +75,15 @@ final class VoiceStore: ObservableObject {
 }
 
 /// Persists generated clips (metadata JSON + WAV files) in Documents/Library.
+@Observable
 @MainActor
-final class LibraryStore: ObservableObject {
-    @Published private(set) var clips: [LibraryClip] = []
-    @Published private(set) var downloadedBytes: Int64 = 0
-    @Published var errorMessage: String?
+final class LibraryStore {
+    private(set) var clips: [LibraryClip] = []
+    private(set) var downloadedBytes: Int64 = 0
+    var errorMessage: String?
 
-    private var fileSizes: [UUID: Int64] = [:]
-    private var loadFailed = false
+    @ObservationIgnored private var fileSizes: [UUID: Int64] = [:]
+    @ObservationIgnored private var loadFailed = false
 
     private var metadataURL: URL {
         AppDirectories.library.appendingPathComponent("clips.json")

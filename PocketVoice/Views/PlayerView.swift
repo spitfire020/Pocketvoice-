@@ -6,7 +6,7 @@ import SwiftUI
 /// AirPlay routing, and the play-next queue. Presented from the mini
 /// now-playing bar.
 struct PlayerView: View {
-    @EnvironmentObject private var appState: AppState
+    @Environment(AppState.self) private var appState
     @Environment(\.dismiss) private var dismiss
     @State private var scrubPosition: Double?
     @State private var scrubClipKey: String?
