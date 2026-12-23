@@ -63,7 +63,7 @@ struct ContentView: View {
                     .tag(AppTab.library)
 
                 AboutView()
-                    .tabItem { Label("About", systemImage: "info.circle.fill") }
+                    .tabItem { Label("Settings", systemImage: "gearshape.fill") }
                     .tag(AppTab.about)
             }
             .tabViewBottomAccessory(isEnabled: appState.player.playingKey != nil) {
@@ -93,7 +93,7 @@ struct ContentView: View {
 
                 AboutView()
                     .nowPlayingBarInset(showPlayer: $showPlayer)
-                    .tabItem { Label("About", systemImage: "info.circle.fill") }
+                    .tabItem { Label("Settings", systemImage: "gearshape.fill") }
                     .tag(AppTab.about)
             }
         }
@@ -194,6 +194,8 @@ private struct NowPlayingBackground: ViewModifier {
 struct OnboardingView: View {
     @Environment(AppState.self) private var appState
     var onFinish: () -> Void
+    @State private var downloadStartedAt: Date?
+    @State private var downloadStartProgress: Double = 0
 
     var body: some View {
         ZStack {
@@ -241,6 +243,13 @@ struct OnboardingView: View {
                     }
 
                     modelCard
+                        .onChange(of: appState.engine.downloadProgress) { _, newValue in
+                            if let newValue, downloadStartedAt == nil {
+                                downloadStartedAt = Date()
+                                downloadStartProgress = newValue
+                            }
+                            if newValue == nil { downloadStartedAt = nil }
+                        }
 
                     PrimaryButton(
                         title: appState.engine.isReady ? "Get started" : "Continue while it downloads",
@@ -254,6 +263,23 @@ struct OnboardingView: View {
                 .padding(.horizontal, 24)
             }
         }
+    }
+
+    private func downloadSizeText(progress: Double) -> String {
+        let total = Double(appState.engine.precision.approximateMB)
+        let done = Int((progress * total).rounded())
+        var text = "\(done) of ~\(Int(total)) MB"
+        if let downloadStartedAt {
+            let elapsed = Date().timeIntervalSince(downloadStartedAt)
+            let gained = progress - downloadStartProgress
+            if elapsed > 3, gained > 0.01 {
+                let remaining = elapsed / gained * (1 - progress)
+                if remaining > 5 {
+                    text += remaining < 90 ? " · about \(Int(remaining.rounded()))s left" : " · about \(Int((remaining / 60).rounded())) min left"
+                }
+            }
+        }
+        return text
     }
 
     private func featureRow(icon: String, title: String, message: String) -> some View {
@@ -278,6 +304,20 @@ struct OnboardingView: View {
     private var modelCard: some View {
         Card {
             VStack(alignment: .leading, spacing: 10) {
+                if !appState.engine.isReady {
+                    Picker("Model size", selection: Binding(
+                        get: { appState.engine.precision },
+                        set: { newValue in Task { await appState.engine.setPrecision(newValue) } }
+                    )) {
+                        Text("Compact ~550 MB").tag(TTSEngine.ModelPrecision.compact)
+                        Text("Full ~767 MB").tag(TTSEngine.ModelPrecision.full)
+                    }
+                    .pickerStyle(.segmented)
+                    .accessibilityLabel("Model size. Compact is recommended and uses less memory.")
+                    Text("Compact (int8) is recommended — smaller download, less memory. Full (fp16) may sound slightly better. Keep the app open on Wi-Fi while downloading.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 switch appState.engine.modelState {
                 case .ready:
                     Label("On-device model ready", systemImage: "checkmark.circle.fill")
@@ -305,6 +345,9 @@ struct OnboardingView: View {
                         if let progress = appState.engine.downloadProgress {
                             ProgressView(value: progress)
                                 .tint(Theme.accent)
+                            Text(downloadSizeText(progress: progress))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
                         }
                     }
                     Text("One-time download over Wi-Fi is recommended (\(appState.engine.precision.shortTitle)). You can keep exploring while it finishes; generation unlocks when it's ready.")
@@ -326,11 +369,20 @@ struct OnboardingView: View {
                     Text(message)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
-                    Button("Try again") {
-                        Task { await appState.engine.prepare() }
+                    HStack(spacing: 10) {
+                        Button("Try again") {
+                            Task { await appState.engine.prepare() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Theme.accent)
+                        if appState.engine.precision == .full {
+                            Button("Switch to Compact") {
+                                Task { await appState.engine.setPrecision(.compact) }
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(Theme.accent)
+                        }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Theme.accent)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -366,6 +418,9 @@ struct ModelStatusView: View {
                     if let progress = appState.engine.downloadProgress {
                         ProgressView(value: progress)
                             .tint(Theme.accent)
+                        Text("\(Int((progress * Double(appState.engine.precision.approximateMB)).rounded())) of ~\(appState.engine.precision.approximateMB) MB")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
                     }
                     Text("First launch downloads the English Pocket TTS pack (\(appState.engine.precision.shortTitle)). After that, everything works offline.")
                         .font(.caption)
@@ -404,11 +459,20 @@ struct ModelStatusView: View {
                             .lineLimit(3)
                     }
                     Spacer()
-                    if appState.engine.precision == .full { Button("Use Compact (int8)") { Task { await appState.engine.setPrecision(.compact) } }.buttonStyle(.bordered) }; Button("Retry") {
-                        Task { await appState.engine.prepare() }
+                    VStack(spacing: 6) {
+                        Button("Retry") {
+                            Task { await appState.engine.prepare() }
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(Theme.accent)
+                        if appState.engine.precision == .full {
+                            Button("Use Compact") {
+                                Task { await appState.engine.setPrecision(.compact) }
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.accent)
+                        }
                     }
-                    .buttonStyle(.bordered)
-                    .tint(Theme.accent)
                 }
             }
         }

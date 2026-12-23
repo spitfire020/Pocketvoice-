@@ -229,17 +229,25 @@ struct EmptyStateView: View {
 /// Inline error banner.
 struct ErrorBanner: View {
     var message: String
+    var actionTitle: String? = nil
+    var action: (() -> Void)? = nil
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: "exclamationmark.circle.fill")
                 .foregroundStyle(.red)
-            Text(message)
-                .font(.subheadline)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(message)
+                    .font(.subheadline)
+                if let actionTitle, let action {
+                    Button(actionTitle, action: action)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.accent)
+                }
+            }
             Spacer()
         }
         .padding(12)
         .background(Color.red.opacity(0.10), in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
-        .accessibilityElement(children: .combine)
     }
 }
