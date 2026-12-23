@@ -114,7 +114,7 @@ enum DocumentImporter {
     private static func extractEPUB(_ url: URL) throws -> String {
         let data = try Data(contentsOf: url)
         guard data.count <= maxBytes else { throw ImportError.tooLarge }
-        let entries = try ZipReader.entries(in: data)
+        let entries = try EPUBZipReader.entries(in: data)
         // Spine order is approximated by sorted chapter filenames, which
         // matches most EPUB generators; skip nav/cover/front-matter files.
         let chapters = entries
@@ -130,7 +130,7 @@ enum DocumentImporter {
         var parts: [String] = []
         var total = 0
         for chapter in chapters {
-            let chapterData = try ZipReader.extract(chapter, from: data)
+            let chapterData = try EPUBZipReader.extract(chapter, from: data)
             guard let html = String(data: chapterData, encoding: .utf8)
                 ?? String(data: chapterData, encoding: .isoLatin1) else { continue }
             let text = stripHTML(html)
@@ -197,7 +197,7 @@ private extension CGImagePropertyOrientation {
 }
 
 /// Minimal read-only ZIP parser (stored + deflate entries), enough for EPUB.
-private enum ZipReader {
+private enum EPUBZipReader {
     struct Entry {
         let name: String
         let method: UInt16
