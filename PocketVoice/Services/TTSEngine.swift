@@ -10,7 +10,7 @@ import FluidAudio
 ///   - `PocketTtsManager(language: .english)` — an actor; language is immutable.
 ///   - `try await manager.initialize()` — downloads the English CoreML pack
 ///     (`.english` -> `v2.1/english_2026-10`) from Hugging Face on first use,
-///     then loads it. No progress callback is exposed on `PocketTtsManager`.
+///     then loads it. Download progress is reported via `PocketTtsResourceDownloader`.
 ///   - `try await manager.synthesize(text:voice:)` -> WAV `Data` at 24 kHz (de-essed).
 ///   - `try await manager.synthesize(text:voiceData:)` for cloned voices.
 ///   - `try await manager.synthesizeStreaming(text:voice:/voiceData:)` ->
@@ -30,6 +30,8 @@ final class TTSEngine: ObservableObject {
     }
 
     @Published private(set) var modelState: ModelState = .notPrepared
+    /// Model download progress (0...1) while preparing; nil when unknown.
+    @Published private(set) var downloadProgress: Double?
 
     private var manager: PocketTtsManager?
     private var prepareTask: Task<Void, Never>?
@@ -49,6 +51,12 @@ final class TTSEngine: ObservableObject {
             defer { self.prepareTask = nil }
             do {
                 let manager = PocketTtsManager(language: .english)
+                // Download first so progress can be shown; initialize() then loads from cache.
+                downloadProgress = 0
+                _ = try await PocketTtsResourceDownloader.ensureModels(language: .english) { [weak self] progress in
+                    Task { @MainActor in self?.downloadProgress = progress.fractionCompleted }
+                }
+                downloadProgress = 1
                 try await manager.initialize()
                 self.manager = manager
                 self.modelState = .ready

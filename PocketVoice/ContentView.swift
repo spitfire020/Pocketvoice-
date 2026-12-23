@@ -233,7 +233,15 @@ struct OnboardingView: View {
                         .foregroundStyle(.secondary)
                 case .notPrepared, .preparing:
                     HStack(spacing: 12) {
-                        ProgressView()
+                        if let progress = appState.engine.downloadProgress {
+                            ProgressView(value: progress)
+                                .frame(maxWidth: 220)
+                            Text("\(Int(progress * 100))%")
+                                .font(.caption)
+                                .monospacedDigit()
+                        } else {
+                            ProgressView()
+                        }
                         Text("Downloading the English model…")
                             .font(.headline)
                     }
@@ -270,7 +278,15 @@ struct ModelStatusView: View {
         case .notPrepared, .preparing:
             Card {
                 HStack(spacing: 12) {
-                    ProgressView()
+                    if let progress = appState.engine.downloadProgress {
+                        ProgressView(value: progress)
+                            .frame(maxWidth: 120)
+                        Text("\(Int(progress * 100))%")
+                            .font(.caption)
+                            .monospacedDigit()
+                    } else {
+                        ProgressView()
+                    }
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Preparing on-device model")
                             .font(.subheadline.weight(.semibold))
