@@ -137,10 +137,14 @@ final class LibraryStore {
         AppDirectories.library.appendingPathComponent(clip.filename)
     }
 
-    /// Writes WAV data into the library and records its metadata.
+    private static func fileSize(at url: URL) -> Int64 {
+        Int64((try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+    }
+
+    /// Copies a WAV file into the library and records its metadata.
     @discardableResult
     func add(
-        wavData: Data,
+        wavFileURL: URL,
         text: String,
         voiceName: String,
         voiceID: UUID? = nil,
@@ -150,11 +154,9 @@ final class LibraryStore {
     ) throws -> LibraryClip {
         let id = UUID()
         let filename = "\(id.uuidString).wav"
-        let storedData = voiceID != nil ? CloneSafety.addingDisclosure(to: wavData, voiceName: voiceName) : wavData
-        try storedData.write(
-            to: AppDirectories.library.appendingPathComponent(filename),
-            options: .atomic
-        )
+        let destination = AppDirectories.library.appendingPathComponent(filename)
+        try? FileManager.default.removeItem(at: destination)
+        try FileManager.default.copyItem(at: wavFileURL, to: destination)
         let clip = LibraryClip(
             id: id,
             text: text,
@@ -165,10 +167,10 @@ final class LibraryStore {
             createdAt: Date(),
             sourceURL: sourceURL,
             sourceTitle: sourceTitle,
-            durationSeconds: WAVStitcher.duration(of: wavData)
+            durationSeconds: WAVStitcher.duration(ofFileAt: destination)
         )
         clips.insert(clip, at: 0)
-        fileSizes[id] = Int64(wavData.count)
+        fileSizes[id] = Self.fileSize(at: destination)
         recomputeDownloadedBytes()
         save()
         return clip
@@ -195,13 +197,15 @@ final class LibraryStore {
     /// Stores regenerated audio for a clip whose download was deleted.
     /// Returns false if the clip was removed while regenerating.
     @discardableResult
-    func restoreDownload(_ clip: LibraryClip, wavData: Data) throws -> Bool {
+    func restoreDownload(_ clip: LibraryClip, wavFileURL: URL) throws -> Bool {
         guard clips.contains(where: { $0.id == clip.id }) else {
             return false
         }
-        try wavData.write(to: url(for: clip), options: .atomic)
-        fileSizes[clip.id] = Int64(wavData.count)
-        let duration = WAVStitcher.duration(of: wavData)
+        let destination = url(for: clip)
+        try? FileManager.default.removeItem(at: destination)
+        try FileManager.default.copyItem(at: wavFileURL, to: destination)
+        fileSizes[clip.id] = Self.fileSize(at: destination)
+        let duration = WAVStitcher.duration(ofFileAt: destination)
         update(clip.id) {
             $0.isDownloaded = true
             if let duration { $0.durationSeconds = duration }
