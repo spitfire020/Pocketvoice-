@@ -150,7 +150,8 @@ final class LibraryStore {
     ) throws -> LibraryClip {
         let id = UUID()
         let filename = "\(id.uuidString).wav"
-        try wavData.write(
+        let storedData = voiceID != nil ? CloneSafety.addingDisclosure(to: wavData, voiceName: voiceName) : wavData
+        try storedData.write(
             to: AppDirectories.library.appendingPathComponent(filename),
             options: .atomic
         )
@@ -207,6 +208,16 @@ final class LibraryStore {
         }
         recomputeDownloadedBytes()
         return true
+    }
+
+    /// Deletes every clip generated with a cloned voice (voice deletion).
+    func deleteClips(forVoiceID voiceID: UUID) {
+        for clip in clips where clip.voiceID == voiceID {
+            try? FileManager.default.removeItem(at: url(for: clip))
+            fileSizes.removeValue(forKey: clip.id)
+        }
+        clips.removeAll { $0.voiceID == voiceID }
+        recomputeDownloadedBytes(); save()
     }
 
     func addBookmark(_ clip: LibraryClip, position: Double, label: String) {
