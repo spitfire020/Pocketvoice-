@@ -7,7 +7,7 @@ import Observation
 /// controls (MPNowPlayingInfoCenter + MPRemoteCommandCenter), playback
 /// speed, 15-second skips, scrubbing, a play-next queue, a sleep timer,
 /// and per-clip resume positions. Requires the `audio` background mode
-/// (set in the target's Info.plist build settings) for background playback.
+/// (set in PocketVoice/Info.plist) for background playback.
 @Observable
 @MainActor
 final class AudioPlayer: NSObject {
