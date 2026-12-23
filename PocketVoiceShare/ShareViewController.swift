@@ -110,6 +110,7 @@ final class ShareViewController: UIViewController {
             }
             copyButton.setTitle("Also copy", for: .normal)
             copyButton.isHidden = false
+            openPocketVoice(urlString: urlString, text: text)
             return
         }
 
@@ -120,12 +121,34 @@ final class ShareViewController: UIViewController {
             copyButton.setTitle("Copy again", for: .normal)
             copyButton.isHidden = false
         }
+        openPocketVoice(urlString: urlString, text: text)
     }
 
     @objc private func copyTapped() {
         if let fallbackCopyValue {
             UIPasteboard.general.string = fallbackCopyValue
             copyButton.setTitle("Copied!", for: .normal)
+        }
+    }
+
+    /// Attempts to open PocketVoice directly via its URL scheme.
+    /// iOS may refuse from a share extension; caller falls back to the
+    /// saved/clipboard flow already shown in the UI.
+    private func openPocketVoice(urlString: String?, text: String?) {
+        var components = URLComponents()
+        components.scheme = "pocketvoice"
+        if let urlString {
+            components.host = "extract"
+            components.queryItems = [URLQueryItem(name: "url", value: urlString)]
+        } else if let text {
+            components.host = "speak"
+            components.queryItems = [URLQueryItem(name: "text", value: String(text.prefix(2000)))]
+        } else { return }
+        guard let url = components.url else { return }
+        extensionContext?.open(url) { [weak self] opened in
+            if opened {
+                self?.extensionContext?.completeRequest(returningItems: nil)
+            }
         }
     }
 

@@ -171,6 +171,7 @@ final class AppState {
 
 @main
 struct PocketVoiceApp: App {
+    init() { BackgroundGeneration.shared.register() }
     @State private var appState = AppState()
     @Environment(\.scenePhase) private var scenePhase
 
