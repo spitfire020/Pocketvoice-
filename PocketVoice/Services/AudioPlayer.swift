@@ -228,11 +228,11 @@ final class AudioPlayer: NSObject {
         guard let minutes else { return }
         let ends = Date().addingTimeInterval(TimeInterval(minutes * 60))
         sleepTimerEndsAt = ends
-        sleepTimer = Timer.scheduledTimer(withTimeInterval: TimeInterval(minutes * 60), repeats: false) { [weak self] _ in
+        sleepTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in guard Date() >= ends else { return };
             Task { @MainActor in
                 self?.pause()
                 self?.sleepTimerEndsAt = nil
-                self?.sleepTimer = nil
+                self?.sleepTimer?.invalidate(); self?.sleepTimer = nil
             }
         }
     }
