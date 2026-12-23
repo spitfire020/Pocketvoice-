@@ -84,8 +84,9 @@ final class VoiceStore {
     }
 
     private func load() {
-        guard let data = try? Data(contentsOf: metadataURL) else { return }
+        guard FileManager.default.fileExists(atPath: metadataURL.path) else { return }
         do {
+            let data = try Data(contentsOf: metadataURL)
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
             clonedVoices = try decoder.decode([VoiceProfile].self, from: data)
@@ -96,9 +97,13 @@ final class VoiceStore {
         }
     }
 
-    private func save() {
+    @discardableResult
+    private func save() -> Bool {
         if loadFailed {
-            backupCorruptFile(at: metadataURL)
+            guard backupCorruptFile(at: metadataURL) else {
+                errorMessage = "Could not back up corrupted voices metadata; save aborted."
+                return false
+            }
             loadFailed = false
         }
         do {
@@ -107,18 +112,21 @@ final class VoiceStore {
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try encoder.encode(clonedVoices)
             try data.write(to: metadataURL, options: .atomic)
+            return true
         } catch {
             errorMessage = "Voices could not be saved: \(error.localizedDescription)"
+            return false
         }
     }
 }
 
-/// Persists generated clips (metadata JSON + WAV files) in Documents/Library.
+/// Persists generated clips (metadata JSON + WAV/M4A files) in Documents/Library.
 @Observable
 @MainActor
 final class LibraryStore {
     private(set) var clips: [LibraryClip] = []
     private(set) var downloadedBytes: Int64 = 0
+    private(set) var convertingIDs: Set<UUID> = []
     var errorMessage: String?
 
     @ObservationIgnored private var fileSizes: [UUID: Int64] = [:]
@@ -159,7 +167,11 @@ final class LibraryStore {
         try? FileManager.default.removeItem(at: destination)
         if Self.fileSize(at: wavFileURL) <= 25_000_000,
            let raw = try? Data(contentsOf: wavFileURL) {
-            try AudioProcessing.processedWAV(raw).write(to: destination, options: .atomic)
+            var processed = AudioProcessing.processedWAV(raw)
+            if voiceID != nil {
+                processed = CloneSafety.addingDisclosure(to: processed, voiceName: voiceName)
+            }
+            try processed.write(to: destination, options: .atomic)
         } else {
             try FileManager.default.copyItem(at: wavFileURL, to: destination)
         }
@@ -179,7 +191,14 @@ final class LibraryStore {
         clips.insert(clip, at: 0)
         fileSizes[id] = Self.fileSize(at: destination)
         recomputeDownloadedBytes()
-        save()
+        if !save() {
+            clips.removeAll { $0.id == id }
+            fileSizes.removeValue(forKey: id)
+            recomputeDownloadedBytes()
+            try? FileManager.default.removeItem(at: destination)
+            throw NSError(domain: "PocketVoice", code: 4,
+                          userInfo: [NSLocalizedDescriptionKey: errorMessage ?? "Could not save clip metadata."])
+        }
         return clip
     }
 
@@ -210,18 +229,56 @@ final class LibraryStore {
         }
         let filename = "\(current.id.uuidString).wav"
         let destination = AppDirectories.library.appendingPathComponent(filename)
-        try? FileManager.default.removeItem(at: url(for: current))
-        try? FileManager.default.removeItem(at: destination)
-        try FileManager.default.copyItem(at: wavFileURL, to: destination)
-        fileSizes[current.id] = Self.fileSize(at: destination)
-        let duration = WAVStitcher.duration(ofFileAt: destination)
-        update(current.id) {
-            $0.filename = filename
-            $0.isDownloaded = true
-            if let duration { $0.durationSeconds = duration }
+        let previousURL = url(for: current)
+        let staging = AppDirectories.library.appendingPathComponent(".\(current.id.uuidString)-\(UUID().uuidString).wav.tmp")
+        do {
+            if Self.fileSize(at: wavFileURL) <= 25_000_000,
+               let raw = try? Data(contentsOf: wavFileURL) {
+                try AudioProcessing.processedWAV(raw).write(to: staging, options: .atomic)
+            } else {
+                try FileManager.default.copyItem(at: wavFileURL, to: staging)
+            }
+            let size = Self.fileSize(at: staging)
+            guard size > 0 else {
+                throw NSError(domain: "PocketVoice", code: 5,
+                              userInfo: [NSLocalizedDescriptionKey: "Regenerated audio file was empty."])
+            }
+            if FileManager.default.fileExists(atPath: destination.path) {
+                _ = try FileManager.default.replaceItemAt(destination, withItemAt: staging)
+            } else {
+                try FileManager.default.moveItem(at: staging, to: destination)
+            }
+            let previousFilename = current.filename
+            let previousDownloaded = current.isDownloaded
+            let previousDuration = current.durationSeconds
+            let previousSize = fileSizes[current.id]
+            let duration = WAVStitcher.duration(ofFileAt: destination)
+            fileSizes[current.id] = size
+            let saved = update(current.id) {
+                $0.filename = filename
+                $0.isDownloaded = true
+                $0.durationSeconds = duration
+            }
+            guard saved else {
+                fileSizes[current.id] = previousSize
+                if let idx = clips.firstIndex(where: { $0.id == current.id }) {
+                    clips[idx].filename = previousFilename
+                    clips[idx].isDownloaded = previousDownloaded
+                    clips[idx].durationSeconds = previousDuration
+                }
+                recomputeDownloadedBytes()
+                throw NSError(domain: "PocketVoice", code: 6,
+                              userInfo: [NSLocalizedDescriptionKey: errorMessage ?? "Could not save restored clip metadata."])
+            }
+            if previousURL.standardizedFileURL != destination.standardizedFileURL {
+                try? FileManager.default.removeItem(at: previousURL)
+            }
+            recomputeDownloadedBytes()
+            return true
+        } catch {
+            try? FileManager.default.removeItem(at: staging)
+            throw error
         }
-        recomputeDownloadedBytes()
-        return true
     }
 
     func setPreferredRate(clipID: UUID, rate: Float) {
@@ -229,29 +286,57 @@ final class LibraryStore {
     }
 
     /// Converts a stored WAV clip to compact M4A/AAC in place.
-    func convertToM4A(_ clip: LibraryClip) async throws {
+    /// Commits clips.json before deleting the source WAV to avoid data loss.
+    func convertToM4A(_ clip: LibraryClip, beforeCommit: ((String) -> Void)? = nil) async throws {
+        guard !convertingIDs.contains(clip.id) else { return }
         guard let current = clips.first(where: { $0.id == clip.id }),
               current.isDownloaded,
               current.filename.lowercased().hasSuffix(".wav") else { return }
         let source = url(for: current)
+        let originalFilename = current.filename
         guard FileManager.default.fileExists(atPath: source.path) else { return }
         let newName = "\(current.id.uuidString).m4a"
         let destination = AppDirectories.library.appendingPathComponent(newName)
-        try await AudioProcessing.exportM4A(from: source, to: destination)
-        let outputSize = Self.fileSize(at: destination)
-        guard outputSize > 0 else {
-            try? FileManager.default.removeItem(at: destination)
-            throw NSError(domain: "PocketVoice", code: 3,
-                          userInfo: [NSLocalizedDescriptionKey: "M4A conversion produced an empty file."])
+        let staging = AppDirectories.library.appendingPathComponent(".\(current.id.uuidString)-\(UUID().uuidString).m4a.tmp")
+        convertingIDs.insert(clip.id)
+        defer { convertingIDs.remove(clip.id) }
+        do {
+            try await AudioProcessing.exportM4A(from: source, to: staging)
+            let outputSize = Self.fileSize(at: staging)
+            guard outputSize > 0 else {
+                try? FileManager.default.removeItem(at: staging)
+                throw NSError(domain: "PocketVoice", code: 3,
+                              userInfo: [NSLocalizedDescriptionKey: "M4A conversion produced an empty file."])
+            }
+            guard let index = clips.firstIndex(where: { $0.id == current.id }),
+                  clips[index].isDownloaded,
+                  clips[index].filename == originalFilename else {
+                try? FileManager.default.removeItem(at: staging)
+                return
+            }
+            beforeCommit?(current.id.uuidString)
+            if FileManager.default.fileExists(atPath: destination.path) {
+                _ = try FileManager.default.replaceItemAt(destination, withItemAt: staging)
+            } else {
+                try FileManager.default.moveItem(at: staging, to: destination)
+            }
+            let previousSize = fileSizes[current.id]
+            clips[index].filename = newName
+            fileSizes[current.id] = outputSize
+            guard save() else {
+                clips[index].filename = originalFilename
+                fileSizes[current.id] = previousSize
+                recomputeDownloadedBytes()
+                try? FileManager.default.removeItem(at: destination)
+                throw NSError(domain: "PocketVoice", code: 7,
+                              userInfo: [NSLocalizedDescriptionKey: errorMessage ?? "Could not save M4A metadata."])
+            }
+            try? FileManager.default.removeItem(at: source)
+            recomputeDownloadedBytes()
+        } catch {
+            try? FileManager.default.removeItem(at: staging)
+            throw error
         }
-        guard clips.contains(where: { $0.id == current.id }) else {
-            try? FileManager.default.removeItem(at: destination)
-            return
-        }
-        try? FileManager.default.removeItem(at: source)
-        fileSizes[current.id] = outputSize
-        update(current.id) { $0.filename = newName }
-        recomputeDownloadedBytes()
     }
 
     /// Deletes every clip generated with a cloned voice (voice deletion).
@@ -289,10 +374,11 @@ final class LibraryStore {
         save()
     }
 
-    private func update(_ id: UUID, _ mutate: (inout LibraryClip) -> Void) {
-        guard let index = clips.firstIndex(where: { $0.id == id }) else { return }
+    @discardableResult
+    private func update(_ id: UUID, _ mutate: (inout LibraryClip) -> Void) -> Bool {
+        guard let index = clips.firstIndex(where: { $0.id == id }) else { return false }
         mutate(&clips[index])
-        save()
+        return save()
     }
 
     func fileSize(of clip: LibraryClip) -> Int64? {
@@ -316,8 +402,9 @@ final class LibraryStore {
     }
 
     private func load() {
-        guard let data = try? Data(contentsOf: metadataURL) else { return }
+        guard FileManager.default.fileExists(atPath: metadataURL.path) else { return }
         do {
+            let data = try Data(contentsOf: metadataURL)
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
             clips = try decoder.decode([LibraryClip].self, from: data)
@@ -330,9 +417,13 @@ final class LibraryStore {
         }
     }
 
-    private func save() {
+    @discardableResult
+    private func save() -> Bool {
         if loadFailed {
-            backupCorruptFile(at: metadataURL)
+            guard backupCorruptFile(at: metadataURL) else {
+                errorMessage = "Could not back up corrupted library metadata; save aborted."
+                return false
+            }
             loadFailed = false
         }
         do {
@@ -341,18 +432,26 @@ final class LibraryStore {
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try encoder.encode(clips)
             try data.write(to: metadataURL, options: .atomic)
+            return true
         } catch {
             errorMessage = "Your library could not be saved: \(error.localizedDescription)"
+            return false
         }
     }
 }
 
-private func backupCorruptFile(at url: URL) {
-    guard FileManager.default.fileExists(atPath: url.path) else { return }
+private func backupCorruptFile(at url: URL) -> Bool {
+    guard FileManager.default.fileExists(atPath: url.path) else { return true }
     let stamp = Int(Date().timeIntervalSince1970)
+    let suffix = UUID().uuidString.prefix(8)
     let backup = url.deletingLastPathComponent()
-        .appendingPathComponent("\(url.deletingPathExtension().lastPathComponent).corrupt-\(stamp).json")
-    try? FileManager.default.copyItem(at: url, to: backup)
+        .appendingPathComponent("\(url.deletingPathExtension().lastPathComponent).corrupt-\(stamp)-\(suffix).json")
+    do {
+        try FileManager.default.copyItem(at: url, to: backup)
+        return true
+    } catch {
+        return false
+    }
 }
 
 /// Global pronunciation dictionary: word/name -> spoken form, applied
@@ -362,53 +461,126 @@ struct PronunciationEntry: Identifiable, Codable, Equatable {
     var word: String
     var spoken: String
 }
+
 @Observable @MainActor
 final class PronunciationStore {
     private(set) var entries: [PronunciationEntry] = []
     var errorMessage: String?
+    @ObservationIgnored private var loadFailed = false
     private var url: URL { AppDirectories.documents.appendingPathComponent("pronunciations.json") }
-    init() { if let d = try? Data(contentsOf: url), let e = try? JSONDecoder().decode([PronunciationEntry].self, from: d) { entries = e } }
+
+    init() {
+        load()
+    }
+
     func add(word: String, spoken: String) {
-        let w = word.trimmingCharacters(in: .whitespacesAndNewlines), s = spoken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let w = word.trimmingCharacters(in: .whitespacesAndNewlines)
+        let s = spoken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !w.isEmpty, !s.isEmpty else { return }
         entries.removeAll { $0.word.localizedCaseInsensitiveCompare(w) == .orderedSame }
-        entries.append(PronunciationEntry(word: w, spoken: s)); entries.sort { $0.word.localizedCaseInsensitiveCompare($1.word) == .orderedAscending }; save()
+        entries.append(PronunciationEntry(word: w, spoken: s))
+        entries.sort { $0.word.localizedCaseInsensitiveCompare($1.word) == .orderedAscending }
+        save()
     }
-    func delete(_ entry: PronunciationEntry) { entries.removeAll { $0.id == entry.id }; save() }
+
+    func delete(_ entry: PronunciationEntry) {
+        entries.removeAll { $0.id == entry.id }
+        save()
+    }
+
     func apply(to text: String) -> String {
+        guard !entries.isEmpty else { return text }
+        let sorted = entries.sorted { $0.word.count > $1.word.count }
+        var map: [String: String] = [:]
+        for entry in sorted {
+            map[entry.word.lowercased()] = entry.spoken
+        }
+        let alternation = sorted.map { NSRegularExpression.escapedPattern(for: $0.word) }.joined(separator: "|")
+        let pattern = "(?i)(?<![\\p{L}\\p{N}])(?:" + alternation + ")(?![\\p{L}\\p{N}])"
+        guard let re = try? NSRegularExpression(pattern: pattern) else { return text }
         var result = text
-        for entry in entries.sorted(by: { $0.word.count > $1.word.count }) {
-            let pattern = "(?i)(?<![\\p{L}\\p{N}])" + NSRegularExpression.escapedPattern(for: entry.word) + "(?![\\p{L}\\p{N}])"
-            guard let re = try? NSRegularExpression(pattern: pattern) else { continue }
-            result = re.stringByReplacingMatches(in: result, range: NSRange(result.startIndex..., in: result), withTemplate: NSRegularExpression.escapedTemplate(for: entry.spoken))
+        let matches = re.matches(in: result, range: NSRange(result.startIndex..., in: result))
+        for match in matches.reversed() {
+            guard let range = Range(match.range, in: result),
+                  let replacement = map[result[range].lowercased()] else { continue }
+            result.replaceSubrange(range, with: replacement)
         }
         return result
     }
-    private func save() { do { try JSONEncoder().encode(entries).write(to: url, options: .atomic) } catch { errorMessage = "Pronunciations could not be saved." } }
+
+    private func load() {
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        do {
+            let data = try Data(contentsOf: url)
+            entries = try JSONDecoder().decode([PronunciationEntry].self, from: data)
+            loadFailed = false
+        } catch {
+            loadFailed = true
+            errorMessage = "Pronunciations could not be loaded: \(error.localizedDescription)"
+        }
+    }
+
+    private func save() {
+        if loadFailed {
+            guard backupCorruptFile(at: url) else {
+                errorMessage = "Could not back up corrupted pronunciations; save aborted."
+                return
+            }
+            loadFailed = false
+        }
+        do {
+            try JSONEncoder().encode(entries).write(to: url, options: .atomic)
+        } catch {
+            errorMessage = "Pronunciations could not be saved: \(error.localizedDescription)"
+        }
+    }
 }
 
 /// Chapter/section markers derived from document headings.
 struct ChapterMarker: Identifiable { let id = UUID(); let title: String; let fraction: Double }
 enum DocumentNavigation {
     static func chapters(in text: String) -> [ChapterMarker] {
-        let lines = text.components(separatedBy: .newlines); var offset = 0; var out: [ChapterMarker] = []
-        for line in lines {
-            let t = line.trimmingCharacters(in: .whitespaces)
-            let isHeading = t.hasPrefix("#") || t.lowercased().hasPrefix("chapter ") || t.lowercased().hasPrefix("part ")
-            if isHeading, t.count > 2, t.count < 120 {
-                out.append(ChapterMarker(title: t.trimmingCharacters(in: CharacterSet(charactersIn: "# ")), fraction: text.isEmpty ? 0 : Double(offset) / Double(text.count)))
+        guard !text.isEmpty else { return [] }
+        let total = Double(text.count)
+        var out: [ChapterMarker] = []
+        var index = text.startIndex
+        var charOffset = 0
+        while index < text.endIndex {
+            let lineEnd = text[index...].firstIndex(where: \.isNewline) ?? text.endIndex
+            let rawLine = text[index..<lineEnd]
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            let isMarkdownHeading = trimmed.range(of: #"^#{1,6}\s+\S"#, options: .regularExpression) != nil
+            let lower = trimmed.lowercased()
+            let isHeading = isMarkdownHeading || lower.hasPrefix("chapter ") || lower.hasPrefix("part ")
+            if isHeading, trimmed.count > 2, trimmed.count < 120 {
+                let title = trimmed.replacingOccurrences(of: #"^#{1,6}\s+"#, with: "", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespaces)
+                if !title.isEmpty {
+                    let fraction = min(1.0, max(0.0, Double(charOffset) / total))
+                    out.append(ChapterMarker(title: title, fraction: fraction))
+                }
             }
-            offset += line.count + 1
+            charOffset += rawLine.count
+            if lineEnd < text.endIndex {
+                charOffset += 1
+                index = text.index(after: lineEnd)
+            } else {
+                break
+            }
         }
         return out
     }
+
     static func search(_ query: String, in text: String) -> [(snippet: String, fraction: Double)] {
-        guard query.count >= 2 else { return [] }
-        var out: [(String, Double)] = []; var start = text.startIndex
-        while out.count < 20, let r = text.range(of: query, options: .caseInsensitive, range: start..<text.endIndex) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2, !text.isEmpty else { return [] }
+        var out: [(String, Double)] = []
+        var start = text.startIndex
+        while out.count < 20, let r = text.range(of: trimmed, options: .caseInsensitive, range: start..<text.endIndex) {
             let lo = text.index(r.lowerBound, offsetBy: -40, limitedBy: text.startIndex) ?? text.startIndex
             let hi = text.index(r.upperBound, offsetBy: 40, limitedBy: text.endIndex) ?? text.endIndex
-            out.append((String(text[lo..<hi]).replacingOccurrences(of: "\n", with: " "), Double(text.distance(from: text.startIndex, to: r.lowerBound)) / Double(max(1, text.count))))
+            let fraction = min(1.0, max(0.0, Double(text.distance(from: text.startIndex, to: r.lowerBound)) / Double(text.count)))
+            out.append((String(text[lo..<hi]).replacingOccurrences(of: "\n", with: " "), fraction))
             start = r.upperBound
         }
         return out

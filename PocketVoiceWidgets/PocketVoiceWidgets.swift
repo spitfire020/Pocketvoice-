@@ -19,24 +19,43 @@ struct NowPlayingProvider: TimelineProvider {
         completion(Timeline(entries: [entry()], policy: .never))
     }
     private func entry() -> NowPlayingEntry {
-        let defaults = UserDefaults(suiteName: "group.com.vignesh.pocketvoice")
+        let appGroupID = "group.com.vignesh.pocketvoice"
+        guard FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) != nil,
+              let defaults = UserDefaults(suiteName: appGroupID) else {
+            return NowPlayingEntry(date: .now, title: nil, isPlaying: false)
+        }
         return NowPlayingEntry(
             date: .now,
-            title: defaults?.string(forKey: "widgetNowPlayingTitle"),
-            isPlaying: defaults?.bool(forKey: "widgetNowPlayingIsPlaying") ?? false)
+            title: defaults.string(forKey: "widgetNowPlayingTitle"),
+            isPlaying: defaults.bool(forKey: "widgetNowPlayingIsPlaying"))
     }
 }
 
 struct NowPlayingWidgetView: View {
+    @Environment(\.widgetFamily) private var family
     var entry: NowPlayingEntry
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Image(systemName: entry.isPlaying ? "waveform" : "text.bubble.fill")
-                .foregroundStyle(.purple)
-            Text(entry.title ?? "Read with PocketVoice")
-                .font(.headline).lineLimit(2)
-            Text(entry.isPlaying ? "Now playing" : "Tap to open")
-                .font(.caption).foregroundStyle(.secondary)
+        Group {
+            if family == .accessoryRectangular {
+                HStack(spacing: 6) {
+                    Image(systemName: entry.isPlaying ? "waveform" : "text.bubble.fill")
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(entry.title ?? "PocketVoice")
+                            .font(.caption.weight(.semibold)).lineLimit(1)
+                        Text(entry.isPlaying ? "Now playing" : "Tap to open")
+                            .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    Image(systemName: entry.isPlaying ? "waveform" : "text.bubble.fill")
+                        .foregroundStyle(.purple)
+                    Text(entry.title ?? "Read with PocketVoice")
+                        .font(.headline).lineLimit(2)
+                    Text(entry.isPlaying ? "Now playing" : "Tap to open")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .widgetURL(URL(string: "pocketvoice://speak"))
@@ -63,13 +82,16 @@ struct PocketVoiceLiveActivity: Widget {
                     .foregroundStyle(.purple)
                 VStack(alignment: .leading) {
                     Text(context.state.title).font(.headline).lineLimit(1)
-                    if context.state.duration > 0 {
-                        ProgressView(value: min(context.state.elapsed, context.state.duration),
-                                     total: context.state.duration)
+                    if context.state.duration.isFinite, context.state.duration > 0 {
+                        let safeElapsed = context.state.elapsed.isFinite
+                            ? min(max(0, context.state.elapsed), context.state.duration)
+                            : 0
+                        ProgressView(value: safeElapsed, total: context.state.duration)
                     }
                 }
             }
             .padding()
+            .widgetURL(URL(string: "pocketvoice://speak"))
             .activityBackgroundTint(.black.opacity(0.85))
             .activitySystemActionForegroundColor(.white)
         } dynamicIsland: { context in
@@ -90,6 +112,7 @@ struct PocketVoiceLiveActivity: Widget {
             } minimal: {
                 Image(systemName: "waveform").foregroundStyle(.purple)
             }
+            .widgetURL(URL(string: "pocketvoice://speak"))
         }
     }
 }

@@ -69,7 +69,9 @@ enum AudioProcessing {
 
     private static func parsePCM16(_ raw: Data) -> Parsed? {
         let data = raw.startIndex == 0 ? raw : Data(raw)
-        guard data.count >= 44, data[0..<4] == Data("RIFF".utf8) else { return nil }
+        guard data.count >= 44,
+              data[0..<4] == Data("RIFF".utf8),
+              data[8..<12] == Data("WAVE".utf8) else { return nil }
         var channels = 0, sampleRate = 0, bits = 0, format = 0
         var pcm: Data?
         var offset = 12
@@ -79,15 +81,17 @@ enum AudioProcessing {
             let id = String(decoding: data[offset..<offset + 4], as: UTF8.self)
             let size = u32(offset + 4)
             let start = offset + 8
-            guard start + size <= data.count else { break }
+            guard size >= 0, start + size <= data.count else { break }
             if id == "fmt " && size >= 16 {
                 format = u16(start); channels = u16(start + 2)
                 sampleRate = u32(start + 4); bits = u16(start + 14)
             } else if id == "data" {
                 pcm = data.subdata(in: start..<start + size)
-                break
             }
-            offset = start + size + (size % 2)
+            if format != 0 && pcm != nil { break }
+            let nextOffset = start + size + (size % 2)
+            guard nextOffset > offset else { break }
+            offset = nextOffset
         }
         guard format == 1, bits == 16, channels == 1, sampleRate > 0, let pcm else { return nil }
         var samples: [Int16] = []
@@ -101,19 +105,28 @@ enum AudioProcessing {
     }
 
     private static func makeWAV(samples: [Int16], sampleRate: Int, channels: Int) -> Data {
+        guard sampleRate > 0, channels > 0,
+              let riffSize = UInt32(exactly: 36 + samples.count * 2),
+              let dataSize = UInt32(exactly: samples.count * 2),
+              let rate32 = UInt32(exactly: sampleRate),
+              let byteRate = UInt32(exactly: sampleRate * channels * 2),
+              let channels16 = UInt16(exactly: channels),
+              let blockAlign = UInt16(exactly: channels * 2) else {
+            return Data()
+        }
         var pcm = Data(capacity: samples.count * 2)
         for s in samples {
             let v = UInt16(bitPattern: s)
             pcm.append(UInt8(v & 0xFF)); pcm.append(UInt8(v >> 8))
         }
-        var data = Data()
+        var data = Data(capacity: 44 + pcm.count)
         func u32(_ v: UInt32) { for i in 0..<4 { data.append(UInt8((v >> (8 * i)) & 0xFF)) } }
         func u16(_ v: UInt16) { data.append(UInt8(v & 0xFF)); data.append(UInt8(v >> 8)) }
-        data.append(Data("RIFF".utf8)); u32(UInt32(36 + pcm.count))
-        data.append(Data("WAVEfmt ".utf8)); u32(16); u16(1); u16(UInt16(channels))
-        u32(UInt32(sampleRate)); u32(UInt32(sampleRate * channels * 2))
-        u16(UInt16(channels * 2)); u16(16)
-        data.append(Data("data".utf8)); u32(UInt32(pcm.count)); data.append(pcm)
+        data.append(Data("RIFF".utf8)); u32(riffSize)
+        data.append(Data("WAVEfmt ".utf8)); u32(16); u16(1); u16(channels16)
+        u32(rate32); u32(byteRate)
+        u16(blockAlign); u16(16)
+        data.append(Data("data".utf8)); u32(dataSize); data.append(pcm)
         return data
     }
 }

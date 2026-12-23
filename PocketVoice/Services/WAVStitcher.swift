@@ -34,12 +34,13 @@ enum TextChunker {
             while current.count > maxChunkCharacters {
                 let cut = current.index(current.startIndex, offsetBy: maxChunkCharacters)
                 let head = String(current[..<cut])
-                if let lastSpace = head.lastIndex(of: " ") {
-                    result.append(String(head[..<lastSpace]))
-                    current = String(current[current.index(after: lastSpace)...])
+                if let lastSpace = head.lastIndex(of: " "), lastSpace > head.startIndex {
+                    let piece = String(head[..<lastSpace]).trimmingCharacters(in: .whitespaces)
+                    if !piece.isEmpty { result.append(piece) }
+                    current = String(current[current.index(after: lastSpace)...]).trimmingCharacters(in: .whitespaces)
                 } else {
                     result.append(head)
-                    current = String(current[cut...])
+                    current = String(current[cut...]).trimmingCharacters(in: .whitespaces)
                 }
             }
         }
@@ -73,9 +74,6 @@ enum TextChunker {
                     current.append(chars[i])
                 }
                 let nextChar: Character? = (i + 1 < chars.count) ? chars[i + 1] : nil
-                let isDecimal = ch == "."
-                    && current.dropLast().last?.isNumber == true
-                    && nextChar?.isNumber == true
                 let isEndOrWhitespace = nextChar == nil || nextChar!.isWhitespace
                 let trailingWord = current
                     .dropLast(current.reversed().prefix(while: { ".!?\"'”’)]".contains($0) }).count)
@@ -84,7 +82,7 @@ enum TextChunker {
                     .map { $0.lowercased() } ?? ""
                 let isAbbreviation = ch == "." && abbreviations.contains(trailingWord)
 
-                if isEndOrWhitespace && !isDecimal && !isAbbreviation {
+                if isEndOrWhitespace && !isAbbreviation {
                     let trimmed = current.trimmingCharacters(in: .whitespaces)
                     if !trimmed.isEmpty {
                         sentences.append(trimmed)
@@ -118,52 +116,61 @@ enum WAVStitcher {
     static func duration(ofFileAt url: URL) -> TimeInterval? {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
-        let header = handle.readData(ofLength: 8192)
-        guard header.count >= 44,
-              String(data: header.subdata(in: 0..<4), encoding: .ascii) == "RIFF",
-              String(data: header.subdata(in: 8..<12), encoding: .ascii) == "WAVE" else {
+        let fileSize = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+        guard fileSize >= 44,
+              let riffHeader = try? handle.read(upToCount: 12),
+              riffHeader.count == 12,
+              String(data: riffHeader.subdata(in: 0..<4), encoding: .ascii) == "RIFF",
+              String(data: riffHeader.subdata(in: 8..<12), encoding: .ascii) == "WAVE" else {
             return nil
         }
-        var offset = 12
+        var offset: UInt64 = 12
+        var audioFormat: UInt16 = 0
         var channels: UInt16 = 0
         var sampleRate: UInt32 = 0
         var bitsPerSample: UInt16 = 0
         var sawFmt = false
-        var dataOffset: Int?
+        var dataOffset: UInt64?
         var dataChunkSize: UInt32 = 0
-        while offset + 8 <= header.count {
-            let chunkID = String(data: header.subdata(in: offset..<offset + 4), encoding: .ascii)
-            let chunkSize = readUInt32(header, at: offset + 4)
+        var chunksScanned = 0
+        while offset + 8 <= UInt64(fileSize), chunksScanned < 256 {
+            chunksScanned += 1
+            guard (try? handle.seek(toOffset: offset)) != nil,
+                  let chunkHeader = try? handle.read(upToCount: 8),
+                  chunkHeader.count == 8 else { break }
+            let chunkID = String(data: chunkHeader.subdata(in: 0..<4), encoding: .ascii)
+            let chunkSize = readUInt32(chunkHeader, at: 4)
             let chunkStart = offset + 8
-            if chunkID == "fmt ", chunkStart + 16 <= header.count {
-                channels = readUInt16(header, at: chunkStart + 2)
-                sampleRate = readUInt32(header, at: chunkStart + 4)
-                bitsPerSample = readUInt16(header, at: chunkStart + 14)
+            if chunkID == "fmt ", chunkSize >= 16, chunkStart + 16 <= UInt64(fileSize) {
+                guard let fmtData = try? handle.read(upToCount: 16), fmtData.count == 16 else { break }
+                audioFormat = readUInt16(fmtData, at: 0)
+                channels = readUInt16(fmtData, at: 2)
+                sampleRate = readUInt32(fmtData, at: 4)
+                bitsPerSample = readUInt16(fmtData, at: 14)
                 sawFmt = true
             } else if chunkID == "data" {
                 dataOffset = chunkStart
                 dataChunkSize = chunkSize
-                break
             }
+            if sawFmt && dataOffset != nil { break }
             let padded = UInt64(chunkSize) + UInt64(chunkSize % 2)
-            let nextOffset = UInt64(chunkStart) + padded
-            guard nextOffset <= UInt64(header.count) else { break }
-            offset = Int(nextOffset)
+            let nextOffset = chunkStart + padded
+            guard nextOffset > offset, nextOffset <= UInt64(fileSize) else { break }
+            offset = nextOffset
         }
-        guard sawFmt, channels > 0, sampleRate > 0, bitsPerSample > 0, let dataOffset else { return nil }
+        guard sawFmt, (audioFormat == 1 || audioFormat == 3),
+              channels > 0, sampleRate > 0, bitsPerSample > 0, let dataOffset else { return nil }
         let bytesPerSample = Int(channels) * Int(bitsPerSample) / 8
         let byteRate = Double(sampleRate) * Double(bytesPerSample)
         guard byteRate > 0 else { return nil }
-        let fileSize = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
         let availableBytes = max(0, fileSize - Int64(dataOffset))
-        let pcmBytes: Int64 = dataChunkSize > 0
-            ? min(Int64(dataChunkSize), availableBytes > 0 ? availableBytes : Int64(dataChunkSize))
-            : availableBytes
+        guard availableBytes > 0 else { return 0 }
+        let pcmBytes: Int64 = dataChunkSize > 0 ? min(Int64(dataChunkSize), availableBytes) : availableBytes
         return Double(pcmBytes) / byteRate
     }
 
     static func duration(of wavData: Data) -> TimeInterval? {
-        guard let info = parse(wavData) else { return nil }
+        guard let info = parse(wavData), info.audioFormat == 1 || info.audioFormat == 3 else { return nil }
         let bytesPerSample = Int(info.channels) * Int(info.bitsPerSample) / 8
         let byteRate = Double(info.sampleRate) * Double(bytesPerSample)
         guard byteRate > 0 else { return nil }
@@ -227,7 +234,9 @@ enum WAVStitcher {
                 pcm = data.subdata(in: chunkStart..<chunkStart + chunkSize)
             }
             // Chunks are word-aligned.
-            offset = chunkStart + chunkSize + (chunkSize % 2)
+            let nextOffset = chunkStart + chunkSize + (chunkSize % 2)
+            guard nextOffset > offset else { break }
+            offset = nextOffset
         }
 
         guard sawFmt, channels > 0, sampleRate > 0, bitsPerSample > 0, let pcm else { return nil }
@@ -242,12 +251,12 @@ enum WAVStitcher {
 
     private static func makeWAV(pcm: Data, format: WAVInfo) -> Data? {
         guard let riffSize = UInt32(exactly: 36 + pcm.count),
-              let dataSize = UInt32(exactly: pcm.count) else {
+              let dataSize = UInt32(exactly: pcm.count),
+              let byteRate = UInt32(exactly: UInt64(format.sampleRate) * UInt64(format.channels) * UInt64(format.bitsPerSample) / 8),
+              let blockAlign = UInt16(exactly: UInt32(format.channels) * UInt32(format.bitsPerSample) / 8) else {
             return nil
         }
-        var data = Data()
-        let byteRate = format.sampleRate * UInt32(format.channels) * UInt32(format.bitsPerSample) / 8
-        let blockAlign = format.channels * format.bitsPerSample / 8
+        var data = Data(capacity: 44 + pcm.count)
 
         data.append(Data("RIFF".utf8))
         data.appendUInt32(riffSize)

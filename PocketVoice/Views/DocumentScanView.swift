@@ -4,6 +4,7 @@ import VisionKit
 /// Multi-page camera document scan (VisionKit) with on-device OCR.
 /// Presents the system scanner; recognised text is returned via `onText`.
 struct DocumentScanView: UIViewControllerRepresentable {
+    var onScanStart: (() -> Void)? = nil
     var onText: (String) -> Void
     var onCancel: () -> Void
     var onError: (String) -> Void
@@ -25,10 +26,12 @@ struct DocumentScanView: UIViewControllerRepresentable {
     func updateUIViewController(
         _ uiViewController: VNDocumentCameraViewController,
         context: Context
-    ) {}
+    ) {
+        context.coordinator.parent = self
+    }
 
     final class Coordinator: NSObject, VNDocumentCameraViewControllerDelegate {
-        private let parent: DocumentScanView
+        var parent: DocumentScanView
 
         init(parent: DocumentScanView) {
             self.parent = parent
@@ -38,20 +41,40 @@ struct DocumentScanView: UIViewControllerRepresentable {
             _ controller: VNDocumentCameraViewController,
             didFinishWith scan: VNDocumentCameraScan
         ) {
-            let images = (0..<scan.pageCount).map { scan.imageOfPage(at: $0) }
-            controller.dismiss(animated: true)
+            let onText = parent.onText
+            let onError = parent.onError
+            parent.onScanStart?()
             Task { @MainActor in
                 var pages: [String] = []
-                for image in images {
-                    if let text = try? await AdvancedImporter.ocrText(in: image),
-                       !text.isEmpty {
-                        pages.append(text)
+                var total = 0
+                var lastOCRError: Error?
+                for index in 0..<scan.pageCount {
+                    if Task.isCancelled { return }
+                    let pageImage: UIImage = autoreleasepool {
+                        scan.imageOfPage(at: index)
                     }
+                    do {
+                        let text = try await AdvancedImporter.ocrText(in: pageImage)
+                        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty {
+                            pages.append(trimmed)
+                            total += trimmed.count
+                        }
+                    } catch is CancellationError {
+                        return
+                    } catch {
+                        lastOCRError = error
+                    }
+                    if total >= ArticleExtractor.maxCharacters { break }
                 }
                 if pages.isEmpty {
-                    parent.onError("No readable text was found in that scan.")
+                    if let lastOCRError {
+                        onError("Couldn't read text from that scan: \(lastOCRError.localizedDescription)")
+                    } else {
+                        onError("No readable text was found in that scan.")
+                    }
                 } else {
-                    parent.onText(pages.joined(separator: "\n\n"))
+                    onText(String(pages.joined(separator: "\n\n").prefix(ArticleExtractor.maxCharacters)))
                 }
             }
         }
@@ -59,7 +82,6 @@ struct DocumentScanView: UIViewControllerRepresentable {
         func documentCameraViewControllerDidCancel(
             _ controller: VNDocumentCameraViewController
         ) {
-            controller.dismiss(animated: true)
             parent.onCancel()
         }
 
@@ -67,7 +89,6 @@ struct DocumentScanView: UIViewControllerRepresentable {
             _ controller: VNDocumentCameraViewController,
             didFailWithError error: Error
         ) {
-            controller.dismiss(animated: true)
             parent.onError("Scanning failed: \(error.localizedDescription)")
         }
     }

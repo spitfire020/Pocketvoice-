@@ -13,9 +13,10 @@ struct CloneView: View {
     @State private var quality: CloneSafety.QualityReport?
     @State private var isImporting = false
     @State private var isCloning = false
+    @State private var isAnalysing = false
     @State private var errorMessage: String?
-    @State private var successMessage: String?   
-        @FocusState private var isKeyboardFocused: Bool
+    @State private var successMessage: String?
+    @FocusState private var isKeyboardFocused: Bool
 
     private let suggestedScript = """
     The morning light came through the window as I made a cup of tea. \
@@ -25,15 +26,16 @@ struct CloneView: View {
 
     private var durationIsUsable: Bool {
         guard let sampleDuration else { return false }
-        return sampleDuration >= 1
+        return sampleDuration >= 3
     }
 
     private var canSave: Bool {
         sampleURL != nil
             && durationIsUsable
-            && !voiceName.trimmingCharacters(in: .whitespaces).isEmpty
+            && !voiceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && hasConsent
             && (quality?.isUsable ?? false)
+            && !isAnalysing
             && !isCloning
             && !recorder.isRecording
     }
@@ -74,6 +76,9 @@ struct CloneView: View {
             }
             .navigationTitle("Clone").scrollDismissesKeyboard(.interactively).toolbar { ToolbarItemGroup(placement: .keyboard) { Spacer(); Button("Done") { isKeyboardFocused = false } } }
             .onAppear {
+                recorder.onActiveURLChange = { url in
+                    appState.activeRecordingURL = url
+                }
                 recorder.onAutoStop = { url, duration in
                     replaceSample(url: url, duration: duration, name: "Recorded sample", isImported: false)
                 }
@@ -83,7 +88,15 @@ struct CloneView: View {
                 allowedContentTypes: [.audio],
                 allowsMultipleSelection: false
             ) { result in
-                Task { await handleImport(result) }
+                switch result {
+                case .success(let urls):
+                    guard let picked = urls.first else { return }
+                    let accessed = picked.startAccessingSecurityScopedResource()
+                    Task { await handlePickedImport(picked, accessed: accessed) }
+                case .failure(let error):
+                    errorMessage = "Import failed: \(TTSEngine.friendlyMessage(for: error))"
+                    TTSEngine.logError(errorMessage ?? error.localizedDescription)
+                }
             }
         }
     }
@@ -117,7 +130,7 @@ struct CloneView: View {
                 WaveformView(isActive: recorder.isRecording, color: .red, level: recorder.level)
                     .frame(maxWidth: .infinity)
 
-                let displayedTime = recorder.isRecording ? recorder.elapsed : (sampleDuration ?? 0)
+                let displayedTime = recorder.isRecording ? recorder.elapsed : min(sampleDuration ?? 0, AudioRecorder.maxDuration)
                 HStack {
                     Text(timeString(displayedTime))
                         .font(.title3.monospacedDigit().weight(.semibold))
@@ -146,13 +159,16 @@ struct CloneView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 14)
                     .background(
-                        recorder.isRecording
-                            ? AnyShapeStyle(Color.red.gradient)
-                            : AnyShapeStyle(Theme.gradient),
+                        isCloning
+                            ? AnyShapeStyle(Color(.tertiarySystemFill))
+                            : (recorder.isRecording
+                                ? AnyShapeStyle(Color.red.gradient)
+                                : AnyShapeStyle(Theme.gradient)),
                         in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
                     )
                 }
                 .buttonStyle(PressableButtonStyle())
+                .disabled(isCloning)
                 .sensoryFeedback(.impact(weight: .medium), trigger: recorder.isRecording)
                 .accessibilityLabel(recorder.isRecording ? "Stop recording" : "Start recording")
             }
@@ -180,6 +196,7 @@ struct CloneView: View {
                 }
                 .buttonStyle(.bordered)
                 .tint(Theme.accent)
+                .disabled(recorder.isRecording || isCloning)
             }
         }
     }
@@ -210,7 +227,10 @@ struct CloneView: View {
                                   ? "stop.circle.fill" : "play.circle.fill")
                                 .font(.title)
                                 .foregroundStyle(Theme.accent)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
                         }
+                        .disabled(recorder.isRecording || isCloning)
                         .accessibilityLabel("Preview reference sample")
                     }
                 }
@@ -220,9 +240,19 @@ struct CloneView: View {
                     .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
                     .accessibilityLabel("Voice name")
 
-                if let quality {
+                if isAnalysing {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Checking sample quality…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else if let quality {
                     Label(quality.summary, systemImage: quality.isUsable ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
                         .font(.caption).foregroundStyle(quality.isUsable ? .green : .orange)
+                } else if sampleURL != nil {
+                    Label("This sample couldn't be analysed. Try recording again or choosing another WAV, MP3, or M4A file.", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption).foregroundStyle(.orange)
                 }
                 Text("Please read aloud / confirm: \u{201C}\(CloneSafety.consentPhrase)\u{201D}")
                     .font(.caption).foregroundStyle(.secondary)
@@ -231,6 +261,7 @@ struct CloneView: View {
                         .font(.subheadline)
                 }
                 .tint(Theme.accent)
+                .disabled(isCloning)
                 .accessibilityLabel("Consent: this is my voice or I have permission to clone it")
 
                 PrimaryButton(
@@ -243,8 +274,12 @@ struct CloneView: View {
                 }
                 .accessibilityLabel("Create cloned voice")
 
-                if isCloning { Text("First clone downloads the voice encoder on-device — this can take a few minutes. Keep PocketVoice open.").font(.caption).foregroundStyle(.secondary) }; if !hasConsent {
-                    Text("Consent is required before a voice can be cloned.")
+                if isCloning {
+                    Text("First clone downloads the voice encoder on-device — this can take a few minutes. Keep PocketVoice open.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if let reason = disabledReason {
+                    Text(reason)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -252,13 +287,23 @@ struct CloneView: View {
         }
     }
 
+    private var disabledReason: String? {
+        if recorder.isRecording { return "Stop recording before creating the cloned voice." }
+        if isAnalysing { return "Waiting for sample quality check…" }
+        if !durationIsUsable { return "Record or import at least 3 seconds of clear speech." }
+        if quality == nil || quality?.isUsable == false { return "Fix the sample quality issue above before cloning." }
+        if voiceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "Enter a name for this voice." }
+        if !hasConsent { return "Consent is required before a voice can be cloned." }
+        return nil
+    }
+
     // MARK: - Actions
 
     private static let maxImportBytes = 50_000_000
 
     private func durationDescription(for duration: TimeInterval) -> String {
-        if duration < 1 {
-            return "\(timeString(duration)) · too short (need at least 1 s)"
+        if duration < 3 {
+            return "\(timeString(duration)) · too short (need at least 3 s)"
         }
         if duration < 5 {
             return "\(timeString(duration)) · short — aim for 5–10 s"
@@ -282,7 +327,17 @@ struct CloneView: View {
         sampleName = name
         // Require explicit consent for each new voice sample.
         hasConsent = false
-        quality = CloneSafety.analyse(url: url)
+        quality = nil
+        isAnalysing = true
+        let targetURL = url
+        Task {
+            let report = await Task.detached(priority: .userInitiated) {
+                CloneSafety.analyse(url: targetURL)
+            }.value
+            guard sampleURL == targetURL else { return }
+            quality = report
+            isAnalysing = false
+        }
         if voiceName.isEmpty { voiceName = "My Voice" }
         if isImported && duration == nil {
             errorMessage = "That file's duration couldn't be read. Try a WAV, MP3, or M4A file."
@@ -297,65 +352,71 @@ struct CloneView: View {
                 replaceSample(url: result.url, duration: result.duration, name: "Recorded sample", isImported: false)
             }
         } else {
-            if appState.player.isPlaying {
+            if appState.player.playingKey == "clone-preview" {
+                appState.player.stop()
+            } else if appState.player.isPlaying {
                 appState.player.stop()
             }
             if appState.liveStream.isActive {
                 appState.liveStream.stop()
             }
+            hasConsent = false
+            quality = nil
             await recorder.startRecording()
         }
     }
 
-    private func handleImport(_ result: Result<[URL], Error>) async {
+    private func handlePickedImport(_ picked: URL, accessed: Bool) async {
         errorMessage = nil
         successMessage = nil
-        switch result {
-        case .success(let urls):
-            guard let picked = urls.first else { return }
-            let accessed = picked.startAccessingSecurityScopedResource()
-            defer { if accessed { picked.stopAccessingSecurityScopedResource() } }; let copy = FileManager.default.temporaryDirectory.appendingPathComponent("import-\(UUID().uuidString).\(picked.pathExtension.isEmpty ? "wav" : picked.pathExtension)")
-            do {
-                if let size = (try? picked.resourceValues(forKeys: [.fileSizeKey]).fileSize),
-                   size > Self.maxImportBytes {
-                    errorMessage = "That audio file is too large (maximum 50 MB). Trim it to ~10 seconds first."
-                    return
-                }
-                // Import copy destination is defined above so the catch can clean it up.
-                // (copy destination hoisted above)
-                    // (see hoisted copy destination above)
-                try FileManager.default.copyItem(at: picked, to: copy)
-                let duration = await audioDuration(of: copy)
-                guard let duration else {
-                    try? FileManager.default.removeItem(at: copy)
-                    errorMessage = "That file's duration couldn't be read. Try a WAV, MP3, or M4A file."
-                    return
-                }
-                replaceSample(url: copy, duration: duration, name: picked.lastPathComponent, isImported: true)
-            } catch {
-                try? FileManager.default.removeItem(at: copy); errorMessage = "Import failed: \(TTSEngine.friendlyMessage(for: error))"; TTSEngine.logError(errorMessage ?? error.localizedDescription)
+        defer { if accessed { picked.stopAccessingSecurityScopedResource() } }
+        let copy = FileManager.default.temporaryDirectory
+            .appendingPathComponent("import-\(UUID().uuidString).\(picked.pathExtension.isEmpty ? "wav" : picked.pathExtension)")
+        do {
+            if let size = (try? picked.resourceValues(forKeys: [.fileSizeKey]).fileSize),
+               size > Self.maxImportBytes {
+                errorMessage = "That audio file is too large (maximum 50 MB). Trim it to ~10 seconds first."
+                return
             }
-        case .failure(let error):
-            errorMessage = "Import failed: \(TTSEngine.friendlyMessage(for: error))"; TTSEngine.logError(errorMessage ?? error.localizedDescription)
+            try FileManager.default.copyItem(at: picked, to: copy)
+            if let size = (try? copy.resourceValues(forKeys: [.fileSizeKey]).fileSize),
+               size > Self.maxImportBytes {
+                try? FileManager.default.removeItem(at: copy)
+                errorMessage = "That audio file is too large (maximum 50 MB). Trim it to ~10 seconds first."
+                return
+            }
+            let duration = await audioDuration(of: copy)
+            guard let duration else {
+                try? FileManager.default.removeItem(at: copy)
+                errorMessage = "That file's duration couldn't be read. Try a WAV, MP3, or M4A file."
+                return
+            }
+            replaceSample(url: copy, duration: duration, name: picked.lastPathComponent, isImported: true)
+        } catch {
+            try? FileManager.default.removeItem(at: copy)
+            errorMessage = "Import failed: \(TTSEngine.friendlyMessage(for: error))"
+            TTSEngine.logError(errorMessage ?? error.localizedDescription)
         }
     }
 
     private func saveClone() async {
-        guard let sampleURL else { return }
+        guard let clonedSampleURL = sampleURL else { return }
+        let trimmedName = voiceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else { return }
         errorMessage = nil
         successMessage = nil
         isCloning = true
         defer { isCloning = false }
 
         let id = UUID()
-        let referenceFilename = "\(id.uuidString)-reference.\(sampleURL.pathExtension.isEmpty ? "wav" : sampleURL.pathExtension)"
+        let referenceFilename = "\(id.uuidString)-reference.\(clonedSampleURL.pathExtension.isEmpty ? "wav" : clonedSampleURL.pathExtension)"
         let voiceDataFilename = "\(id.uuidString)-voice.bin"
         let referenceDestination = AppDirectories.voices.appendingPathComponent(referenceFilename)
         let voiceDataDestination = AppDirectories.voices.appendingPathComponent(voiceDataFilename)
 
         do {
             AppDirectories.ensureCreated()
-            try FileManager.default.copyItem(at: sampleURL, to: referenceDestination)
+            try FileManager.default.copyItem(at: clonedSampleURL, to: referenceDestination)
             // First clone also downloads the Mimi encoder model.
             try await appState.engine.cloneVoice(
                 referenceURL: referenceDestination,
@@ -363,7 +424,7 @@ struct CloneView: View {
             )
             let voice = VoiceProfile(
                 id: id,
-                name: voiceName.trimmingCharacters(in: .whitespacesAndNewlines),
+                name: trimmedName,
                 kind: .cloned,
                 presetID: nil,
                 referenceFilename: referenceFilename,
@@ -373,30 +434,36 @@ struct CloneView: View {
             appState.voiceStore.add(voice)
             appState.select(voice)
             successMessage = "“\(voice.name)” is ready — it's selected in Speak. The first clone may have downloaded the voice encoder; everything now works offline."
-            // Reset for the next clone.
-            if appState.player.playingKey == "clone-preview" {
-                appState.player.stop()
+            // Reset for the next clone only if the user hasn't started a new sample.
+            if self.sampleURL == clonedSampleURL {
+                if appState.player.playingKey == "clone-preview" {
+                    appState.player.stop()
+                }
+                if clonedSampleURL != recorder.recordedURL {
+                    try? FileManager.default.removeItem(at: clonedSampleURL)
+                }
+                self.sampleURL = nil
+                appState.activeCloneURL = nil
+                sampleDuration = nil
+                sampleName = ""
+                voiceName = ""
+                hasConsent = false
+                quality = nil
+                if !recorder.isRecording {
+                    recorder.reset()
+                }
             }
-            if sampleURL != recorder.recordedURL {
-                try? FileManager.default.removeItem(at: sampleURL)
-            }
-            self.sampleURL = nil
-            appState.activeCloneURL = nil
-            sampleDuration = nil
-            sampleName = ""
-            voiceName = ""
-            hasConsent = false
-            quality = nil
-            recorder.reset()
         } catch {
             try? FileManager.default.removeItem(at: referenceDestination)
             try? FileManager.default.removeItem(at: voiceDataDestination)
-            errorMessage = "Cloning failed: \(TTSEngine.friendlyMessage(for: error))"; TTSEngine.logError(errorMessage ?? error.localizedDescription)
+            errorMessage = "Cloning failed: \(TTSEngine.friendlyMessage(for: error))"
+            TTSEngine.logError(errorMessage ?? error.localizedDescription)
         }
     }
 
     private func timeString(_ seconds: TimeInterval) -> String {
-        let total = Int(seconds.rounded())
+        let safe = seconds.isFinite ? max(0, seconds) : 0
+        let total = Int(safe.rounded())
         return String(format: "%d:%02d", total / 60, total % 60)
     }
 }

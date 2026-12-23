@@ -54,19 +54,19 @@ final class LiveStreamPlayer {
             return false
         }
 
+        let localEngine = AVAudioEngine()
+        let localNode = AVAudioPlayerNode()
         do {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .spokenAudio)
             try session.setActive(true)
 
-            let engine = AVAudioEngine()
-            let node = AVAudioPlayerNode()
-            engine.attach(node)
-            engine.connect(node, to: engine.mainMixerNode, format: format)
-            try engine.start()
+            localEngine.attach(localNode)
+            localEngine.connect(localNode, to: localEngine.mainMixerNode, format: format)
+            try localEngine.start()
 
-            self.engine = engine
-            self.playerNode = node
+            self.engine = localEngine
+            self.playerNode = localNode
             self.format = format
             self.sessionToken += 1
             self.inFlightBuffers = 0
@@ -79,8 +79,11 @@ final class LiveStreamPlayer {
             updateNowPlayingInfo(title: title, subtitle: subtitle)
             return true
         } catch {
+            localNode.stop()
+            localEngine.stop()
             errorMessage = "Live playback unavailable: \(error.localizedDescription)"
             stop(deactivateSession: true)
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             return false
         }
     }
@@ -128,7 +131,7 @@ final class LiveStreamPlayer {
     func finishScheduling() {
         guard isActive else { return }
         didFinishScheduling = true
-        if scheduledCount == 0 || inFlightBuffers == 0 {
+        if scheduledCount == 0 || inFlightBuffers == 0 || engine?.isRunning != true {
             stop(deactivateSession: true)
             return
         }
@@ -207,10 +210,12 @@ final class LiveStreamPlayer {
             object: nil,
             queue: .main
         ) { [weak self] notification in
+            let senderID = notification.object.map { ObjectIdentifier($0 as AnyObject) }
             Task { @MainActor [weak self] in
                 guard let self, self.isActive,
+                      let senderID,
                       let engine = self.engine,
-                      (notification.object as AnyObject?) === engine else { return }
+                      senderID == ObjectIdentifier(engine) else { return }
                 self.stop(deactivateSession: false)
             }
         }

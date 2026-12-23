@@ -19,17 +19,49 @@ final class AudioRecorder {
     private(set) var permission: PermissionState = .unknown
     var errorMessage: String?
 
-    /// Called when the recorder hits `maxDuration` and stops automatically.
+    /// Called when the recorder hits `maxDuration` or stops on interruption.
     @ObservationIgnored var onAutoStop: ((URL, TimeInterval) -> Void)?
+    /// Called whenever the in-progress recording temp URL changes so cleanup skips it.
+    @ObservationIgnored var onActiveURLChange: ((URL?) -> Void)?
 
     /// URL of the most recent finished recording, if any.
     @ObservationIgnored private(set) var recordedURL: URL?
 
     @ObservationIgnored private var recorder: AVAudioRecorder?
     @ObservationIgnored private var timer: Timer?
+    @ObservationIgnored private var isStarting = false
+    @ObservationIgnored private var interruptionObserver: NSObjectProtocol?
 
     /// Matches FluidAudio v0.18.8's `mimi_encoderv2` fixed 10 s input window.
     static let maxDuration: TimeInterval = 10
+
+    init() {
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] notification in
+            let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            Task { @MainActor [weak self] in
+                guard let self, self.isRecording, let rawType,
+                      AVAudioSession.InterruptionType(rawValue: rawType) == .began else { return }
+                let finalURL = self.recordedURL
+                let finalDuration = max(self.recorder?.currentTime ?? 0, self.elapsed)
+                self.finishRecording()
+                if let finalURL {
+                    self.onAutoStop?(finalURL, finalDuration)
+                }
+            }
+        }
+    }
+
+    deinit {
+        timer?.invalidate()
+        recorder?.stop()
+        if let interruptionObserver {
+            NotificationCenter.default.removeObserver(interruptionObserver)
+        }
+    }
 
     func requestPermission() async -> Bool {
         let granted = await AVAudioApplication.requestRecordPermission()
@@ -38,18 +70,16 @@ final class AudioRecorder {
     }
 
     func startRecording() async {
-        guard !isRecording else { return }
+        guard !isRecording, !isStarting else { return }
+        isStarting = true
+        defer { isStarting = false }
         errorMessage = nil
         guard await requestPermission() else {
             errorMessage = "Microphone access is off. Enable it in Settings > Privacy & Security > Microphone, or import an audio file instead."
             return
         }
 
-        if let previous = recordedURL {
-            try? FileManager.default.removeItem(at: previous)
-            recordedURL = nil
-        }
-
+        let previous = recordedURL
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("reference-\(UUID().uuidString).wav")
         let settings: [String: Any] = [
@@ -61,6 +91,7 @@ final class AudioRecorder {
             AVLinearPCMIsBigEndianKey: false,
         ]
 
+        onActiveURLChange?(url)
         do {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
@@ -69,10 +100,14 @@ final class AudioRecorder {
             let recorder = try AVAudioRecorder(url: url, settings: settings)
             recorder.isMeteringEnabled = true
             guard recorder.record(forDuration: Self.maxDuration) else {
+                onActiveURLChange?(nil)
                 try? FileManager.default.removeItem(at: url)
                 try? session.setActive(false, options: .notifyOthersOnDeactivation)
                 errorMessage = "Recording could not start. Please try again."
                 return
+            }
+            if let previous {
+                try? FileManager.default.removeItem(at: previous)
             }
             self.recorder = recorder
             recordedURL = url
@@ -86,7 +121,7 @@ final class AudioRecorder {
                     guard let self, let recorder = self.recorder else { return }
                     if !recorder.isRecording && self.isRecording {
                         let finalURL = self.recordedURL
-                        let finalDuration = self.elapsed > 0 ? self.elapsed : Self.maxDuration
+                        let finalDuration = max(recorder.currentTime, self.elapsed)
                         self.finishRecording()
                         if let finalURL {
                             self.onAutoStop?(finalURL, finalDuration)
@@ -96,10 +131,11 @@ final class AudioRecorder {
                     self.elapsed = recorder.currentTime
                     recorder.updateMeters()
                     let power = recorder.averagePower(forChannel: 0)
-                    self.level = max(0, min(1, (power + 50) / 50))
+                    self.level = power.isFinite ? max(0, min(1, (power + 50) / 50)) : 0
                 }
             }
         } catch {
+            onActiveURLChange?(nil)
             try? FileManager.default.removeItem(at: url)
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             errorMessage = "Recording failed: \(error.localizedDescription)"
@@ -109,7 +145,7 @@ final class AudioRecorder {
     /// Stops recording and returns the file URL plus its duration.
     @discardableResult
     func stopRecording() -> (url: URL, duration: TimeInterval)? {
-        guard let url = recordedURL else { return nil }
+        guard isRecording, let url = recordedURL else { return nil }
         let duration = max(recorder?.currentTime ?? 0, elapsed)
         finishRecording()
         elapsed = duration
@@ -123,6 +159,7 @@ final class AudioRecorder {
         timer = nil
         level = 0
         isRecording = false
+        onActiveURLChange?(nil)
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
@@ -132,6 +169,7 @@ final class AudioRecorder {
             try? FileManager.default.removeItem(at: recordedURL)
         }
         recordedURL = nil
+        onActiveURLChange?(nil)
         elapsed = 0
         level = 0
         errorMessage = nil

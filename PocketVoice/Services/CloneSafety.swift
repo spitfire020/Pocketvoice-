@@ -23,6 +23,10 @@ enum CloneSafety {
     static func analyse(url: URL) -> QualityReport? {
         guard let file = try? AVAudioFile(forReading: url) else { return nil }
         let format = file.processingFormat
+        let channelCount = Int(format.channelCount)
+        guard file.length > 0, format.sampleRate > 0, format.sampleRate.isFinite, channelCount > 0 else {
+            return nil
+        }
         let frames = AVAudioFrameCount(min(Double(file.length), format.sampleRate * 10))
         guard frames > 0, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames),
               (try? file.read(into: buffer, frameCount: frames)) != nil,
@@ -31,10 +35,16 @@ enum CloneSafety {
         guard count > 0 else { return nil }
         var peak: Float = 0, sumSq: Double = 0, clipped = 0, silent = 0
         for i in 0..<count {
-            let s = channels[0][i]
-            peak = max(peak, abs(s)); sumSq += Double(s * s)
-            if abs(s) >= 0.99 { clipped += 1 }
-            if abs(s) < 0.01 { silent += 1 }
+            var framePeak: Float = 0
+            for ch in 0..<channelCount {
+                let s = channels[ch][i]
+                guard s.isFinite else { continue }
+                framePeak = max(framePeak, abs(s))
+            }
+            peak = max(peak, framePeak)
+            sumSq += Double(framePeak * framePeak)
+            if framePeak >= 0.99 { clipped += 1 }
+            if framePeak < 0.01 { silent += 1 }
         }
         let rms = Float((sumSq / Double(count)).squareRoot())
         let duration = Double(file.length) / format.sampleRate
@@ -75,13 +85,24 @@ enum CloneSafety {
         var offset = 12, insertAt: Int?
         while offset + 8 <= data.count {
             let id = String(bytes: data[offset..<offset+4], encoding: .ascii) ?? ""
-            let size = Int(data[offset+4..<offset+8].withUnsafeBytes { $0.load(as: UInt32.self).littleEndian })
+            let sizeU32 = UInt32(data[offset + 4])
+                | (UInt32(data[offset + 5]) << 8)
+                | (UInt32(data[offset + 6]) << 16)
+                | (UInt32(data[offset + 7]) << 24)
+            let size = Int(sizeU32)
+            guard offset + 8 + size <= data.count else { break }
+            if id == "LIST", size >= 4,
+               data[offset + 8..<offset + 12] == Data("INFO".utf8) {
+                return wav
+            }
             if id == "data" { insertAt = offset; break }
-            offset += 8 + size + (size % 2)
+            let nextOffset = offset + 8 + size + (size % 2)
+            guard nextOffset > offset else { break }
+            offset = nextOffset
         }
-        guard let insertAt else { return wav }
+        guard let insertAt, let riffSizeU32 = UInt32(exactly: data.count + list.count - 8) else { return wav }
         var out = Data(data[0..<insertAt]); out.append(list); out.append(data[insertAt...])
-        var riffSize = UInt32(out.count - 8).littleEndian
+        var riffSize = riffSizeU32.littleEndian
         withUnsafeBytes(of: &riffSize) { out.replaceSubrange(4..<8, with: $0) }
         return out
     }

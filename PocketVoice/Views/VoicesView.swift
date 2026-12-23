@@ -73,6 +73,12 @@ struct VoicesView: View {
                 }
             }
             .navigationTitle("Voices")
+            .scrollDismissesKeyboard(.interactively)
+            .onDisappear {
+                previewTask?.cancel()
+                previewTask = nil
+                previewingKey = nil
+            }
             .confirmationDialog(
                 "Delete this cloned voice?",
                 isPresented: Binding(
@@ -101,8 +107,16 @@ struct VoicesView: View {
     private func deleteVoice() {
         if let voiceToDelete {
             let key = previewKey(for: voiceToDelete)
+            if previewingKey == key {
+                previewTask?.cancel()
+                previewTask = nil
+                previewingKey = nil
+            }
             if appState.player.playingKey == key { appState.player.stop() }
-            try? FileManager.default.removeItem(at: previewCacheURL(for: key))
+            let cacheURL = previewCacheURL(for: key, createDirectory: false)
+            if FileManager.default.fileExists(atPath: cacheURL.path) {
+                try? FileManager.default.removeItem(at: cacheURL)
+            }
             if appState.isSelected(voiceToDelete) { appState.select(PresetVoices.defaultVoice) }
             appState.voiceStore.delete(voiceToDelete)
         }
@@ -113,76 +127,94 @@ struct VoicesView: View {
         "voice-preview-\(voice.presetID ?? voice.id.uuidString)"
     }
 
-    private func previewCacheURL(for key: String) -> URL {
+    private func previewCacheURL(for key: String, createDirectory: Bool = true) -> URL {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         let dir = caches.appendingPathComponent("VoicePreviews", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if createDirectory {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
         return dir.appendingPathComponent("\(key).wav")
     }
 
     private func voiceCard(_ voice: VoiceProfile) -> some View {
         let selected = appState.isSelected(voice)
         let key = previewKey(for: voice)
+        let isPlayingThis = appState.player.isPlaying && appState.player.playingKey == key
+        let isLoadingThis = previewingKey == key
         return Card {
-            HStack(spacing: 12) {
-                VoiceAvatar(name: voice.name, isCloned: voice.isCloned)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(voice.name)
-                        .font(.system(.headline, design: .rounded))
-                    Text(voice.isCloned ? "Cloned · on-device" : "Preset · English")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-
-                Button {
-                    appState.voiceStore.toggleFavourite(voice)
-                } label: {
-                    Image(systemName: appState.voiceStore.isFavourite(voice)
-                          ? "star.fill" : "star")
-                        .font(.title3)
-                        .foregroundStyle(appState.voiceStore.isFavourite(voice)
-                                         ? Color.yellow : Color.secondary)
-                }
-                .accessibilityLabel(appState.voiceStore.isFavourite(voice)
-                    ? "Remove \(voice.name) from favourites"
-                    : "Add \(voice.name) to favourites")
-
-                Button {
-                    startPreview(voice, key: key)
-                } label: {
-                    if previewingKey == key {
-                        ProgressView()
-                            .frame(width: 28, height: 28)
-                    } else {
-                        Image(systemName: appState.player.isPlaying && appState.player.playingKey == key
-                              ? "stop.circle.fill" : "play.circle.fill")
-                            .font(.title2)
-                            .foregroundStyle(Theme.accent)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 12) {
+                    VoiceAvatar(name: voice.name, isCloned: voice.isCloned)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(voice.name)
+                            .font(.system(.headline, design: .rounded))
+                            .lineLimit(2)
+                        Text(voice.isCloned ? "Cloned · on-device" : "Preset · English")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
-                }
-                .accessibilityLabel("Preview \(voice.name)")
-
-                if selected {
-                    Label("Active", systemImage: "checkmark.circle.fill")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.green)
-                } else {
-                    Button("Use") {
-                        appState.select(voice)
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(Theme.accent)
-                    .accessibilityLabel("Use \(voice.name) as the active voice")
-                }
-
-                if voice.isCloned {
-                    Button(role: .destructive) {
-                        voiceToDelete = voice
+                    Spacer()
+                    Button {
+                        appState.voiceStore.toggleFavourite(voice)
                     } label: {
-                        Image(systemName: "trash")
+                        Image(systemName: appState.voiceStore.isFavourite(voice)
+                              ? "star.fill" : "star")
+                            .font(.title3)
+                            .foregroundStyle(appState.voiceStore.isFavourite(voice)
+                                             ? Color.yellow : Color.secondary)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
-                    .accessibilityLabel("Delete \(voice.name)")
+                    .accessibilityLabel(appState.voiceStore.isFavourite(voice)
+                        ? "Remove \(voice.name) from favourites"
+                        : "Add \(voice.name) to favourites")
+                }
+
+                HStack(spacing: 10) {
+                    Button {
+                        startPreview(voice, key: key)
+                    } label: {
+                        HStack(spacing: 6) {
+                            if isLoadingThis {
+                                ProgressView().controlSize(.small)
+                                Text("Loading…")
+                            } else {
+                                Image(systemName: isPlayingThis ? "stop.circle.fill" : "play.circle.fill")
+                                Text(isPlayingThis ? "Stop" : "Preview")
+                            }
+                        }
+                        .font(.subheadline.weight(.medium))
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .foregroundStyle(Theme.accent)
+                    .accessibilityLabel(isLoadingThis ? "Cancel preview for \(voice.name)" : (isPlayingThis ? "Stop preview for \(voice.name)" : "Preview \(voice.name)"))
+
+                    Spacer()
+
+                    if selected {
+                        Label("Active", systemImage: "checkmark.circle.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.green)
+                    } else {
+                        Button("Use") {
+                            appState.select(voice)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(Theme.accent)
+                        .accessibilityLabel("Use \(voice.name) as the active voice")
+                    }
+
+                    if voice.isCloned {
+                        Button(role: .destructive) {
+                            voiceToDelete = voice
+                        } label: {
+                            Image(systemName: "trash")
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("Delete \(voice.name)")
+                    }
                 }
             }
         }
@@ -208,7 +240,7 @@ struct VoicesView: View {
         errorMessage = nil
         let cachedURL = previewCacheURL(for: key)
         if FileManager.default.fileExists(atPath: cachedURL.path) {
-            appState.player.play(url: cachedURL, key: key, title: "\(voice.name) preview")
+            appState.player.play(url: cachedURL, key: key, title: "\(voice.name) preview", text: previewSentence)
             return
         }
         previewingKey = key
@@ -227,13 +259,16 @@ struct VoicesView: View {
             let wavData = try await appState.engine.synthesize(text: previewSentence, voice: voice)
             try Task.checkCancellation()
             guard previewingKey == key else { return }
+            if voice.isCloned && !appState.voiceStore.clonedVoices.contains(where: { $0.id == voice.id }) {
+                return
+            }
             try wavData.write(to: cacheURL, options: .atomic)
-            appState.player.play(url: cacheURL, key: key, title: "\(voice.name) preview")
+            appState.player.play(url: cacheURL, key: key, title: "\(voice.name) preview", text: previewSentence)
         } catch is CancellationError {
             return
         } catch {
             if previewingKey == key {
-                errorMessage = error.localizedDescription
+                errorMessage = TTSEngine.friendlyMessage(for: error)
             }
         }
     }

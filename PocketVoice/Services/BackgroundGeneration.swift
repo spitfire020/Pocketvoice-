@@ -17,11 +17,21 @@ final class BackgroundGeneration {
 
     private init() {}
 
+    private final class TaskIDBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: UIBackgroundTaskIdentifier = .invalid
+        func set(_ id: UIBackgroundTaskIdentifier) {
+            lock.lock(); value = id; lock.unlock()
+        }
+        func take() -> UIBackgroundTaskIdentifier {
+            lock.lock(); let id = value; value = .invalid; lock.unlock(); return id
+        }
+    }
+
     func register() {
         BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.taskIdentifier, using: nil) { task in
             task.setTaskCompleted(success: true)
         }
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
     }
 
     func scheduleProcessing() {
@@ -33,10 +43,22 @@ final class BackgroundGeneration {
 
     func begin(title: String) {
         self.title = title
+        requestNotificationPermissionIfNeeded()
         endBackgroundTask()
-        backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "PocketVoice generation") { [weak self] in
-            Task { @MainActor in self?.endBackgroundTask() }
+        let box = TaskIDBox()
+        let id = UIApplication.shared.beginBackgroundTask(withName: "PocketVoice generation") { [weak self] in
+            let expiredID = box.take()
+            if expiredID != .invalid {
+                UIApplication.shared.endBackgroundTask(expiredID)
+            }
+            Task { @MainActor [weak self] in
+                if self?.backgroundTaskID == expiredID {
+                    self?.backgroundTaskID = .invalid
+                }
+            }
         }
+        box.set(id)
+        backgroundTaskID = id
     }
 
     func finish(success: Bool) {
@@ -48,6 +70,15 @@ final class BackgroundGeneration {
         content.sound = .default
         let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
         UNUserNotificationCenter.current().add(request)
+    }
+
+    private func requestNotificationPermissionIfNeeded() {
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { settings in
+            if settings.authorizationStatus == .notDetermined {
+                center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+            }
+        }
     }
 
     private func endBackgroundTask() {

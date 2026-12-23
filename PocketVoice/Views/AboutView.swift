@@ -2,12 +2,17 @@ import SwiftUI
 
 struct AboutView: View {
     @Environment(AppState.self) private var appState
+    @AppStorage("libraryAudioFormat") private var libraryAudioFormatRaw = LibraryAudioFormat.wav.rawValue
     @State private var cacheCleared = false
     @State private var voicesBytes: Int64 = 0
     @State private var tempBytes: Int64 = 0
+    @State private var synthesisCacheBytes: Int64 = 0
     @State private var newWord = ""
     @State private var newSpoken = ""
     @State private var previewingID: UUID?
+    @State private var previewTask: Task<Void, Never>?
+    @State private var previewError: String?
+    @FocusState private var isDictFocused: Bool
 
     var body: some View {
         NavigationStack {
@@ -26,10 +31,22 @@ struct AboutView: View {
                     .padding(.top, 16)
                     .padding(.bottom, 24)
                 }
+                .scrollDismissesKeyboard(.interactively)
             }
             .navigationTitle("Settings")
-            .task {
-                await refreshStorage()
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") { isDictFocused = false }
+                }
+            }
+            .onAppear {
+                Task { await refreshStorage() }
+            }
+            .onDisappear {
+                previewTask?.cancel()
+                previewTask = nil
+                previewingID = nil
             }
             .onChange(of: appState.voiceStore.clonedVoices.count) { _, _ in
                 Task { await refreshStorage() }
@@ -72,32 +89,90 @@ struct AboutView: View {
                         }
                         Spacer()
                         Button { preview(entry) } label: {
-                            if previewingID == entry.id { ProgressView() } else { Image(systemName: "play.circle") }
-                        }.accessibilityLabel("Preview \(entry.word)")
-                        Button(role: .destructive) { appState.pronunciationStore.delete(entry) } label: { Image(systemName: "trash") }
-                            .accessibilityLabel("Delete \(entry.word)")
+                            Group {
+                                if previewingID == entry.id { ProgressView() } else { Image(systemName: "play.circle") }
+                            }
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("Preview \(entry.word)")
+                        Button(role: .destructive) { deletePronunciation(entry) } label: {
+                            Image(systemName: "trash")
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("Delete \(entry.word)")
                     }
                 }
-                TextField("Word or name", text: $newWord).textFieldStyle(.roundedBorder)
-                TextField("Sounds like", text: $newSpoken).textFieldStyle(.roundedBorder)
+                if let previewError {
+                    ErrorBanner(message: previewError)
+                }
+                TextField("Word or name", text: $newWord)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($isDictFocused)
+                TextField("Sounds like", text: $newSpoken)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($isDictFocused)
                 Button("Add pronunciation") {
-                    appState.pronunciationStore.add(word: newWord, spoken: newSpoken); newWord = ""; newSpoken = ""
-                }.buttonStyle(.borderedProminent).tint(Theme.accent)
-                    .disabled(newWord.trimmingCharacters(in: .whitespaces).isEmpty || newSpoken.trimmingCharacters(in: .whitespaces).isEmpty)
+                    appState.pronunciationStore.add(word: newWord, spoken: newSpoken)
+                    newWord = ""
+                    newSpoken = ""
+                    isDictFocused = false
+                }
+                .buttonStyle(.borderedProminent).tint(Theme.accent)
+                .disabled(newWord.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || newSpoken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
     }
+
+    private func deletePronunciation(_ entry: PronunciationEntry) {
+        if previewingID == entry.id {
+            previewTask?.cancel()
+            previewTask = nil
+            previewingID = nil
+        }
+        let key = "pronunciation-preview-\(entry.id.uuidString)"
+        if appState.player.playingKey == key {
+            appState.player.stop(persistPosition: false)
+        }
+        appState.pronunciationStore.delete(entry)
+    }
+
     private func preview(_ entry: PronunciationEntry) {
-        previewingID = entry.id
-        Task {
-            defer { previewingID = nil }
-            if let data = try? await appState.engine.synthesize(text: entry.word, voice: appState.selectedVoice) {
-                let url = FileManager.default.temporaryDirectory.appendingPathComponent("pron-preview.wav")
-                try? data.write(to: url, options: .atomic)
-                appState.player.play(url: url, key: "pronunciation-preview", title: entry.word)
+        previewTask?.cancel()
+        previewError = nil
+        let targetID = entry.id
+        let voice = appState.selectedVoice
+        previewingID = targetID
+        previewTask = Task {
+            defer {
+                if previewingID == targetID {
+                    previewingID = nil
+                }
+            }
+            do {
+                let data = try await appState.engine.synthesize(text: entry.word, voice: voice)
+                try Task.checkCancellation()
+                guard previewingID == targetID else { return }
+                let url = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("pron-preview-\(targetID.uuidString).wav")
+                try data.write(to: url, options: .atomic)
+                appState.player.play(
+                    url: url,
+                    key: "pronunciation-preview-\(targetID.uuidString)",
+                    title: entry.word,
+                    text: entry.spoken
+                )
+            } catch is CancellationError {
+                return
+            } catch {
+                if previewingID == targetID {
+                    previewError = TTSEngine.friendlyMessage(for: error)
+                }
             }
         }
     }
+
     private var storageCard: some View {
         Card {
             VStack(alignment: .leading, spacing: 12) {
@@ -128,6 +203,7 @@ struct AboutView: View {
                         }
                     }
                     .pickerStyle(.segmented)
+                    .disabled(appState.engine.modelState == .loading || appState.engine.modelState == .preparing)
                     .accessibilityLabel("Model precision")
                     Text("Compact (int8) saves ~217 MB on disk with minimal quality loss. Changing this reloads the model.")
                         .font(.caption)
@@ -137,8 +213,8 @@ struct AboutView: View {
                     Text("Library audio format")
                         .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                     Picker("Library audio format", selection: Binding(
-                        get: { LibraryAudioFormat.preferred },
-                        set: { LibraryAudioFormat.preferred = $0 }
+                        get: { LibraryAudioFormat(rawValue: libraryAudioFormatRaw) ?? .wav },
+                        set: { libraryAudioFormatRaw = $0.rawValue }
                     )) {
                         ForEach(LibraryAudioFormat.allCases) { Text($0.title).tag($0) }
                     }
@@ -158,21 +234,21 @@ struct AboutView: View {
                 )
                 storageRow(
                     icon: "tray.fill",
-                    title: "Temporary files",
-                    detail: formattedBytes(tempBytes)
+                    title: "Temporary files & cache",
+                    detail: formattedBytes(tempBytes + synthesisCacheBytes)
                 )
                 Button {
                     Task { await clearTemporaryFiles() }
                 } label: {
-                    Label(cacheCleared ? "Temporary files cleared" : "Clear temporary files",
+                    Label(cacheCleared ? "Temporary files cleared" : "Clear temporary files & cache",
                           systemImage: cacheCleared ? "checkmark" : "trash")
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 8)
                 }
                 .buttonStyle(.bordered)
                 .tint(Theme.accent)
-                .disabled(cacheCleared && tempBytes == 0)
-                Text("Clearing temporary files skips active previews and unsaved clips, and never deletes your library, cloned voices, or the downloaded model.")
+                .disabled(cacheCleared && tempBytes == 0 && synthesisCacheBytes == 0)
+                Text("Clearing temporary files skips active previews, recordings, and in-flight generations, and never deletes your library, cloned voices, or the downloaded model.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -183,7 +259,9 @@ struct AboutView: View {
         switch appState.engine.modelState {
         case .ready:
             return "\(appState.engine.precision.title) · managed by FluidAudio"
-        case .preparing, .notPrepared:
+        case .notPrepared:
+            return "\(appState.engine.precision.shortTitle) · not loaded yet"
+        case .preparing:
             return "Downloading \(appState.engine.precision.shortTitle)"
         case .loading:
             return "Loading CoreML models…"
@@ -209,7 +287,41 @@ struct AboutView: View {
         .accessibilityElement(children: .combine)
     }
 
-    private var diagnosticsText: String { let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"; let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"; let errors = UserDefaults.standard.stringArray(forKey: "recentErrors") ?? []; return ["PocketVoice diagnostics", "App: \(version) (\(build))", "Model state: \(String(describing: appState.engine.modelState))", "Precision: \(appState.engine.precision.title)", "Free storage: \(formattedBytes(TTSEngine.freeStorageBytes()))", "Library: \(appState.libraryStore.clips.count) clips, \(formattedBytes(appState.libraryStore.downloadedBytes)) downloaded", "Cloned voices: \(appState.voiceStore.clonedVoices.count), \(formattedBytes(voicesBytes))", "Temporary files: \(formattedBytes(tempBytes))", "Recent errors:", errors.isEmpty ? "None recorded" : errors.joined(separator: " | ")].joined(separator: " | ") }; private var diagnosticsCard: some View { Card { VStack(alignment: .leading, spacing: 10) { SectionTitle(title: "Diagnostics"); Text(diagnosticsText).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled); ShareLink(item: diagnosticsText) { Label("Export diagnostics", systemImage: "square.and.arrow.up") } } } }; private var privacyCard: some View {
+    private var diagnosticsText: String {
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+        let errors = UserDefaults.standard.stringArray(forKey: "recentErrors") ?? []
+        let freeText = TTSEngine.freeStorageBytes().map { formattedBytes($0) } ?? "Unknown"
+        return [
+            "PocketVoice diagnostics",
+            "App: \(version) (\(build))",
+            "Model state: \(String(describing: appState.engine.modelState))",
+            "Precision: \(appState.engine.precision.title)",
+            "Free storage: \(freeText)",
+            "Library: \(appState.libraryStore.clips.count) clips, \(formattedBytes(appState.libraryStore.downloadedBytes)) downloaded",
+            "Cloned voices: \(appState.voiceStore.clonedVoices.count), \(formattedBytes(voicesBytes))",
+            "Temporary files & cache: \(formattedBytes(tempBytes + synthesisCacheBytes))",
+            "Recent errors:",
+            errors.isEmpty ? "None recorded" : errors.joined(separator: " | ")
+        ].joined(separator: " | ")
+    }
+
+    private var diagnosticsCard: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 10) {
+                SectionTitle(title: "Diagnostics")
+                Text(diagnosticsText)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                ShareLink(item: diagnosticsText) {
+                    Label("Export diagnostics", systemImage: "square.and.arrow.up")
+                }
+            }
+        }
+    }
+
+    private var privacyCard: some View {
         Card {
             VStack(alignment: .leading, spacing: 10) {
                 SectionTitle(title: "Privacy")
@@ -258,12 +370,13 @@ struct AboutView: View {
     private func refreshStorage() async {
         let voicesURL = AppDirectories.voices
         let tempURL = FileManager.default.temporaryDirectory
-        let (vBytes, tBytes) = await Task.detached(priority: .utility) {
-            (directoryBytes(at: voicesURL), directoryBytes(at: tempURL))
+        let (vBytes, tBytes, cBytes) = await Task.detached(priority: .utility) {
+            (directoryBytes(at: voicesURL), directoryBytes(at: tempURL), TTSEngine.synthesisCacheBytes())
         }.value
         voicesBytes = vBytes
         tempBytes = tBytes
-        if tBytes > 0 {
+        synthesisCacheBytes = cBytes
+        if tBytes > 0 || cBytes > 0 {
             cacheCleared = false
         }
     }
@@ -271,6 +384,8 @@ struct AboutView: View {
     private func clearTemporaryFiles() async {
         let protectedPaths = appState.protectedTempURLs.map(\.path)
         let temp = FileManager.default.temporaryDirectory
+        let cacheDir = TTSEngine.synthesisCacheDirectory.standardizedFileURL.path
+        let cacheProtected = protectedPaths.contains { $0 == cacheDir || $0.hasPrefix(cacheDir + "/") }
         await Task.detached(priority: .utility) {
             if let contents = try? FileManager.default.contentsOfDirectory(at: temp, includingPropertiesForKeys: nil) {
                 for url in contents {
@@ -280,6 +395,9 @@ struct AboutView: View {
                         try? FileManager.default.removeItem(at: url)
                     }
                 }
+            }
+            if !cacheProtected {
+                TTSEngine.clearSynthesisCache()
             }
         }.value
         await refreshStorage()
