@@ -7,6 +7,8 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		2A063FB7DCB7566136CFAB1C /* PhraseBoardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E73F7EFAA21622E629FD050 /* PhraseBoardView.swift */; };
+		D288C92D1786980986A04D4A /* CloneSafety.swift in Sources */ = {isa = PBXBuildFile; fileRef = F3925E58B1305234EE6AE906 /* CloneSafety.swift */; };
 		CE7A35DCE676C0AEEAAE7B8D /* PocketVoiceApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B4C579DEAB8C97D248DE6658 /* PocketVoiceApp.swift */; };
 		82FDB5029E6F8623BBAF7240 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 48E0F96C682DC1558B12A4D3 /* ContentView.swift */; };
 		7FCA99F642FA2B3B5E5281AC /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = C22586ABB49CABC9DB8DB398 /* Models.swift */; };
@@ -55,6 +57,8 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		6E73F7EFAA21622E629FD050 /* PhraseBoardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhraseBoardView.swift; sourceTree = "<group>"; };
+		F3925E58B1305234EE6AE906 /* CloneSafety.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloneSafety.swift; sourceTree = "<group>"; };
 		B4C579DEAB8C97D248DE6658 /* PocketVoiceApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PocketVoiceApp.swift; sourceTree = "<group>"; };
 		48E0F96C682DC1558B12A4D3 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		C22586ABB49CABC9DB8DB398 /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
@@ -127,6 +131,7 @@
 				BA0EDD6EF9F014A1F9F1E803 /* Stores.swift */,
 				1E7113D06C9BC87252E6F8D5 /* ArticleExtractor.swift */,
 				602F602C4EF05A021BCE1584 /* WAVStitcher.swift */,
+				F3925E58B1305234EE6AE906 /* CloneSafety.swift */,
 			);
 			path = Services;
 			sourceTree = "<group>";
@@ -140,6 +145,7 @@
 				EC4FE78CF3BA4820EB58B582 /* LibraryView.swift */,
 				43E964B4B05E14E2D0DD1C90 /* AboutView.swift */,
 				4B999AD3E6E86E514C447F71 /* PlayerView.swift */,
+				6E73F7EFAA21622E629FD050 /* PhraseBoardView.swift */,
 			);
 			path = Views;
 			sourceTree = "<group>";
@@ -289,6 +295,8 @@
 				74CA6C809B2B80CBC4020EF3 /* WAVStitcher.swift in Sources */,
 				18453E80CCD26C1528DB9FAF /* SpeakView.swift in Sources */,
 				B6817D4C5191E0900AE33814 /* CloneView.swift in Sources */,
+				2A063FB7DCB7566136CFAB1C /* PhraseBoardView.swift in Sources */,
+				D288C92D1786980986A04D4A /* CloneSafety.swift in Sources */,
 				89F304E69E793B680FC288DB /* VoicesView.swift in Sources */,
 				AA2460F6BFA3BB134EFBADC0 /* LibraryView.swift in Sources */,
 				D7CF671E0515E22660B704B8 /* AboutView.swift in Sources */,

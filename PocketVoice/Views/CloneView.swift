@@ -10,6 +10,7 @@ struct CloneView: View {
     @State private var sampleName = ""
     @State private var voiceName = ""
     @State private var hasConsent = false
+    @State private var quality: CloneSafety.QualityReport?
     @State private var isImporting = false
     @State private var isCloning = false
     @State private var errorMessage: String?
@@ -32,6 +33,7 @@ struct CloneView: View {
             && durationIsUsable
             && !voiceName.trimmingCharacters(in: .whitespaces).isEmpty
             && hasConsent
+            && (quality?.isUsable ?? false)
             && !isCloning
             && !recorder.isRecording
     }
@@ -218,8 +220,14 @@ struct CloneView: View {
                     .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
                     .accessibilityLabel("Voice name")
 
+                if let quality {
+                    Label(quality.summary, systemImage: quality.isUsable ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
+                        .font(.caption).foregroundStyle(quality.isUsable ? .green : .orange)
+                }
+                Text("Please read aloud / confirm: \u201C\(CloneSafety.consentPhrase)\u201D")
+                    .font(.caption).foregroundStyle(.secondary)
                 Toggle(isOn: $hasConsent) {
-                    Text("This is my voice or I have permission to clone it")
+                    Text("I confirm the consent statement above")
                         .font(.subheadline)
                 }
                 .tint(Theme.accent)
@@ -274,6 +282,7 @@ struct CloneView: View {
         sampleName = name
         // Require explicit consent for each new voice sample.
         hasConsent = false
+        quality = CloneSafety.analyse(url: url)
         if voiceName.isEmpty { voiceName = "My Voice" }
         if isImported && duration == nil {
             errorMessage = "That file's duration couldn't be read. Try a WAV, MP3, or M4A file."
@@ -377,6 +386,7 @@ struct CloneView: View {
             sampleName = ""
             voiceName = ""
             hasConsent = false
+            quality = nil
             recorder.reset()
         } catch {
             try? FileManager.default.removeItem(at: referenceDestination)

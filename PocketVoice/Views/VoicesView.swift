@@ -47,6 +47,8 @@ struct VoicesView: View {
                             }
                         }
 
+                        PhraseBoardView()
+
                         SectionTitle(
                             title: "Preset voices",
                             subtitle: "English voices included with Pocket TTS."
@@ -69,25 +71,27 @@ struct VoicesView: View {
                 ),
                 titleVisibility: .visible
             ) {
-                Button("Delete voice", role: .destructive) {
-                    if let voiceToDelete {
-                        let key = previewKey(for: voiceToDelete)
-                        if appState.player.playingKey == key {
-                            appState.player.stop()
-                        }
-                        try? FileManager.default.removeItem(at: previewCacheURL(for: key))
-                        if appState.isSelected(voiceToDelete) {
-                            appState.select(PresetVoices.defaultVoice)
-                        }
-                        appState.voiceStore.delete(voiceToDelete)
-                    }
-                    voiceToDelete = nil
+                Button("Delete voice and its clips", role: .destructive) {
+                    if let voiceToDelete { appState.libraryStore.deleteClips(forVoiceID: voiceToDelete.id) }
+                    deleteVoice()
                 }
+                Button("Delete voice only", role: .destructive) { deleteVoice() }
                 Button("Cancel", role: .cancel) { voiceToDelete = nil }
             } message: {
                 Text("The reference recording and cloned voice data will be removed from this phone.")
             }
         }
+    }
+
+    private func deleteVoice() {
+        if let voiceToDelete {
+            let key = previewKey(for: voiceToDelete)
+            if appState.player.playingKey == key { appState.player.stop() }
+            try? FileManager.default.removeItem(at: previewCacheURL(for: key))
+            if appState.isSelected(voiceToDelete) { appState.select(PresetVoices.defaultVoice) }
+            appState.voiceStore.delete(voiceToDelete)
+        }
+        voiceToDelete = nil
     }
 
     private func previewKey(for voice: VoiceProfile) -> String {
