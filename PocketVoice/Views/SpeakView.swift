@@ -23,7 +23,8 @@ struct SpeakView: View {
     @State private var generatedSourceDomain: String?
     @State private var savedToLibrary = false
     @State private var errorMessage: String?
-    @State private var isImportingText = false
+    @State private var isImportingText = false   
+        @FocusState private var isKeyboardFocused: Bool
     @AppStorage("streamWhileGenerating") private var streamWhileGenerating = true
 
     private let maxCharacters = ArticleExtractor.maxCharacters
@@ -119,7 +120,7 @@ struct SpeakView: View {
                     .animation(.easeInOut(duration: 0.25), value: isGenerating)
                 }
             }
-            .navigationTitle("Speak")
+            .navigationTitle("Speak").scrollDismissesKeyboard(.interactively).toolbar { ToolbarItemGroup(placement: .keyboard) { Spacer(); Button("Done") { isKeyboardFocused = false } } }
             .navigationBarTitleDisplayMode(.large)
             .fileImporter(
                 isPresented: $isImportingText,
@@ -303,7 +304,7 @@ struct SpeakView: View {
 
                 if showURLField {
                     HStack(spacing: 10) {
-                        TextField("https://example.com/article", text: $urlText)
+                        TextField("https://example.com/article", text: $urlText).focused($isKeyboardFocused)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .keyboardType(.URL)
@@ -422,7 +423,7 @@ struct SpeakView: View {
                             .allowsHitTesting(false)
                             .accessibilityHidden(true)
                     }
-                    TextEditor(text: $text)
+                    TextEditor(text: $text).focused($isKeyboardFocused)
                         .frame(minHeight: 150)
                         .scrollContentBackground(.hidden)
                         .accessibilityLabel("Text to speak")
