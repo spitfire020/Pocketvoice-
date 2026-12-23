@@ -22,7 +22,7 @@ struct LibraryView: View {
 
     @State private var filter: Filter = .all
     @State private var sortOrder: SortOrder = .newest
-    @State private var searchText = ""
+    @State private var searchText = ""; @FocusState private var isKeyboardFocused: Bool
     @State private var clipToRename: LibraryClip?
     @State private var renameText = ""
     @State private var clipToExport: LibraryClip?
@@ -144,7 +144,7 @@ struct LibraryView: View {
                 get: { clipToRename != nil },
                 set: { if !$0 { clipToRename = nil } }
             )) {
-                TextField("Title", text: $renameText)
+                TextField("Title", text: $renameText).focused($isKeyboardFocused)
                 Button("Save") {
                     if let clipToRename {
                         appState.libraryStore.rename(clipToRename, to: renameText)

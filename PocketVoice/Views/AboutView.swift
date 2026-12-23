@@ -13,7 +13,7 @@ struct AboutView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
                         appCard
-                        ModelStatusView()
+                        ModelStatusView(); diagnosticsCard
                         storageCard
                         privacyCard
                         attributionCard
@@ -154,7 +154,7 @@ struct AboutView: View {
         .accessibilityElement(children: .combine)
     }
 
-    private var privacyCard: some View {
+    private var diagnosticsText: String { let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"; let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"; let errors = UserDefaults.standard.stringArray(forKey: "recentErrors") ?? []; return ["PocketVoice diagnostics", "App: \(version) (\(build))", "Model state: \(String(describing: appState.engine.modelState))", "Precision: \(appState.engine.precision.title)", "Free storage: \(formattedBytes(TTSEngine.freeStorageBytes()))", "Library: \(appState.libraryStore.clips.count) clips, \(formattedBytes(appState.libraryStore.downloadedBytes)) downloaded", "Cloned voices: \(appState.voiceStore.clonedVoices.count), \(formattedBytes(voicesBytes))", "Temporary files: \(formattedBytes(tempBytes))", "Recent errors:", errors.isEmpty ? "None recorded" : errors.joined(separator: " | ")].joined(separator: " | ") }; private var diagnosticsCard: some View { Card { VStack(alignment: .leading, spacing: 10) { SectionTitle(title: "Diagnostics"); Text(diagnosticsText).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled); ShareLink(item: diagnosticsText) { Label("Export diagnostics", systemImage: "square.and.arrow.up") } } } }; private var privacyCard: some View {
         Card {
             VStack(alignment: .leading, spacing: 10) {
                 SectionTitle(title: "Privacy")

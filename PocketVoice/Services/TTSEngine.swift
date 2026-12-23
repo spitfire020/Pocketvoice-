@@ -111,7 +111,7 @@ final class TTSEngine {
             defer { self.prepareTask = nil }
             let throttle = DownloadProgressThrottle()
             do {
-                let requiredBytes = Int64(selectedPrecision.approximateMB + 200) * 1_000_000; let freeBytes = Self.freeStorageBytes(); if freeBytes < requiredBytes { throw NSError(domain: "PocketVoice", code: 1, userInfo: [NSLocalizedDescriptionKey: "Not enough free storage to download the \(selectedPrecision.shortTitle) model (needs about \(selectedPrecision.approximateMB) MB plus headroom; \(freeBytes / 1_000_000) MB free). Free up space\(selectedPrecision == .full ? " or switch to Compact (int8) in Settings" : "")."]) }; let manager = PocketTtsManager(
+                let requiredBytes = Int64(selectedPrecision.approximateMB + 200) * 1_000_000; let freeBytes = Self.freeStorageBytes(); if freeBytes < requiredBytes { throw EngineError.insufficientStorage("Not enough free storage to download the \(selectedPrecision.shortTitle) model (needs about \(selectedPrecision.approximateMB) MB plus headroom; \(freeBytes / 1_000_000) MB free). Free up space\(selectedPrecision == .full ? " or switch to Compact (int8) in Settings" : "").") }; let manager = PocketTtsManager(
                     language: .english,
                     precision: selectedPrecision.fluidPrecision
                 )
@@ -145,7 +145,7 @@ final class TTSEngine {
             } catch {
                 self.downloadProgress = nil
                 self.downloadPhaseText = ""
-                Self.logError(error.localizedDescription); self.modelState = .failed(error.localizedDescription)
+                let friendly = Self.friendlyMessage(for: error); Self.logError(friendly); self.modelState = .failed(friendly)
             }
         }
         prepareTask = task
@@ -244,7 +244,7 @@ final class TTSEngine {
 
     /// Clones a voice from a reference recording (first 10 s used by the encoder)
     /// and saves the resulting voice data to `voiceDataURL` for reuse across launches.
-    static func freeStorageBytes() -> Int64 { let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory; return (try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage ?? Int64.max }; static func logError(_ message: String) { var log = UserDefaults.standard.stringArray(forKey: "recentErrors") ?? []; log.append("\(Date().formatted(date: .abbreviated, time: .shortened)): \(message)"); UserDefaults.standard.set(Array(log.suffix(20)), forKey: "recentErrors") }; static func wavData(fromRawFloatFile rawURL: URL, sampleCount: Int, peak: Float, sampleRate: Int) throws -> Data { let wavURL = FileManager.default.temporaryDirectory.appendingPathComponent("long-\(UUID().uuidString).wav"); defer { try? FileManager.default.removeItem(at: wavURL) }; FileManager.default.createFile(atPath: wavURL.path, contents: nil); let reader = try FileHandle(forReadingFrom: rawURL); defer { try? reader.close() }; let writer = try FileHandle(forWritingTo: wavURL); defer { try? writer.close() }; let dataBytes = sampleCount * 2; var header = Data(); func append32(_ v: UInt32) { var x = v.littleEndian; header.append(Data(bytes: &x, count: 4)) }; func append16(_ v: UInt16) { var x = v.littleEndian; header.append(Data(bytes: &x, count: 2)) }; header.append(Data("RIFF".utf8)); append32(UInt32(36 + dataBytes)); header.append(Data("WAVEfmt ".utf8)); append32(16); append16(1); append16(1); append32(UInt32(sampleRate)); append32(UInt32(sampleRate * 2)); append16(2); append16(16); header.append(Data("data".utf8)); append32(UInt32(dataBytes)); writer.write(header); let gain: Float = peak > 0.99 ? 0.99 / peak : 1; while true { let chunk = reader.readData(ofLength: 262_144); if chunk.isEmpty { break }; let floats = chunk.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }; var pcm = Data(capacity: floats.count * 2); for sample in floats { var value = Int16(max(-1, min(1, sample * gain)) * 32_767).littleEndian; pcm.append(Data(bytes: &value, count: 2)) }; writer.write(pcm) }; try writer.close(); return try Data(contentsOf: wavURL) }; func cloneVoice(referenceURL: URL, savingTo voiceDataURL: URL) async throws {
+    static func friendlyMessage(for error: Error) -> String { if let engineError = error as? EngineError { return engineError.localizedDescription }; if let urlError = error as? URLError, [.notConnectedToInternet, .networkConnectionLost, .timedOut, .cannotFindHost, .cannotConnectToHost].contains(urlError.code) { return EngineError.networkUnavailable.localizedDescription }; let nsError = error as NSError; if nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileWriteOutOfSpaceError { return "Not enough free storage. Free up space or switch to Compact (int8) in Settings, then try again." }; return "\(error.localizedDescription) Please try again; if it keeps happening, switch to Compact (int8) or check Wi-Fi and free storage." }; static func freeStorageBytes() -> Int64 { let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory; return (try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage ?? Int64.max }; static func logError(_ message: String) { var log = UserDefaults.standard.stringArray(forKey: "recentErrors") ?? []; log.append("\(Date().formatted(date: .abbreviated, time: .shortened)): \(message)"); UserDefaults.standard.set(Array(log.suffix(20)), forKey: "recentErrors") }; static func wavData(fromRawFloatFile rawURL: URL, sampleCount: Int, peak: Float, sampleRate: Int) throws -> Data { let wavURL = FileManager.default.temporaryDirectory.appendingPathComponent("long-\(UUID().uuidString).wav"); defer { try? FileManager.default.removeItem(at: wavURL) }; FileManager.default.createFile(atPath: wavURL.path, contents: nil); let reader = try FileHandle(forReadingFrom: rawURL); defer { try? reader.close() }; let writer = try FileHandle(forWritingTo: wavURL); defer { try? writer.close() }; let dataBytes = sampleCount * 2; var header = Data(); func append32(_ v: UInt32) { var x = v.littleEndian; header.append(Data(bytes: &x, count: 4)) }; func append16(_ v: UInt16) { var x = v.littleEndian; header.append(Data(bytes: &x, count: 2)) }; header.append(Data("RIFF".utf8)); append32(UInt32(36 + dataBytes)); header.append(Data("WAVEfmt ".utf8)); append32(16); append16(1); append16(1); append32(UInt32(sampleRate)); append32(UInt32(sampleRate * 2)); append16(2); append16(16); header.append(Data("data".utf8)); append32(UInt32(dataBytes)); writer.write(header); let gain: Float = peak > 0.99 ? 0.99 / peak : 1; while true { let chunk = reader.readData(ofLength: 262_144); if chunk.isEmpty { break }; let floats = chunk.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }; var pcm = Data(capacity: floats.count * 2); for sample in floats { var value = Int16(max(-1, min(1, sample * gain)) * 32_767).littleEndian; pcm.append(Data(bytes: &value, count: 2)) }; writer.write(pcm) }; try writer.close(); return try Data(contentsOf: wavURL) }; func cloneVoice(referenceURL: URL, savingTo voiceDataURL: URL) async throws {
         let manager = try await requireManager()
         let voiceData = try await manager.cloneVoice(from: referenceURL)
         try manager.saveClonedVoice(voiceData, to: voiceDataURL)
@@ -254,7 +254,7 @@ final class TTSEngine {
         case emptyText
         case emptyAudio
         case missingVoiceData
-        case modelUnavailable(String)
+        case modelUnavailable(String); case insufficientStorage(String); case networkUnavailable; case generationFailed(String); case cloneFailed(String); case importFailed(String)
 
         var errorDescription: String? {
             switch self {
@@ -264,14 +264,14 @@ final class TTSEngine {
                 return "No audio was generated. Try again with different text."
             case .missingVoiceData:
                 return "This cloned voice's data file is missing. Please clone the voice again."
-            case .modelUnavailable(let message):
+            case .insufficientStorage(let message): return message; case .networkUnavailable: return "No internet connection. Check Wi-Fi and try again."; case .generationFailed(let message): return "Speech generation failed: \(message)"; case .cloneFailed(let message): return "Voice cloning failed: \(message)"; case .importFailed(let message): return "Import failed: \(message)"; case .modelUnavailable(let message):
                 return "The on-device model isn't ready: \(message)"
             }
         }
     }
 }
 
-private final class DownloadProgressThrottle: @unchecked Sendable {
+extension TTSEngine.EngineError { var recoverySuggestion: String { switch self { case .insufficientStorage: return "Free up storage or switch to Compact (int8), then retry."; case .networkUnavailable: return "Check Wi-Fi, then retry."; case .generationFailed: return "Retry, or switch to Compact (int8) if it keeps failing."; case .cloneFailed: return "Check the sample (clear speech, 5-10 seconds) and retry."; case .importFailed: return "Try a different file or link."; case .modelUnavailable: return "Retry the model download on Wi-Fi, or switch to Compact (int8)." } } }; private final class DownloadProgressThrottle: @unchecked Sendable {
     struct Update: Sendable {
         var fraction: Double
         var label: String

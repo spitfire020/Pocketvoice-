@@ -23,7 +23,8 @@ struct SpeakView: View {
     @State private var generatedSourceDomain: String?
     @State private var savedToLibrary = false
     @State private var errorMessage: String?
-    @State private var isImportingText = false   
+    @State private var isImportingText = false
+    @State private var isImportingDocument = false
         @FocusState private var isKeyboardFocused: Bool
     @AppStorage("streamWhileGenerating") private var streamWhileGenerating = true
 
@@ -124,7 +125,7 @@ struct SpeakView: View {
             .navigationBarTitleDisplayMode(.large)
             .fileImporter(
                 isPresented: $isImportingText,
-                allowedContentTypes: [.plainText, .text],
+                allowedContentTypes: [.plainText, .text, .pdf, .image, DocumentImporter.epubType],
                 allowsMultipleSelection: false
             ) { result in
                 handleTextImport(result)
@@ -169,6 +170,10 @@ struct SpeakView: View {
         switch result {
         case .success(let urls):
             guard let picked = urls.first else { return }
+            if DocumentImporter.isDocument(picked) {
+                importDocument(picked)
+                return
+            }
             let accessed = picked.startAccessingSecurityScopedResource()
             defer { if accessed { picked.stopAccessingSecurityScopedResource() } }
             do {
@@ -201,6 +206,25 @@ struct SpeakView: View {
             }
         case .failure(let error):
             errorMessage = "Import failed: \(error.localizedDescription)"
+        }
+    }
+
+    private func importDocument(_ picked: URL) {
+        isImportingDocument = true
+        Task {
+            defer { isImportingDocument = false }
+            let accessed = picked.startAccessingSecurityScopedResource()
+            defer { if accessed { picked.stopAccessingSecurityScopedResource() } }
+            do {
+                let content = try await DocumentImporter.extractText(from: picked)
+                clearGeneratedResult()
+                withAnimation {
+                    text = content
+                    extractedSource = nil
+                }
+            } catch {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 
@@ -379,7 +403,7 @@ struct SpeakView: View {
                 extractedSource = article
             }
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = TTSEngine.friendlyMessage(for: error); TTSEngine.logError(errorMessage ?? error.localizedDescription)
         }
     }
 
@@ -394,7 +418,7 @@ struct SpeakView: View {
                     Button {
                         isImportingText = true
                     } label: {
-                        Label("Import .txt / .md", systemImage: "doc.badge.plus")
+                        Label(isImportingDocument ? "Importing…" : "Import file", systemImage: "doc.badge.plus")
                             .font(.caption.weight(.semibold))
                     }
                     .foregroundStyle(Theme.accent)
@@ -658,7 +682,7 @@ struct SpeakView: View {
             if didStartStream {
                 appState.liveStream.stop()
             }
-            errorMessage = error.localizedDescription
+            errorMessage = TTSEngine.friendlyMessage(for: error); TTSEngine.logError(errorMessage ?? error.localizedDescription)
         }
     }
 
