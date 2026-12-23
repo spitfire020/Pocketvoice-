@@ -404,3 +404,29 @@ enum ArticleExtractor {
         return result
     }
 }
+
+extension ArticleExtractor {
+    /// Call-site compatible form: true when `text` is a single URL.
+    static func looksLikeSingleURL(_ text: String) -> Bool {
+        validatedURL(from: text) != nil
+    }
+
+    /// Call-site compatible form taking the raw user-entered string.
+    static func extract(from raw: String) async throws -> ExtractedArticle {
+        guard let url = validatedURL(from: raw) else {
+            throw ArticleExtractionError.invalidURL
+        }
+        return try await extract(from: url)
+    }
+
+    static func validatedURL(from raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains(where: { $0.isWhitespace }) else { return nil }
+        let candidate = trimmed.contains("://") ? trimmed : "https://" + trimmed
+        guard let url = URL(string: candidate),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host, host.contains(".") else { return nil }
+        return url
+    }
+}
