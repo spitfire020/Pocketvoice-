@@ -300,13 +300,13 @@ struct LibraryView: View {
                 HStack(spacing: 10) {
                     if clip.isDownloaded {
                         Button {
-                            if let rate = clip.preferredRate { appState.player.playbackRate = rate }
                             appState.player.toggle(
                                 url: url,
                                 key: clip.id.uuidString,
                                 title: clip.displayTitle,
                                 subtitle: clip.voiceName,
-                                startAt: clip.lastPosition
+                                startAt: clip.lastPosition,
+                                preferredRate: clip.preferredRate
                             )
                             Task { await fillDurationIfNeeded(clip) }
                         } label: {
@@ -366,8 +366,12 @@ struct LibraryView: View {
                             if clip.filename.lowercased().hasSuffix(".wav") {
                                 Button {
                                     Task {
-                                        do { try await appState.libraryStore.convertToM4A(clip); noticeMessage = "Converted to compact M4A." }
-                                        catch { errorMessage = "M4A conversion failed: \(error.localizedDescription)" }
+                                        do {
+                                            try await appState.convertClipToM4A(clip)
+                                            noticeMessage = "Converted to compact M4A."
+                                        } catch {
+                                            errorMessage = "M4A conversion failed: \(error.localizedDescription)"
+                                        }
                                     }
                                 } label: {
                                     Label("Convert to M4A (compact)", systemImage: "arrow.down.circle")

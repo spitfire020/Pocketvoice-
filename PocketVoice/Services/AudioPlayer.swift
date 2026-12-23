@@ -35,16 +35,22 @@ final class AudioPlayer: NSObject {
                 playbackRate = clamped
                 return
             }
+            guard !suppressRateRestart else { return }
+            let previousRate = min(max(0.5, oldValue), 4.0)
             // AVAudioPlayer caps at 2x; above that an AVAudioEngine +
             // AVAudioUnitTimePitch path keeps pitch corrected up to 4x.
-            if let item = currentItem, (oldValue > 2) != (playbackRate > 2) {
-                let position = currentPlaybackTime
+            let needsEngine = playbackRate > 2
+            if let item = currentItem, (player != nil || engine != nil), (engine != nil) != needsEngine {
+                let position = playbackTime(atRate: previousRate)
                 let wasPlaying = isPlaying
                 start(item, startAt: position)
                 if !wasPlaying { pause() }
+            } else if engine != nil {
+                engineOffset = playbackTime(atRate: previousRate)
+                if isPlaying { engineStartedAt = Date() }
+                timePitch?.rate = playbackRate
             } else {
                 player?.rate = min(playbackRate, 2.0)
-                timePitch?.rate = playbackRate
             }
             if player != nil || engine != nil {
                 updateNowPlayingInfo()
@@ -74,10 +80,15 @@ final class AudioPlayer: NSObject {
     @ObservationIgnored private var engineOffset: TimeInterval = 0
     @ObservationIgnored private var engineStartedAt: Date?
     @ObservationIgnored private var engineGeneration = 0
+    @ObservationIgnored private var suppressRateRestart = false
     var currentPlaybackTime: TimeInterval {
+        playbackTime(atRate: playbackRate)
+    }
+
+    private func playbackTime(atRate rate: Float) -> TimeInterval {
         if engine != nil {
             guard isPlaying, let engineStartedAt else { return engineOffset }
-            return min(duration, engineOffset + Date().timeIntervalSince(engineStartedAt) * Double(playbackRate))
+            return min(duration, engineOffset + Date().timeIntervalSince(engineStartedAt) * Double(rate))
         }
         return player?.currentTime ?? currentTime
     }
@@ -99,6 +110,9 @@ final class AudioPlayer: NSObject {
     deinit {
         progressTimer?.invalidate()
         sleepTimer?.invalidate()
+        player?.stop()
+        engineNode?.stop()
+        engine?.stop()
         for observer in sessionObservers {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -106,18 +120,23 @@ final class AudioPlayer: NSObject {
 
     // MARK: - Playback
 
-    func play(url: URL, key: String? = nil, title: String? = nil, subtitle: String? = nil, startAt: TimeInterval = 0, text: String? = nil) {
+    func play(url: URL, key: String? = nil, title: String? = nil, subtitle: String? = nil, startAt: TimeInterval = 0, text: String? = nil, preferredRate: Float? = nil) {
         let item = QueueItem(url: url, key: key ?? url.absoluteString, title: title ?? "PocketVoice", subtitle: subtitle)
         pendingText = text
+        if let preferredRate {
+            suppressRateRestart = true
+            playbackRate = preferredRate
+            suppressRateRestart = false
+        }
         start(item, startAt: startAt)
     }
 
-    func toggle(url: URL, key: String? = nil, title: String? = nil, subtitle: String? = nil, startAt: TimeInterval = 0) {
+    func toggle(url: URL, key: String? = nil, title: String? = nil, subtitle: String? = nil, startAt: TimeInterval = 0, preferredRate: Float? = nil) {
         let resolvedKey = key ?? url.absoluteString
         if playingKey == resolvedKey, currentItem?.url == url, player != nil || engine != nil {
             if isPlaying { pause() } else { resume() }
         } else {
-            play(url: url, key: resolvedKey, title: title, subtitle: subtitle, startAt: startAt)
+            play(url: url, key: resolvedKey, title: title, subtitle: subtitle, startAt: startAt, preferredRate: preferredRate)
         }
     }
 
@@ -142,12 +161,12 @@ final class AudioPlayer: NSObject {
             player.delegate = self
             player.enableRate = true
             player.rate = min(playbackRate, 2.0)
-            if startAt > 0.25, startAt < player.duration - 2 {
+            if startAt > 0.25, startAt < player.duration - 0.25 {
                 player.currentTime = startAt
             }
             guard player.play() else {
+                clearPlaybackStateAfterFailure()
                 errorMessage = "Playback could not start."
-                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
                 return
             }
             errorMessage = nil
@@ -161,19 +180,28 @@ final class AudioPlayer: NSObject {
             sentenceStartTimes = Self.sentenceStarts(text: pendingText, duration: player.duration)
             currentTime = player.currentTime
             lastReportedSecond = -1
+            updateSleepFade()
             startProgressTimer()
             updateNowPlayingInfo()
         } catch {
+            clearPlaybackStateAfterFailure()
             errorMessage = "Playback failed: \(error.localizedDescription)"
         }
     }
 
     private func startEngine(_ item: QueueItem, startAt: TimeInterval) {
+        let engine = AVAudioEngine()
+        let node = AVAudioPlayerNode()
         do {
             try activatePlaybackSession()
             let file = try AVAudioFile(forReading: item.url)
-            let engine = AVAudioEngine()
-            let node = AVAudioPlayerNode()
+            let totalFrames = file.length
+            let sampleRate = file.processingFormat.sampleRate
+            guard totalFrames > 0, sampleRate > 0 else {
+                clearPlaybackStateAfterFailure()
+                errorMessage = "This audio file is empty."
+                return
+            }
             let pitch = AVAudioUnitTimePitch()
             pitch.rate = playbackRate
             pitch.pitch = 0
@@ -181,10 +209,16 @@ final class AudioPlayer: NSObject {
             engine.connect(node, to: pitch, format: file.processingFormat)
             engine.connect(pitch, to: engine.mainMixerNode, format: file.processingFormat)
             try engine.start()
-            let totalFrames = file.length
-            let sampleRate = file.processingFormat.sampleRate
-            let startFrame = AVAudioFramePosition(min(max(0, startAt) * sampleRate, Double(totalFrames)))
-            let frames = AVAudioFrameCount(max(0, totalFrames - startFrame))
+            let totalDuration = Double(totalFrames) / sampleRate
+            let clampedStartAt = min(max(0, startAt), max(0, totalDuration - 0.25))
+            let startFrame = min(AVAudioFramePosition(clampedStartAt * sampleRate), totalFrames - 1)
+            let frames = AVAudioFrameCount(totalFrames - startFrame)
+            guard frames > 0 else {
+                node.stop(); engine.stop()
+                clearPlaybackStateAfterFailure()
+                errorMessage = "This audio file is empty."
+                return
+            }
             engineGeneration += 1
             let generation = engineGeneration
             node.scheduleSegment(file, startingFrame: startFrame, frameCount: frames, at: nil) { [weak self] in
@@ -193,19 +227,40 @@ final class AudioPlayer: NSObject {
                     self.finishPlayback()
                 }
             }
-            node.play()
             self.engine = engine; engineNode = node; timePitch = pitch
             engineOffset = Double(startFrame) / sampleRate
             engineStartedAt = Date()
             currentItem = item; isPlaying = true; playingKey = item.key
             nowPlayingTitle = item.title; nowPlayingSubtitle = item.subtitle
-            duration = Double(totalFrames) / sampleRate
+            duration = totalDuration
+            sentenceStartTimes = Self.sentenceStarts(text: pendingText, duration: totalDuration)
             currentTime = engineOffset; lastReportedSecond = -1
             errorMessage = nil
+            updateSleepFade()
+            node.play()
             startProgressTimer(); updateNowPlayingInfo()
         } catch {
+            node.stop(); engine.stop()
+            clearPlaybackStateAfterFailure()
             errorMessage = "Playback failed: \(error.localizedDescription)"
         }
+    }
+
+    private func clearPlaybackStateAfterFailure() {
+        stopEngine()
+        player?.stop(); player = nil
+        currentItem = nil
+        isPlaying = false
+        playingKey = nil
+        nowPlayingTitle = nil
+        nowPlayingSubtitle = nil
+        currentTime = 0
+        duration = 0
+        sentenceStartTimes = []
+        stopProgressTimer()
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        NowPlayingActivity.shared.update(title: nil, isPlaying: false, elapsed: 0, duration: 0, clipKey: nil)
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     private func stopEngine() {
@@ -226,6 +281,7 @@ final class AudioPlayer: NSObject {
                 try activatePlaybackSession()
                 if engine?.isRunning != true { try engine?.start() }
                 timePitch?.rate = playbackRate
+                updateSleepFade()
                 node.play(); engineStartedAt = Date(); isPlaying = true
                 errorMessage = nil; startProgressTimer(); updateNowPlayingInfo()
             } catch { errorMessage = "Playback could not resume: \(error.localizedDescription)"; isPlaying = false }
@@ -236,6 +292,7 @@ final class AudioPlayer: NSObject {
         do {
             try activatePlaybackSession()
             player.rate = min(playbackRate, 2.0)
+            updateSleepFade()
             guard player.play() else {
                 errorMessage = "Playback could not resume."
                 isPlaying = false
@@ -254,6 +311,7 @@ final class AudioPlayer: NSObject {
     func pause() {
         if engine != nil {
             engineOffset = currentPlaybackTime; engineStartedAt = nil; engineNode?.pause()
+            currentTime = engineOffset
         }
         player?.pause()
         isPlaying = false
@@ -306,14 +364,14 @@ final class AudioPlayer: NSObject {
     /// if more than 2s into it). Falls back to 10s skip without text.
     func previousSentence() {
         guard !sentenceStartTimes.isEmpty else { skip(by: -10); return }
-        let now = player?.currentTime ?? currentTime
+        let now = currentPlaybackTime
         let target = sentenceStartTimes.last(where: { $0 < now - 2 }) ?? 0
         seek(to: target)
     }
 
     func nextSentence() {
         guard !sentenceStartTimes.isEmpty else { skip(by: 10); return }
-        let now = player?.currentTime ?? currentTime
+        let now = currentPlaybackTime
         if let target = sentenceStartTimes.first(where: { $0 > now + 0.5 }) {
             seek(to: target)
         } else {
@@ -359,6 +417,7 @@ final class AudioPlayer: NSObject {
             stop()
             return
         }
+        pendingText = nil
         start(queue.removeFirst(), startAt: 0)
     }
 
@@ -369,24 +428,34 @@ final class AudioPlayer: NSObject {
         sleepTimer = nil
         sleepTimerEndsAt = nil
         player?.volume = 1
+        engine?.mainMixerNode.outputVolume = 1
         guard let minutes else { return }
         let ends = Date().addingTimeInterval(TimeInterval(minutes * 60))
         sleepTimerEndsAt = ends
-        sleepTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in guard Date() >= ends else { return };
+        sleepTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            guard Date() >= ends else { return }
             Task { @MainActor in
                 self?.pause()
-                self?.sleepTimerEndsAt = nil
-                self?.sleepTimer?.invalidate(); self?.sleepTimer = nil
+                self?.setSleepTimer(minutes: nil)
             }
         }
     }
 
     /// Fades volume out over the last 30 seconds of the sleep timer.
     private func updateSleepFade() {
-        guard let player else { return }
-        guard let ends = sleepTimerEndsAt else { if player.volume != 1 { player.volume = 1 }; return }
-        let remaining = ends.timeIntervalSinceNow
-        player.volume = remaining >= 30 ? 1 : max(0, Float(remaining / 30))
+        let volume: Float
+        if let ends = sleepTimerEndsAt {
+            let remaining = ends.timeIntervalSinceNow
+            volume = remaining >= 30 ? 1 : max(0, Float(remaining / 30))
+        } else {
+            volume = 1
+        }
+        if let player, player.volume != volume {
+            player.volume = volume
+        }
+        if let mixer = engine?.mainMixerNode, mixer.outputVolume != volume {
+            mixer.outputVolume = volume
+        }
     }
 
     // MARK: - Progress / resume
@@ -397,6 +466,7 @@ final class AudioPlayer: NSObject {
             Task { @MainActor in
                 guard let self, self.player != nil || self.engine != nil else { return }
                 self.currentTime = self.currentPlaybackTime
+                self.updateSleepFade()
                 self.reportPosition(force: false)
             }
         }
@@ -462,7 +532,20 @@ final class AudioPlayer: NSObject {
                 }
             }
         }
-        sessionObservers = [interruption, routeChange]
+        let engineConfigChange = center.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let senderID = notification.object.map { ObjectIdentifier($0 as AnyObject) }
+            Task { @MainActor in
+                guard let self, let senderID, let engine = self.engine,
+                      senderID == ObjectIdentifier(engine),
+                      self.isPlaying else { return }
+                self.pause()
+            }
+        }
+        sessionObservers = [interruption, routeChange, engineConfigChange]
     }
 
     // MARK: - Lock screen / Control Centre

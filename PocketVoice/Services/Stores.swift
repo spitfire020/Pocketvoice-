@@ -157,7 +157,8 @@ final class LibraryStore {
         let filename = "\(id.uuidString).wav"
         let destination = AppDirectories.library.appendingPathComponent(filename)
         try? FileManager.default.removeItem(at: destination)
-        if let raw = try? Data(contentsOf: wavFileURL) {
+        if Self.fileSize(at: wavFileURL) <= 25_000_000,
+           let raw = try? Data(contentsOf: wavFileURL) {
             try AudioProcessing.processedWAV(raw).write(to: destination, options: .atomic)
         } else {
             try FileManager.default.copyItem(at: wavFileURL, to: destination)
@@ -204,15 +205,18 @@ final class LibraryStore {
     /// Returns false if the clip was removed while regenerating.
     @discardableResult
     func restoreDownload(_ clip: LibraryClip, wavFileURL: URL) throws -> Bool {
-        guard clips.contains(where: { $0.id == clip.id }) else {
+        guard let current = clips.first(where: { $0.id == clip.id }) else {
             return false
         }
-        let destination = url(for: clip)
+        let filename = "\(current.id.uuidString).wav"
+        let destination = AppDirectories.library.appendingPathComponent(filename)
+        try? FileManager.default.removeItem(at: url(for: current))
         try? FileManager.default.removeItem(at: destination)
         try FileManager.default.copyItem(at: wavFileURL, to: destination)
-        fileSizes[clip.id] = Self.fileSize(at: destination)
+        fileSizes[current.id] = Self.fileSize(at: destination)
         let duration = WAVStitcher.duration(ofFileAt: destination)
-        update(clip.id) {
+        update(current.id) {
+            $0.filename = filename
             $0.isDownloaded = true
             if let duration { $0.durationSeconds = duration }
         }
@@ -226,16 +230,27 @@ final class LibraryStore {
 
     /// Converts a stored WAV clip to compact M4A/AAC in place.
     func convertToM4A(_ clip: LibraryClip) async throws {
-        guard clip.isDownloaded, clip.filename.lowercased().hasSuffix(".wav") else { return }
-        let source = url(for: clip)
-        let newName = "\(clip.id.uuidString).m4a"
+        guard let current = clips.first(where: { $0.id == clip.id }),
+              current.isDownloaded,
+              current.filename.lowercased().hasSuffix(".wav") else { return }
+        let source = url(for: current)
+        guard FileManager.default.fileExists(atPath: source.path) else { return }
+        let newName = "\(current.id.uuidString).m4a"
         let destination = AppDirectories.library.appendingPathComponent(newName)
         try await AudioProcessing.exportM4A(from: source, to: destination)
-        try? FileManager.default.removeItem(at: source)
-        if let size = (try? FileManager.default.attributesOfItem(atPath: destination.path)[.size] as? NSNumber)?.int64Value {
-            fileSizes[clip.id] = size
+        let outputSize = Self.fileSize(at: destination)
+        guard outputSize > 0 else {
+            try? FileManager.default.removeItem(at: destination)
+            throw NSError(domain: "PocketVoice", code: 3,
+                          userInfo: [NSLocalizedDescriptionKey: "M4A conversion produced an empty file."])
         }
-        update(clip.id) { $0.filename = newName }
+        guard clips.contains(where: { $0.id == current.id }) else {
+            try? FileManager.default.removeItem(at: destination)
+            return
+        }
+        try? FileManager.default.removeItem(at: source)
+        fileSizes[current.id] = outputSize
+        update(current.id) { $0.filename = newName }
         recomputeDownloadedBytes()
     }
 

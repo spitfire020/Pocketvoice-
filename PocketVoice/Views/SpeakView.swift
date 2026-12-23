@@ -969,7 +969,7 @@ struct SpeakView: View {
 
     private func saveToLibrary(url: URL) {
         do {
-            try appState.libraryStore.add(
+            let clip = try appState.libraryStore.add(
                 wavFileURL: url,
                 text: generatedText,
                 voiceName: generatedVoiceName,
@@ -980,6 +980,11 @@ struct SpeakView: View {
                 preferredRate: appState.player.playbackRate
             )
             savedToLibrary = true
+            if LibraryAudioFormat.preferred == .m4a {
+                Task {
+                    try? await appState.convertClipToM4A(clip)
+                }
+            }
         } catch {
             errorMessage = "Could not save to library: \(error.localizedDescription)"
         }
