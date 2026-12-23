@@ -84,6 +84,11 @@ final class TTSEngine {
 
     init() {
         let saved = UserDefaults.standard.string(forKey: Self.precisionDefaultsKey)
+        precision = saved.flatMap(ModelPrecision.init(rawValue:)) ?? .compact
+        if UserDefaults.standard.bool(forKey: "ttsLoadAttemptPending") {
+            precision = .compact
+            UserDefaults.standard.set(ModelPrecision.compact.rawValue, forKey: "modelPrecision")
+        }
         #if canImport(UIKit)
         memoryWarningObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main
@@ -91,7 +96,6 @@ final class TTSEngine {
             Task { @MainActor [weak self] in self?.unloadIfIdle() }
         }
         #endif
-        precision = saved.flatMap(ModelPrecision.init(rawValue:)) ?? .compact; if UserDefaults.standard.bool(forKey: "ttsLoadAttemptPending") { precision = .compact; UserDefaults.standard.set(ModelPrecision.compact.rawValue, forKey: "modelPrecision") }
     }
 
     /// Switches between fp16 and int8 FlowLM weights and reloads the model.
