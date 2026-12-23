@@ -66,7 +66,7 @@ obviously needs the network for the page itself).
    `https://github.com/FluidInference/FluidAudio.git` (from 0.17.7)
    automatically.
 2. Select the **PocketVoice** target → **Signing & Capabilities** → choose
-   your **Team**. If the bundle identifier `com.example.PocketVoice`
+   your **Team**. If the bundle identifier `com.vignesh.pocketvoice`
    clashes, change it to something unique (e.g. `com.yourname.PocketVoice`).
 3. Connect your iPhone, select it as the run destination, and press **Run**.
    On the phone, trust the developer certificate if prompted
