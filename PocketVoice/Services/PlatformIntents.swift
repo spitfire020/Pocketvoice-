@@ -33,9 +33,17 @@ struct ReadURLIntent: AppIntent {
 }
 
 enum PlatformIntentInbox {
+    private static let appGroupID = "group.com.vignesh.pocketvoice"
+
     static func store(text: String?, url: String?) {
         // App Group when provisioned; standard defaults as a same-app fallback.
-        let defaults = UserDefaults(suiteName: "group.com.vignesh.pocketvoice") ?? .standard
+        let defaults: UserDefaults
+        if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) != nil,
+           let group = UserDefaults(suiteName: appGroupID) {
+            defaults = group
+        } else {
+            defaults = .standard
+        }
         if let text { defaults.set(text, forKey: "pendingShareSpeakText") }
         if let url { defaults.set(url, forKey: "pendingShareExtractURL") }
     }

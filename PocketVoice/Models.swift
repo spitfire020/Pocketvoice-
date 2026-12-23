@@ -98,6 +98,8 @@ struct LibraryClip: Identifiable, Codable, Equatable {
     var durationSeconds: Double?
     /// Saved playback position for resume.
     var lastPosition: Double = 0
+    /// Per-document playback speed memory (nil = use current speed).
+    var preferredRate: Float?
     var bookmarks: [ClipBookmark] = []
 
     init(
@@ -114,7 +116,8 @@ struct LibraryClip: Identifiable, Codable, Equatable {
         isFavourite: Bool = false,
         isDownloaded: Bool = true,
         durationSeconds: Double? = nil,
-        lastPosition: Double = 0
+        lastPosition: Double = 0,
+        preferredRate: Float? = nil
     ) {
         self.id = id
         self.text = text
@@ -130,6 +133,7 @@ struct LibraryClip: Identifiable, Codable, Equatable {
         self.isDownloaded = isDownloaded
         self.durationSeconds = durationSeconds
         self.lastPosition = lastPosition
+        self.preferredRate = preferredRate
     }
 
     init(from decoder: Decoder) throws {
@@ -148,6 +152,7 @@ struct LibraryClip: Identifiable, Codable, Equatable {
         isDownloaded = try container.decodeIfPresent(Bool.self, forKey: .isDownloaded) ?? true
         durationSeconds = try container.decodeIfPresent(Double.self, forKey: .durationSeconds)
         lastPosition = try container.decodeIfPresent(Double.self, forKey: .lastPosition) ?? 0
+        preferredRate = try container.decodeIfPresent(Float.self, forKey: .preferredRate)
         bookmarks = try container.decodeIfPresent([ClipBookmark].self, forKey: .bookmarks) ?? []
     }
 

@@ -119,14 +119,47 @@ enum WAVStitcher {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
         let header = handle.readData(ofLength: 8192)
-        guard let info = parse(header) else { return nil }
-        let bytesPerSample = Int(info.channels) * Int(info.bitsPerSample) / 8
-        let byteRate = Double(info.sampleRate) * Double(bytesPerSample)
+        guard header.count >= 44,
+              String(data: header.subdata(in: 0..<4), encoding: .ascii) == "RIFF",
+              String(data: header.subdata(in: 8..<12), encoding: .ascii) == "WAVE" else {
+            return nil
+        }
+        var offset = 12
+        var channels: UInt16 = 0
+        var sampleRate: UInt32 = 0
+        var bitsPerSample: UInt16 = 0
+        var sawFmt = false
+        var dataOffset: Int?
+        var dataChunkSize: UInt32 = 0
+        while offset + 8 <= header.count {
+            let chunkID = String(data: header.subdata(in: offset..<offset + 4), encoding: .ascii)
+            let chunkSize = readUInt32(header, at: offset + 4)
+            let chunkStart = offset + 8
+            if chunkID == "fmt ", chunkStart + 16 <= header.count {
+                channels = readUInt16(header, at: chunkStart + 2)
+                sampleRate = readUInt32(header, at: chunkStart + 4)
+                bitsPerSample = readUInt16(header, at: chunkStart + 14)
+                sawFmt = true
+            } else if chunkID == "data" {
+                dataOffset = chunkStart
+                dataChunkSize = chunkSize
+                break
+            }
+            let padded = UInt64(chunkSize) + UInt64(chunkSize % 2)
+            let nextOffset = UInt64(chunkStart) + padded
+            guard nextOffset <= UInt64(header.count) else { break }
+            offset = Int(nextOffset)
+        }
+        guard sawFmt, channels > 0, sampleRate > 0, bitsPerSample > 0, let dataOffset else { return nil }
+        let bytesPerSample = Int(channels) * Int(bitsPerSample) / 8
+        let byteRate = Double(sampleRate) * Double(bytesPerSample)
         guard byteRate > 0 else { return nil }
         let fileSize = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
-        // Canonical 44-byte header written by TTSEngine; fall back to parsed PCM.
-        let pcmBytes = fileSize > 44 ? Double(fileSize - 44) : Double(info.pcm.count)
-        return pcmBytes / byteRate
+        let availableBytes = max(0, fileSize - Int64(dataOffset))
+        let pcmBytes: Int64 = dataChunkSize > 0
+            ? min(Int64(dataChunkSize), availableBytes > 0 ? availableBytes : Int64(dataChunkSize))
+            : availableBytes
+        return Double(pcmBytes) / byteRate
     }
 
     static func duration(of wavData: Data) -> TimeInterval? {

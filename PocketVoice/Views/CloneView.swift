@@ -224,7 +224,7 @@ struct CloneView: View {
                     Label(quality.summary, systemImage: quality.isUsable ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
                         .font(.caption).foregroundStyle(quality.isUsable ? .green : .orange)
                 }
-                Text("Please read aloud / confirm: \u201C\(CloneSafety.consentPhrase)\u201D")
+                Text("Please read aloud / confirm: \u{201C}\(CloneSafety.consentPhrase)\u{201D}")
                     .font(.caption).foregroundStyle(.secondary)
                 Toggle(isOn: $hasConsent) {
                     Text("I confirm the consent statement above")

@@ -133,6 +133,19 @@ struct AboutView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Library audio format")
+                        .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    Picker("Library audio format", selection: Binding(
+                        get: { LibraryAudioFormat.preferred },
+                        set: { LibraryAudioFormat.preferred = $0 }
+                    )) {
+                        ForEach(LibraryAudioFormat.allCases) { Text($0.title).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    Text("M4A is ~6x smaller. Convert existing clips from Library \u{2192} \u{2026} \u{2192} Convert to M4A. Silence is trimmed and loudness normalised on save.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 storageRow(
                     icon: "arrow.down.circle.fill",
                     title: "Offline library",

@@ -300,6 +300,7 @@ struct LibraryView: View {
                 HStack(spacing: 10) {
                     if clip.isDownloaded {
                         Button {
+                            if let rate = clip.preferredRate { appState.player.playbackRate = rate }
                             appState.player.toggle(
                                 url: url,
                                 key: clip.id.uuidString,
@@ -361,6 +362,16 @@ struct LibraryView: View {
                             }
                             ShareLink(item: url) {
                                 Label("Share audio", systemImage: "square.and.arrow.up")
+                            }
+                            if clip.filename.lowercased().hasSuffix(".wav") {
+                                Button {
+                                    Task {
+                                        do { try await appState.libraryStore.convertToM4A(clip); noticeMessage = "Converted to compact M4A." }
+                                        catch { errorMessage = "M4A conversion failed: \(error.localizedDescription)" }
+                                    }
+                                } label: {
+                                    Label("Convert to M4A (compact)", systemImage: "arrow.down.circle")
+                                }
                             }
                             Button {
                                 clipToExport = clip
@@ -444,6 +455,11 @@ struct LibraryView: View {
         let resolved = resolveVoice(for: clip)
         do {
             let synthesis = try await appState.engine.synthesizeLong(text: clip.text, voice: resolved.voice) { _, _ in }
+            defer {
+                if !synthesis.fromCache {
+                    try? FileManager.default.removeItem(at: synthesis.url)
+                }
+            }
             let restored = try appState.libraryStore.restoreDownload(clip, wavFileURL: synthesis.url)
             if restored && resolved.usedFallback {
                 noticeMessage = "The original voice “\(clip.voiceName)” is no longer available, so this clip was regenerated with \(resolved.voice.name)."

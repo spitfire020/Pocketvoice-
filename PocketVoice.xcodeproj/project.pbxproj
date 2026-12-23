@@ -18,6 +18,7 @@
 		3491CAFC30A749A8FD88794C /* TTSEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02917BB95567B64F03B4DA72 /* TTSEngine.swift */; };
 		5EDFE3D26AC867EB8262AF14 /* AudioRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4B803936CF5AB88652D62FBD /* AudioRecorder.swift */; };
 		DD3928DC30A871FED27B10D8 /* AudioPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 15A948D7CEDBDF20A29600AB /* AudioPlayer.swift */; };
+		A1B2C3D4E5F60718293A4B5C /* AudioProcessing.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B5D /* AudioProcessing.swift */; };
 		9418F60E444A93EB704BA880 /* LiveStreamPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 56DB2884448C9871D59DA890 /* LiveStreamPlayer.swift */; };
 		702B24F0B42591BE84A223F8 /* Stores.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA0EDD6EF9F014A1F9F1E803 /* Stores.swift */; };
 		5CCD20710274115763AB5298 /* ArticleExtractor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1E7113D06C9BC87252E6F8D5 /* ArticleExtractor.swift */; };
@@ -33,6 +34,9 @@
 		70E2D22D181D98587D326D83 /* FluidAudio in Frameworks */ = {isa = PBXBuildFile; productRef = 049C6438C9FC554EC1B45D0C /* FluidAudio */; };
 		B970088EEAF0BD22E61B301F /* ShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 960853BAAC23CE1F163D1D52 /* ShareViewController.swift */; };
 		69148F953E50072483E3DE46 /* PocketVoiceShare.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = 075D64541CA856F7EF509BB3 /* PocketVoiceShare.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		4393DF0C69F5C8ECD6BEEC75 /* VoiceControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = EC9095E77B09E277FC2032C5 /* VoiceControls.swift */; };
+		5482840ABEBDFEF33080459C /* AdvancedImporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 38B50BBB5C9D1AD11F228A05 /* AdvancedImporter.swift */; };
+		F15D641CE0D294AA470A9C24 /* DocumentScanView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EBDB21B957B9871A0AB7AAC7 /* DocumentScanView.swift */; };
 		88A21021B3BEEC8BE38B51A8 /* NowPlayingAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F825C23058C7D63B1F814AB /* NowPlayingAttributes.swift */; };
 		76FBFD00F27BA49BA2C197B2 /* NowPlayingActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8145B8D821A597116EB467B /* NowPlayingActivity.swift */; };
 		4E6126F2265B6954EFD930CE /* PlatformIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7AD4E475598EFAAA1F14B31F /* PlatformIntents.swift */; };
@@ -86,6 +90,7 @@
 		02917BB95567B64F03B4DA72 /* TTSEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TTSEngine.swift; sourceTree = "<group>"; };
 		4B803936CF5AB88652D62FBD /* AudioRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioRecorder.swift; sourceTree = "<group>"; };
 		15A948D7CEDBDF20A29600AB /* AudioPlayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioPlayer.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F60718293A4B5D /* AudioProcessing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioProcessing.swift; sourceTree = "<group>"; };
 		56DB2884448C9871D59DA890 /* LiveStreamPlayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveStreamPlayer.swift; sourceTree = "<group>"; };
 		BA0EDD6EF9F014A1F9F1E803 /* Stores.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Stores.swift; sourceTree = "<group>"; };
 		1E7113D06C9BC87252E6F8D5 /* ArticleExtractor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArticleExtractor.swift; sourceTree = "<group>"; };
@@ -105,6 +110,9 @@
 		CB2851B43DBBADEE2FDCEFEA /* PocketVoiceShare.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = PocketVoiceShare.entitlements; sourceTree = "<group>"; };
 		075D64541CA856F7EF509BB3 /* PocketVoiceShare.appex */ = {isa = PBXFileReference; explicitFileType = wrapper.app-extension; includeInIndex = 0; path = PocketVoiceShare.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		F5BF48AA40CAD7891EB709FC /* PocketVoice.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = PocketVoice.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		EC9095E77B09E277FC2032C5 /* VoiceControls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceControls.swift; sourceTree = "<group>"; };
+		38B50BBB5C9D1AD11F228A05 /* AdvancedImporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AdvancedImporter.swift; sourceTree = "<group>"; };
+		EBDB21B957B9871A0AB7AAC7 /* DocumentScanView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DocumentScanView.swift; sourceTree = "<group>"; };
 		7F825C23058C7D63B1F814AB /* NowPlayingAttributes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NowPlayingAttributes.swift; sourceTree = "<group>"; };
 		F8145B8D821A597116EB467B /* NowPlayingActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NowPlayingActivity.swift; sourceTree = "<group>"; };
 		7AD4E475598EFAAA1F14B31F /* PlatformIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlatformIntents.swift; sourceTree = "<group>"; };
@@ -164,10 +172,13 @@
 				02917BB95567B64F03B4DA72 /* TTSEngine.swift */,
 				4B803936CF5AB88652D62FBD /* AudioRecorder.swift */,
 				15A948D7CEDBDF20A29600AB /* AudioPlayer.swift */,
+				A1B2C3D4E5F60718293A4B5D /* AudioProcessing.swift */,
 				56DB2884448C9871D59DA890 /* LiveStreamPlayer.swift */,
 				BA0EDD6EF9F014A1F9F1E803 /* Stores.swift */,
 				1E7113D06C9BC87252E6F8D5 /* ArticleExtractor.swift */,
 				602F602C4EF05A021BCE1584 /* WAVStitcher.swift */,
+				38B50BBB5C9D1AD11F228A05 /* AdvancedImporter.swift */,
+				EC9095E77B09E277FC2032C5 /* VoiceControls.swift */,
 				F3925E58B1305234EE6AE906 /* CloneSafety.swift */,
 				7F825C23058C7D63B1F814AB /* NowPlayingAttributes.swift */,
 				F8145B8D821A597116EB467B /* NowPlayingActivity.swift */,
@@ -188,6 +199,7 @@
 				EC4FE78CF3BA4820EB58B582 /* LibraryView.swift */,
 				43E964B4B05E14E2D0DD1C90 /* AboutView.swift */,
 				4B999AD3E6E86E514C447F71 /* PlayerView.swift */,
+				EBDB21B957B9871A0AB7AAC7 /* DocumentScanView.swift */,
 				6E73F7EFAA21622E629FD050 /* PhraseBoardView.swift */,
 			);
 			path = Views;
@@ -376,12 +388,16 @@
 				AA10000130A749A8FD887901 /* BackgroundGeneration.swift in Sources */,
 				5EDFE3D26AC867EB8262AF14 /* AudioRecorder.swift in Sources */,
 				DD3928DC30A871FED27B10D8 /* AudioPlayer.swift in Sources */,
+				A1B2C3D4E5F60718293A4B5C /* AudioProcessing.swift in Sources */,
 				9418F60E444A93EB704BA880 /* LiveStreamPlayer.swift in Sources */,
 				702B24F0B42591BE84A223F8 /* Stores.swift in Sources */,
 				5CCD20710274115763AB5298 /* ArticleExtractor.swift in Sources */,
 				74CA6C809B2B80CBC4020EF3 /* WAVStitcher.swift in Sources */,
 				D0C1A0012B3C4D5E6F700001 /* DocumentImporter.swift in Sources */,
 				18453E80CCD26C1528DB9FAF /* SpeakView.swift in Sources */,
+				F15D641CE0D294AA470A9C24 /* DocumentScanView.swift in Sources */,
+				5482840ABEBDFEF33080459C /* AdvancedImporter.swift in Sources */,
+				4393DF0C69F5C8ECD6BEEC75 /* VoiceControls.swift in Sources */,
 				B6817D4C5191E0900AE33814 /* CloneView.swift in Sources */,
 				2A063FB7DCB7566136CFAB1C /* PhraseBoardView.swift in Sources */,
 				D288C92D1786980986A04D4A /* CloneSafety.swift in Sources */,
@@ -471,6 +487,7 @@
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_NSCameraUsageDescription = "PocketVoice scans pages with the camera and reads them aloud on this device. Scans never leave your phone.";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "PocketVoice records a short sample of your voice so it can clone it on this device. Recordings never leave your phone.";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = UIInterfaceOrientationPortrait;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
@@ -498,6 +515,7 @@
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_NSCameraUsageDescription = "PocketVoice scans pages with the camera and reads them aloud on this device. Scans never leave your phone.";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "PocketVoice records a short sample of your voice so it can clone it on this device. Recordings never leave your phone.";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = UIInterfaceOrientationPortrait;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";

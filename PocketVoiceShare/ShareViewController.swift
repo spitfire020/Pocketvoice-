@@ -120,11 +120,17 @@ final class ShareViewController: UIViewController {
     private func loadURLString(from providers: [NSItemProvider]) async -> String? {
         for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
             if let item = await loadItem(from: provider, identifier: UTType.url.identifier) {
-                if let url = item as? URL, url.scheme == "http" || url.scheme == "https" {
+                if let url = item as? URL,
+                   let scheme = url.scheme?.lowercased(),
+                   scheme == "http" || scheme == "https",
+                   let host = url.host, !host.isEmpty {
                     return url.absoluteString
                 }
                 if let string = item as? String,
-                   let url = URL(string: string), url.scheme == "http" || url.scheme == "https" {
+                   let url = URL(string: string),
+                   let scheme = url.scheme?.lowercased(),
+                   scheme == "http" || scheme == "https",
+                   let host = url.host, !host.isEmpty {
                     return url.absoluteString
                 }
             }
@@ -317,14 +323,18 @@ final class ShareViewController: UIViewController {
 
     private func store(urlString: String?, text: String?) {
         let storedText = text.map { String($0.prefix(Self.maxStoredCharacters)) }
-        if let defaults = UserDefaults(suiteName: Self.appGroupID) {
+        var storedInAppGroup = false
+        if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: Self.appGroupID) != nil,
+           let defaults = UserDefaults(suiteName: Self.appGroupID) {
             defaults.set(urlString, forKey: Self.pendingURLKey)
             defaults.set(storedText, forKey: Self.pendingTextKey)
+            storedInAppGroup = true
         }
-        // Clipboard fallback: if the App Group is unavailable or the deep
-        // link fails, the user can still paste into PocketVoice.
         fallbackCopyValue = storedText ?? urlString
-        UIPasteboard.general.string = fallbackCopyValue
+        if !storedInAppGroup, let fallbackCopyValue {
+            UIPasteboard.general.string = fallbackCopyValue
+        }
+        copyButton.setTitle(storedInAppGroup ? "Also copy" : "Copy again", for: .normal)
         copyButton.isHidden = fallbackCopyValue == nil
     }
 
