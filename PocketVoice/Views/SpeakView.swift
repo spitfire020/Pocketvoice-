@@ -942,8 +942,7 @@ struct SpeakView: View {
                 voiceID: generatedVoiceID,
                 voicePresetID: generatedVoicePresetID,
                 sourceURL: generatedSourceURL,
-                sourceTitle: generatedSourceTitle,
-                preferredRate: appState.player.playbackRate
+                sourceTitle: generatedSourceTitle
             )
             savedToLibrary = true
         } catch {
