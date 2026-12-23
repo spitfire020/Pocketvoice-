@@ -106,7 +106,7 @@ final class AudioPlayer: NSObject {
             player.delegate = self
             player.enableRate = true
             player.rate = playbackRate
-            if startAt > 1, startAt < player.duration - 2 {
+            if startAt > 0.25, startAt < player.duration - 0.25 {
                 player.currentTime = startAt
             }
             guard player.play() else {
@@ -225,6 +225,7 @@ final class AudioPlayer: NSObject {
         sleepTimer?.invalidate()
         sleepTimer = nil
         sleepTimerEndsAt = nil
+        player?.volume = 1
         guard let minutes else { return }
         let ends = Date().addingTimeInterval(TimeInterval(minutes * 60))
         sleepTimerEndsAt = ends
@@ -237,6 +238,14 @@ final class AudioPlayer: NSObject {
         }
     }
 
+    /// Fades volume out over the last 30 seconds of the sleep timer.
+    private func updateSleepFade() {
+        guard let player else { return }
+        guard let ends = sleepTimerEndsAt else { if player.volume != 1 { player.volume = 1 }; return }
+        let remaining = ends.timeIntervalSinceNow
+        player.volume = remaining >= 30 ? 1 : max(0, Float(remaining / 30))
+    }
+
     // MARK: - Progress / resume
 
     private func startProgressTimer() {
@@ -245,6 +254,7 @@ final class AudioPlayer: NSObject {
             Task { @MainActor in
                 guard let self, let player = self.player else { return }
                 self.currentTime = player.currentTime
+                self.updateSleepFade()
                 self.reportPosition(force: false)
             }
         }

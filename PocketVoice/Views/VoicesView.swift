@@ -19,6 +19,16 @@ struct VoicesView: View {
                             ErrorBanner(message: errorMessage)
                         }
 
+                        if !appState.voiceStore.favouriteVoices.isEmpty {
+                            SectionTitle(
+                                title: "Favourites",
+                                subtitle: "Your starred voices, ready to use."
+                            )
+                            ForEach(Array(appState.voiceStore.favouriteVoices.enumerated()), id: \.offset) { _, voice in
+                                voiceCard(voice)
+                            }
+                        }
+
                         SectionTitle(
                             title: "My cloned voices",
                             subtitle: appState.voiceStore.clonedVoices.isEmpty
@@ -115,6 +125,19 @@ struct VoicesView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+
+                Button {
+                    appState.voiceStore.toggleFavourite(voice)
+                } label: {
+                    Image(systemName: appState.voiceStore.isFavourite(voice)
+                          ? "star.fill" : "star")
+                        .font(.title3)
+                        .foregroundStyle(appState.voiceStore.isFavourite(voice)
+                                         ? Color.yellow : Color.secondary)
+                }
+                .accessibilityLabel(appState.voiceStore.isFavourite(voice)
+                    ? "Remove \(voice.name) from favourites"
+                    : "Add \(voice.name) to favourites")
 
                 Button {
                     startPreview(voice, key: key)

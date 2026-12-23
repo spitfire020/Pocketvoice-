@@ -10,6 +10,7 @@ struct PlayerView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var scrubPosition: Double?
     @State private var scrubClipKey: String?
+    @State private var docSearch = ""
 
     private let speeds: [Float] = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
 
@@ -26,6 +27,9 @@ struct PlayerView: View {
                         optionsRow
                         if !appState.player.queue.isEmpty {
                             queueSection
+                        }
+                        if let clip = currentClip {
+                            navigationSection(clip)
                         }
                     }
                     .padding(.horizontal, 24)
@@ -188,6 +192,41 @@ struct PlayerView: View {
         }
     }
 
+    private var currentClip: LibraryClip? {
+        guard let key = appState.player.playingKey, let id = UUID(uuidString: key) else { return nil }
+        return appState.libraryStore.clips.first { $0.id == id }
+    }
+    private func navigationSection(_ clip: LibraryClip) -> some View {
+        Card {
+            VStack(alignment: .leading, spacing: 12) {
+                SectionTitle(title: "Bookmarks & chapters")
+                Button {
+                    appState.libraryStore.addBookmark(clip, position: appState.player.currentTime, label: "Bookmark at \(timeString(appState.player.currentTime))")
+                } label: { Label("Add bookmark here", systemImage: "bookmark") }
+                ForEach(clip.bookmarks) { mark in
+                    HStack {
+                        Button { appState.player.seek(to: mark.positionSeconds) } label: {
+                            Label("\(mark.label) · \(timeString(mark.positionSeconds))", systemImage: "bookmark.fill").font(.subheadline)
+                        }
+                        Spacer()
+                        Button { appState.libraryStore.removeBookmark(clip, bookmarkID: mark.id) } label: { Image(systemName: "trash") }
+                            .accessibilityLabel("Delete bookmark")
+                    }
+                }
+                ForEach(DocumentNavigation.chapters(in: clip.text)) { chapter in
+                    Button { appState.player.seek(to: chapter.fraction * appState.player.duration) } label: {
+                        Label(chapter.title, systemImage: "list.bullet.rectangle").font(.subheadline).lineLimit(1)
+                    }
+                }
+                TextField("Search in document", text: $docSearch).textFieldStyle(.roundedBorder)
+                ForEach(Array(DocumentNavigation.search(docSearch, in: clip.text).enumerated()), id: \.offset) { _, hit in
+                    Button { appState.player.seek(to: hit.fraction * appState.player.duration) } label: {
+                        Text(hit.snippet).font(.caption).foregroundStyle(.secondary).lineLimit(2).multilineTextAlignment(.leading)
+                    }
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
     private var queueSection: some View {
         Card {
             VStack(alignment: .leading, spacing: 10) {
