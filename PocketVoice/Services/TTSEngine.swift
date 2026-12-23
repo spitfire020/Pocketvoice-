@@ -277,6 +277,17 @@ final class TTSEngine {
         onFrame: (([Float]) -> Void)? = nil
     ) async throws -> (url: URL, fromCache: Bool) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { throw EngineError.emptyText }
+                        let cacheURL = Self.synthesisCacheURL(text: trimmed, voice: voice, precision: precision)
+                                if FileManager.default.fileExists(atPath: cacheURL.path) {
+                                            progress(1, 1)
+                                                        return (cacheURL, true)
+                                                                }
+                                                                        let manager = try await requireManager()
+                                                                                idleUnloadTask?.cancel()
+                                                                                        try Task.checkCancellation()
+
+                                                                                                let stream: AsyncThrowingStream<PocketTtsSynthesizer.AudioFrame, Elet trimmed = PronunciationStore.shared.apply(to: text).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw EngineError.emptyText }
         let cacheURL = Self.synthesisCacheURL(text: trimmed, voice: voice, precision: precision)
         if FileManager.default.fileExists(atPath: cacheURL.path) {
