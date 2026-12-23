@@ -24,6 +24,7 @@ struct SpeakView: View {
     @State private var savedToLibrary = false
     @State private var errorMessage: String?
     @State private var isImportingText = false
+    @AppStorage("streamWhileGenerating") private var streamWhileGenerating = true
 
     private let maxCharacters = ArticleExtractor.maxCharacters
     private static let maxImportBytes = 2_000_000
@@ -44,9 +45,16 @@ struct SpeakView: View {
                             extractSuggestion
                         }
 
+                        Toggle(isOn: $streamWhileGenerating) {
+                            Label("Play audio live while generating", systemImage: "dot.radiowaves.left.and.right")
+                                .font(.subheadline)
+                        }
+                        .tint(Theme.accent)
+                        .accessibilityLabel("Play audio live while generating")
+
                         PrimaryButton(
                             title: generateButtonTitle,
-                            systemImage: "waveform",
+                            systemImage: streamWhileGenerating ? "play.fill" : "waveform",
                             isLoading: isGenerating,
                             isEnabled: !trimmedText.isEmpty && text.count <= maxCharacters
                         ) {
@@ -65,11 +73,32 @@ struct SpeakView: View {
                                     Text("Generating part \(min(chunkProgress.done + 1, chunkProgress.total)) of \(chunkProgress.total)…")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
+                                } else if appState.liveStream.isActive {
+                                    Text("Streaming audio live…")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
                                 }
                                 Button("Cancel generation", role: .destructive) {
+                                    appState.liveStream.stop()
                                     generationTask?.cancel()
                                 }
                                 .font(.caption.weight(.semibold))
+                            }
+                            .transition(.opacity)
+                        } else if appState.liveStream.isActive {
+                            Card {
+                                HStack(spacing: 12) {
+                                    WaveformView(isActive: true, barCount: 12)
+                                        .frame(width: 48)
+                                    Text("Finishing live playback…")
+                                        .font(.subheadline.weight(.medium))
+                                    Spacer()
+                                    Button("Stop") {
+                                        appState.liveStream.stop()
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .tint(Theme.accent)
+                                }
                             }
                             .transition(.opacity)
                         }
@@ -98,6 +127,15 @@ struct SpeakView: View {
                 allowsMultipleSelection: false
             ) { result in
                 handleTextImport(result)
+            }
+            .onAppear {
+                consumePendingDeepLink()
+            }
+            .onChange(of: appState.pendingExtractURL) { _, _ in
+                consumePendingDeepLink()
+            }
+            .onChange(of: appState.pendingSpeakText) { _, _ in
+                consumePendingDeepLink()
             }
         }
     }
@@ -484,7 +522,10 @@ struct SpeakView: View {
         }
     }
 
-    private func clearGeneratedResult() {
+    private func clearGeneratedResult(stopLiveStream: Bool = true) {
+        if stopLiveStream && appState.liveStream.isActive {
+            appState.liveStream.stop()
+        }
         if appState.player.playingKey == "speak-preview" {
             appState.player.stop()
         }
@@ -529,6 +570,27 @@ struct SpeakView: View {
         return dir.appendingPathComponent("\(baseName).wav")
     }
 
+    private func consumePendingDeepLink() {
+        if let pendingURL = appState.pendingExtractURL {
+            appState.pendingExtractURL = nil
+            urlText = pendingURL
+            showURLField = true
+            Task { await extract(from: pendingURL) }
+            return
+        }
+        if let pendingText = appState.pendingSpeakText {
+            appState.pendingSpeakText = nil
+            clearGeneratedResult()
+            let capped = pendingText.count > maxCharacters
+                ? String(pendingText.prefix(maxCharacters))
+                : pendingText
+            withAnimation {
+                text = capped
+                extractedSource = nil
+            }
+        }
+    }
+
     private func generate() async {
         errorMessage = nil
         savedToLibrary = false
@@ -543,10 +605,25 @@ struct SpeakView: View {
         let inputText = trimmedText
         let voice = appState.selectedVoice
         let sourceSnapshot = extractedSource
+        let streamTitle = sourceSnapshot?.title ?? "Generated speech · \(voice.name)"
+
+        var didStartStream = false
+        if streamWhileGenerating {
+            appState.player.stop()
+            didStartStream = appState.liveStream.start(title: streamTitle, subtitle: voice.name)
+        }
+
         do {
-            let wavData = try await appState.engine.synthesizeLong(text: inputText, voice: voice) { done, total in
-                chunkProgress = (done, total)
-            }
+            let wavData = try await appState.engine.synthesizeLong(
+                text: inputText,
+                voice: voice,
+                progress: { done, total in
+                    chunkProgress = (done, total)
+                },
+                onFrame: didStartStream ? { samples in
+                    appState.liveStream.enqueue(samples: samples)
+                } : nil
+            )
             try Task.checkCancellation()
             let url = try makeShareableTempURL(
                 title: sourceSnapshot?.title,
@@ -554,7 +631,11 @@ struct SpeakView: View {
                 voiceName: voice.name
             )
             try wavData.write(to: url, options: .atomic)
-            clearGeneratedResult()
+            if didStartStream {
+                appState.liveStream.finishScheduling()
+            }
+            // Clear only the old file/state; don't interrupt the live tail playback.
+            clearGeneratedResult(stopLiveStream: false)
             generatedURL = url
             appState.activeSpeakURL = url
             generatedText = inputText
@@ -566,8 +647,14 @@ struct SpeakView: View {
             generatedSourceTitle = sourceSnapshot?.title
             generatedSourceDomain = sourceSnapshot?.domain
         } catch is CancellationError {
+            if didStartStream {
+                appState.liveStream.stop()
+            }
             return
         } catch {
+            if didStartStream {
+                appState.liveStream.stop()
+            }
             errorMessage = error.localizedDescription
         }
     }

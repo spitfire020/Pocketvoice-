@@ -29,8 +29,18 @@ Cost: **₹0**. Limit: with a free Apple ID the installed app expires every
    Both sign the app with your free Apple ID at install time. Enable
    Developer Mode on the iPhone if prompted
    (Settings → Privacy & Security → Developer Mode).
-6. First launch downloads the Pocket TTS English model (~766 MB) —
-   use Wi-Fi. After that the app works fully offline.
+6. First launch downloads the Pocket TTS English model (~550 MB compact
+   `int8` or ~767 MB full `fp16`) — use Wi-Fi. After that the app works
+   fully offline.
+7. **Share Extension & sideloading caveats** — the unsigned `.ipa` embeds
+   `PocketVoiceShare.appex` (**Read with PocketVoice** in Safari's share
+   sheet) using App Group `group.com.vignesh.pocketvoice`. AltStore and
+   SideStore handle embedded extensions and rewrite App Groups; Sideloadly
+   or free Apple IDs may consume an extra App ID (toward the 10/week limit)
+   or require removing extensions. If the App Group isn't available after
+   sideloading, the extension automatically copies the link or text to the
+   clipboard, and you can still launch PocketVoice from Shortcuts using
+   `pocketvoice://extract?url=<https-url>` or `pocketvoice://speak?text=<text>`.
 
 If the build fails, open the failed step's log, copy the error, and check
 `PocketVoice/Services/TTSEngine.swift` — fixes are usually one-liners, and

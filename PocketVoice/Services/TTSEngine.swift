@@ -198,7 +198,8 @@ final class TTSEngine {
     func synthesizeLong(
         text: String,
         voice: VoiceProfile,
-        progress: @escaping (Int, Int) -> Void
+        progress: @escaping (Int, Int) -> Void,
+        onFrame: (([Float]) -> Void)? = nil
     ) async throws -> Data {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw EngineError.emptyText }
@@ -223,6 +224,7 @@ final class TTSEngine {
         for try await frame in stream {
             try Task.checkCancellation()
             allSamples.append(contentsOf: frame.samples)
+            onFrame?(frame.samples)
             if frame.chunkIndex != lastChunkIndex || frame.chunkCount != lastChunkCount {
                 lastChunkIndex = frame.chunkIndex
                 lastChunkCount = max(1, frame.chunkCount)

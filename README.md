@@ -8,7 +8,10 @@ generated audio never leave the phone.
 ## Features
 
 - **Speak** — type or paste English text, pick a preset or cloned voice,
-  generate, play, save offline, share/export the WAV.
+  generate, play, save offline, share/export the WAV. Optional **Play audio
+  live while generating** toggle streams 24 kHz audio through
+  `AVAudioEngine` as frames arrive while still capturing the full
+  normalized WAV for replay, saving, and sharing.
 - **Extract text from a URL** — paste an article link (or paste it into the
   editor and accept the prompt); the page is fetched on-device with
   URLSession and readable text is extracted locally (scripts/nav/header/
@@ -16,6 +19,13 @@ generated audio never leave the phone.
   Review/edit the title + text before generating; the source domain is
   shown and saved with the clip. Long articles stream in one continuous
   pass with per-chunk progress, cancellation, and uniform loudness.
+- **Safari Share Extension & deep links** — share a web page link or text
+  from Safari using **Read with PocketVoice** (`PocketVoiceShare` target).
+  Shared items are handed off through the `group.com.vignesh.pocketvoice`
+  App Group container when you open PocketVoice (with an automatic
+  clipboard fallback if the entitlement is unavailable). Shortcuts and
+  bookmarks can also open `pocketvoice://extract?url=<https-url>` or
+  `pocketvoice://speak?text=<text>`.
 - **Import text** from `.txt` / `.md` files, with word count and estimated
   listening time before generating.
 - **Clone** — record 5–10 s with a suggested script (live microphone level
@@ -73,20 +83,23 @@ obviously needs the network for the page itself).
    (Settings → General → VPN & Device Management).
 4. First launch shows onboarding while the English Pocket TTS model pack
    downloads. FluidAudio's docs put the English pack at roughly
-   **550 MB (int8) to 766 MB (fp16 default)** on disk, and a fresh download
+   **550 MB (int8) to 767 MB (fp16 default)** on disk, and a fresh download
    may pull both FlowLM variants before pruning; the voice-cloning encoder
-   downloads separately on first clone. There is no documented progress
-   callback on `PocketTtsManager.initialize()`, so the app shows an
-   indeterminate preparing state with retry on failure. After that,
+   downloads separately on first clone. A determinate progress bar is shown
+   during download via `PocketTtsResourceDownloader.ensureModels`, switching
+   to a loading indicator while CoreML compiles and loads models. After that,
    everything is offline.
 
 `project.yml` is an XcodeGen fallback (`brew install xcodegen &&
 xcodegen generate`) if the `.xcodeproj` ever needs regenerating; the
-committed project is primary. Note XcodeGen would generate
-`PocketVoice/Info.plist` from the properties in `project.yml`, whereas the
-committed project uses a generated Info.plist via `INFOPLIST_KEY_*` build
-settings (including the microphone usage description and the `audio`
-background mode).
+committed project is primary. Both targets use `GENERATE_INFOPLIST_FILE = YES`
+merged with partial Info.plist files (`PocketVoice/Info.plist` for the
+`pocketvoice://` URL scheme and `PocketVoiceShare/Info.plist` for the
+Share Extension activation rule), plus matching `.entitlements` files for
+`group.com.vignesh.pocketvoice`. If you change the bundle identifier,
+update `PocketVoiceShare`'s bundle ID (`<bundle-id>.ShareExtension`) and
+the App Group ID in both `.entitlements` files, `PocketVoiceApp.swift`,
+and `ShareViewController.swift`.
 
 ## How cloning works
 
@@ -160,12 +173,7 @@ controls, AirPlay) should still be smoke-tested on device after sideloading.
 
 ## Next steps
 
-- Compile on a Mac, fix any API drift in `TTSEngine.swift`, test on device
-  (model download, clone quality, background playback, lock-screen
-  controls).
-- App icon artwork; consider the int8 precision variant to halve the
-  download if the manager init exposes it in your resolved version.
-- A **share extension** ("Read with PocketVoice" from Safari) — deliberately
-  out of v1 scope.
-- Additional Pocket TTS language packs, streaming playback during
-  generation, and reading-progress highlighting.
+- Smoke-test on a physical iPhone (model download, `int8` vs `fp16`, live
+  streaming playback, Share Extension handoff, clone quality, background
+  playback, lock-screen controls).
+- Additional Pocket TTS language packs and reading-progress highlighting.
