@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// PocketVoice design system: a calm, premium consumer look built on a
 /// violet-to-cyan gradient, soft materials, and generous rounded corners.
@@ -32,17 +33,25 @@ enum Theme {
     static let controlRadius: CGFloat = 14
 }
 
+/// VoiceOver announcements for state changes that are otherwise visual only.
+enum AccessibilityAnnouncer {
+    static func announce(_ message: String) {
+        UIAccessibility.post(notification: .announcement, argument: message)
+    }
+}
+
 /// Subtle gradient wash behind every screen.
 struct AppBackground: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
         ZStack {
             Color(.systemBackground)
             LinearGradient(
                 colors: [
-                    Theme.accent.opacity(colorScheme == .dark ? 0.22 : 0.12),
-                    Theme.accentSecondary.opacity(colorScheme == .dark ? 0.10 : 0.06),
+                    Theme.accent.opacity(reduceTransparency ? 0 : (colorScheme == .dark ? 0.22 : 0.12)),
+                    Theme.accentSecondary.opacity(reduceTransparency ? 0 : (colorScheme == .dark ? 0.10 : 0.06)),
                     Color.clear,
                 ],
                 startPoint: .topLeading,
@@ -55,13 +64,14 @@ struct AppBackground: View {
 
 /// Rounded material card with a soft shadow.
 struct Card<Content: View>: View {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @ViewBuilder var content: Content
 
     var body: some View {
         content
             .padding(16)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
-            .shadow(color: .black.opacity(0.06), radius: 14, x: 0, y: 6)
+            .background(reduceTransparency ? AnyShapeStyle(Color(.secondarySystemBackground)) : AnyShapeStyle(.regularMaterial), in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+            .shadow(color: .black.opacity(reduceTransparency ? 0 : 0.06), radius: 14, x: 0, y: 6)
     }
 }
 
@@ -88,6 +98,7 @@ struct PrimaryButton: View {
             .foregroundStyle(.white)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 14)
+            .frame(minHeight: 44)
             .background(
                 isEnabled ? AnyShapeStyle(Theme.gradient) : AnyShapeStyle(Color.gray.opacity(0.4)),
                 in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
@@ -103,11 +114,12 @@ struct PrimaryButton: View {
 }
 
 struct PressableButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed ? 0.97 : 1)
+            .scaleEffect(reduceMotion ? 1 : (configuration.isPressed ? 0.97 : 1))
             .opacity(configuration.isPressed ? 0.9 : 1)
-            .animation(.spring(response: 0.25, dampingFraction: 0.7), value: configuration.isPressed)
+            .animation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.7), value: configuration.isPressed)
     }
 }
 
@@ -150,9 +162,10 @@ struct WaveformView: View {
     var barCount = 28
     /// Optional normalized amplitude (0...1) for live microphone metering.
     var level: Float? = nil
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isActive)) { timeline in
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isActive || reduceMotion)) { timeline in
             let time = timeline.date.timeIntervalSinceReferenceDate
             HStack(alignment: .center, spacing: 3) {
                 ForEach(0..<barCount, id: \.self) { index in
@@ -162,13 +175,14 @@ struct WaveformView: View {
                 }
             }
             .frame(height: 44)
-            .animation(.easeInOut(duration: 0.2), value: isActive)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: isActive)
         }
         .accessibilityHidden(true)
     }
 
     private func barHeight(index: Int, time: TimeInterval) -> CGFloat {
         guard isActive else { return 5 }
+        if reduceMotion { return 18 }
         let phase = Double(index) * 0.55
         let wave = sin(time * 6 + phase) * 0.5 + sin(time * 9.3 + phase * 1.7) * 0.3 + 0.8
         let amplitude: Double

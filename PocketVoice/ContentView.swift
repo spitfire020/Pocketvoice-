@@ -103,6 +103,7 @@ struct ContentView: View {
 private struct NowPlayingBarInset: ViewModifier {
     @Environment(AppState.self) private var appState
     @Binding var showPlayer: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
         content
@@ -114,7 +115,7 @@ private struct NowPlayingBarInset: ViewModifier {
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
-            .animation(.spring(response: 0.35, dampingFraction: 0.85), value: appState.player.playingKey != nil)
+            .animation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.85), value: appState.player.playingKey != nil)
     }
 }
 
@@ -131,15 +132,23 @@ struct NowPlayingBar: View {
     var onOpen: () -> Void
 
     var body: some View {
+        VStack(spacing: 6) {
         HStack(spacing: 10) {
             Button(action: onOpen) {
                 HStack(spacing: 12) {
                     WaveformView(isActive: appState.player.isPlaying, barCount: 12)
                         .frame(width: 48)
-                    Text(appState.player.nowPlayingTitle ?? "Playing")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(appState.player.nowPlayingTitle ?? "Playing")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        if appState.player.playbackRate != 1 {
+                            Text(String(format: "%.2g×", appState.player.playbackRate))
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                     Spacer()
                 }
                 .contentShape(Rectangle())
@@ -158,6 +167,8 @@ struct NowPlayingBar: View {
                 Image(systemName: appState.player.isPlaying ? "pause.circle.fill" : "play.circle.fill")
                     .font(.title2)
                     .foregroundStyle(Theme.accent)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
             .accessibilityLabel(appState.player.isPlaying ? "Pause playback" : "Resume playback")
 
@@ -167,8 +178,15 @@ struct NowPlayingBar: View {
                 Image(systemName: "xmark.circle.fill")
                     .font(.title3)
                     .foregroundStyle(.secondary)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
             .accessibilityLabel("Close player")
+        }
+        ProgressView(value: appState.player.duration > 0 ? min(max(appState.player.currentTime / appState.player.duration, 0), 1) : 0)
+            .tint(Theme.accent)
+            .accessibilityLabel("Playback progress")
+            .accessibilityValue("\(Int(appState.player.currentTime)) of \(Int(appState.player.duration)) seconds")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, useGlassChrome ? 4 : 8)
