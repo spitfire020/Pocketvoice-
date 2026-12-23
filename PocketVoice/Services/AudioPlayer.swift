@@ -322,6 +322,9 @@ final class AudioPlayer: NSObject {
 
     private func updateNowPlayingInfo() {
         updateRemoteCommandAvailability()
+        NowPlayingActivity.shared.update(
+            title: nowPlayingTitle, isPlaying: isPlaying,
+            elapsed: currentTime, duration: duration, clipKey: playingKey)
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: nowPlayingTitle ?? "PocketVoice",
             MPMediaItemPropertyArtist: nowPlayingSubtitle ?? "PocketVoice",
