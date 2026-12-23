@@ -2,13 +2,18 @@ import Foundation
 
 /// Extracts readable article text from a web page, entirely on-device with
 /// URLSession. No backend and no third-party reader service: the page is
-/// fetched directly, boilerplate (scripts, nav, header/footer, forms) is
-/// stripped, and the title plus paragraph/heading text is returned in order.
+/// fetched directly, boilerplate is stripped, and the title plus scored
+/// content blocks are returned.
 ///
-/// This is a lightweight hand-rolled extractor, not a full readability
-/// engine. JavaScript-rendered, paywalled, or login-walled pages will
-/// often yield little text; those cases surface a clear error and the user
-/// can paste text manually instead.
+/// Extraction is readability-like rather than a full DOM readability engine:
+/// semantic chrome (nav/header/footer/aside/forms), ad / cookie / promo /
+/// share / related-content containers are removed, `<article>` / `<main>`
+/// candidates are scored against the body, and paragraphs, headings, list
+/// items and quotes are kept by length and link density. Boilerplate lines
+/// are dropped, duplicates removed, and paragraph breaks preserved.
+/// JavaScript-rendered, paywalled, or bot-walled pages may still yield
+/// little text; those cases surface as `tooLittleText` so the UI can offer
+/// manual paste instead.
 struct ExtractedArticle {
     var title: String?
     var text: String
@@ -24,435 +29,404 @@ enum ArticleExtractionError: LocalizedError {
     case notHTML
     case tooLarge
     case tooLittleText
-    case timedOut
 
     var errorDescription: String? {
         switch self {
-        case .invalidURL:
-            return "That doesn't look like a valid URL. Check it and try again, or paste the text manually."
-        case .insecureURL:
-            return "Only https links are supported. Try the https version of the page, or paste the text manually."
-        case .network(let message):
-            return "Couldn't fetch the page: \(message) Check your connection, or paste the text manually."
-        case .httpStatus(let code):
-            return "The site returned an error (HTTP \(code)). It may block extraction or require login. You can paste the text manually instead."
-        case .notHTML:
-            return "That link isn't a web page PocketVoice can read. Paste the text manually instead."
-        case .tooLarge:
-            return "That page is too large to extract safely. Paste the article text manually instead."
+        case .invalidURL: return "That doesn't look like a valid web address."
+        case .insecureURL: return "Only https:// links can be extracted."
+        case .network(let message): return "Couldn't fetch that page: \(message)"
+        case .httpStatus(let code): return "That page returned HTTP \(code)."
+        case .notHTML: return "That link isn't a web page PocketVoice can read."
+        case .tooLarge: return "That page is too large to extract."
         case .tooLittleText:
-            return "Couldn't find readable article text on that page — it may need JavaScript, a login, or be behind a paywall. Paste the text manually instead."
-        case .timedOut:
-            return "The page took too long to load. Try again, or paste the text manually."
+            return "Couldn't find readable article text on that page. It may need JavaScript or a subscription — try pasting the text instead."
         }
     }
 }
 
 enum ArticleExtractor {
-    static let maxCharacters = 20_000
-    private static let minimumCharacters = 200
+    /// Hard cap on extracted characters handed to the speech pipeline.
+    static let maxCharacters = 60_000
     private static let maxResponseBytes = 5_000_000
+    private static let minimumTextCharacters = 200
 
-    /// Normalises user input into a fetchable https URL, or throws.
-    static func validatedURL(from raw: String) throws -> URL {
-        var candidate = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !candidate.isEmpty,
-              candidate.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else {
-            throw ArticleExtractionError.invalidURL
-        }
-        if !candidate.contains("://") {
-            candidate = "https://" + candidate
-        }
-        guard let url = URL(string: candidate),
+    /// Returns the URL when `text` is a single http(s) URL and nothing else.
+    static func looksLikeSingleURL(_ text: String) -> URL? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.contains(where: { $0.isWhitespace }),
+              let url = URL(string: trimmed),
               let scheme = url.scheme?.lowercased(),
-              let host = url.host, host.contains(".") else {
-            throw ArticleExtractionError.invalidURL
-        }
-        guard scheme == "https" else {
-            throw ArticleExtractionError.insecureURL
-        }
+              scheme == "http" || scheme == "https",
+              url.host != nil else { return nil }
         return url
     }
 
-    /// True when the whole string looks like a single URL (used to offer
-    /// extraction when a link is pasted into the text editor).
-    static func looksLikeSingleURL(_ raw: String) -> Bool {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
-              let url = try? validatedURL(from: trimmed),
-              let host = url.host else {
-            return false
+    static func extract(from url: URL) async throws -> ExtractedArticle {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            throw ArticleExtractionError.invalidURL
         }
-        let lower = trimmed.lowercased()
-        if lower.hasPrefix("https://") || lower.hasPrefix("http://") || lower.hasPrefix("www.") {
-            return true
-        }
-        if trimmed.contains("/") {
-            return true
-        }
-        guard let tld = host.split(separator: ".").last else { return false }
-        return (2...10).contains(tld.count) && tld.allSatisfy { $0.isASCII && $0.isLowercase }
-    }
-
-    static func extract(from rawURL: String) async throws -> ExtractedArticle {
-        let url = try validatedURL(from: rawURL)
+        guard scheme == "https" else { throw ArticleExtractionError.insecureURL }
 
         var request = URLRequest(url: url, timeoutInterval: 20)
-        request.setValue(
-            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
-            forHTTPHeaderField: "User-Agent"
-        )
+        request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) "
+            + "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+            forHTTPHeaderField: "User-Agent")
         request.setValue("text/html,application/xhtml+xml", forHTTPHeaderField: "Accept")
 
         let data: Data
         let response: URLResponse
         do {
-            let (bytes, urlResponse) = try await URLSession.shared.bytes(for: request)
-            response = urlResponse
-            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                throw ArticleExtractionError.httpStatus(http.statusCode)
-            }
-            if let mime = response.mimeType, !mime.lowercased().contains("html") {
-                throw ArticleExtractionError.notHTML
-            }
-            if response.expectedContentLength > Int64(maxResponseBytes) {
-                throw ArticleExtractionError.tooLarge
-            }
-            var buffer = Data()
-            if response.expectedContentLength > 0 {
-                buffer.reserveCapacity(Int(response.expectedContentLength))
-            }
-            for try await byte in bytes {
-                buffer.append(byte)
-                if buffer.count > maxResponseBytes {
-                    throw ArticleExtractionError.tooLarge
-                }
-            }
-            data = buffer
-        } catch let extractionError as ArticleExtractionError {
-            throw extractionError
-        } catch let error as URLError where error.code == .timedOut {
-            throw ArticleExtractionError.timedOut
+            (data, response) = try await URLSession.shared.data(for: request)
         } catch {
             throw ArticleExtractionError.network(error.localizedDescription)
         }
-
-        let encoding = textEncoding(from: response.textEncodingName)
-        let html = String(data: data, encoding: encoding) ?? String(decoding: data, as: UTF8.self)
-        let lowerHTML = html.lowercased()
-        guard lowerHTML.contains("<html") || lowerHTML.contains("<body") else {
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw ArticleExtractionError.httpStatus(http.statusCode)
+        }
+        guard data.count <= maxResponseBytes else { throw ArticleExtractionError.tooLarge }
+        if let mime = response.mimeType?.lowercased(),
+           mime != "text/html", mime != "application/xhtml+xml" {
             throw ArticleExtractionError.notHTML
         }
-
-        let finalURL = (response.url?.scheme?.lowercased() == "https") ? (response.url ?? url) : url
-        let article = parse(html: html, sourceURL: finalURL)
-        guard article.text.count >= minimumCharacters else {
-            throw ArticleExtractionError.tooLittleText
-        }
-        return article
+        let html = String(data: data, encoding: .utf8)
+            ?? String(data: data, encoding: .isoLatin1)
+            ?? String(data: data, encoding: .utf16)
+        guard let html else { throw ArticleExtractionError.notHTML }
+        return try parse(html: html, sourceURL: response.url ?? url)
     }
 
-    // MARK: - Parsing
+    // MARK: - Parsing (internal so it stays unit-testable without network)
 
-    static func parse(html: String, sourceURL: URL) -> ExtractedArticle {
-        // Strip comments FIRST so commented-out tags (e.g. `<!-- <script> -->`)
-        // cannot swallow real content.
-        var working = removingComments(in: html)
+    static func parse(html: String, sourceURL: URL) throws -> ExtractedArticle {
+        let title = extractTitle(from: html)
+        var cleaned = replacing(#"<!--[\s\S]*?-->"#, in: html, with: " ")
+        cleaned = removingBlocks(tags: ["script", "style", "noscript", "svg", "iframe",
+                                        "nav", "footer", "aside", "form", "button",
+                                        "select", "textarea", "dialog", "figure"],
+                                 from: cleaned)
 
-        // Drop non-content elements (preserving <header> inside <article>/<main>
-        // so headlines aren't accidentally removed).
-        for tag in ["script", "style", "noscript", "svg", "nav", "footer",
-                    "aside", "form", "button", "iframe", "figure", "figcaption"] {
-            working = removingBlocks(tag: tag, in: working)
-        }
-
-        let title = firstMatch(in: working, pattern: "<title\\b[^>]*>(.*?)</title>")
-            .map(cleanText)
-            .flatMap { $0.isEmpty ? nil : $0 }
-
-        // Prefer the longest <article>, then <main>, then <body>.
-        let articleScope = largestElement(tag: "article", in: working)
-        let mainScope = largestElement(tag: "main", in: working)
-        let scope: String
-        if let articleScope {
-            scope = articleScope
-        } else if let mainScope {
-            scope = mainScope
-        } else {
-            let body = largestElement(tag: "body", in: working) ?? working
-            scope = removingBlocks(tag: "header", in: body)
-        }
-
-        // Collect headings and paragraphs in document order.
-        var blocks: [String] = []
-        let blockPattern = "<(h1|h2|h3|p|li|blockquote)\\b[^>]*>(.*?)</\\1>"
-        if let regex = try? NSRegularExpression(
-            pattern: blockPattern,
-            options: [.caseInsensitive, .dotMatchesLineSeparators]
-        ) {
-            let range = NSRange(scope.startIndex..., in: scope)
-            for match in regex.matches(in: scope, range: range) {
-                guard match.numberOfRanges > 2,
-                      let tagRange = Range(match.range(at: 1), in: scope),
-                      let innerRange = Range(match.range(at: 2), in: scope) else { continue }
-                let tagName = scope[tagRange].lowercased()
-                let text = cleanText(String(scope[innerRange]))
-                let isHeading = tagName == "h1" || tagName == "h2" || tagName == "h3"
-                let minLen = isHeading ? 4 : 40
-                if text.count >= minLen {
-                    blocks.append(text)
-                }
+        // Prefer the best-scoring <article>/<main>/[role=main] candidate;
+        // fall back to <body> when none holds enough real content (listing
+        // pages, docs, blogs without semantic markup).
+        let body = innerHTML(tag: "body", in: cleaned).first ?? cleaned
+        var scope = body
+        var bestScore = 0.0
+        for candidate in contentCandidates(in: cleaned) {
+            let prepared = prepare(candidate)
+            let score = extractBlocks(from: prepared, title: title)
+                .reduce(0.0) { $0 + $1.score }
+            if score > bestScore {
+                bestScore = score
+                scope = prepared
             }
         }
-
-        var text = blocks.joined(separator: "\n\n")
-        let willPrependTitle: Bool
-        if let title {
-            willPrependTitle = !text.hasPrefix(title)
-        } else {
-            willPrependTitle = false
-        }
-        let titleOverhead = willPrependTitle ? (title!.count + 2) : 0
-        let bodyLimit = max(0, maxCharacters - titleOverhead)
-
-        if text.count > bodyLimit {
-            text = String(text.prefix(bodyLimit))
-            if let lastBreak = text.lastIndex(of: "\n") {
-                text = String(text[..<lastBreak])
-            }
+        if bestScore < 400 {
+            scope = prepare(body)
         }
 
-        if let title, willPrependTitle {
-            text = text.isEmpty ? String(title.prefix(maxCharacters)) : title + "\n\n" + text
+        var blocks = extractBlocks(from: scope, title: title).map(\.text)
+        if blocks.joined(separator: "\n\n").count < minimumTextCharacters {
+            blocks = fallbackLines(from: scope, title: title)
         }
-        if text.count > maxCharacters {
-            text = String(text.prefix(maxCharacters))
+        let text = String(blocks.joined(separator: "\n\n").prefix(maxCharacters))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text.count >= minimumTextCharacters else {
+            throw ArticleExtractionError.tooLittleText
         }
-
         return ExtractedArticle(title: title, text: text, sourceURL: sourceURL)
     }
 
-    // MARK: - Helpers
-
-    private static func textEncoding(from ianaName: String?) -> String.Encoding {
-        guard let ianaName else { return .utf8 }
-        let cfEncoding = CFStringConvertIANACharSetNameToEncoding(ianaName as CFString)
-        guard cfEncoding != kCFStringEncodingInvalidId else { return .utf8 }
-        let nsEncoding = CFStringConvertEncodingToNSStringEncoding(cfEncoding)
-        return String.Encoding(rawValue: nsEncoding)
-    }
-
-    private static func removingComments(in html: String) -> String {
-        var result = ""
-        result.reserveCapacity(html.count)
-        var cursor = html.startIndex
-        while let start = html[cursor...].range(of: "<!--") {
-            result.append(contentsOf: html[cursor..<start.lowerBound])
-            if let end = html[start.upperBound...].range(of: "-->") {
-                result.append(" ")
-                cursor = end.upperBound
-            } else {
-                cursor = html.endIndex
-                break
-            }
-        }
-        if cursor < html.endIndex {
-            result.append(contentsOf: html[cursor...])
-        }
+    /// Strip in-scope chrome: headers (title/byline/share bars) and
+    /// ad/cookie/promo/related containers identified by class/id/role.
+    private static func prepare(_ html: String) -> String {
+        var result = removingBlocks(tags: ["header", "nav", "footer", "aside", "form"], from: html)
+        result = removingBoilerplateContainers(from: result)
         return result
     }
 
-    /// Removes `<tag ...>...</tag>` blocks using an O(n) nesting-aware scanner
-    /// (avoiding regex backtracking and broken nested-tag matching).
-    private static func removingBlocks(tag: String, in html: String) -> String {
-        let openToken = "<\(tag)"
-        let closeToken = "</\(tag)"
-        var result = ""
-        result.reserveCapacity(html.count)
-
-        var cursor = html.startIndex
-        while let openRange = html[cursor...].range(of: openToken, options: .caseInsensitive) {
-            guard isTagBoundary(in: html, after: openRange.upperBound),
-                  let openEnd = html[openRange.upperBound...].firstIndex(of: ">") else {
-                result.append(contentsOf: html[cursor..<openRange.upperBound])
-                cursor = openRange.upperBound
-                continue
-            }
-            // Self-closing tag: drop just the tag itself.
-            if html[html.index(before: openEnd)] == "/" {
-                result.append(contentsOf: html[cursor..<openRange.lowerBound])
-                result.append(" ")
-                cursor = html.index(after: openEnd)
-                continue
-            }
-            result.append(contentsOf: html[cursor..<openRange.lowerBound])
-            var scan = html.index(after: openEnd)
-            var depth = 1
-            while depth > 0 && scan < html.endIndex {
-                let nextOpen = html[scan...].range(of: openToken, options: .caseInsensitive)
-                let nextClose = html[scan...].range(of: closeToken, options: .caseInsensitive)
-                if let close = nextClose, nextOpen == nil || close.lowerBound < nextOpen!.lowerBound {
-                    if isTagBoundary(in: html, after: close.upperBound),
-                       let closeEnd = html[close.upperBound...].firstIndex(of: ">") {
-                        depth -= 1
-                        scan = html.index(after: closeEnd)
-                    } else {
-                        scan = close.upperBound
-                    }
-                } else if let nestedOpen = nextOpen {
-                    if isTagBoundary(in: html, after: nestedOpen.upperBound),
-                       let nestedEnd = html[nestedOpen.upperBound...].firstIndex(of: ">") {
-                        if html[html.index(before: nestedEnd)] != "/" {
-                            depth += 1
-                        }
-                        scan = html.index(after: nestedEnd)
-                    } else {
-                        scan = nestedOpen.upperBound
-                    }
-                } else {
-                    scan = html.endIndex
-                    break
+    private static func contentCandidates(in html: String) -> [String] {
+        var candidates = innerHTML(tag: "article", in: html)
+        candidates += innerHTML(tag: "main", in: html)
+        if let regex = try? NSRegularExpression(
+            pattern: #"<\w+[^>]+role\s*=\s*[\"']main[\"'][^>]*>([\s\S]*?)</\w+\s*>"#,
+            options: [.caseInsensitive]) {
+            for match in regex.matches(in: html, range: NSRange(html.startIndex..., in: html)) {
+                if let range = Range(match.range(at: 1), in: html) {
+                    candidates.append(String(html[range]))
                 }
             }
-            result.append(" ")
-            cursor = scan
         }
-        if cursor < html.endIndex {
-            result.append(contentsOf: html[cursor...])
-        }
-        return result
+        return candidates
     }
 
-    /// Finds the largest matching `<tag>...</tag>` inner HTML, respecting nesting.
-    private static func largestElement(tag: String, in html: String) -> String? {
-        let openToken = "<\(tag)"
-        let closeToken = "</\(tag)"
-        var best: String?
-        var cursor = html.startIndex
+    // MARK: - Block scoring
 
-        while let openRange = html[cursor...].range(of: openToken, options: .caseInsensitive) {
-            guard isTagBoundary(in: html, after: openRange.upperBound),
-                  let openEnd = html[openRange.upperBound...].firstIndex(of: ">") else {
-                cursor = openRange.upperBound
-                continue
-            }
-            if html[html.index(before: openEnd)] == "/" {
-                cursor = html.index(after: openEnd)
-                continue
-            }
-            let contentStart = html.index(after: openEnd)
-            var scan = contentStart
-            var depth = 1
-            var contentEnd: String.Index?
-
-            while depth > 0 && scan < html.endIndex {
-                let nextOpen = html[scan...].range(of: openToken, options: .caseInsensitive)
-                let nextClose = html[scan...].range(of: closeToken, options: .caseInsensitive)
-                if let close = nextClose, nextOpen == nil || close.lowerBound < nextOpen!.lowerBound {
-                    if isTagBoundary(in: html, after: close.upperBound),
-                       let closeEnd = html[close.upperBound...].firstIndex(of: ">") {
-                        depth -= 1
-                        if depth == 0 {
-                            contentEnd = close.lowerBound
-                        }
-                        scan = html.index(after: closeEnd)
-                    } else {
-                        scan = close.upperBound
-                    }
-                } else if let nestedOpen = nextOpen {
-                    if isTagBoundary(in: html, after: nestedOpen.upperBound),
-                       let nestedEnd = html[nestedOpen.upperBound...].firstIndex(of: ">") {
-                        if html[html.index(before: nestedEnd)] != "/" {
-                            depth += 1
-                        }
-                        scan = html.index(after: nestedEnd)
-                    } else {
-                        scan = nestedOpen.upperBound
-                    }
-                } else {
-                    scan = html.endIndex
-                    break
-                }
-            }
-
-            if let contentEnd {
-                let candidate = String(html[contentStart..<contentEnd])
-                if best == nil || candidate.count > best!.count {
-                    best = candidate
-                }
-            }
-            cursor = scan
-        }
-        return best
+    private struct Block {
+        var text: String
+        var score: Double
     }
 
-    private static func isTagBoundary(in text: String, after index: String.Index) -> Bool {
-        guard index < text.endIndex else { return false }
-        let ch = text[index]
-        return ch == ">" || ch == "/" || ch.isWhitespace
-    }
-
-    private static func firstMatch(in text: String, pattern: String) -> String? {
+    private static func extractBlocks(from html: String, title: String?) -> [Block] {
         guard let regex = try? NSRegularExpression(
-            pattern: pattern,
-            options: [.caseInsensitive, .dotMatchesLineSeparators]
-        ),
-        let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
-        match.numberOfRanges > 1,
-        let range = Range(match.range(at: 1), in: text) else {
-            return nil
+            pattern: #"<(p|h[1-6]|li|blockquote|pre)\b[^>]*>([\s\S]*?)</\1\s*>"#,
+            options: [.caseInsensitive]) else { return [] }
+        var blocks: [Block] = []
+        var seen = Set<String>()
+        for match in regex.matches(in: html, range: NSRange(html.startIndex..., in: html)) {
+            guard let tagRange = Range(match.range(at: 1), in: html),
+                  let innerRange = Range(match.range(at: 2), in: html) else { continue }
+            let tag = html[tagRange].lowercased()
+            let inner = String(html[innerRange])
+            // A blockquote wrapping paragraphs is captured via its <p>s.
+            if tag == "blockquote", inner.lowercased().contains("<p") { continue }
+            let text = plainText(fromHTMLFragment: inner)
+            guard !text.isEmpty, !isBoilerplateLine(text) else { continue }
+            if let title, text.caseInsensitiveCompare(title) == .orderedSame { continue }
+
+            let density = linkDensity(of: inner, totalText: text)
+            let length = text.count
+            let keep: Bool
+            switch tag {
+            case "h1", "h2", "h3", "h4", "h5", "h6":
+                keep = (3...200).contains(length) && density < 0.6
+            case "li":
+                keep = length >= 20 && density < 0.6
+            case "blockquote", "pre":
+                keep = length >= 30 && density < 0.5
+            default: // p
+                let sentenceLike = text.contains(where: { ".!?…".contains($0) })
+                keep = density < 0.5 && (length >= 50 || (length >= 30 && sentenceLike))
+            }
+            guard keep else { continue }
+
+            let key = text.lowercased().filter { $0.isLetter || $0.isNumber }
+            guard seen.insert(key).inserted else { continue }
+            if let last = blocks.last,
+               last.text.lowercased().contains(text.lowercased())
+                || text.lowercased().contains(last.text.lowercased()) {
+                continue
+            }
+            // Longer, link-light prose scores highest; headings are a bonus
+            // signal of structure, not content mass.
+            let score = Double(length) * (1.0 - density)
+                + (tag.hasPrefix("h") ? 25.0 : 0.0)
+                + Double(text.filter { ",.;:!?…".contains($0) }.count) * 2.0
+            blocks.append(Block(text: text, score: score))
         }
-        return String(text[range])
+        return blocks
     }
 
-    /// Strips tags, decodes HTML entities, and normalises whitespace.
-    static func cleanText(_ fragment: String) -> String {
-        var text = fragment
-        text = text.replacingOccurrences(
-            of: "<br\\b[^>]*>", with: " ", options: [.regularExpression, .caseInsensitive]
-        )
-        text = text.replacingOccurrences(
-            of: "<[^>]+>", with: " ", options: .regularExpression
-        )
-        text = decodeEntities(text)
-        text = text.replacingOccurrences(
-            of: "\\s+", with: " ", options: .regularExpression
-        )
-        return text.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    static func decodeEntities(_ text: String) -> String {
-        var result = text
-        // Numeric entities first (supports both &#x...; and &#X...;).
-        if let regex = try? NSRegularExpression(pattern: "&#([xX][0-9a-fA-F]+|\\d+);") {
-            let matches = regex.matches(in: result, range: NSRange(result.startIndex..., in: result))
-            for match in matches.reversed() {
-                guard let fullRange = Range(match.range, in: result),
-                      let codeRange = Range(match.range(at: 1), in: result) else { continue }
-                let code = String(result[codeRange])
-                let lower = code.lowercased()
-                let value: UInt32? = lower.hasPrefix("x")
-                    ? UInt32(lower.dropFirst(), radix: 16)
-                    : UInt32(lower)
-                if let value, let scalar = Unicode.Scalar(value) {
-                    result.replaceSubrange(fullRange, with: String(scalar))
-                }
+    private static func linkDensity(of innerHTML: String, totalText: String) -> Double {
+        guard !totalText.isEmpty,
+              let regex = try? NSRegularExpression(
+                pattern: #"<a\b[^>]*>([\s\S]*?)</a\s*>"#, options: [.caseInsensitive])
+        else { return 0 }
+        var linkCharacters = 0
+        for match in regex.matches(in: innerHTML,
+                                   range: NSRange(innerHTML.startIndex..., in: innerHTML)) {
+            if let range = Range(match.range(at: 1), in: innerHTML) {
+                linkCharacters += plainText(fromHTMLFragment: String(innerHTML[range])).count
             }
         }
-        // Decode named entities in deterministic order with `&amp;` LAST
-        // so `&amp;lt;` becomes `&lt;` rather than double-decoding to `<`.
-        let named: [(String, String)] = [
-            ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""),
-            ("&apos;", "'"), ("&nbsp;", " "),
-            ("&rsquo;", "’"), ("&lsquo;", "‘"), ("&rdquo;", "”"), ("&ldquo;", "“"),
-            ("&mdash;", "—"), ("&ndash;", "–"), ("&hellip;", "…"),
-            ("&copy;", "©"), ("&reg;", "®"), ("&trade;", "™"),
-            ("&amp;", "&"),
+        return min(1.0, Double(linkCharacters) / Double(totalText.count))
+    }
+
+    private static func fallbackLines(from html: String, title: String?) -> [String] {
+        var working = replacing(#"(?i)<br\s*/?>"#, in: html, with: "\n")
+        working = replacing(#"(?i)</(p|h[1-6]|li|blockquote|pre|tr|div|section|article)>"#,
+                            in: working, with: "\n\n")
+        working = plainText(fromHTMLFragment: working, preservingNewlines: true)
+        var seen = Set<String>()
+        var lines: [String] = []
+        for raw in working.components(separatedBy: .newlines) {
+            let line = raw.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+            guard line.count >= 40, !isBoilerplateLine(line) else { continue }
+            if let title, line.caseInsensitiveCompare(title) == .orderedSame { continue }
+            guard seen.insert(line.lowercased()).inserted else { continue }
+            lines.append(line)
+        }
+        return lines
+    }
+
+    private static func isBoilerplateLine(_ line: String) -> Bool {
+        guard line.count < 160 else { return false }
+        let lower = line.lowercased()
+        let markers = ["cookie", "accept all", "we use cookies", "privacy policy",
+                       "terms of use", "terms and conditions", "all rights reserved",
+                       "advertisement", "sponsored content", "subscribe", "sign up",
+                       "newsletter", "follow us", "share this", "share on",
+                       "read more", "related articles", "recommended for you",
+                       "skip to content", "copyright ©", "min read",
+                       "click here", "watch:", "listen:", "photo:", "image:",
+                       "getty images", "sign in", "log in", "create account"]
+        if markers.contains(where: { lower.contains($0) }) { return true }
+        // Byline / dateline fragments.
+        if line.count < 80,
+           lower.hasPrefix("by ") || lower.hasPrefix("updated")
+            || lower.hasPrefix("published") || lower.hasPrefix("last modified") {
+            return true
+        }
+        return false
+    }
+
+    // MARK: - HTML helpers
+
+    private static func removingBlocks(tags: [String], from html: String) -> String {
+        var result = html
+        for tag in tags {
+            result = replacing(#"<\s*"# + tag + #"\b[^>]*>[\s\S]*?</\s*"# + tag + #"\s*>"#,
+                               in: result, with: "\n\n")
+        }
+        return result
+    }
+
+    /// Remove div/section/span/list/table containers whose class, id, role
+    /// or aria-label marks them as ads, cookie banners, promos, share or
+    /// related-content widgets. A container holding a lot of prose is kept:
+    /// wrappers like `article-share` around the story must not nuke it.
+    private static func removingBoilerplateContainers(from html: String) -> String {
+        let keywords = "cookie|consent|gdpr|advert|adsbygoogle|promo|newsletter"
+            + "|subscribe|paywall|social|share|related|recommend|sidebar"
+            + "|breadcrumb|pagination|comment|popup|modal|toolbar|menu"
+            + "|signup|sign-up|follow|trending|most-read|outbrain|taboola"
+        let pattern = #"<(div|section|span|ul|ol|table)\b[^>]*(?:class|id|role|aria-label)\s*=\s*[\"'][^\"']*(?:"#
+            + keywords + #")[^\"']*[\"'][^>]*>([\s\S]*?)</\1\s*>"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
+        else { return html }
+        var result = html
+        // Iterate: non-greedy matching stops at the first close tag, so
+        // nested containers need a few passes to fully disappear.
+        for _ in 0..<3 {
+            let matches = regex.matches(in: result, range: NSRange(result.startIndex..., in: result))
+            guard !matches.isEmpty else { break }
+            var rebuilt = ""
+            var cursor = result.startIndex
+            var removedAny = false
+            for match in matches {
+                guard let matchRange = Range(match.range, in: result),
+                      matchRange.lowerBound >= cursor else { continue }
+                let inner = Range(match.range(at: 2), in: result).map { String(result[$0]) } ?? ""
+                let innerText = plainText(fromHTMLFragment: inner)
+                rebuilt += result[cursor..<matchRange.lowerBound]
+                if innerText.count > 2_000 {
+                    rebuilt += result[matchRange]
+                } else {
+                    rebuilt += "\n\n"
+                    removedAny = true
+                }
+                cursor = matchRange.upperBound
+            }
+            rebuilt += result[cursor...]
+            result = rebuilt
+            if !removedAny { break }
+        }
+        return result
+    }
+
+    private static func innerHTML(tag: String, in html: String) -> [String] {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"<\s*"# + tag + #"\b[^>]*>([\s\S]*?)</\s*"# + tag + #"\s*>"#,
+            options: [.caseInsensitive]) else { return [] }
+        return regex.matches(in: html, range: NSRange(html.startIndex..., in: html))
+            .compactMap { match in
+                Range(match.range(at: 1), in: html).map { String(html[$0]) }
+            }
+    }
+
+    private static func plainText(fromHTMLFragment fragment: String,
+                                  preservingNewlines: Bool = false) -> String {
+        var working = replacing(#"(?i)<br\s*/?>"#, in: fragment, with: "\n")
+        working = replacing(#"<[^>]+>"#, in: working, with: " ")
+        working = decodeEntities(working)
+        if preservingNewlines { return working }
+        return working.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+    }
+
+    private static func extractTitle(from html: String) -> String? {
+        let patterns = [
+            #"<meta[^>]+property\s*=\s*[\"']og:title[\"'][^>]+content\s*=\s*[\"']([^\"']+)[\"']"#,
+            #"<meta[^>]+content\s*=\s*[\"']([^\"']+)[\"'][^>]+property\s*=\s*[\"']og:title[\"']"#,
+            #"<title[^>]*>([\s\S]*?)</title\s*>"#,
+            #"<h1\b[^>]*>([\s\S]*?)</h1\s*>"#
         ]
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+                  let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+                  let range = Range(match.range(at: 1), in: html) else { continue }
+            let title = cleanTitle(plainText(fromHTMLFragment: String(html[range])))
+            if !title.isEmpty { return title }
+        }
+        return nil
+    }
+
+    /// Drop trailing site-name suffixes: "Headline | Site", "Headline - Site".
+    private static func cleanTitle(_ title: String) -> String {
+        var cleaned = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        for separator in [" | ", " — ", " – ", " - "] {
+            if let range = cleaned.range(of: separator, options: .backwards) {
+                let head = String(cleaned[..<range.lowerBound])
+                let tail = String(cleaned[range.upperBound...])
+                if head.count >= 15, tail.count <= 40 { cleaned = head; break }
+            }
+        }
+        return cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func replacing(_ pattern: String, in string: String,
+                                  with template: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
+        else { return string }
+        return regex.stringByReplacingMatches(
+            in: string, range: NSRange(string.startIndex..., in: string), withTemplate: template)
+    }
+
+    private static func decodeEntities(_ string: String) -> String {
+        var result = string
+        let named = ["&nbsp;": " ", "&amp;": "&", "&lt;": "<", "&gt;": ">",
+                     "&quot;": "\"", "&#39;": "'", "&apos;": "'", "&rsquo;": "'",
+                     "&lsquo;": "'", "&rdquo;": "\"", "&ldquo;": "\"",
+                     "&mdash;": "—", "&ndash;": "–", "&hellip;": "…",
+                     "&copy;": "©", "&reg;": "®", "&trade;": "™"]
         for (entity, replacement) in named {
             result = result.replacingOccurrences(of: entity, with: replacement)
         }
+        if let regex = try? NSRegularExpression(pattern: #"&#(\d+);|&#x([0-9a-fA-F]+);"#) {
+            let matches = regex.matches(in: result, range: NSRange(result.startIndex..., in: result))
+            for match in matches.reversed() {
+                let decimal = Range(match.range(at: 1), in: result).flatMap { UInt32(result[$0]) }
+                let hex = Range(match.range(at: 2), in: result).flatMap { UInt32(result[$0], radix: 16) }
+                if let value = decimal ?? hex, let scalar = UnicodeScalar(value),
+                   let range = Range(match.range, in: result) {
+                    result.replaceSubrange(range, with: String(scalar))
+                }
+            }
+        }
         return result
+    }
+}
+
+extension ArticleExtractor {
+    /// Call-site compatible form: true when `text` is a single URL.
+    static func looksLikeSingleURL(_ text: String) -> Bool {
+        validatedURL(from: text) != nil
+    }
+
+    /// Call-site compatible form taking the raw user-entered string.
+    static func extract(from raw: String) async throws -> ExtractedArticle {
+        guard let url = validatedURL(from: raw) else {
+            throw ArticleExtractionError.invalidURL
+        }
+        return try await extract(from: url)
+    }
+
+    static func validatedURL(from raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains(where: { $0.isWhitespace }) else { return nil }
+        let candidate = trimmed.contains("://") ? trimmed : "https://" + trimmed
+        guard let url = URL(string: candidate),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host, host.contains(".") else { return nil }
+        return url
     }
 }

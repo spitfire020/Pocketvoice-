@@ -5,6 +5,9 @@ struct AboutView: View {
     @State private var cacheCleared = false
     @State private var voicesBytes: Int64 = 0
     @State private var tempBytes: Int64 = 0
+    @State private var newWord = ""
+    @State private var newSpoken = ""
+    @State private var previewingID: UUID?
 
     var body: some View {
         NavigationStack {
@@ -14,6 +17,7 @@ struct AboutView: View {
                     VStack(alignment: .leading, spacing: 18) {
                         appCard
                         ModelStatusView(); diagnosticsCard
+                        pronunciationCard
                         storageCard
                         privacyCard
                         attributionCard
@@ -23,7 +27,7 @@ struct AboutView: View {
                     .padding(.bottom, 24)
                 }
             }
-            .navigationTitle("About")
+            .navigationTitle("Settings")
             .task {
                 await refreshStorage()
             }
@@ -56,6 +60,44 @@ struct AboutView: View {
         }
     }
 
+    private var pronunciationCard: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 12) {
+                SectionTitle(title: "Pronunciation dictionary", subtitle: "Names and words are spoken the way you write them here, in every generation.")
+                ForEach(appState.pronunciationStore.entries) { entry in
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text(entry.word).font(.subheadline.weight(.semibold))
+                            Text("sounds like \(entry.spoken)").font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button { preview(entry) } label: {
+                            if previewingID == entry.id { ProgressView() } else { Image(systemName: "play.circle") }
+                        }.accessibilityLabel("Preview \(entry.word)")
+                        Button(role: .destructive) { appState.pronunciationStore.delete(entry) } label: { Image(systemName: "trash") }
+                            .accessibilityLabel("Delete \(entry.word)")
+                    }
+                }
+                TextField("Word or name", text: $newWord).textFieldStyle(.roundedBorder)
+                TextField("Sounds like", text: $newSpoken).textFieldStyle(.roundedBorder)
+                Button("Add pronunciation") {
+                    appState.pronunciationStore.add(word: newWord, spoken: newSpoken); newWord = ""; newSpoken = ""
+                }.buttonStyle(.borderedProminent).tint(Theme.accent)
+                    .disabled(newWord.trimmingCharacters(in: .whitespaces).isEmpty || newSpoken.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        }
+    }
+    private func preview(_ entry: PronunciationEntry) {
+        previewingID = entry.id
+        Task {
+            defer { previewingID = nil }
+            if let data = try? await appState.engine.synthesize(text: entry.word, voice: appState.selectedVoice) {
+                let url = FileManager.default.temporaryDirectory.appendingPathComponent("pron-preview.wav")
+                try? data.write(to: url, options: .atomic)
+                appState.player.play(url: url, key: "pronunciation-preview", title: entry.word)
+            }
+        }
+    }
     private var storageCard: some View {
         Card {
             VStack(alignment: .leading, spacing: 12) {

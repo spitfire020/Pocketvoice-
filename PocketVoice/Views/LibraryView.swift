@@ -103,8 +103,16 @@ struct LibraryView: View {
                                         title: emptyTitle,
                                         message: emptyMessage
                                     )
-                                    if filter != .favourites && searchText.isEmpty {
-                                        Button("Go to Speak") {
+                                    if filter == .favourites || !searchText.isEmpty {
+                                        Button("Show all clips") {
+                                            filter = .all
+                                            searchText = ""
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .tint(Theme.accent)
+                                        .padding(.bottom, 12)
+                                    } else {
+                                        Button("Generate speech") {
                                             appState.selectedTab = .speak
                                         }
                                         .buttonStyle(.borderedProminent)
