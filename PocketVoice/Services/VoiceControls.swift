@@ -205,7 +205,8 @@ enum VoiceAudioProcessor {
         data.append(Data("data".utf8))
         append32(UInt32(dataBytes))
         for sample in samples {
-            var value = Int16(max(-1, min(1, sample * gain)) * 32_767).littleEndian
+            let scaled = sample.isFinite ? max(-1, min(1, sample * gain)) : 0
+            var value = Int16(scaled * 32_767).littleEndian
             data.append(Data(bytes: &value, count: 2))
         }
         return data

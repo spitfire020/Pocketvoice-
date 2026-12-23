@@ -1,5 +1,6 @@
 import Compression
 import Foundation
+import ImageIO
 import PDFKit
 import UIKit
 import UniformTypeIdentifiers

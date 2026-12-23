@@ -249,7 +249,7 @@ struct PlayerView: View {
             VStack(alignment: .leading, spacing: 12) {
                 SectionTitle(title: "Bookmarks & chapters")
                 Button {
-                    appState.libraryStore.addBookmark(clip, position: appState.player.currentTime, label: "Bookmark at \(timeString(appState.player.currentTime))")
+                    appState.libraryStore.addBookmark(clip, position: appState.player.currentTime, label: "Bookmark")
                 } label: { Label("Add bookmark here", systemImage: "bookmark") }
                 ForEach(clip.bookmarks) { mark in
                     HStack {

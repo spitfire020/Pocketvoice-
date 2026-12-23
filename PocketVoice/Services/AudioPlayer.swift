@@ -54,6 +54,8 @@ final class AudioPlayer: NSObject {
     @ObservationIgnored var onPositionUpdate: ((String, TimeInterval, Bool) -> Void)?
     /// Called immediately before activating playback so live streaming stops cleanly.
     @ObservationIgnored var onWillStartPlayback: (() -> Void)?
+    /// Called on remote pause/toggle commands when no AVAudioPlayer is loaded; returns true if handled.
+    @ObservationIgnored var onRemotePauseFallback: (() -> Bool)?
 
     @ObservationIgnored private var player: AVAudioPlayer?
     @ObservationIgnored private var pendingText: String?
@@ -393,13 +395,24 @@ final class AudioPlayer: NSObject {
             return .success
         }
         center.pauseCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.pause() }
+            Task { @MainActor in
+                guard let self else { return }
+                if self.isPlaying {
+                    self.pause()
+                } else {
+                    _ = self.onRemotePauseFallback?()
+                }
+            }
             return .success
         }
         center.togglePlayPauseCommand.addTarget { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                if self.isPlaying { self.pause() } else { self.resume() }
+                if self.isPlaying {
+                    self.pause()
+                } else if self.onRemotePauseFallback?() != true {
+                    self.resume()
+                }
             }
             return .success
         }

@@ -444,6 +444,11 @@ struct LibraryView: View {
         let resolved = resolveVoice(for: clip)
         do {
             let synthesis = try await appState.engine.synthesizeLong(text: clip.text, voice: resolved.voice) { _, _ in }
+            defer {
+                if !synthesis.fromCache {
+                    try? FileManager.default.removeItem(at: synthesis.url)
+                }
+            }
             let restored = try appState.libraryStore.restoreDownload(clip, wavFileURL: synthesis.url)
             if restored && resolved.usedFallback {
                 noticeMessage = "The original voice “\(clip.voiceName)” is no longer available, so this clip was regenerated with \(resolved.voice.name)."

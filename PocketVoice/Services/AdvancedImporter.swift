@@ -1,5 +1,6 @@
 import Compression
 import Foundation
+import ImageIO
 import PDFKit
 import UIKit
 import Vision
@@ -62,19 +63,22 @@ enum AdvancedImporter {
     /// Paragraphs (`w:p`) become lines; runs (`w:t`) concatenate, tabs and
     /// breaks become spaces/newlines.
     static func docxText(fromXML xml: String) -> String {
+        let runRegex = try? NSRegularExpression(pattern: #"<w:t(?:\s[^>]*)?>([\s\S]*?)</w:t>"#)
         var paragraphs: [String] = []
         for chunk in xml.components(separatedBy: "</w:p>") {
+            let normalized = chunk
+                .replacingOccurrences(of: "<w:tab/>", with: " ")
+                .replacingOccurrences(of: "<w:br/>", with: "\n")
             var paragraph = ""
-            var rest = Substring(chunk)
-            while let open = rest.range(of: "<w:t") {
-                let afterOpen = rest[open.upperBound...]
-                guard let tagEnd = afterOpen.firstIndex(of: ">") else { break }
-                let content = afterOpen[afterOpen.index(after: tagEnd)...]
-                guard let close = content.range(of: "</w:t>") else { break }
-                paragraph += decodeEntities(String(content[..<close.lowerBound]))
-                rest = content[close.upperBound...]
+            if let runRegex {
+                let nsRange = NSRange(normalized.startIndex..., in: normalized)
+                for match in runRegex.matches(in: normalized, range: nsRange) {
+                    if let contentRange = Range(match.range(at: 1), in: normalized) {
+                        paragraph += decodeEntities(String(normalized[contentRange]))
+                    }
+                }
             }
-            let trimmed = paragraph.trimmingCharacters(in: .whitespaces)
+            let trimmed = paragraph.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
                 paragraphs.append(trimmed)
             }
@@ -83,12 +87,23 @@ enum AdvancedImporter {
     }
 
     private static func decodeEntities(_ text: String) -> String {
-        text
+        var result = text
             .replacingOccurrences(of: "&lt;", with: "<")
             .replacingOccurrences(of: "&gt;", with: ">")
             .replacingOccurrences(of: "&quot;", with: "\"")
             .replacingOccurrences(of: "&apos;", with: "'")
-            .replacingOccurrences(of: "&amp;", with: "&")
+        if let regex = try? NSRegularExpression(pattern: #"&#(\d+);|&#x([0-9a-fA-F]+);"#) {
+            let matches = regex.matches(in: result, range: NSRange(result.startIndex..., in: result))
+            for match in matches.reversed() {
+                let decimal = Range(match.range(at: 1), in: result).flatMap { UInt32(result[$0]) }
+                let hex = Range(match.range(at: 2), in: result).flatMap { UInt32(result[$0], radix: 16) }
+                if let value = decimal ?? hex, let scalar = UnicodeScalar(value),
+                   let range = Range(match.range, in: result) {
+                    result.replaceSubrange(range, with: String(scalar))
+                }
+            }
+        }
+        return result.replacingOccurrences(of: "&amp;", with: "&")
     }
 
     // MARK: - PDF (text layer + scanned-page OCR)
@@ -98,6 +113,7 @@ enum AdvancedImporter {
             throw ImportError.unreadable("not a valid PDF")
         }
         var pages: [String] = []
+        var total = 0
         for index in 0..<document.pageCount {
             try Task.checkCancellation()
             guard let page = document.page(at: index) else { continue }
@@ -105,13 +121,17 @@ enum AdvancedImporter {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if embedded.count >= 40 {
                 pages.append(embedded)
+                total += embedded.count
             } else if let image = render(page: page),
                       let recognised = try? await ocrText(in: image),
                       !recognised.isEmpty {
                 pages.append(recognised)
+                total += recognised.count
             } else if !embedded.isEmpty {
                 pages.append(embedded)
+                total += embedded.count
             }
+            if total >= ArticleExtractor.maxCharacters { break }
         }
         let text = pages.joined(separator: "\n\n")
         guard !text.isEmpty else { throw ImportError.noTextFound }

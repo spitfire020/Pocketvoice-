@@ -9,9 +9,11 @@ struct SpeakView: View {
     @State private var urlText = ""
     @State private var showURLField = false
     @State private var isExtracting = false
+    @State private var extractTask: Task<Void, Never>?
     @State private var extractedSource: ExtractedArticle?
     @State private var isGenerating = false
     @State private var generationTask: Task<Void, Never>?
+    @State private var activeGenerationID: UUID?
     @State private var chunkProgress: (done: Int, total: Int)?
     @State private var generatedURL: URL?
     @State private var generatedText = ""
@@ -566,16 +568,21 @@ struct SpeakView: View {
     private func extract(from raw: String) async {
         errorMessage = nil
         isExtracting = true
-        defer { isExtracting = false }
+        defer { if !Task.isCancelled { isExtracting = false } }
         do {
             let article = try await ArticleExtractor.extract(from: raw)
+            try Task.checkCancellation()
             clearGeneratedResult()
             withAnimation {
                 text = article.text
                 extractedSource = article
             }
+        } catch is CancellationError {
+            return
         } catch {
-            errorMessage = TTSEngine.friendlyMessage(for: error); TTSEngine.logError(errorMessage ?? error.localizedDescription)
+            if Task.isCancelled { return }
+            errorMessage = TTSEngine.friendlyMessage(for: error)
+            TTSEngine.logError(errorMessage ?? error.localizedDescription)
         }
     }
 
@@ -770,8 +777,10 @@ struct SpeakView: View {
 
     private func startGeneration() {
         generationTask?.cancel()
+        let runID = UUID()
+        activeGenerationID = runID
         generationTask = Task {
-            await generate()
+            await generate(runID: runID)
         }
     }
 
@@ -826,13 +835,18 @@ struct SpeakView: View {
     private func consumePendingDeepLink() {
         if let pendingURL = appState.pendingExtractURL {
             appState.pendingExtractURL = nil
+            generationTask?.cancel()
+            extractTask?.cancel()
             urlText = pendingURL
             showURLField = true
-            Task { await extract(from: pendingURL) }
+            extractTask = Task { await extract(from: pendingURL) }
             return
         }
         if let pendingText = appState.pendingSpeakText {
             appState.pendingSpeakText = nil
+            generationTask?.cancel()
+            extractTask?.cancel()
+            isExtracting = false
             clearGeneratedResult()
             let capped = pendingText.count > maxCharacters
                 ? String(pendingText.prefix(maxCharacters))
@@ -844,29 +858,28 @@ struct SpeakView: View {
         }
     }
 
-    private func generate() async {
+    private func generate(runID: UUID) async {
         errorMessage = nil
         savedToLibrary = false
         isGenerating = true
         BackgroundGeneration.shared.begin(title: extractedSource?.title ?? "Generated speech")
         chunkProgress = nil
         defer {
-            isGenerating = false
-            chunkProgress = nil
-            generationTask = nil
+            if activeGenerationID == runID {
+                isGenerating = false
+                chunkProgress = nil
+                generationTask = nil
+                activeGenerationID = nil
+            }
         }
 
         let inputText = trimmedText
         let voice = appState.selectedVoice
         let sourceSnapshot = extractedSource
         let streamTitle = sourceSnapshot?.title ?? "Generated speech · \(voice.name)"
+        let wantsStream = streamWhileGenerating && !usesVoiceControls
 
         var didStartStream = false
-        if streamWhileGenerating && !usesVoiceControls {
-            appState.player.stop()
-            didStartStream = appState.liveStream.start(title: streamTitle, subtitle: voice.name)
-        }
-
         do {
             let synthesis: (url: URL, fromCache: Bool)
             if usesVoiceControls {
@@ -876,6 +889,7 @@ struct SpeakView: View {
                     controls: voiceControls,
                     dialogue: dialogueMode,
                     progress: { done, total in
+                        guard activeGenerationID == runID else { return }
                         chunkProgress = (done, total)
                     }
                 )
@@ -884,14 +898,27 @@ struct SpeakView: View {
                     text: inputText,
                     voice: voice,
                     progress: { done, total in
+                        guard activeGenerationID == runID else { return }
                         chunkProgress = (done, total)
                     },
-                    onFrame: didStartStream ? { samples in
+                    onStreamStart: wantsStream ? {
+                        guard activeGenerationID == runID else { return false }
+                        appState.player.stop()
+                        didStartStream = appState.liveStream.start(title: streamTitle, subtitle: voice.name)
+                        return didStartStream
+                    } : nil,
+                    onFrame: wantsStream ? { samples in
+                        guard activeGenerationID == runID, didStartStream else { return }
                         appState.liveStream.enqueue(samples: samples)
                     } : nil
                 )
             }
-            try Task.checkCancellation()
+            guard !Task.isCancelled, activeGenerationID == runID else {
+                if !synthesis.fromCache {
+                    try? FileManager.default.removeItem(at: synthesis.url)
+                }
+                throw CancellationError()
+            }
             let url = try makeShareableTempURL(
                 title: sourceSnapshot?.title,
                 text: inputText,
@@ -921,15 +948,22 @@ struct SpeakView: View {
             generatedSourceTitle = sourceSnapshot?.title
             generatedSourceDomain = sourceSnapshot?.domain
         } catch is CancellationError {
-            if didStartStream {
-                appState.liveStream.stop()
+            if activeGenerationID == runID {
+                if didStartStream {
+                    appState.liveStream.stop()
+                }
+                BackgroundGeneration.shared.finish(success: false)
             }
             return
         } catch {
-            if didStartStream {
-                appState.liveStream.stop()
+            if activeGenerationID == runID {
+                if didStartStream {
+                    appState.liveStream.stop()
+                }
+                BackgroundGeneration.shared.finish(success: false)
+                errorMessage = TTSEngine.friendlyMessage(for: error)
+                TTSEngine.logError(errorMessage ?? error.localizedDescription)
             }
-            errorMessage = TTSEngine.friendlyMessage(for: error); TTSEngine.logError(errorMessage ?? error.localizedDescription)
         }
     }
 

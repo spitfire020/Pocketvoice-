@@ -64,6 +64,11 @@ final class AppState {
         player.onWillStartPlayback = { [weak self] in
             self?.liveStream.stop(deactivateSession: false)
         }
+        player.onRemotePauseFallback = { [weak self] in
+            guard let self, self.liveStream.isActive else { return false }
+            self.liveStream.stop(deactivateSession: true)
+            return true
+        }
 
         // Persist resume positions for library clips (key = clip UUID),
         // throttling periodic updates to avoid rewriting clips.json every second.
@@ -78,18 +83,25 @@ final class AppState {
     }
 
     func consumeSharedInbox() {
-        guard FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: Self.appGroupID) != nil,
-              let defaults = UserDefaults(suiteName: Self.appGroupID) else { return }
-        if let rawURL = defaults.string(forKey: Self.sharedURLKey),
-           !rawURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            defaults.removeObject(forKey: Self.sharedURLKey)
-            pendingExtractURL = rawURL
-            selectedTab = .speak
-        } else if let rawText = defaults.string(forKey: Self.sharedTextKey),
-                  !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            defaults.removeObject(forKey: Self.sharedTextKey)
-            pendingSpeakText = rawText
-            selectedTab = .speak
+        var sources: [UserDefaults] = [.standard]
+        if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: Self.appGroupID) != nil,
+           let groupDefaults = UserDefaults(suiteName: Self.appGroupID) {
+            sources.insert(groupDefaults, at: 0)
+        }
+        for defaults in sources {
+            if let rawURL = defaults.string(forKey: Self.sharedURLKey),
+               !rawURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                defaults.removeObject(forKey: Self.sharedURLKey)
+                pendingExtractURL = rawURL
+                selectedTab = .speak
+                return
+            } else if let rawText = defaults.string(forKey: Self.sharedTextKey),
+                      !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                defaults.removeObject(forKey: Self.sharedTextKey)
+                pendingSpeakText = rawText
+                selectedTab = .speak
+                return
+            }
         }
     }
 

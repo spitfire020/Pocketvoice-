@@ -24,7 +24,7 @@ struct VoicesView: View {
                                 title: "Favourites",
                                 subtitle: "Your starred voices, ready to use."
                             )
-                            ForEach(Array(appState.voiceStore.favouriteVoices.enumerated()), id: \.offset) { _, voice in
+                            ForEach(appState.voiceStore.favouriteVoices) { voice in
                                 voiceCard(voice)
                             }
                         }
@@ -82,7 +82,12 @@ struct VoicesView: View {
                 titleVisibility: .visible
             ) {
                 Button("Delete voice and its clips", role: .destructive) {
-                    if let voiceToDelete { appState.libraryStore.deleteClips(forVoiceID: voiceToDelete.id) }
+                    if let voiceToDelete {
+                        let clipsToDelete = appState.libraryStore.clips.filter { $0.voiceID == voiceToDelete.id }
+                        for clip in clipsToDelete {
+                            appState.deleteClip(clip)
+                        }
+                    }
                     deleteVoice()
                 }
                 Button("Delete voice only", role: .destructive) { deleteVoice() }

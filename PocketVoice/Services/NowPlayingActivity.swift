@@ -13,7 +13,8 @@ final class NowPlayingActivity {
 
     func update(title: String?, isPlaying: Bool, elapsed: Double, duration: Double, clipKey: String?) {
         // Widget snapshot via App Group (no-op if group not provisioned).
-        if let defaults = UserDefaults(suiteName: appGroupID) {
+        if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) != nil,
+           let defaults = UserDefaults(suiteName: appGroupID) {
             defaults.set(title, forKey: "widgetNowPlayingTitle")
             defaults.set(isPlaying, forKey: "widgetNowPlayingIsPlaying")
             WidgetCenter.shared.reloadTimelines(ofKind: "PocketVoiceNowPlaying")
