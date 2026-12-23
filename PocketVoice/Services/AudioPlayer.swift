@@ -49,6 +49,8 @@ final class AudioPlayer: NSObject {
     /// Called periodically with (key, position, force) so the library can persist
     /// resume positions. Wired up by AppState.
     @ObservationIgnored var onPositionUpdate: ((String, TimeInterval, Bool) -> Void)?
+    /// Called immediately before activating playback so live streaming stops cleanly.
+    @ObservationIgnored var onWillStartPlayback: (() -> Void)?
 
     @ObservationIgnored private var player: AVAudioPlayer?
     @ObservationIgnored private var currentItem: QueueItem?
@@ -96,6 +98,7 @@ final class AudioPlayer: NSObject {
     }
 
     private func start(_ item: QueueItem, startAt: TimeInterval) {
+        onWillStartPlayback?()
         do {
             try activatePlaybackSession()
 
@@ -130,6 +133,7 @@ final class AudioPlayer: NSObject {
 
     func resume() {
         guard let player else { return }
+        onWillStartPlayback?()
         do {
             try activatePlaybackSession()
             player.rate = playbackRate

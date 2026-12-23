@@ -18,8 +18,13 @@ final class AppState {
     let voiceStore = VoiceStore()
     let libraryStore = LibraryStore()
     let player = AudioPlayer()
+    let liveStream = LiveStreamPlayer()
 
     var selectedTab: AppTab = .speak
+    /// Populated by `pocketvoice://extract?url=...` deep links (e.g. Share Extension / Shortcuts).
+    var pendingExtractURL: String?
+    /// Populated by `pocketvoice://speak?text=...` deep links.
+    var pendingSpeakText: String?
 
     /// Selected voice, persisted by preset ID or cloned-voice UUID string.
     var selectedVoiceKey: String {
@@ -44,12 +49,19 @@ final class AppState {
 
     private static let selectedVoiceDefaultsKey = "selectedVoiceKey"
     private static let positionSaveInterval: TimeInterval = 10
+    private static let appGroupID = "group.com.vignesh.pocketvoice"
+    private static let sharedURLKey = "pendingShareExtractURL"
+    private static let sharedTextKey = "pendingShareSpeakText"
     @ObservationIgnored private var lastSavedPositions: [UUID: TimeInterval] = [:]
 
     init() {
         selectedVoiceKey = UserDefaults.standard.string(forKey: Self.selectedVoiceDefaultsKey)
             ?? PresetVoices.defaultVoice.presetID
             ?? "alba"
+
+        player.onWillStartPlayback = { [weak self] in
+            self?.liveStream.stop(deactivateSession: false)
+        }
 
         // Persist resume positions for library clips (key = clip UUID),
         // throttling periodic updates to avoid rewriting clips.json every second.
@@ -60,6 +72,41 @@ final class AppState {
                 self.lastSavedPositions[uuid] = position
                 self.libraryStore.updatePosition(clipID: uuid, position: position)
             }
+        }
+    }
+
+    func consumeSharedInbox() {
+        guard FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: Self.appGroupID) != nil,
+              let defaults = UserDefaults(suiteName: Self.appGroupID) else { return }
+        if let rawURL = defaults.string(forKey: Self.sharedURLKey),
+           !rawURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            defaults.removeObject(forKey: Self.sharedURLKey)
+            pendingExtractURL = rawURL
+            selectedTab = .speak
+        } else if let rawText = defaults.string(forKey: Self.sharedTextKey),
+                  !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            defaults.removeObject(forKey: Self.sharedTextKey)
+            pendingSpeakText = rawText
+            selectedTab = .speak
+        }
+    }
+
+    func handleIncomingURL(_ url: URL) {
+        guard url.scheme?.lowercased() == "pocketvoice",
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return
+        }
+        let host = url.host?.lowercased() ?? ""
+        if host == "extract",
+           let raw = components.queryItems?.first(where: { $0.name == "url" })?.value,
+           !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            pendingExtractURL = raw
+            selectedTab = .speak
+        } else if host == "speak",
+                  let raw = components.queryItems?.first(where: { $0.name == "text" })?.value,
+                  !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            pendingSpeakText = raw
+            selectedTab = .speak
         }
     }
 
@@ -106,12 +153,14 @@ final class AppState {
     }
 
     var activeServiceError: String? {
-        player.errorMessage ?? voiceStore.errorMessage ?? libraryStore.errorMessage
+        player.errorMessage ?? liveStream.errorMessage ?? voiceStore.errorMessage ?? libraryStore.errorMessage
     }
 
     func dismissActiveServiceError() {
         if player.errorMessage != nil {
             player.errorMessage = nil
+        } else if liveStream.errorMessage != nil {
+            liveStream.errorMessage = nil
         } else if voiceStore.errorMessage != nil {
             voiceStore.errorMessage = nil
         } else if libraryStore.errorMessage != nil {
@@ -123,12 +172,22 @@ final class AppState {
 @main
 struct PocketVoiceApp: App {
     @State private var appState = AppState()
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
         WindowGroup {
             ContentView()
                 .environment(appState)
+                .onOpenURL { url in
+                    appState.handleIncomingURL(url)
+                }
+                .onChange(of: scenePhase) { _, phase in
+                    if phase == .active {
+                        appState.consumeSharedInbox()
+                    }
+                }
                 .task {
+                    appState.consumeSharedInbox()
                     // First launch downloads the English model pack
                     // (several hundred MB); later launches just load it.
                     await appState.engine.prepare()

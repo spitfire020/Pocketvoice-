@@ -290,6 +290,9 @@ struct CloneView: View {
             if appState.player.isPlaying {
                 appState.player.stop()
             }
+            if appState.liveStream.isActive {
+                appState.liveStream.stop()
+            }
             await recorder.startRecording()
         }
     }
