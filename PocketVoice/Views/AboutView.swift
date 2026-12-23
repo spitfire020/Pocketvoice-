@@ -23,7 +23,7 @@ struct AboutView: View {
                     .padding(.bottom, 24)
                 }
             }
-            .navigationTitle("About")
+            .navigationTitle("Settings")
             .task {
                 await refreshStorage()
             }

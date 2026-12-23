@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct SpeakView: View {
@@ -34,6 +35,7 @@ struct SpeakView: View {
         NavigationStack {
             ZStack {
                 AppBackground()
+                ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
                         header
@@ -52,16 +54,6 @@ struct SpeakView: View {
                         }
                         .tint(Theme.accent)
                         .accessibilityLabel("Play audio live while generating")
-
-                        PrimaryButton(
-                            title: generateButtonTitle,
-                            systemImage: streamWhileGenerating ? "play.fill" : "waveform",
-                            isLoading: isGenerating,
-                            isEnabled: !trimmedText.isEmpty && text.count <= maxCharacters
-                        ) {
-                            startGeneration()
-                        }
-                        .accessibilityLabel(isGenerating ? "Generating speech" : "Generate speech")
 
                         if isGenerating {
                             VStack(alignment: .leading, spacing: 8) {
@@ -106,11 +98,16 @@ struct SpeakView: View {
 
                         if let generatedURL {
                             resultCard(url: generatedURL)
+                                .id("generatedResult")
                                 .transition(.move(edge: .bottom).combined(with: .opacity))
                         }
 
                         if let errorMessage {
-                            ErrorBanner(message: errorMessage)
+                            ErrorBanner(
+                                message: errorMessage,
+                                actionTitle: trimmedText.isEmpty ? nil : "Try again",
+                                action: trimmedText.isEmpty ? nil : { startGeneration() }
+                            )
                         }
                     }
                     .padding(.horizontal, 20)
@@ -119,7 +116,14 @@ struct SpeakView: View {
                     .animation(.spring(response: 0.35, dampingFraction: 0.85), value: generatedURL)
                     .animation(.easeInOut(duration: 0.25), value: isGenerating)
                 }
+                .onChange(of: generatedURL) { _, newValue in
+                    if newValue != nil {
+                        withAnimation { proxy.scrollTo("generatedResult", anchor: .bottom) }
+                    }
+                }
+                }
             }
+            .safeAreaInset(edge: .bottom) { stickyGenerateBar }
             .navigationTitle("Speak").scrollDismissesKeyboard(.interactively).toolbar { ToolbarItemGroup(placement: .keyboard) { Spacer(); Button("Done") { isKeyboardFocused = false } } }
             .navigationBarTitleDisplayMode(.large)
             .fileImporter(
@@ -137,6 +141,66 @@ struct SpeakView: View {
             }
             .onChange(of: appState.pendingSpeakText) { _, _ in
                 consumePendingDeepLink()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var stickyGenerateBar: some View {
+        if !trimmedText.isEmpty || isGenerating {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(appState.selectedVoice.name)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                    Text(wordCountSummary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                if isGenerating {
+                    Button("Cancel", role: .destructive) {
+                        appState.liveStream.stop()
+                        generationTask?.cancel()
+                    }
+                    .buttonStyle(.bordered)
+                }
+                PrimaryButton(
+                    title: generateButtonTitle,
+                    systemImage: streamWhileGenerating ? "play.fill" : "waveform",
+                    isLoading: isGenerating,
+                    isEnabled: !trimmedText.isEmpty && text.count <= maxCharacters && !isGenerating
+                ) {
+                    isKeyboardFocused = false
+                    startGeneration()
+                }
+                .frame(maxWidth: 220)
+                .accessibilityLabel(isGenerating ? "Generating speech" : "Generate speech")
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(.regularMaterial)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+
+    private func pasteFromClipboard() {
+        guard let pasted = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !pasted.isEmpty else {
+            errorMessage = "Clipboard is empty — copy some text or a link first."
+            return
+        }
+        errorMessage = nil
+        if ArticleExtractor.looksLikeSingleURL(pasted) {
+            urlText = pasted
+            showURLField = true
+            Task { await extract(from: pasted) }
+        } else {
+            clearGeneratedResult()
+            withAnimation {
+                text = String(pasted.prefix(maxCharacters))
+                extractedSource = nil
             }
         }
     }
@@ -391,14 +455,28 @@ struct SpeakView: View {
                 HStack {
                     SectionTitle(title: "Text")
                     Spacer()
-                    Button {
-                        isImportingText = true
+                    Menu {
+                        Button {
+                            pasteFromClipboard()
+                        } label: {
+                            Label("Paste from clipboard", systemImage: "doc.on.clipboard")
+                        }
+                        Button {
+                            isImportingText = true
+                        } label: {
+                            Label("Import file (.txt / .md)", systemImage: "doc.badge.plus")
+                        }
+                        Button {
+                            withAnimation { showURLField = true }
+                        } label: {
+                            Label("Extract from URL", systemImage: "link")
+                        }
                     } label: {
-                        Label("Import .txt / .md", systemImage: "doc.badge.plus")
+                        Label("Import", systemImage: "square.and.arrow.down")
                             .font(.caption.weight(.semibold))
                     }
                     .foregroundStyle(Theme.accent)
-                    .accessibilityLabel("Import text from a file")
+                    .accessibilityLabel("Import text")
                     if !text.isEmpty {
                         Button("Clear") {
                             generationTask?.cancel()
