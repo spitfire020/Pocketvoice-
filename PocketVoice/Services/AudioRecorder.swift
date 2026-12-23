@@ -1,30 +1,32 @@
 import AVFoundation
 import Foundation
+import Observation
 
 /// Records a short reference sample for voice cloning as 24 kHz mono WAV,
 /// matching Pocket TTS's native sample rate.
+@Observable
 @MainActor
-final class AudioRecorder: ObservableObject {
+final class AudioRecorder {
     enum PermissionState {
         case unknown
         case granted
         case denied
     }
 
-    @Published private(set) var isRecording = false
-    @Published private(set) var elapsed: TimeInterval = 0
-    @Published private(set) var level: Float = 0
-    @Published private(set) var permission: PermissionState = .unknown
-    @Published var errorMessage: String?
+    private(set) var isRecording = false
+    private(set) var elapsed: TimeInterval = 0
+    private(set) var level: Float = 0
+    private(set) var permission: PermissionState = .unknown
+    var errorMessage: String?
 
     /// Called when the recorder hits `maxDuration` and stops automatically.
-    var onAutoStop: ((URL, TimeInterval) -> Void)?
+    @ObservationIgnored var onAutoStop: ((URL, TimeInterval) -> Void)?
 
     /// URL of the most recent finished recording, if any.
-    private(set) var recordedURL: URL?
+    @ObservationIgnored private(set) var recordedURL: URL?
 
-    private var recorder: AVAudioRecorder?
-    private var timer: Timer?
+    @ObservationIgnored private var recorder: AVAudioRecorder?
+    @ObservationIgnored private var timer: Timer?
 
     /// Matches FluidAudio v0.18.8's `mimi_encoderv2` fixed 10 s input window.
     static let maxDuration: TimeInterval = 10

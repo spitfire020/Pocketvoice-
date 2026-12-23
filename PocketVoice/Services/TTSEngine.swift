@@ -1,5 +1,6 @@
 import Foundation
 import FluidAudio
+import Observation
 
 /// Adapter around FluidAudio's Pocket TTS manager.
 ///
@@ -7,10 +8,10 @@ import FluidAudio
 /// changes, this is the single place to fix.
 ///
 /// API verified against FluidAudio v0.18.8:
-///   - `PocketTtsManager(language: .english)` — an actor; language is immutable.
-///   - `try await manager.initialize()` — downloads the English CoreML pack
-///     (`.english` -> `v2.1/english_2026-10`) from Hugging Face on first use,
-///     then loads it. Download progress is reported via `PocketTtsResourceDownloader`.
+///   - `PocketTtsManager(language: .english, precision:)` — an actor; language is immutable.
+///   - `PocketTtsResourceDownloader.ensureModels(language:precision:progressHandler:)` —
+///     downloads the CoreML pack with `DownloadProgress` (`fractionCompleted` + `phase`).
+///   - `try await manager.initialize()` — loads CoreML models from cache (or downloads if missing).
 ///   - `try await manager.synthesize(text:voice:)` -> WAV `Data` at 24 kHz (de-essed).
 ///   - `try await manager.synthesize(text:voiceData:)` for cloned voices.
 ///   - `try await manager.synthesizeStreaming(text:voice:/voiceData:)` ->
@@ -20,23 +21,78 @@ import FluidAudio
 ///     (1–10 s used; `mimi_encoderv2` truncates longer audio to 240,000 samples).
 ///   - `nonisolated saveClonedVoice(_:to:)` / `nonisolated loadClonedVoice(from:)`
 ///     persist voice data synchronously.
+@Observable
 @MainActor
-final class TTSEngine: ObservableObject {
+final class TTSEngine {
+    enum ModelPrecision: String, CaseIterable, Identifiable {
+        case compact = "int8"
+        case full = "fp16"
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .compact: return "Compact (int8 · ~550 MB)"
+            case .full: return "Full (fp16 · ~767 MB)"
+            }
+        }
+
+        var shortTitle: String {
+            switch self {
+            case .compact: return "Compact (~550 MB)"
+            case .full: return "Full (~767 MB)"
+            }
+        }
+
+        fileprivate var fluidPrecision: PocketTtsPrecision {
+            switch self {
+            case .compact: return .int8
+            case .full: return .fp16
+            }
+        }
+    }
+
     enum ModelState: Equatable {
         case notPrepared
         case preparing
+        case loading
         case ready
         case failed(String)
     }
 
-    @Published private(set) var modelState: ModelState = .notPrepared
-    /// Model download progress (0...1) while preparing; nil when unknown.
-    @Published private(set) var downloadProgress: Double?
+    private(set) var modelState: ModelState = .notPrepared
+    /// Model download progress (0...1) while preparing; nil when unknown or not downloading.
+    private(set) var downloadProgress: Double?
+    private(set) var downloadPhaseText: String = "Preparing download…"
+    private(set) var precision: ModelPrecision
 
-    private var manager: PocketTtsManager?
-    private var prepareTask: Task<Void, Never>?
+    @ObservationIgnored private var manager: PocketTtsManager?
+    @ObservationIgnored private var prepareTask: Task<Void, Never>?
+
+    private static let precisionDefaultsKey = "modelPrecision"
 
     var isReady: Bool { modelState == .ready }
+
+    init() {
+        let saved = UserDefaults.standard.string(forKey: Self.precisionDefaultsKey)
+        precision = saved.flatMap(ModelPrecision.init(rawValue:)) ?? .full
+    }
+
+    /// Switches between fp16 and int8 FlowLM weights and reloads the model.
+    func setPrecision(_ newPrecision: ModelPrecision) async {
+        guard newPrecision != precision else { return }
+        precision = newPrecision
+        UserDefaults.standard.set(newPrecision.rawValue, forKey: Self.precisionDefaultsKey)
+        if let prepareTask {
+            prepareTask.cancel()
+            await prepareTask.value
+        }
+        manager = nil
+        downloadProgress = nil
+        downloadPhaseText = "Preparing download…"
+        modelState = .notPrepared
+        await prepare()
+    }
 
     /// Downloads (first launch) and loads the English Pocket TTS model.
     /// Safe to call repeatedly; concurrent calls await the same in-flight task.
@@ -46,21 +102,49 @@ final class TTSEngine: ObservableObject {
             await prepareTask.value
             return
         }
+        let selectedPrecision = precision
         modelState = .preparing
+        downloadProgress = nil
+        downloadPhaseText = "Checking model files…"
+
         let task = Task { @MainActor in
             defer { self.prepareTask = nil }
+            let throttle = DownloadProgressThrottle()
             do {
-                let manager = PocketTtsManager(language: .english)
+                let manager = PocketTtsManager(
+                    language: .english,
+                    precision: selectedPrecision.fluidPrecision
+                )
                 // Download first so progress can be shown; initialize() then loads from cache.
-                downloadProgress = 0
-                _ = try await PocketTtsResourceDownloader.ensureModels(language: .english) { [weak self] progress in
-                    Task { @MainActor in self?.downloadProgress = progress.fractionCompleted }
+                _ = try await PocketTtsResourceDownloader.ensureModels(
+                    language: .english,
+                    precision: selectedPrecision.fluidPrecision
+                ) { [weak self] progress in
+                    guard let update = throttle.nextUpdate(from: progress) else { return }
+                    Task { @MainActor in
+                        guard let self, self.modelState == .preparing else { return }
+                        self.downloadProgress = update.fraction
+                        self.downloadPhaseText = update.label
+                    }
                 }
-                downloadProgress = 1
+                try Task.checkCancellation()
+                self.downloadProgress = nil
+                self.downloadPhaseText = "Loading CoreML models…"
+                self.modelState = .loading
                 try await manager.initialize()
+                try Task.checkCancellation()
                 self.manager = manager
+                self.downloadPhaseText = ""
                 self.modelState = .ready
+            } catch is CancellationError {
+                self.downloadProgress = nil
+                self.downloadPhaseText = ""
+                if self.modelState != .ready {
+                    self.modelState = .notPrepared
+                }
             } catch {
+                self.downloadProgress = nil
+                self.downloadPhaseText = ""
                 self.modelState = .failed(error.localizedDescription)
             }
         }
@@ -182,5 +266,49 @@ final class TTSEngine: ObservableObject {
                 return "The on-device model isn't ready: \(message)"
             }
         }
+    }
+}
+
+private final class DownloadProgressThrottle: @unchecked Sendable {
+    struct Update: Sendable {
+        var fraction: Double
+        var label: String
+    }
+
+    private let lock = NSLock()
+    private var lastFraction: Double = -1
+    private var lastLabel: String = ""
+    private var lastTime: CFAbsoluteTime = 0
+
+    func nextUpdate(from progress: DownloadProgress) -> Update? {
+        let clamped = max(0, min(1, progress.fractionCompleted))
+        let label: String
+        switch progress.phase {
+        case .listing:
+            label = "Checking model files…"
+        case .downloading(let completed, let total):
+            if total > 0 {
+                label = "Downloading model (\(min(completed, total))/\(total))…"
+            } else {
+                label = "Downloading the English model…"
+            }
+        case .compiling(let modelName):
+            label = "Preparing \(modelName)…"
+        }
+
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.lock()
+        defer { lock.unlock() }
+        let phaseChanged = label != lastLabel
+        let movedEnough = abs(clamped - lastFraction) >= 0.01
+        let timedEnough = (now - lastTime) >= 0.1
+        let isTerminal = clamped >= 1.0 && lastFraction < 1.0
+        guard phaseChanged || isTerminal || (movedEnough && timedEnough) else {
+            return nil
+        }
+        lastFraction = clamped
+        lastLabel = label
+        lastTime = now
+        return Update(fraction: clamped, label: label)
     }
 }

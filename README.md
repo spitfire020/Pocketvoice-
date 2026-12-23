@@ -132,9 +132,11 @@ Minimum platform: FluidAudio requires iOS 17+; this app targets iOS 18.
   engine: JavaScript-rendered, paywalled, or login-walled pages often
   yield little text and produce a clear error with manual-paste fallback.
   Only `https` URLs are fetched (App Transport Security).
-- No download-progress percentage for the model (not exposed by the API).
-- App icon is a placeholder asset catalog (empty slots) — add artwork
-  before distributing.
+- Determinate download progress bar is shown during model download
+  (via `PocketTtsResourceDownloader.ensureModels`), switching to a loading
+  indicator while CoreML compiles and loads models.
+- Switch between **Full (fp16, ~767 MB)** and **Compact (int8, ~550 MB)**
+  in **About → Storage & offline**.
 - Built on GitHub Actions (Xcode 26.6 / iOS 26.5 SDK) against FluidAudio
   `0.18.8`, not yet tested on a physical iPhone in this environment.
 

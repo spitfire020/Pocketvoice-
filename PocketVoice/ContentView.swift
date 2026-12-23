@@ -1,66 +1,107 @@
 import SwiftUI
 
 struct ContentView: View {
-    @EnvironmentObject private var appState: AppState
+    @Environment(AppState.self) private var appState
     @AppStorage("hasSeenOnboarding") private var hasSeenOnboarding = false
     @State private var showPlayer = false
 
     var body: some View {
-        TabView {
-            SpeakView()
-                .nowPlayingBarInset(showPlayer: $showPlayer)
-                .tabItem { Label("Speak", systemImage: "text.bubble.fill") }
-
-            CloneView()
-                .nowPlayingBarInset(showPlayer: $showPlayer)
-                .tabItem { Label("Clone", systemImage: "person.wave.2.fill") }
-
-            VoicesView()
-                .nowPlayingBarInset(showPlayer: $showPlayer)
-                .tabItem { Label("Voices", systemImage: "person.2.wave.2.fill") }
-
-            LibraryView()
-                .nowPlayingBarInset(showPlayer: $showPlayer)
-                .tabItem { Label("Library", systemImage: "folder.fill") }
-
-            AboutView()
-                .nowPlayingBarInset(showPlayer: $showPlayer)
-                .tabItem { Label("About", systemImage: "info.circle.fill") }
-        }
-        .tint(Theme.accent)
-        .sheet(isPresented: $showPlayer) {
-            PlayerView()
-                .environmentObject(appState)
-        }
-        .fullScreenCover(
-            isPresented: Binding(
-                get: { !hasSeenOnboarding },
-                set: { if !$0 { hasSeenOnboarding = true } }
-            )
-        ) {
-            OnboardingView {
-                hasSeenOnboarding = true
+        tabContainer
+            .tint(Theme.accent)
+            .sheet(isPresented: $showPlayer) {
+                PlayerView()
+                    .environment(appState)
             }
-            .environmentObject(appState)
-        }
-        .alert(
-            "Something went wrong",
-            isPresented: Binding(
-                get: { appState.activeServiceError != nil },
-                set: { if !$0 { appState.dismissActiveServiceError() } }
-            )
-        ) {
-            Button("OK", role: .cancel) {
-                appState.dismissActiveServiceError()
+            .fullScreenCover(
+                isPresented: Binding(
+                    get: { !hasSeenOnboarding },
+                    set: { if !$0 { hasSeenOnboarding = true } }
+                )
+            ) {
+                OnboardingView {
+                    hasSeenOnboarding = true
+                }
+                .environment(appState)
             }
-        } message: {
-            Text(appState.activeServiceError ?? "")
+            .alert(
+                "Something went wrong",
+                isPresented: Binding(
+                    get: { appState.activeServiceError != nil },
+                    set: { if !$0 { appState.dismissActiveServiceError() } }
+                )
+            ) {
+                Button("OK", role: .cancel) {
+                    appState.dismissActiveServiceError()
+                }
+            } message: {
+                Text(appState.activeServiceError ?? "")
+            }
+    }
+
+    @ViewBuilder
+    private var tabContainer: some View {
+        let selection = Binding(
+            get: { appState.selectedTab },
+            set: { appState.selectedTab = $0 }
+        )
+        if #available(iOS 26.1, *) {
+            TabView(selection: selection) {
+                SpeakView()
+                    .tabItem { Label("Speak", systemImage: "text.bubble.fill") }
+                    .tag(AppTab.speak)
+
+                CloneView()
+                    .tabItem { Label("Clone", systemImage: "person.wave.2.fill") }
+                    .tag(AppTab.clone)
+
+                VoicesView()
+                    .tabItem { Label("Voices", systemImage: "person.2.wave.2.fill") }
+                    .tag(AppTab.voices)
+
+                LibraryView()
+                    .tabItem { Label("Library", systemImage: "folder.fill") }
+                    .tag(AppTab.library)
+
+                AboutView()
+                    .tabItem { Label("About", systemImage: "info.circle.fill") }
+                    .tag(AppTab.about)
+            }
+            .tabViewBottomAccessory(isEnabled: appState.player.playingKey != nil) {
+                NowPlayingBar(useGlassChrome: true, onOpen: { showPlayer = true })
+            }
+        } else {
+            TabView(selection: selection) {
+                SpeakView()
+                    .nowPlayingBarInset(showPlayer: $showPlayer)
+                    .tabItem { Label("Speak", systemImage: "text.bubble.fill") }
+                    .tag(AppTab.speak)
+
+                CloneView()
+                    .nowPlayingBarInset(showPlayer: $showPlayer)
+                    .tabItem { Label("Clone", systemImage: "person.wave.2.fill") }
+                    .tag(AppTab.clone)
+
+                VoicesView()
+                    .nowPlayingBarInset(showPlayer: $showPlayer)
+                    .tabItem { Label("Voices", systemImage: "person.2.wave.2.fill") }
+                    .tag(AppTab.voices)
+
+                LibraryView()
+                    .nowPlayingBarInset(showPlayer: $showPlayer)
+                    .tabItem { Label("Library", systemImage: "folder.fill") }
+                    .tag(AppTab.library)
+
+                AboutView()
+                    .nowPlayingBarInset(showPlayer: $showPlayer)
+                    .tabItem { Label("About", systemImage: "info.circle.fill") }
+                    .tag(AppTab.about)
+            }
         }
     }
 }
 
 private struct NowPlayingBarInset: ViewModifier {
-    @EnvironmentObject private var appState: AppState
+    @Environment(AppState.self) private var appState
     @Binding var showPlayer: Bool
 
     func body(content: Content) -> some View {
@@ -85,7 +126,8 @@ private extension View {
 
 /// Mini now-playing bar shown above the tab bar whenever a clip is loaded.
 struct NowPlayingBar: View {
-    @EnvironmentObject private var appState: AppState
+    @Environment(AppState.self) private var appState
+    var useGlassChrome = false
     var onOpen: () -> Void
 
     var body: some View {
@@ -129,15 +171,28 @@ struct NowPlayingBar: View {
             .accessibilityLabel("Close player")
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .shadow(color: .black.opacity(0.12), radius: 12, x: 0, y: 4)
+        .padding(.vertical, useGlassChrome ? 4 : 8)
+        .modifier(NowPlayingBackground(useGlassChrome: useGlassChrome))
+    }
+}
+
+private struct NowPlayingBackground: ViewModifier {
+    var useGlassChrome: Bool
+
+    func body(content: Content) -> some View {
+        if useGlassChrome {
+            content
+        } else {
+            content
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .shadow(color: .black.opacity(0.12), radius: 12, x: 0, y: 4)
+        }
     }
 }
 
 /// First-launch onboarding: explains the app and the one-time model download.
 struct OnboardingView: View {
-    @EnvironmentObject private var appState: AppState
+    @Environment(AppState.self) private var appState
     var onFinish: () -> Void
 
     var body: some View {
@@ -232,20 +287,36 @@ struct OnboardingView: View {
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 case .notPrepared, .preparing:
-                    HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 10) {
+                            if appState.engine.downloadProgress == nil {
+                                ProgressView()
+                            }
+                            Text(appState.engine.downloadPhaseText.isEmpty ? "Downloading the English model…" : appState.engine.downloadPhaseText)
+                                .font(.headline)
+                            Spacer()
+                            if let progress = appState.engine.downloadProgress {
+                                Text("\(Int((progress * 100).rounded()))%")
+                                    .font(.subheadline.weight(.semibold))
+                                    .monospacedDigit()
+                                    .foregroundStyle(Theme.accent)
+                            }
+                        }
                         if let progress = appState.engine.downloadProgress {
                             ProgressView(value: progress)
-                                .frame(maxWidth: 220)
-                            Text("\(Int(progress * 100))%")
-                                .font(.caption)
-                                .monospacedDigit()
-                        } else {
-                            ProgressView()
+                                .tint(Theme.accent)
                         }
-                        Text("Downloading the English model…")
+                    }
+                    Text("One-time download over Wi-Fi is recommended (\(appState.engine.precision.shortTitle)). You can keep exploring while it finishes; generation unlocks when it's ready.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                case .loading:
+                    HStack(spacing: 12) {
+                        ProgressView()
+                        Text("Loading on-device model…")
                             .font(.headline)
                     }
-                    Text("One-time download of several hundred MB over Wi-Fi is recommended. You can keep exploring while it finishes; generation unlocks when it's ready.")
+                    Text("Download complete. Compiling and loading CoreML models takes a few seconds on first launch.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 case .failed(let message):
@@ -269,7 +340,7 @@ struct OnboardingView: View {
 
 /// Compact banner showing model preparation state inside the app.
 struct ModelStatusView: View {
-    @EnvironmentObject private var appState: AppState
+    @Environment(AppState.self) private var appState
 
     var body: some View {
         switch appState.engine.modelState {
@@ -277,20 +348,40 @@ struct ModelStatusView: View {
             EmptyView()
         case .notPrepared, .preparing:
             Card {
-                HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 10) {
+                        if appState.engine.downloadProgress == nil {
+                            ProgressView()
+                        }
+                        Text(appState.engine.downloadPhaseText.isEmpty ? "Preparing on-device model" : appState.engine.downloadPhaseText)
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        if let progress = appState.engine.downloadProgress {
+                            Text("\(Int((progress * 100).rounded()))%")
+                                .font(.caption.weight(.semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(Theme.accent)
+                        }
+                    }
                     if let progress = appState.engine.downloadProgress {
                         ProgressView(value: progress)
-                            .frame(maxWidth: 120)
-                        Text("\(Int(progress * 100))%")
-                            .font(.caption)
-                            .monospacedDigit()
-                    } else {
-                        ProgressView()
+                            .tint(Theme.accent)
                     }
+                    Text("First launch downloads the English Pocket TTS pack (\(appState.engine.precision.shortTitle)). After that, everything works offline.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Preparing on-device model. \(appState.engine.downloadPhaseText)")
+        case .loading:
+            Card {
+                HStack(spacing: 12) {
+                    ProgressView()
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Preparing on-device model")
+                        Text("Loading on-device model…")
                             .font(.subheadline.weight(.semibold))
-                        Text("First launch downloads the English Pocket TTS pack (several hundred MB). After that, everything works offline.")
+                        Text("Download finished — warming up CoreML models.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -298,7 +389,7 @@ struct ModelStatusView: View {
                 }
             }
             .accessibilityElement(children: .combine)
-            .accessibilityLabel("Preparing on-device model. First launch downloads the English Pocket TTS pack.")
+            .accessibilityLabel("Loading on-device model.")
         case .failed(let message):
             Card {
                 HStack(spacing: 12) {

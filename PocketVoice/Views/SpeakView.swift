@@ -2,7 +2,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct SpeakView: View {
-    @EnvironmentObject private var appState: AppState
+    @Environment(AppState.self) private var appState
 
     @State private var text = ""
     @State private var urlText = ""
@@ -489,7 +489,12 @@ struct SpeakView: View {
             appState.player.stop()
         }
         if let generatedURL {
-            try? FileManager.default.removeItem(at: generatedURL)
+            let parent = generatedURL.deletingLastPathComponent()
+            if parent.lastPathComponent.hasPrefix("share-") {
+                try? FileManager.default.removeItem(at: parent)
+            } else {
+                try? FileManager.default.removeItem(at: generatedURL)
+            }
         }
         generatedURL = nil
         appState.activeSpeakURL = nil
@@ -502,6 +507,26 @@ struct SpeakView: View {
         generatedSourceTitle = nil
         generatedSourceDomain = nil
         savedToLibrary = false
+    }
+
+    private func makeShareableTempURL(title: String?, text: String, voiceName: String) throws -> URL {
+        let rawTitle: String
+        if let title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            rawTitle = title
+        } else {
+            let words = text.split(whereSeparator: { $0.isWhitespace }).prefix(6).joined(separator: " ")
+            rawTitle = words.isEmpty ? "PocketVoice - \(voiceName)" : "\(words) - \(voiceName)"
+        }
+        let forbidden = CharacterSet(charactersIn: "/:\\?%*|\"<>")
+        let cleaned = rawTitle
+            .components(separatedBy: forbidden)
+            .joined(separator: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseName = cleaned.isEmpty ? "PocketVoice" : String(cleaned.prefix(64))
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("share-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("\(baseName).wav")
     }
 
     private func generate() async {
@@ -523,8 +548,11 @@ struct SpeakView: View {
                 chunkProgress = (done, total)
             }
             try Task.checkCancellation()
-            let url = FileManager.default.temporaryDirectory
-                .appendingPathComponent("pocketvoice-\(UUID().uuidString).wav")
+            let url = try makeShareableTempURL(
+                title: sourceSnapshot?.title,
+                text: inputText,
+                voiceName: voice.name
+            )
             try wavData.write(to: url, options: .atomic)
             clearGeneratedResult()
             generatedURL = url
@@ -546,7 +574,7 @@ struct SpeakView: View {
 
     private func saveToLibrary(url: URL) {
         do {
-            let wavData = try Data(contentsOf: url)
+            let wavData = try Data(contentsOf: url, options: .mappedIfSafe)
             try appState.libraryStore.add(
                 wavData: wavData,
                 text: generatedText,
