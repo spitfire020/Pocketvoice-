@@ -31,6 +31,13 @@
 		70E2D22D181D98587D326D83 /* FluidAudio in Frameworks */ = {isa = PBXBuildFile; productRef = 049C6438C9FC554EC1B45D0C /* FluidAudio */; };
 		B970088EEAF0BD22E61B301F /* ShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 960853BAAC23CE1F163D1D52 /* ShareViewController.swift */; };
 		69148F953E50072483E3DE46 /* PocketVoiceShare.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = 075D64541CA856F7EF509BB3 /* PocketVoiceShare.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		88A21021B3BEEC8BE38B51A8 /* NowPlayingAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F825C23058C7D63B1F814AB /* NowPlayingAttributes.swift */; };
+		76FBFD00F27BA49BA2C197B2 /* NowPlayingActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8145B8D821A597116EB467B /* NowPlayingActivity.swift */; };
+		4E6126F2265B6954EFD930CE /* PlatformIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7AD4E475598EFAAA1F14B31F /* PlatformIntents.swift */; };
+		F7A241154AED054242584AFD /* Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = FD27DF19A03CF406D30D71D5 /* Localizable.xcstrings */; };
+		344267B4638424F95AA2BBB9 /* PocketVoiceWidgets.swift in Sources */ = {isa = PBXBuildFile; fileRef = 88E846EEAFABE6152B72B46D /* PocketVoiceWidgets.swift */; };
+		18FF9740D0446DE3E5D3A644 /* NowPlayingAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F825C23058C7D63B1F814AB /* NowPlayingAttributes.swift */; };
+		0ED4C5DA77E177159C081AC4 /* PocketVoiceWidgets.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = 146D2DBA2B9B770DAD9B415E /* PocketVoiceWidgets.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -40,6 +47,13 @@
 			proxyType = 1;
 			remoteGlobalIDString = 3872C305788A371B0930A9CC;
 			remoteInfo = PocketVoiceShare;
+		};
+		712017AB23FD54565B2487C7 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 46F86FAA6BBF9AC94A7E4595 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = AA34C2639EC2F63B9C53A4AB;
+			remoteInfo = PocketVoiceWidgets;
 		};
 /* End PBXContainerItemProxy section */
 
@@ -51,6 +65,7 @@
 			dstSubfolderSpec = 13;
 			files = (
 				69148F953E50072483E3DE46 /* PocketVoiceShare.appex in Embed App Extensions */,
+				0ED4C5DA77E177159C081AC4 /* PocketVoiceWidgets.appex in Embed App Extensions */,
 			);
 			name = "Embed App Extensions";
 			runOnlyForDeploymentPostprocessing = 0;
@@ -86,6 +101,14 @@
 		CB2851B43DBBADEE2FDCEFEA /* PocketVoiceShare.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = PocketVoiceShare.entitlements; sourceTree = "<group>"; };
 		075D64541CA856F7EF509BB3 /* PocketVoiceShare.appex */ = {isa = PBXFileReference; explicitFileType = wrapper.app-extension; includeInIndex = 0; path = PocketVoiceShare.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		F5BF48AA40CAD7891EB709FC /* PocketVoice.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = PocketVoice.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		7F825C23058C7D63B1F814AB /* NowPlayingAttributes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NowPlayingAttributes.swift; sourceTree = "<group>"; };
+		F8145B8D821A597116EB467B /* NowPlayingActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NowPlayingActivity.swift; sourceTree = "<group>"; };
+		7AD4E475598EFAAA1F14B31F /* PlatformIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlatformIntents.swift; sourceTree = "<group>"; };
+		FD27DF19A03CF406D30D71D5 /* Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localizable.xcstrings; sourceTree = "<group>"; };
+		88E846EEAFABE6152B72B46D /* PocketVoiceWidgets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PocketVoiceWidgets.swift; sourceTree = "<group>"; };
+		3BCD21266E835C8CE6F6B1C2 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		E198C4D04C2B7461FA3127AE /* PocketVoiceWidgets.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = PocketVoiceWidgets.entitlements; sourceTree = "<group>"; };
+		146D2DBA2B9B770DAD9B415E /* PocketVoiceWidgets.appex */ = {isa = PBXFileReference; explicitFileType = wrapper.app-extension; includeInIndex = 0; path = PocketVoiceWidgets.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -98,6 +121,13 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		25809138B9112FE5E05DC622 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		56B222D951EBA664141A47DA /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -117,6 +147,7 @@
 				CBCFB23939A77E6D684058C2 /* Services */,
 				A6A6EB8B14DB5784B2AFD2B5 /* Views */,
 				A790BB479B2477E3A634A1EB /* Assets.xcassets */,
+				FD27DF19A03CF406D30D71D5 /* Localizable.xcstrings */,
 				C7406AD5F185423691E6286F /* Info.plist */,
 				41DDDF3777C0C54515F15558 /* PocketVoice.entitlements */,
 			);
@@ -133,6 +164,9 @@
 				BA0EDD6EF9F014A1F9F1E803 /* Stores.swift */,
 				1E7113D06C9BC87252E6F8D5 /* ArticleExtractor.swift */,
 				602F602C4EF05A021BCE1584 /* WAVStitcher.swift */,
+				7F825C23058C7D63B1F814AB /* NowPlayingAttributes.swift */,
+				F8145B8D821A597116EB467B /* NowPlayingActivity.swift */,
+				7AD4E475598EFAAA1F14B31F /* PlatformIntents.swift */,
 				AA10000430A749A8FD887904 /* CarPlaySceneDelegate.swift */,
 				AA10000230A749A8FD887902 /* BackgroundGeneration.swift */,
 				D0C1A0022B3C4D5E6F700002 /* DocumentImporter.swift */,
@@ -168,6 +202,7 @@
 			children = (
 				F5BF48AA40CAD7891EB709FC /* PocketVoice.app */,
 				075D64541CA856F7EF509BB3 /* PocketVoiceShare.appex */,
+				146D2DBA2B9B770DAD9B415E /* PocketVoiceWidgets.appex */,
 			);
 			sourceTree = "<group>";
 		};
@@ -176,8 +211,19 @@
 			children = (
 				0BE22E29474101102732C952 /* PocketVoice */,
 				5D1C341E2219FB74DCF552E9 /* PocketVoiceShare */,
+				307BEC9531B6AB96E109D46A /* PocketVoiceWidgets */,
 				2F0DD196A61CB4F095765836 /* Products */,
 			);
+			sourceTree = "<group>";
+		};
+		307BEC9531B6AB96E109D46A /* PocketVoiceWidgets */ = {
+			isa = PBXGroup;
+			children = (
+				88E846EEAFABE6152B72B46D /* PocketVoiceWidgets.swift */,
+				3BCD21266E835C8CE6F6B1C2 /* Info.plist */,
+				E198C4D04C2B7461FA3127AE /* PocketVoiceWidgets.entitlements */,
+			);
+			path = PocketVoiceWidgets;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -196,6 +242,7 @@
 			);
 			dependencies = (
 				9B39B51324FD5D497215F0A1 /* PBXTargetDependency */,
+				615AA1906207512488C3BBEF /* PBXTargetDependency */,
 			);
 			name = PocketVoice;
 			packageProductDependencies = (
@@ -222,6 +269,23 @@
 			productReference = 075D64541CA856F7EF509BB3 /* PocketVoiceShare.appex */;
 			productType = "com.apple.product-type.app-extension";
 		};
+		AA34C2639EC2F63B9C53A4AB /* PocketVoiceWidgets */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 30D6CC41743C9E1828FACBD8 /* Build configuration list for PBXNativeTarget "PocketVoiceWidgets" */;
+			buildPhases = (
+				2CA36628A16E9860D443F51F /* Sources */,
+				56B222D951EBA664141A47DA /* Frameworks */,
+				C17B61830A136E97EE870B42 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = PocketVoiceWidgets;
+			productName = PocketVoiceWidgets;
+			productReference = 146D2DBA2B9B770DAD9B415E /* PocketVoiceWidgets.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -236,6 +300,9 @@
 						CreatedOnToolsVersion = 16.0;
 					};
 					3872C305788A371B0930A9CC = {
+						CreatedOnToolsVersion = 16.0;
+					};
+					AA34C2639EC2F63B9C53A4AB = {
 						CreatedOnToolsVersion = 16.0;
 					};
 				};
@@ -258,6 +325,7 @@
 			targets = (
 				42AEFBAE01D2DFD981F7DA7D /* PocketVoice */,
 				3872C305788A371B0930A9CC /* PocketVoiceShare */,
+				AA34C2639EC2F63B9C53A4AB /* PocketVoiceWidgets */,
 			);
 		};
 /* End PBXProject section */
@@ -268,10 +336,18 @@
 			buildActionMask = 2147483647;
 			files = (
 				A6070B9CF28E71610AA267AE /* Assets.xcassets in Resources */,
+				F7A241154AED054242584AFD /* Localizable.xcstrings in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		BE926CDFFF5DFFD076EFD3CD /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C17B61830A136E97EE870B42 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -305,6 +381,9 @@
 				AA2460F6BFA3BB134EFBADC0 /* LibraryView.swift in Sources */,
 				D7CF671E0515E22660B704B8 /* AboutView.swift in Sources */,
 				D6357E6D44167A160EE3BB49 /* PlayerView.swift in Sources */,
+				88A21021B3BEEC8BE38B51A8 /* NowPlayingAttributes.swift in Sources */,
+				76FBFD00F27BA49BA2C197B2 /* NowPlayingActivity.swift in Sources */,
+				4E6126F2265B6954EFD930CE /* PlatformIntents.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -316,6 +395,15 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		2CA36628A16E9860D443F51F /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				344267B4638424F95AA2BBB9 /* PocketVoiceWidgets.swift in Sources */,
+				18FF9740D0446DE3E5D3A644 /* NowPlayingAttributes.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -323,6 +411,11 @@
 			isa = PBXTargetDependency;
 			target = 3872C305788A371B0930A9CC /* PocketVoiceShare */;
 			targetProxy = 3B1E873F8B546429EEA7BB53 /* PBXContainerItemProxy */;
+		};
+		615AA1906207512488C3BBEF /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = AA34C2639EC2F63B9C53A4AB /* PocketVoiceWidgets */;
+			targetProxy = 712017AB23FD54565B2487C7 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -372,12 +465,13 @@
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "PocketVoice records a short sample of your voice so it can clone it on this device. Recordings never leave your phone.";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = UIInterfaceOrientationPortrait;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
 				MARKETING_VERSION = 1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.vignesh.pocketvoice;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_VERSION = 5.0;
-				TARGETED_DEVICE_FAMILY = 1;
+				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Debug;
 		};
@@ -398,12 +492,13 @@
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "PocketVoice records a short sample of your voice so it can clone it on this device. Recordings never leave your phone.";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = UIInterfaceOrientationPortrait;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
 				MARKETING_VERSION = 1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.vignesh.pocketvoice;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_VERSION = 5.0;
-				TARGETED_DEVICE_FAMILY = 1;
+				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Release;
 		};
@@ -428,7 +523,7 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
 				SWIFT_VERSION = 5.0;
-				TARGETED_DEVICE_FAMILY = 1;
+				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Debug;
 		};
@@ -453,7 +548,59 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
 				SWIFT_VERSION = 5.0;
-				TARGETED_DEVICE_FAMILY = 1;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		F1CB2329E0DF7CDD327313AD /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = PocketVoiceWidgets/PocketVoiceWidgets.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = PocketVoiceWidgets/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = PocketVoice;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.vignesh.pocketvoice.Widgets;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		95484458C8A3DD2184A608D3 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = PocketVoiceWidgets/PocketVoiceWidgets.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = PocketVoiceWidgets/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = PocketVoice;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.vignesh.pocketvoice.Widgets;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Release;
 		};
@@ -483,6 +630,15 @@
 			buildConfigurations = (
 				4297207A61AD5B5CD3325F5C /* Debug */,
 				8BE59627060A662E4C81DEBF /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		30D6CC41743C9E1828FACBD8 /* Build configuration list for PBXNativeTarget "PocketVoiceWidgets" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F1CB2329E0DF7CDD327313AD /* Debug */,
+				95484458C8A3DD2184A608D3 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

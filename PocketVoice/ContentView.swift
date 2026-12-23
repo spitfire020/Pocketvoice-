@@ -4,6 +4,7 @@ struct ContentView: View {
     @Environment(AppState.self) private var appState
     @AppStorage("hasSeenOnboarding") private var hasSeenOnboarding = false
     @State private var showPlayer = false
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     var body: some View {
         tabContainer
@@ -40,6 +41,41 @@ struct ContentView: View {
 
     @ViewBuilder
     private var tabContainer: some View {
+        if horizontalSizeClass == .regular {
+            // iPad: sidebar + detail, content capped for readability.
+            NavigationSplitView {
+                List(selection: Binding(
+                    get: { appState.selectedTab },
+                    set: { if let tab = $0 { appState.selectedTab = tab } }
+                )) {
+                    Label("Speak", systemImage: "text.bubble.fill").tag(AppTab.speak)
+                    Label("Clone", systemImage: "person.wave.2.fill").tag(AppTab.clone)
+                    Label("Voices", systemImage: "person.2.wave.2.fill").tag(AppTab.voices)
+                    Label("Library", systemImage: "folder.fill").tag(AppTab.library)
+                    Label("About", systemImage: "info.circle.fill").tag(AppTab.about)
+                }
+                .navigationTitle("PocketVoice")
+            } detail: {
+                Group {
+                    switch appState.selectedTab {
+                    case .speak: SpeakView()
+                    case .clone: CloneView()
+                    case .voices: VoicesView()
+                    case .library: LibraryView()
+                    case .about: AboutView()
+                    }
+                }
+                .frame(maxWidth: 860)
+                .frame(maxWidth: .infinity)
+                .nowPlayingBarInset(showPlayer: $showPlayer)
+            }
+        } else {
+            phoneTabs
+        }
+    }
+
+    @ViewBuilder
+    private var phoneTabs: some View {
         let selection = Binding(
             get: { appState.selectedTab },
             set: { appState.selectedTab = $0 }
