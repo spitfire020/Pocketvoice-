@@ -28,15 +28,25 @@ final class AudioPlayer: NSObject {
     private(set) var queue: [QueueItem] = [] {
         didSet { updateRemoteCommandAvailability() }
     }
-    var playbackRate: Float = 1.0 {
+    var playbackRate: Float = 1.0 { // 0.5x-4x, pitch-corrected
         didSet {
-            let clamped = min(max(0.5, playbackRate), 2.0)
+            let clamped = min(max(0.5, playbackRate), 4.0)
             if clamped != playbackRate {
                 playbackRate = clamped
                 return
             }
-            player?.rate = playbackRate
-            if player != nil {
+            // AVAudioPlayer caps at 2x; above that an AVAudioEngine +
+            // AVAudioUnitTimePitch path keeps pitch corrected up to 4x.
+            if let item = currentItem, (oldValue > 2) != (playbackRate > 2) {
+                let position = currentPlaybackTime
+                let wasPlaying = isPlaying
+                start(item, startAt: position)
+                if !wasPlaying { pause() }
+            } else {
+                player?.rate = min(playbackRate, 2.0)
+                timePitch?.rate = playbackRate
+            }
+            if player != nil || engine != nil {
                 updateNowPlayingInfo()
             }
         }
@@ -53,6 +63,19 @@ final class AudioPlayer: NSObject {
     @ObservationIgnored var onWillStartPlayback: (() -> Void)?
 
     @ObservationIgnored private var player: AVAudioPlayer?
+    @ObservationIgnored private var engine: AVAudioEngine?
+    @ObservationIgnored private var engineNode: AVAudioPlayerNode?
+    @ObservationIgnored private var timePitch: AVAudioUnitTimePitch?
+    @ObservationIgnored private var engineOffset: TimeInterval = 0
+    @ObservationIgnored private var engineStartedAt: Date?
+    @ObservationIgnored private var engineGeneration = 0
+    var currentPlaybackTime: TimeInterval {
+        if engine != nil {
+            guard isPlaying, let engineStartedAt else { return engineOffset }
+            return min(duration, engineOffset + Date().timeIntervalSince(engineStartedAt) * Double(playbackRate))
+        }
+        return player?.currentTime ?? currentTime
+    }
     @ObservationIgnored private var currentItem: QueueItem?
     @ObservationIgnored private var progressTimer: Timer?
     @ObservationIgnored private var sleepTimer: Timer?
@@ -84,7 +107,7 @@ final class AudioPlayer: NSObject {
 
     func toggle(url: URL, key: String? = nil, title: String? = nil, subtitle: String? = nil, startAt: TimeInterval = 0) {
         let resolvedKey = key ?? url.absoluteString
-        if playingKey == resolvedKey, currentItem?.url == url, player != nil {
+        if playingKey == resolvedKey, currentItem?.url == url, player != nil || engine != nil {
             if isPlaying { pause() } else { resume() }
         } else {
             play(url: url, key: resolvedKey, title: title, subtitle: subtitle, startAt: startAt)
@@ -99,14 +122,20 @@ final class AudioPlayer: NSObject {
 
     private func start(_ item: QueueItem, startAt: TimeInterval) {
         onWillStartPlayback?()
+        stopEngine()
+        player?.stop(); player = nil
+        if playbackRate > 2 {
+            startEngine(item, startAt: startAt)
+            return
+        }
         do {
             try activatePlaybackSession()
 
             let player = try AVAudioPlayer(contentsOf: item.url)
             player.delegate = self
             player.enableRate = true
-            player.rate = playbackRate
-            if startAt > 1, startAt < player.duration - 2 {
+            player.rate = min(playbackRate, 2.0)
+            if startAt > 0.25, startAt < player.duration - 2 {
                 player.currentTime = startAt
             }
             guard player.play() else {
@@ -131,12 +160,74 @@ final class AudioPlayer: NSObject {
         }
     }
 
+    private func startEngine(_ item: QueueItem, startAt: TimeInterval) {
+        do {
+            try activatePlaybackSession()
+            let file = try AVAudioFile(forReading: item.url)
+            let engine = AVAudioEngine()
+            let node = AVAudioPlayerNode()
+            let pitch = AVAudioUnitTimePitch()
+            pitch.rate = playbackRate
+            pitch.pitch = 0
+            engine.attach(node); engine.attach(pitch)
+            engine.connect(node, to: pitch, format: file.processingFormat)
+            engine.connect(pitch, to: engine.mainMixerNode, format: file.processingFormat)
+            try engine.start()
+            let totalFrames = file.length
+            let sampleRate = file.processingFormat.sampleRate
+            let startFrame = AVAudioFramePosition(min(max(0, startAt) * sampleRate, Double(totalFrames)))
+            let frames = AVAudioFrameCount(max(0, totalFrames - startFrame))
+            engineGeneration += 1
+            let generation = engineGeneration
+            node.scheduleSegment(file, startingFrame: startFrame, frameCount: frames, at: nil) { [weak self] in
+                Task { @MainActor in
+                    guard let self, self.engineGeneration == generation, self.isPlaying else { return }
+                    self.finishPlayback()
+                }
+            }
+            node.play()
+            self.engine = engine; engineNode = node; timePitch = pitch
+            engineOffset = Double(startFrame) / sampleRate
+            engineStartedAt = Date()
+            currentItem = item; isPlaying = true; playingKey = item.key
+            nowPlayingTitle = item.title; nowPlayingSubtitle = item.subtitle
+            duration = Double(totalFrames) / sampleRate
+            currentTime = engineOffset; lastReportedSecond = -1
+            errorMessage = nil
+            startProgressTimer(); updateNowPlayingInfo()
+        } catch {
+            errorMessage = "Playback failed: \(error.localizedDescription)"
+        }
+    }
+
+    private func stopEngine() {
+        engineGeneration += 1
+        engineNode?.stop(); engine?.stop()
+        engine = nil; engineNode = nil; timePitch = nil; engineStartedAt = nil
+    }
+
+    private func finishPlayback() {
+        if let key = playingKey { onPositionUpdate?(key, 0, true) }
+        if queue.isEmpty { stop(persistPosition: false) } else { playNextInQueue() }
+    }
+
     func resume() {
+        if engine != nil, let node = engineNode {
+            onWillStartPlayback?()
+            do {
+                try activatePlaybackSession()
+                if engine?.isRunning != true { try engine?.start() }
+                timePitch?.rate = playbackRate
+                node.play(); engineStartedAt = Date(); isPlaying = true
+                errorMessage = nil; startProgressTimer(); updateNowPlayingInfo()
+            } catch { errorMessage = "Playback could not resume: \(error.localizedDescription)"; isPlaying = false }
+            return
+        }
         guard let player else { return }
         onWillStartPlayback?()
         do {
             try activatePlaybackSession()
-            player.rate = playbackRate
+            player.rate = min(playbackRate, 2.0)
             guard player.play() else {
                 errorMessage = "Playback could not resume."
                 isPlaying = false
@@ -153,6 +244,9 @@ final class AudioPlayer: NSObject {
     }
 
     func pause() {
+        if engine != nil {
+            engineOffset = currentPlaybackTime; engineStartedAt = nil; engineNode?.pause()
+        }
         player?.pause()
         isPlaying = false
         stopProgressTimer()
@@ -166,6 +260,7 @@ final class AudioPlayer: NSObject {
         }
         player?.stop()
         player = nil
+        stopEngine()
         currentItem = nil
         isPlaying = false
         playingKey = nil
@@ -181,6 +276,12 @@ final class AudioPlayer: NSObject {
     }
 
     func seek(to time: TimeInterval) {
+        if engine != nil, let item = currentItem {
+            let wasPlaying = isPlaying
+            start(item, startAt: min(max(0, time), duration))
+            if !wasPlaying { pause() }
+            reportPosition(force: true); updateNowPlayingInfo(); return
+        }
         guard let player else { return }
         player.currentTime = min(max(0, time), player.duration)
         currentTime = player.currentTime
@@ -189,7 +290,7 @@ final class AudioPlayer: NSObject {
     }
 
     func skip(by seconds: TimeInterval) {
-        let base = player?.currentTime ?? currentTime
+        let base = currentPlaybackTime
         seek(to: base + seconds)
     }
 
@@ -243,8 +344,8 @@ final class AudioPlayer: NSObject {
         stopProgressTimer()
         progressTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                guard let self, let player = self.player else { return }
-                self.currentTime = player.currentTime
+                guard let self, self.player != nil || self.engine != nil else { return }
+                self.currentTime = self.currentPlaybackTime
                 self.reportPosition(force: false)
             }
         }
@@ -256,11 +357,12 @@ final class AudioPlayer: NSObject {
     }
 
     private func reportPosition(force: Bool) {
-        guard let key = playingKey, let player else { return }
-        let second = Int(player.currentTime)
+        guard let key = playingKey, player != nil || engine != nil else { return }
+        let position = currentPlaybackTime
+        let second = Int(position)
         guard force || second != lastReportedSecond else { return }
         lastReportedSecond = second
-        onPositionUpdate?(key, player.currentTime, force)
+        onPositionUpdate?(key, position, force)
     }
 
     // MARK: - Audio session notifications
@@ -317,7 +419,7 @@ final class AudioPlayer: NSObject {
     private func updateRemoteCommandAvailability() {
         let center = MPRemoteCommandCenter.shared()
         center.nextTrackCommand.isEnabled = !queue.isEmpty
-        center.changePlaybackPositionCommand.isEnabled = player != nil
+        center.changePlaybackPositionCommand.isEnabled = player != nil || engine != nil
     }
 
     private func updateNowPlayingInfo() {

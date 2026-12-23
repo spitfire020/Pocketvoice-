@@ -107,8 +107,10 @@ final class LibraryStore {
         voiceID: UUID? = nil,
         voicePresetID: String? = nil,
         sourceURL: String? = nil,
-        sourceTitle: String? = nil
+        sourceTitle: String? = nil,
+        preferredRate: Float? = nil
     ) throws -> LibraryClip {
+        let wavData = AudioProcessing.processedWAV(wavData)
         let id = UUID()
         let filename = "\(id.uuidString).wav"
         try wavData.write(
@@ -125,7 +127,8 @@ final class LibraryStore {
             createdAt: Date(),
             sourceURL: sourceURL,
             sourceTitle: sourceTitle,
-            durationSeconds: WAVStitcher.duration(of: wavData)
+            durationSeconds: WAVStitcher.duration(of: wavData),
+            preferredRate: preferredRate
         )
         clips.insert(clip, at: 0)
         fileSizes[id] = Int64(wavData.count)
@@ -156,6 +159,7 @@ final class LibraryStore {
     /// Returns false if the clip was removed while regenerating.
     @discardableResult
     func restoreDownload(_ clip: LibraryClip, wavData: Data) throws -> Bool {
+        let wavData = AudioProcessing.processedWAV(wavData)
         guard clips.contains(where: { $0.id == clip.id }) else {
             return false
         }
@@ -168,6 +172,25 @@ final class LibraryStore {
         }
         recomputeDownloadedBytes()
         return true
+    }
+
+    func setPreferredRate(clipID: UUID, rate: Float) {
+        update(clipID) { $0.preferredRate = rate }
+    }
+
+    /// Converts a stored WAV clip to compact M4A/AAC in place.
+    func convertToM4A(_ clip: LibraryClip) async throws {
+        guard clip.isDownloaded, clip.filename.lowercased().hasSuffix(".wav") else { return }
+        let source = url(for: clip)
+        let newName = "\(clip.id.uuidString).m4a"
+        let destination = AppDirectories.library.appendingPathComponent(newName)
+        try await AudioProcessing.exportM4A(from: source, to: destination)
+        try? FileManager.default.removeItem(at: source)
+        if let size = (try? FileManager.default.attributesOfItem(atPath: destination.path)[.size] as? NSNumber)?.int64Value {
+            fileSizes[clip.id] = size
+        }
+        update(clip.id) { $0.filename = newName }
+        recomputeDownloadedBytes()
     }
 
     func toggleFavourite(_ clip: LibraryClip) {

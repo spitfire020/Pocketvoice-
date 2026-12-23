@@ -11,7 +11,7 @@ struct PlayerView: View {
     @State private var scrubPosition: Double?
     @State private var scrubClipKey: String?
 
-    private let speeds: [Float] = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
+    private let speeds: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 3.5, 4.0]
 
     var body: some View {
         NavigationStack {
@@ -153,7 +153,12 @@ struct PlayerView: View {
     private var optionsRow: some View {
         HStack(spacing: 14) {
             Menu {
-                Picker("Playback speed", selection: Binding(get: { appState.player.playbackRate }, set: { appState.player.playbackRate = $0 })) {
+                Picker("Playback speed", selection: Binding(get: { appState.player.playbackRate }, set: { rate in
+                        appState.player.playbackRate = rate
+                        if let key = appState.player.playingKey, let clipID = UUID(uuidString: key) {
+                            appState.libraryStore.setPreferredRate(clipID: clipID, rate: rate)
+                        }
+                    })) {
                     ForEach(speeds, id: \.self) { speed in
                         Text(speedLabel(speed)).tag(speed)
                     }

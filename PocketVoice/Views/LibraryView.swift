@@ -292,6 +292,7 @@ struct LibraryView: View {
                 HStack(spacing: 10) {
                     if clip.isDownloaded {
                         Button {
+                            if let rate = clip.preferredRate { appState.player.playbackRate = rate }
                             appState.player.toggle(
                                 url: url,
                                 key: clip.id.uuidString,
@@ -353,6 +354,16 @@ struct LibraryView: View {
                             }
                             ShareLink(item: url) {
                                 Label("Share audio", systemImage: "square.and.arrow.up")
+                            }
+                            if clip.filename.lowercased().hasSuffix(".wav") {
+                                Button {
+                                    Task {
+                                        do { try await appState.libraryStore.convertToM4A(clip); noticeMessage = "Converted to compact M4A." }
+                                        catch { errorMessage = "M4A conversion failed: \(error.localizedDescription)" }
+                                    }
+                                } label: {
+                                    Label("Convert to M4A (compact)", systemImage: "arrow.down.circle")
+                                }
                             }
                             Button {
                                 clipToExport = clip
