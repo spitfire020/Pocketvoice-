@@ -404,7 +404,7 @@ struct ModelStatusView: View {
                             .lineLimit(3)
                     }
                     Spacer()
-                    Button("Retry") {
+                    if appState.engine.precision == .full { Button("Use Compact (int8)") { Task { await appState.engine.setPrecision(.compact) } }.buttonStyle(.bordered) }; Button("Retry") {
                         Task { await appState.engine.prepare() }
                     }
                     .buttonStyle(.bordered)
