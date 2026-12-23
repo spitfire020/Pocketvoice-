@@ -23,6 +23,8 @@ targets:
         product: FluidAudio
       - target: PocketVoiceShare
         embed: true
+      - target: PocketVoiceWidgets
+        embed: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.vignesh.pocketvoice
@@ -31,7 +33,7 @@ targets:
         SDKROOT: iphoneos
         SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
         SWIFT_VERSION: "5.0"
-        TARGETED_DEVICE_FAMILY: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_STYLE: Automatic
         DEVELOPMENT_TEAM: ""
         CODE_SIGN_ENTITLEMENTS: PocketVoice/PocketVoice.entitlements
@@ -74,7 +76,7 @@ targets:
         SDKROOT: iphoneos
         SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
         SWIFT_VERSION: "5.0"
-        TARGETED_DEVICE_FAMILY: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_STYLE: Automatic
         DEVELOPMENT_TEAM: ""
         SKIP_INSTALL: YES
@@ -97,6 +99,39 @@ targets:
               NSExtensionActivationSupportsText: true
     entitlements:
       path: PocketVoiceShare/PocketVoiceShare.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.vignesh.pocketvoice
+  PocketVoiceWidgets:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: PocketVoiceWidgets
+        excludes:
+          - Info.plist
+          - PocketVoiceWidgets.entitlements
+      - path: PocketVoice/Services/NowPlayingAttributes.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.vignesh.pocketvoice.Widgets
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SDKROOT: iphoneos
+        SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: ""
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+        CODE_SIGN_ENTITLEMENTS: PocketVoiceWidgets/PocketVoiceWidgets.entitlements
+    info:
+      path: PocketVoiceWidgets/Info.plist
+      properties:
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    entitlements:
+      path: PocketVoiceWidgets/PocketVoiceWidgets.entitlements
       properties:
         com.apple.security.application-groups:
           - group.com.vignesh.pocketvoice

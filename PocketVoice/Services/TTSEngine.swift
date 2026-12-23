@@ -64,6 +64,7 @@ final class TTSEngine {
         case failed(String)
     }
 
+    @ObservationIgnored var pronunciationTransform: ((String) -> String)?
     private(set) var modelState: ModelState = .notPrepared
     /// Model download progress (0...1) while preparing; nil when unknown or not downloading.
     private(set) var downloadProgress: Double?
@@ -251,7 +252,7 @@ final class TTSEngine {
 
     /// Synthesizes short speech (e.g. voice previews) and returns WAV data (24 kHz mono).
     func synthesize(text: String, voice: VoiceProfile) async throws -> Data {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = pronunciationTransform?(text.trimmingCharacters(in: .whitespacesAndNewlines)) ?? text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw EngineError.emptyText }
         let manager = try await requireManager()
 
@@ -354,7 +355,7 @@ final class TTSEngine {
     }
 }
 
-extension TTSEngine.EngineError { var recoverySuggestion: String { switch self { case .insufficientStorage: return "Free up storage or switch to Compact (int8), then retry."; case .networkUnavailable: return "Check Wi-Fi, then retry."; case .generationFailed: return "Retry, or switch to Compact (int8) if it keeps failing."; case .cloneFailed: return "Check the sample (clear speech, 5-10 seconds) and retry."; case .importFailed: return "Try a different file or link."; case .modelUnavailable: return "Retry the model download on Wi-Fi, or switch to Compact (int8)." } } }; private final class DownloadProgressThrottle: @unchecked Sendable {
+extension TTSEngine.EngineError { var recoverySuggestion: String { switch self { case .insufficientStorage: return "Free up storage or switch to Compact (int8), then retry."; case .networkUnavailable: return "Check Wi-Fi, then retry."; case .emptyText: return "Add some text first."; case .emptyAudio: return "Try a different sample."; case .missingVoiceData: return "Re-import the voice, then retry."; case .emptyText: return "Add some text first."; case .emptyAudio: return "Try a different sample."; case .missingVoiceData: return "Re-import the voice, then retry."; case .emptyText: return "Add some text first."; case .emptyAudio: return "Try a different sample."; case .missingVoiceData: return "Re-import the voice, then retry."case .networkUnavailable: return "Check Wi-Fi, then retry."; case .emptyText: return "Add some text first."; case .emptyAudio: return "Try a different sample."; case .missingVoiceData: return "Re-import the voice, then retry."; case .emptyText: return "Add some text first."; case .emptyAudio: return "Try a different sample."; case .missingVoiceData: return "Re-import the voice, then retry."; case .emptyText: return "Add some text first."; case .emptyAudio: return "Try a different sample."; case .missingVoiceData: return "Re-import the voice, then retry."; case .emptyText: return "Add some text first."; case .emptyAudio: return "Try a different sample."; case .missingVoiceData: return "Re-import the voice, then retry."; case .emptyText: return "Add some text first."; case .emptyAudio: return "Try a different sample."; case .missingVoiceData: return "Re-import the voice, then retry."; case .generationFailed: return "Retry, or switch to Compact (int8) if it keeps failing."; case .cloneFailed: return "Check the sample (clear speech, 5-10 seconds) and retry."; case .importFailed: return "Try a different file or link."; case .modelUnavailable: return "Retry the model download on Wi-Fi, or switch to Compact (int8)." } } }; private final class DownloadProgressThrottle: @unchecked Sendable {
     struct Update: Sendable {
         var fraction: Double
         var label: String
