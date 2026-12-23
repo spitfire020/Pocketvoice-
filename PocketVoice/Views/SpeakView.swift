@@ -379,7 +379,7 @@ struct SpeakView: View {
                 extractedSource = article
             }
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = TTSEngine.friendlyMessage(for: error); TTSEngine.logError(errorMessage ?? error.localizedDescription)
         }
     }
 
@@ -656,7 +656,7 @@ struct SpeakView: View {
             if didStartStream {
                 appState.liveStream.stop()
             }
-            errorMessage = error.localizedDescription
+            errorMessage = TTSEngine.friendlyMessage(for: error); TTSEngine.logError(errorMessage ?? error.localizedDescription)
         }
     }
 
