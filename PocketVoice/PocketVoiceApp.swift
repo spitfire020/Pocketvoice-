@@ -19,6 +19,7 @@ final class AppState {
     let libraryStore = LibraryStore()
     let player = AudioPlayer()
     let liveStream = LiveStreamPlayer()
+    let pronunciationStore = PronunciationStore()
 
     var selectedTab: AppTab = .speak
     /// Populated by `pocketvoice://extract?url=...` deep links (e.g. Share Extension / Shortcuts).
@@ -59,6 +60,7 @@ final class AppState {
             ?? PresetVoices.defaultVoice.presetID
             ?? "alba"
 
+        engine.pronunciationTransform = { [weak self] in self?.pronunciationStore.apply(to: $0) ?? $0 }
         player.onWillStartPlayback = { [weak self] in
             self?.liveStream.stop(deactivateSession: false)
         }
