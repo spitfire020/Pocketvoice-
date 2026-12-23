@@ -153,12 +153,15 @@ final class LibraryStore {
         sourceTitle: String? = nil,
         preferredRate: Float? = nil
     ) throws -> LibraryClip {
-        let wavData = AudioProcessing.processedWAV(wavData)
         let id = UUID()
         let filename = "\(id.uuidString).wav"
         let destination = AppDirectories.library.appendingPathComponent(filename)
         try? FileManager.default.removeItem(at: destination)
-        try FileManager.default.copyItem(at: wavFileURL, to: destination)
+        if let raw = try? Data(contentsOf: wavFileURL) {
+            try AudioProcessing.processedWAV(raw).write(to: destination, options: .atomic)
+        } else {
+            try FileManager.default.copyItem(at: wavFileURL, to: destination)
+        }
         let clip = LibraryClip(
             id: id,
             text: text,
@@ -169,25 +172,8 @@ final class LibraryStore {
             createdAt: Date(),
             sourceURL: sourceURL,
             sourceTitle: sourceTitle,
-            durationSeconds: WAVStitcher.duration(ofFileAt: destination)
-                    )
-                            clips.insert(clip, at: 0)
-                                    fileSizes[id] = Self.fileSize(at: destination)
-                                            recomputeDownloadedBytes()
-                                                    save()
-                                                            return clip
-                                                                }
-
-                                                                    /// Deletes the clip and its audio file entirely.
-                                                                        func delete(_ clip: LibraryClip) {
-                                                                                try? FileManager.default.removeItem(at: url(for: clip))
-                                                                                        clips.removeAll { $0.id == clip.id }
-                                                                                                fileSizes.removeValue(forKey: clip.id)
-                                                                                                        recomputeDownloadedBytes()
-                                                                                                                save()
-                                                                                                                    }
-
-                                                                                                                        /// Deletes o, preferredRate: preferredRate
+            durationSeconds: WAVStitcher.duration(ofFileAt: destination),
+            preferredRate: preferredRate
         )
         clips.insert(clip, at: 0)
         fileSizes[id] = Self.fileSize(at: destination)
