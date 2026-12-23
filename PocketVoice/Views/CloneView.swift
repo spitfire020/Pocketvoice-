@@ -381,7 +381,7 @@ struct CloneView: View {
         } catch {
             try? FileManager.default.removeItem(at: referenceDestination)
             try? FileManager.default.removeItem(at: voiceDataDestination)
-            errorMessage = "Cloning failed: \(error.localizedDescription)"
+            errorMessage = "Cloning failed: \(TTSEngine.friendlyMessage(for: error))"; TTSEngine.logError(errorMessage ?? error.localizedDescription)
         }
     }
 
