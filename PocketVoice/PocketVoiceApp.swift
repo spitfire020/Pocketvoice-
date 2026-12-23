@@ -188,9 +188,9 @@ struct PocketVoiceApp: App {
                 }
                 .task {
                     appState.consumeSharedInbox()
-                    // First launch downloads the English model pack
-                    // (several hundred MB); later launches just load it.
-                    await appState.engine.prepare()
+                    // Model load is deferred until Speak appears / Generate is
+                    // tapped (requireManager), so Library-only launches are fast
+                    // and don't hold the resident model in memory.
                 }
         }
     }

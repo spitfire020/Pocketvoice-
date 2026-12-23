@@ -114,6 +114,21 @@ enum WAVStitcher {
         var pcm: Data
     }
 
+    /// Duration from the WAV header + file size only (no full-file RAM load).
+    static func duration(ofFileAt url: URL) -> TimeInterval? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        let header = handle.readData(ofLength: 8192)
+        guard let info = parse(header) else { return nil }
+        let bytesPerSample = Int(info.channels) * Int(info.bitsPerSample) / 8
+        let byteRate = Double(info.sampleRate) * Double(bytesPerSample)
+        guard byteRate > 0 else { return nil }
+        let fileSize = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+        // Canonical 44-byte header written by TTSEngine; fall back to parsed PCM.
+        let pcmBytes = fileSize > 44 ? Double(fileSize - 44) : Double(info.pcm.count)
+        return pcmBytes / byteRate
+    }
+
     static func duration(of wavData: Data) -> TimeInterval? {
         guard let info = parse(wavData) else { return nil }
         let bytesPerSample = Int(info.channels) * Int(info.bitsPerSample) / 8

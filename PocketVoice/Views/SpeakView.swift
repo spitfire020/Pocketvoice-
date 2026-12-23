@@ -131,6 +131,8 @@ struct SpeakView: View {
             }
             .onAppear {
                 consumePendingDeepLink()
+                // Deferred model load: after first frame, only when Speak is shown.
+                Task { await appState.engine.prepare() }
             }
             .onChange(of: appState.pendingExtractURL) { _, _ in
                 consumePendingDeepLink()
@@ -615,7 +617,7 @@ struct SpeakView: View {
         }
 
         do {
-            let wavData = try await appState.engine.synthesizeLong(
+            let synthesis = try await appState.engine.synthesizeLong(
                 text: inputText,
                 voice: voice,
                 progress: { done, total in
@@ -631,7 +633,13 @@ struct SpeakView: View {
                 text: inputText,
                 voiceName: voice.name
             )
-            try wavData.write(to: url, options: .atomic)
+            // File copy/move only — never load the WAV into RAM.
+            try? FileManager.default.removeItem(at: url)
+            if synthesis.fromCache {
+                try FileManager.default.copyItem(at: synthesis.url, to: url)
+            } else {
+                try FileManager.default.moveItem(at: synthesis.url, to: url)
+            }
             if didStartStream {
                 appState.liveStream.finishScheduling()
             }
@@ -662,9 +670,8 @@ struct SpeakView: View {
 
     private func saveToLibrary(url: URL) {
         do {
-            let wavData = try Data(contentsOf: url, options: .mappedIfSafe)
             try appState.libraryStore.add(
-                wavData: wavData,
+                wavFileURL: url,
                 text: generatedText,
                 voiceName: generatedVoiceName,
                 voiceID: generatedVoiceID,
