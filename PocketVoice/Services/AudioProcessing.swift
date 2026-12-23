@@ -30,12 +30,18 @@ enum AudioProcessing {
         // Keep 80 ms of head/tail room so words are not clipped.
         let pad = min(parsed.sampleRate * 80 / 1000, 4096)
         samples = Array(repeating: 0, count: pad) + samples + Array(repeating: 0, count: pad)
-        let peak = samples.map { abs(Int($0)) }.max() ?? 0
+        var peak = 0
+        for s in samples {
+            let amplitude = abs(Int(s))
+            if amplitude > peak { peak = amplitude }
+        }
         if peak > 0 {
             let target = 29204.0 // -1 dBFS
             let gain = min(target / Double(peak), 4.0)
             if gain > 1.01 || gain < 0.99 {
-                samples = samples.map { Int16(max(-32768, min(32767, (Double($0) * gain).rounded()))) }
+                for i in samples.indices {
+                    samples[i] = Int16(max(-32768, min(32767, (Double(samples[i]) * gain).rounded())))
+                }
             }
         }
         return makeWAV(samples: samples, sampleRate: parsed.sampleRate, channels: parsed.channels)
@@ -49,12 +55,11 @@ enum AudioProcessing {
             throw NSError(domain: "PocketVoice", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "M4A export is not available for this file."])
         }
-        session.outputURL = destination
-        session.outputFileType = .m4a
-        await session.export()
-        if session.status != .completed {
-            throw session.error ?? NSError(domain: "PocketVoice", code: 2,
-                userInfo: [NSLocalizedDescriptionKey: "M4A export failed."])
+        do {
+            try await session.export(to: destination, as: .m4a)
+        } catch {
+            try? FileManager.default.removeItem(at: destination)
+            throw error
         }
     }
 
@@ -80,6 +85,7 @@ enum AudioProcessing {
                 sampleRate = u32(start + 4); bits = u16(start + 14)
             } else if id == "data" {
                 pcm = data.subdata(in: start..<start + size)
+                break
             }
             offset = start + size + (size % 2)
         }

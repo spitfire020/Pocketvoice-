@@ -166,6 +166,15 @@ final class AppState {
         libraryStore.deleteDownload(clip)
     }
 
+    func convertClipToM4A(_ clip: LibraryClip) async throws {
+        let key = clip.id.uuidString
+        player.removeFromQueue(key: key)
+        if player.playingKey == key {
+            player.stop(persistPosition: true)
+        }
+        try await libraryStore.convertToM4A(clip)
+    }
+
     var activeServiceError: String? {
         player.errorMessage ?? liveStream.errorMessage ?? voiceStore.errorMessage ?? libraryStore.errorMessage
     }
