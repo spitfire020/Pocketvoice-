@@ -42,6 +42,9 @@ final class AudioPlayer: NSObject {
         }
     }
     private(set) var sleepTimerEndsAt: Date?
+    /// Estimated sentence start times (proportional to sentence length),
+    /// set when the clip text is known; enables prev/next-sentence seek.
+    private(set) var sentenceStartTimes: [TimeInterval] = []
     var errorMessage: String?
 
     var currentURL: URL? { currentItem?.url }
@@ -53,6 +56,7 @@ final class AudioPlayer: NSObject {
     @ObservationIgnored var onWillStartPlayback: (() -> Void)?
 
     @ObservationIgnored private var player: AVAudioPlayer?
+    @ObservationIgnored private var pendingText: String?
     @ObservationIgnored private var currentItem: QueueItem?
     @ObservationIgnored private var progressTimer: Timer?
     @ObservationIgnored private var sleepTimer: Timer?
@@ -77,8 +81,9 @@ final class AudioPlayer: NSObject {
 
     // MARK: - Playback
 
-    func play(url: URL, key: String? = nil, title: String? = nil, subtitle: String? = nil, startAt: TimeInterval = 0) {
+    func play(url: URL, key: String? = nil, title: String? = nil, subtitle: String? = nil, startAt: TimeInterval = 0, text: String? = nil) {
         let item = QueueItem(url: url, key: key ?? url.absoluteString, title: title ?? "PocketVoice", subtitle: subtitle)
+        pendingText = text
         start(item, startAt: startAt)
     }
 
@@ -106,7 +111,7 @@ final class AudioPlayer: NSObject {
             player.delegate = self
             player.enableRate = true
             player.rate = playbackRate
-            if startAt > 1, startAt < player.duration - 2 {
+            if startAt > 0.25, startAt < player.duration - 0.25 {
                 player.currentTime = startAt
             }
             guard player.play() else {
@@ -122,6 +127,7 @@ final class AudioPlayer: NSObject {
             nowPlayingTitle = item.title
             nowPlayingSubtitle = item.subtitle
             duration = player.duration
+            sentenceStartTimes = Self.sentenceStarts(text: pendingText, duration: player.duration)
             currentTime = player.currentTime
             lastReportedSecond = -1
             startProgressTimer()
@@ -193,6 +199,40 @@ final class AudioPlayer: NSObject {
         seek(to: base + seconds)
     }
 
+    /// Seek to the previous sentence start (or restart current sentence
+    /// if more than 2s into it). Falls back to 10s skip without text.
+    func previousSentence() {
+        guard !sentenceStartTimes.isEmpty else { skip(by: -10); return }
+        let now = player?.currentTime ?? currentTime
+        let target = sentenceStartTimes.last(where: { $0 < now - 2 }) ?? 0
+        seek(to: target)
+    }
+
+    func nextSentence() {
+        guard !sentenceStartTimes.isEmpty else { skip(by: 10); return }
+        let now = player?.currentTime ?? currentTime
+        if let target = sentenceStartTimes.first(where: { $0 > now + 0.5 }) {
+            seek(to: target)
+        } else {
+            seek(to: duration)
+        }
+    }
+
+    static func sentenceStarts(text: String?, duration: TimeInterval) -> [TimeInterval] {
+        guard let text, duration > 0 else { return [] }
+        let sentences = text.split(whereSeparator: { ".!?\n".contains($0) })
+            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        guard sentences.count > 1 else { return [0] }
+        let total = Double(sentences.reduce(0) { $0 + $1.count + 1 })
+        var starts: [TimeInterval] = []
+        var elapsed = 0.0
+        for sentence in sentences {
+            starts.append(duration * elapsed / total)
+            elapsed += Double(sentence.count + 1)
+        }
+        return starts
+    }
+
     // MARK: - Queue
 
     func playNext(_ item: QueueItem) {
@@ -225,6 +265,7 @@ final class AudioPlayer: NSObject {
         sleepTimer?.invalidate()
         sleepTimer = nil
         sleepTimerEndsAt = nil
+        player?.volume = 1
         guard let minutes else { return }
         let ends = Date().addingTimeInterval(TimeInterval(minutes * 60))
         sleepTimerEndsAt = ends
@@ -237,6 +278,14 @@ final class AudioPlayer: NSObject {
         }
     }
 
+    /// Fades volume out over the last 30 seconds of the sleep timer.
+    private func updateSleepFade() {
+        guard let player else { return }
+        guard let ends = sleepTimerEndsAt else { if player.volume != 1 { player.volume = 1 }; return }
+        let remaining = ends.timeIntervalSinceNow
+        player.volume = remaining >= 30 ? 1 : max(0, Float(remaining / 30))
+    }
+
     // MARK: - Progress / resume
 
     private func startProgressTimer() {
@@ -245,6 +294,7 @@ final class AudioPlayer: NSObject {
             Task { @MainActor in
                 guard let self, let player = self.player else { return }
                 self.currentTime = player.currentTime
+                self.updateSleepFade()
                 self.reportPosition(force: false)
             }
         }

@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct SpeakView: View {
@@ -23,7 +24,8 @@ struct SpeakView: View {
     @State private var generatedSourceDomain: String?
     @State private var savedToLibrary = false
     @State private var errorMessage: String?
-    @State private var isImportingText = false   
+    @State private var isImportingText = false
+    @State private var isImportingDocument = false
         @FocusState private var isKeyboardFocused: Bool
     @AppStorage("streamWhileGenerating") private var streamWhileGenerating = true
 
@@ -34,6 +36,7 @@ struct SpeakView: View {
         NavigationStack {
             ZStack {
                 AppBackground()
+                ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
                         header
@@ -52,16 +55,6 @@ struct SpeakView: View {
                         }
                         .tint(Theme.accent)
                         .accessibilityLabel("Play audio live while generating")
-
-                        PrimaryButton(
-                            title: generateButtonTitle,
-                            systemImage: streamWhileGenerating ? "play.fill" : "waveform",
-                            isLoading: isGenerating,
-                            isEnabled: !trimmedText.isEmpty && text.count <= maxCharacters
-                        ) {
-                            startGeneration()
-                        }
-                        .accessibilityLabel(isGenerating ? "Generating speech" : "Generate speech")
 
                         if isGenerating {
                             VStack(alignment: .leading, spacing: 8) {
@@ -106,11 +99,16 @@ struct SpeakView: View {
 
                         if let generatedURL {
                             resultCard(url: generatedURL)
+                                .id("generatedResult")
                                 .transition(.move(edge: .bottom).combined(with: .opacity))
                         }
 
                         if let errorMessage {
-                            ErrorBanner(message: errorMessage)
+                            ErrorBanner(
+                                message: errorMessage,
+                                actionTitle: trimmedText.isEmpty ? nil : "Try again",
+                                action: trimmedText.isEmpty ? nil : { startGeneration() }
+                            )
                         }
                     }
                     .padding(.horizontal, 20)
@@ -119,12 +117,19 @@ struct SpeakView: View {
                     .animation(.spring(response: 0.35, dampingFraction: 0.85), value: generatedURL)
                     .animation(.easeInOut(duration: 0.25), value: isGenerating)
                 }
+                .onChange(of: generatedURL) { _, newValue in
+                    if newValue != nil {
+                        withAnimation { proxy.scrollTo("generatedResult", anchor: .bottom) }
+                    }
+                }
+                }
             }
+            .safeAreaInset(edge: .bottom) { stickyGenerateBar }
             .navigationTitle("Speak").scrollDismissesKeyboard(.interactively).toolbar { ToolbarItemGroup(placement: .keyboard) { Spacer(); Button("Done") { isKeyboardFocused = false } } }
             .navigationBarTitleDisplayMode(.large)
             .fileImporter(
                 isPresented: $isImportingText,
-                allowedContentTypes: [.plainText, .text],
+                allowedContentTypes: [.plainText, .text, .pdf, .image, DocumentImporter.epubType],
                 allowsMultipleSelection: false
             ) { result in
                 handleTextImport(result)
@@ -137,6 +142,66 @@ struct SpeakView: View {
             }
             .onChange(of: appState.pendingSpeakText) { _, _ in
                 consumePendingDeepLink()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var stickyGenerateBar: some View {
+        if !trimmedText.isEmpty || isGenerating {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(appState.selectedVoice.name)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                    Text(wordCountSummary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                if isGenerating {
+                    Button("Cancel", role: .destructive) {
+                        appState.liveStream.stop()
+                        generationTask?.cancel()
+                    }
+                    .buttonStyle(.bordered)
+                }
+                PrimaryButton(
+                    title: generateButtonTitle,
+                    systemImage: streamWhileGenerating ? "play.fill" : "waveform",
+                    isLoading: isGenerating,
+                    isEnabled: !trimmedText.isEmpty && text.count <= maxCharacters && !isGenerating
+                ) {
+                    isKeyboardFocused = false
+                    startGeneration()
+                }
+                .frame(maxWidth: 220)
+                .accessibilityLabel(isGenerating ? "Generating speech" : "Generate speech")
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(.regularMaterial)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+
+    private func pasteFromClipboard() {
+        guard let pasted = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !pasted.isEmpty else {
+            errorMessage = "Clipboard is empty — copy some text or a link first."
+            return
+        }
+        errorMessage = nil
+        if ArticleExtractor.looksLikeSingleURL(pasted) {
+            urlText = pasted
+            showURLField = true
+            Task { await extract(from: pasted) }
+        } else {
+            clearGeneratedResult()
+            withAnimation {
+                text = String(pasted.prefix(maxCharacters))
+                extractedSource = nil
             }
         }
     }
@@ -169,6 +234,10 @@ struct SpeakView: View {
         switch result {
         case .success(let urls):
             guard let picked = urls.first else { return }
+            if DocumentImporter.isDocument(picked) {
+                importDocument(picked)
+                return
+            }
             let accessed = picked.startAccessingSecurityScopedResource()
             defer { if accessed { picked.stopAccessingSecurityScopedResource() } }
             do {
@@ -201,6 +270,25 @@ struct SpeakView: View {
             }
         case .failure(let error):
             errorMessage = "Import failed: \(error.localizedDescription)"
+        }
+    }
+
+    private func importDocument(_ picked: URL) {
+        isImportingDocument = true
+        Task {
+            defer { isImportingDocument = false }
+            let accessed = picked.startAccessingSecurityScopedResource()
+            defer { if accessed { picked.stopAccessingSecurityScopedResource() } }
+            do {
+                let content = try await DocumentImporter.extractText(from: picked)
+                clearGeneratedResult()
+                withAnimation {
+                    text = content
+                    extractedSource = nil
+                }
+            } catch {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 
@@ -391,14 +479,28 @@ struct SpeakView: View {
                 HStack {
                     SectionTitle(title: "Text")
                     Spacer()
-                    Button {
-                        isImportingText = true
+                    Menu {
+                        Button {
+                            pasteFromClipboard()
+                        } label: {
+                            Label("Paste from clipboard", systemImage: "doc.on.clipboard")
+                        }
+                        Button {
+                            isImportingText = true
+                        } label: {
+                            Label("Import file (.txt / .md)", systemImage: "doc.badge.plus")
+                        }
+                        Button {
+                            withAnimation { showURLField = true }
+                        } label: {
+                            Label("Extract from URL", systemImage: "link")
+                        }
                     } label: {
-                        Label("Import .txt / .md", systemImage: "doc.badge.plus")
+                        Label(isImportingDocument ? "Importing…" : "Import file", systemImage: "doc.badge.plus")
                             .font(.caption.weight(.semibold))
                     }
                     .foregroundStyle(Theme.accent)
-                    .accessibilityLabel("Import text from a file")
+                    .accessibilityLabel("Import text")
                     if !text.isEmpty {
                         Button("Clear") {
                             generationTask?.cancel()
@@ -442,6 +544,37 @@ struct SpeakView: View {
         }
     }
 
+    /// Playback progress (0...1) of the generated clip, for sentence highlighting.
+    private var sentenceProgress: Double? {
+        guard appState.player.playingKey == "speak-preview",
+              appState.player.duration > 0 else { return nil }
+        return min(1, max(0, appState.player.currentTime / appState.player.duration))
+    }
+
+    /// Starts (or seeks) generated-clip playback at a sentence's position.
+    /// Sentence timing is estimated by character proportion of the text.
+    private func playGenerated(url: URL, fromFraction fraction: Double) {
+        let title = generatedSourceTitle ?? "Generated speech · \(generatedVoiceName)"
+        if appState.player.playingKey == "speak-preview",
+           appState.player.currentURL == url,
+           appState.player.duration > 0 {
+            appState.player.seek(to: fraction * appState.player.duration)
+            if !appState.player.isPlaying {
+                appState.player.resume()
+            }
+        } else {
+            // Duration unknown until loaded; estimate from text length
+            // (~14 chars/sec) — AudioPlayer clamps startAt to the real duration.
+            let estimatedDuration = max(1, Double(generatedText.count) / 14.0)
+            appState.player.play(
+                url: url,
+                key: "speak-preview",
+                title: title,
+                startAt: fraction * estimatedDuration
+            )
+        }
+    }
+
     // MARK: - Result
 
     private func resultCard(url: URL) -> some View {
@@ -465,10 +598,13 @@ struct SpeakView: View {
                     )
                     .frame(width: 64)
                 }
-                Text(generatedText)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(4)
+                SentenceHighlightView(
+                    text: generatedText,
+                    progress: sentenceProgress,
+                    onTapSentence: { fraction in
+                        playGenerated(url: url, fromFraction: fraction)
+                    }
+                )
 
                 HStack(spacing: 10) {
                     Button {
@@ -596,6 +732,7 @@ struct SpeakView: View {
         errorMessage = nil
         savedToLibrary = false
         isGenerating = true
+        BackgroundGeneration.shared.begin(title: extractedSource?.title ?? "Generated speech")
         chunkProgress = nil
         defer {
             isGenerating = false
@@ -638,6 +775,7 @@ struct SpeakView: View {
             // Clear only the old file/state; don't interrupt the live tail playback.
             clearGeneratedResult(stopLiveStream: false)
             generatedURL = url
+            BackgroundGeneration.shared.finish(success: true)
             appState.activeSpeakURL = url
             generatedText = inputText
             generatedVoiceName = voice.name
@@ -676,5 +814,95 @@ struct SpeakView: View {
         } catch {
             errorMessage = "Could not save to library: \(error.localizedDescription)"
         }
+    }
+}
+
+/// Generated text split into sentences. The sentence currently being spoken
+/// (estimated by character proportion of playback progress) is highlighted;
+/// tapping any sentence starts playback from that sentence.
+private struct SentenceHighlightView: View {
+    let text: String
+    /// Playback progress 0...1, nil when the clip is not loaded/playing.
+    let progress: Double?
+    /// Called with the tapped sentence's start position as a 0...1 fraction.
+    let onTapSentence: (Double) -> Void
+
+    private struct Sentence: Identifiable {
+        let id: Int
+        let text: String
+        /// Start/end as fractions of the whole text (by character count).
+        let start: Double
+        let end: Double
+    }
+
+    private var sentences: [Sentence] {
+        let total = max(1, text.count)
+        var result: [Sentence] = []
+        var current = ""
+        var startOffset = 0
+        var offset = 0
+        let terminators: Set<Character> = [".", "!", "?", "\n"]
+        for character in text {
+            current.append(character)
+            offset += 1
+            if terminators.contains(character) {
+                let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    result.append(Sentence(
+                        id: result.count,
+                        text: trimmed,
+                        start: Double(startOffset) / Double(total),
+                        end: Double(offset) / Double(total)
+                    ))
+                }
+                current = ""
+                startOffset = offset
+            }
+        }
+        let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            result.append(Sentence(
+                id: result.count,
+                text: trimmed,
+                start: Double(startOffset) / Double(total),
+                end: 1
+            ))
+        }
+        return result.isEmpty
+            ? [Sentence(id: 0, text: text, start: 0, end: 1)]
+            : result
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(sentences) { sentence in
+                let isCurrent = progress.map {
+                    $0 >= sentence.start && $0 < sentence.end
+                } ?? false
+                Button {
+                    onTapSentence(sentence.start)
+                } label: {
+                    Text(sentence.text)
+                        .font(.subheadline)
+                        .foregroundStyle(isCurrent ? Theme.accent : Color.secondary)
+                        .fontWeight(isCurrent ? .semibold : .regular)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            isCurrent ? Theme.accent.opacity(0.12) : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Play from: \(sentence.text)")
+                .accessibilityAddTraits(isCurrent ? [.isSelected] : [])
+            }
+            Text("Tap a sentence to play from there.")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+        }
+        .animation(.easeInOut(duration: 0.2), value: progress)
     }
 }
