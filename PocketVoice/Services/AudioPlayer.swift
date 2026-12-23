@@ -106,7 +106,7 @@ final class AudioPlayer: NSObject {
             player.delegate = self
             player.enableRate = true
             player.rate = playbackRate
-            if startAt > 1, startAt < player.duration - 2 {
+            if startAt > 0.25, startAt < player.duration - 0.25 {
                 player.currentTime = startAt
             }
             guard player.play() else {

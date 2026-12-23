@@ -7,7 +7,12 @@ import Observation
 @MainActor
 final class VoiceStore {
     private(set) var clonedVoices: [VoiceProfile] = []
+    /// Favourite voice keys (presetID for presets, UUID string for clones),
+    /// persisted in UserDefaults so presets (rebuilt each launch) keep theirs.
+    private(set) var favouriteVoiceKeys: Set<String> = []
     var errorMessage: String?
+
+    private static let favouritesDefaultsKey = "favouriteVoiceKeys"
 
     private var metadataURL: URL {
         AppDirectories.voices.appendingPathComponent("voices.json")
@@ -16,7 +21,35 @@ final class VoiceStore {
 
     init() {
         AppDirectories.ensureCreated()
+        favouriteVoiceKeys = Set(
+            UserDefaults.standard.stringArray(forKey: Self.favouritesDefaultsKey) ?? []
+        )
         load()
+    }
+
+    static func favouriteKey(for voice: VoiceProfile) -> String {
+        voice.presetID ?? voice.id.uuidString
+    }
+
+    func isFavourite(_ voice: VoiceProfile) -> Bool {
+        favouriteVoiceKeys.contains(Self.favouriteKey(for: voice))
+    }
+
+    func toggleFavourite(_ voice: VoiceProfile) {
+        let key = Self.favouriteKey(for: voice)
+        if favouriteVoiceKeys.contains(key) {
+            favouriteVoiceKeys.remove(key)
+        } else {
+            favouriteVoiceKeys.insert(key)
+        }
+        UserDefaults.standard.set(
+            Array(favouriteVoiceKeys).sorted(),
+            forKey: Self.favouritesDefaultsKey
+        )
+    }
+
+    var favouriteVoices: [VoiceProfile] {
+        allVoices.filter { isFavourite($0) }
     }
 
     var allVoices: [VoiceProfile] {
@@ -41,6 +74,12 @@ final class VoiceStore {
             )
         }
         clonedVoices.removeAll { $0.id == voice.id }
+        if favouriteVoiceKeys.remove(Self.favouriteKey(for: voice)) != nil {
+            UserDefaults.standard.set(
+                Array(favouriteVoiceKeys).sorted(),
+                forKey: Self.favouritesDefaultsKey
+            )
+        }
         save()
     }
 
