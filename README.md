@@ -177,3 +177,10 @@ controls, AirPlay) should still be smoke-tested on device after sideloading.
   streaming playback, Share Extension handoff, clone quality, background
   playback, lock-screen controls).
 - Additional Pocket TTS language packs and reading-progress highlighting.
+
+## Platform features
+
+- iPad: sidebar layout on regular width, all orientations.
+- Widget + Live Activity/Dynamic Island now-playing (App Group `group.com.vignesh.pocketvoice`; silently inactive if not provisioned on free sideload).
+- Shortcuts/Siri App Intents: Read Text, Read Web Page.
+- Localisation: `Localizable.xcstrings` String Catalog seeded with core strings; add languages in Xcode.

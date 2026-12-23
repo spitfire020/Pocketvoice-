@@ -66,6 +66,13 @@ enum PresetVoices {
     static var defaultVoice: VoiceProfile { all[0] }
 }
 
+struct ClipBookmark: Identifiable, Codable, Equatable {
+    var id: UUID = UUID()
+    var positionSeconds: Double
+    var label: String
+    var createdAt: Date = Date()
+}
+
 /// One generated clip saved in the library.
 struct LibraryClip: Identifiable, Codable, Equatable {
     var id: UUID
@@ -93,6 +100,7 @@ struct LibraryClip: Identifiable, Codable, Equatable {
     var lastPosition: Double = 0
     /// Per-document playback speed memory (nil = use current speed).
     var preferredRate: Float?
+    var bookmarks: [ClipBookmark] = []
 
     init(
         id: UUID,
@@ -145,6 +153,7 @@ struct LibraryClip: Identifiable, Codable, Equatable {
         durationSeconds = try container.decodeIfPresent(Double.self, forKey: .durationSeconds)
         lastPosition = try container.decodeIfPresent(Double.self, forKey: .lastPosition) ?? 0
         preferredRate = try container.decodeIfPresent(Float.self, forKey: .preferredRate)
+        bookmarks = try container.decodeIfPresent([ClipBookmark].self, forKey: .bookmarks) ?? []
     }
 
     var displayTitle: String {

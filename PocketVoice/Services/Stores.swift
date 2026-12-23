@@ -7,7 +7,12 @@ import Observation
 @MainActor
 final class VoiceStore {
     private(set) var clonedVoices: [VoiceProfile] = []
+    /// Favourite voice keys (presetID for presets, UUID string for clones),
+    /// persisted in UserDefaults so presets (rebuilt each launch) keep theirs.
+    private(set) var favouriteVoiceKeys: Set<String> = []
     var errorMessage: String?
+
+    private static let favouritesDefaultsKey = "favouriteVoiceKeys"
 
     private var metadataURL: URL {
         AppDirectories.voices.appendingPathComponent("voices.json")
@@ -16,7 +21,35 @@ final class VoiceStore {
 
     init() {
         AppDirectories.ensureCreated()
+        favouriteVoiceKeys = Set(
+            UserDefaults.standard.stringArray(forKey: Self.favouritesDefaultsKey) ?? []
+        )
         load()
+    }
+
+    static func favouriteKey(for voice: VoiceProfile) -> String {
+        voice.presetID ?? voice.id.uuidString
+    }
+
+    func isFavourite(_ voice: VoiceProfile) -> Bool {
+        favouriteVoiceKeys.contains(Self.favouriteKey(for: voice))
+    }
+
+    func toggleFavourite(_ voice: VoiceProfile) {
+        let key = Self.favouriteKey(for: voice)
+        if favouriteVoiceKeys.contains(key) {
+            favouriteVoiceKeys.remove(key)
+        } else {
+            favouriteVoiceKeys.insert(key)
+        }
+        UserDefaults.standard.set(
+            Array(favouriteVoiceKeys).sorted(),
+            forKey: Self.favouritesDefaultsKey
+        )
+    }
+
+    var favouriteVoices: [VoiceProfile] {
+        allVoices.filter { isFavourite($0) }
     }
 
     var allVoices: [VoiceProfile] {
@@ -41,6 +74,12 @@ final class VoiceStore {
             )
         }
         clonedVoices.removeAll { $0.id == voice.id }
+        if favouriteVoiceKeys.remove(Self.favouriteKey(for: voice)) != nil {
+            UserDefaults.standard.set(
+                Array(favouriteVoiceKeys).sorted(),
+                forKey: Self.favouritesDefaultsKey
+            )
+        }
         save()
     }
 
@@ -98,10 +137,14 @@ final class LibraryStore {
         AppDirectories.library.appendingPathComponent(clip.filename)
     }
 
-    /// Writes WAV data into the library and records its metadata.
+    private static func fileSize(at url: URL) -> Int64 {
+        Int64((try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+    }
+
+    /// Copies a WAV file into the library and records its metadata.
     @discardableResult
     func add(
-        wavData: Data,
+        wavFileURL: URL,
         text: String,
         voiceName: String,
         voiceID: UUID? = nil,
@@ -113,10 +156,9 @@ final class LibraryStore {
         let wavData = AudioProcessing.processedWAV(wavData)
         let id = UUID()
         let filename = "\(id.uuidString).wav"
-        try wavData.write(
-            to: AppDirectories.library.appendingPathComponent(filename),
-            options: .atomic
-        )
+        let destination = AppDirectories.library.appendingPathComponent(filename)
+        try? FileManager.default.removeItem(at: destination)
+        try FileManager.default.copyItem(at: wavFileURL, to: destination)
         let clip = LibraryClip(
             id: id,
             text: text,
@@ -127,11 +169,10 @@ final class LibraryStore {
             createdAt: Date(),
             sourceURL: sourceURL,
             sourceTitle: sourceTitle,
-            durationSeconds: WAVStitcher.duration(of: wavData),
-            preferredRate: preferredRate
+            durationSeconds: WAVStitcher.duration(ofFileAt: destination)
         )
         clips.insert(clip, at: 0)
-        fileSizes[id] = Int64(wavData.count)
+        fileSizes[id] = Self.fileSize(at: destination)
         recomputeDownloadedBytes()
         save()
         return clip
@@ -158,14 +199,15 @@ final class LibraryStore {
     /// Stores regenerated audio for a clip whose download was deleted.
     /// Returns false if the clip was removed while regenerating.
     @discardableResult
-    func restoreDownload(_ clip: LibraryClip, wavData: Data) throws -> Bool {
-        let wavData = AudioProcessing.processedWAV(wavData)
+    func restoreDownload(_ clip: LibraryClip, wavFileURL: URL) throws -> Bool {
         guard clips.contains(where: { $0.id == clip.id }) else {
             return false
         }
-        try wavData.write(to: url(for: clip), options: .atomic)
-        fileSizes[clip.id] = Int64(wavData.count)
-        let duration = WAVStitcher.duration(of: wavData)
+        let destination = url(for: clip)
+        try? FileManager.default.removeItem(at: destination)
+        try FileManager.default.copyItem(at: wavFileURL, to: destination)
+        fileSizes[clip.id] = Self.fileSize(at: destination)
+        let duration = WAVStitcher.duration(ofFileAt: destination)
         update(clip.id) {
             $0.isDownloaded = true
             if let duration { $0.durationSeconds = duration }
@@ -193,6 +235,22 @@ final class LibraryStore {
         recomputeDownloadedBytes()
     }
 
+    /// Deletes every clip generated with a cloned voice (voice deletion).
+    func deleteClips(forVoiceID voiceID: UUID) {
+        for clip in clips where clip.voiceID == voiceID {
+            try? FileManager.default.removeItem(at: url(for: clip))
+            fileSizes.removeValue(forKey: clip.id)
+        }
+        clips.removeAll { $0.voiceID == voiceID }
+        recomputeDownloadedBytes(); save()
+    }
+
+    func addBookmark(_ clip: LibraryClip, position: Double, label: String) {
+        update(clip.id) { $0.bookmarks.append(ClipBookmark(positionSeconds: position, label: label)); $0.bookmarks.sort { $0.positionSeconds < $1.positionSeconds } }
+    }
+    func removeBookmark(_ clip: LibraryClip, bookmarkID: UUID) {
+        update(clip.id) { $0.bookmarks.removeAll { $0.id == bookmarkID } }
+    }
     func toggleFavourite(_ clip: LibraryClip) {
         update(clip.id) { $0.isFavourite.toggle() }
     }
@@ -276,4 +334,64 @@ private func backupCorruptFile(at url: URL) {
     let backup = url.deletingLastPathComponent()
         .appendingPathComponent("\(url.deletingPathExtension().lastPathComponent).corrupt-\(stamp).json")
     try? FileManager.default.copyItem(at: url, to: backup)
+}
+
+/// Global pronunciation dictionary: word/name -> spoken form, applied
+/// before synthesis. Persisted in Documents/pronunciations.json.
+struct PronunciationEntry: Identifiable, Codable, Equatable {
+    var id: UUID = UUID()
+    var word: String
+    var spoken: String
+}
+@Observable @MainActor
+final class PronunciationStore {
+    private(set) var entries: [PronunciationEntry] = []
+    var errorMessage: String?
+    private var url: URL { AppDirectories.documents.appendingPathComponent("pronunciations.json") }
+    init() { if let d = try? Data(contentsOf: url), let e = try? JSONDecoder().decode([PronunciationEntry].self, from: d) { entries = e } }
+    func add(word: String, spoken: String) {
+        let w = word.trimmingCharacters(in: .whitespacesAndNewlines), s = spoken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !w.isEmpty, !s.isEmpty else { return }
+        entries.removeAll { $0.word.localizedCaseInsensitiveCompare(w) == .orderedSame }
+        entries.append(PronunciationEntry(word: w, spoken: s)); entries.sort { $0.word.localizedCaseInsensitiveCompare($1.word) == .orderedAscending }; save()
+    }
+    func delete(_ entry: PronunciationEntry) { entries.removeAll { $0.id == entry.id }; save() }
+    func apply(to text: String) -> String {
+        var result = text
+        for entry in entries.sorted(by: { $0.word.count > $1.word.count }) {
+            let pattern = "(?i)(?<![\\p{L}\\p{N}])" + NSRegularExpression.escapedPattern(for: entry.word) + "(?![\\p{L}\\p{N}])"
+            guard let re = try? NSRegularExpression(pattern: pattern) else { continue }
+            result = re.stringByReplacingMatches(in: result, range: NSRange(result.startIndex..., in: result), withTemplate: NSRegularExpression.escapedTemplate(for: entry.spoken))
+        }
+        return result
+    }
+    private func save() { do { try JSONEncoder().encode(entries).write(to: url, options: .atomic) } catch { errorMessage = "Pronunciations could not be saved." } }
+}
+
+/// Chapter/section markers derived from document headings.
+struct ChapterMarker: Identifiable { let id = UUID(); let title: String; let fraction: Double }
+enum DocumentNavigation {
+    static func chapters(in text: String) -> [ChapterMarker] {
+        let lines = text.components(separatedBy: .newlines); var offset = 0; var out: [ChapterMarker] = []
+        for line in lines {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            let isHeading = t.hasPrefix("#") || t.lowercased().hasPrefix("chapter ") || t.lowercased().hasPrefix("part ")
+            if isHeading, t.count > 2, t.count < 120 {
+                out.append(ChapterMarker(title: t.trimmingCharacters(in: CharacterSet(charactersIn: "# ")), fraction: text.isEmpty ? 0 : Double(offset) / Double(text.count)))
+            }
+            offset += line.count + 1
+        }
+        return out
+    }
+    static func search(_ query: String, in text: String) -> [(snippet: String, fraction: Double)] {
+        guard query.count >= 2 else { return [] }
+        var out: [(String, Double)] = []; var start = text.startIndex
+        while out.count < 20, let r = text.range(of: query, options: .caseInsensitive, range: start..<text.endIndex) {
+            let lo = text.index(r.lowerBound, offsetBy: -40, limitedBy: text.startIndex) ?? text.startIndex
+            let hi = text.index(r.upperBound, offsetBy: 40, limitedBy: text.endIndex) ?? text.endIndex
+            out.append((String(text[lo..<hi]).replacingOccurrences(of: "\n", with: " "), Double(text.distance(from: text.startIndex, to: r.lowerBound)) / Double(max(1, text.count))))
+            start = r.upperBound
+        }
+        return out
+    }
 }
