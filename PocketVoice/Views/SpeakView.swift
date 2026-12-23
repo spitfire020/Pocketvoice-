@@ -466,6 +466,37 @@ struct SpeakView: View {
         }
     }
 
+    /// Playback progress (0...1) of the generated clip, for sentence highlighting.
+    private var sentenceProgress: Double? {
+        guard appState.player.playingKey == "speak-preview",
+              appState.player.duration > 0 else { return nil }
+        return min(1, max(0, appState.player.currentTime / appState.player.duration))
+    }
+
+    /// Starts (or seeks) generated-clip playback at a sentence's position.
+    /// Sentence timing is estimated by character proportion of the text.
+    private func playGenerated(url: URL, fromFraction fraction: Double) {
+        let title = generatedSourceTitle ?? "Generated speech · \(generatedVoiceName)"
+        if appState.player.playingKey == "speak-preview",
+           appState.player.currentURL == url,
+           appState.player.duration > 0 {
+            appState.player.seek(to: fraction * appState.player.duration)
+            if !appState.player.isPlaying {
+                appState.player.resume()
+            }
+        } else {
+            // Duration unknown until loaded; estimate from text length
+            // (~14 chars/sec) — AudioPlayer clamps startAt to the real duration.
+            let estimatedDuration = max(1, Double(generatedText.count) / 14.0)
+            appState.player.play(
+                url: url,
+                key: "speak-preview",
+                title: title,
+                startAt: fraction * estimatedDuration
+            )
+        }
+    }
+
     // MARK: - Result
 
     private func resultCard(url: URL) -> some View {
@@ -489,10 +520,13 @@ struct SpeakView: View {
                     )
                     .frame(width: 64)
                 }
-                Text(generatedText)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(4)
+                SentenceHighlightView(
+                    text: generatedText,
+                    progress: sentenceProgress,
+                    onTapSentence: { fraction in
+                        playGenerated(url: url, fromFraction: fraction)
+                    }
+                )
 
                 HStack(spacing: 10) {
                     Button {
@@ -702,5 +736,95 @@ struct SpeakView: View {
         } catch {
             errorMessage = "Could not save to library: \(error.localizedDescription)"
         }
+    }
+}
+
+/// Generated text split into sentences. The sentence currently being spoken
+/// (estimated by character proportion of playback progress) is highlighted;
+/// tapping any sentence starts playback from that sentence.
+private struct SentenceHighlightView: View {
+    let text: String
+    /// Playback progress 0...1, nil when the clip is not loaded/playing.
+    let progress: Double?
+    /// Called with the tapped sentence's start position as a 0...1 fraction.
+    let onTapSentence: (Double) -> Void
+
+    private struct Sentence: Identifiable {
+        let id: Int
+        let text: String
+        /// Start/end as fractions of the whole text (by character count).
+        let start: Double
+        let end: Double
+    }
+
+    private var sentences: [Sentence] {
+        let total = max(1, text.count)
+        var result: [Sentence] = []
+        var current = ""
+        var startOffset = 0
+        var offset = 0
+        let terminators: Set<Character> = [".", "!", "?", "\n"]
+        for character in text {
+            current.append(character)
+            offset += 1
+            if terminators.contains(character) {
+                let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    result.append(Sentence(
+                        id: result.count,
+                        text: trimmed,
+                        start: Double(startOffset) / Double(total),
+                        end: Double(offset) / Double(total)
+                    ))
+                }
+                current = ""
+                startOffset = offset
+            }
+        }
+        let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            result.append(Sentence(
+                id: result.count,
+                text: trimmed,
+                start: Double(startOffset) / Double(total),
+                end: 1
+            ))
+        }
+        return result.isEmpty
+            ? [Sentence(id: 0, text: text, start: 0, end: 1)]
+            : result
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(sentences) { sentence in
+                let isCurrent = progress.map {
+                    $0 >= sentence.start && $0 < sentence.end
+                } ?? false
+                Button {
+                    onTapSentence(sentence.start)
+                } label: {
+                    Text(sentence.text)
+                        .font(.subheadline)
+                        .foregroundStyle(isCurrent ? Theme.accent : Color.secondary)
+                        .fontWeight(isCurrent ? .semibold : .regular)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            isCurrent ? Theme.accent.opacity(0.12) : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Play from: \(sentence.text)")
+                .accessibilityAddTraits(isCurrent ? [.isSelected] : [])
+            }
+            Text("Tap a sentence to play from there.")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+        }
+        .animation(.easeInOut(duration: 0.2), value: progress)
     }
 }
