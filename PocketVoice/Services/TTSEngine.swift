@@ -28,7 +28,7 @@ final class TTSEngine {
         case compact = "int8"
         case full = "fp16"
 
-        var id: String { rawValue }
+        var id: String { rawValue }; var approximateMB: Int { self == .compact ? 550 : 767 }
 
         var title: String {
             switch self {
@@ -75,7 +75,7 @@ final class TTSEngine {
 
     init() {
         let saved = UserDefaults.standard.string(forKey: Self.precisionDefaultsKey)
-        precision = saved.flatMap(ModelPrecision.init(rawValue:)) ?? .full
+        precision = saved.flatMap(ModelPrecision.init(rawValue:)) ?? .compact; if UserDefaults.standard.bool(forKey: "ttsLoadAttemptPending") { precision = .compact; UserDefaults.standard.set(ModelPrecision.compact.rawValue, forKey: "modelPrecision") }
     }
 
     /// Switches between fp16 and int8 FlowLM weights and reloads the model.
@@ -102,7 +102,7 @@ final class TTSEngine {
             await prepareTask.value
             return
         }
-        let selectedPrecision = precision
+        let selectedPrecision = precision; UserDefaults.standard.set(true, forKey: "ttsLoadAttemptPending")
         modelState = .preparing
         downloadProgress = nil
         downloadPhaseText = "Checking model files…"
@@ -111,7 +111,7 @@ final class TTSEngine {
             defer { self.prepareTask = nil }
             let throttle = DownloadProgressThrottle()
             do {
-                let manager = PocketTtsManager(
+                let requiredBytes = Int64(selectedPrecision.approximateMB + 200) * 1_000_000; let freeBytes = Self.freeStorageBytes(); if freeBytes < requiredBytes { throw NSError(domain: "PocketVoice", code: 1, userInfo: [NSLocalizedDescriptionKey: "Not enough free storage to download the \(selectedPrecision.shortTitle) model (needs about \(selectedPrecision.approximateMB) MB plus headroom; \(freeBytes / 1_000_000) MB free). Free up space\(selectedPrecision == .full ? " or switch to Compact (int8) in Settings" : "")."]) }; let manager = PocketTtsManager(
                     language: .english,
                     precision: selectedPrecision.fluidPrecision
                 )
@@ -135,7 +135,7 @@ final class TTSEngine {
                 try Task.checkCancellation()
                 self.manager = manager
                 self.downloadPhaseText = ""
-                self.modelState = .ready
+                self.modelState = .ready; UserDefaults.standard.set(false, forKey: "ttsLoadAttemptPending")
             } catch is CancellationError {
                 self.downloadProgress = nil
                 self.downloadPhaseText = ""
@@ -145,7 +145,7 @@ final class TTSEngine {
             } catch {
                 self.downloadProgress = nil
                 self.downloadPhaseText = ""
-                self.modelState = .failed(error.localizedDescription)
+                Self.logError(error.localizedDescription); self.modelState = .failed(error.localizedDescription)
             }
         }
         prepareTask = task
@@ -216,14 +216,14 @@ final class TTSEngine {
             stream = try await manager.synthesizeStreaming(text: trimmed, voiceData: voiceData)
         }
 
-        var allSamples: [Float] = []
+        let rawURL = FileManager.default.temporaryDirectory.appendingPathComponent("long-\(UUID().uuidString).f32"); FileManager.default.createFile(atPath: rawURL.path, contents: nil); let rawHandle = try FileHandle(forWritingTo: rawURL); defer { try? rawHandle.close(); try? FileManager.default.removeItem(at: rawURL) }; var peak: Float = 0; var sampleCount = 0
         var lastChunkIndex = -1
         var lastChunkCount = 1
         progress(0, 1)
 
         for try await frame in stream {
             try Task.checkCancellation()
-            allSamples.append(contentsOf: frame.samples)
+            peak = max(peak, frame.samples.map(abs).max() ?? 0); sampleCount += frame.samples.count; rawHandle.write(frame.samples.withUnsafeBufferPointer { Data(buffer: $0) })
             onFrame?(frame.samples)
             if frame.chunkIndex != lastChunkIndex || frame.chunkCount != lastChunkCount {
                 lastChunkIndex = frame.chunkIndex
@@ -232,19 +232,19 @@ final class TTSEngine {
             }
         }
 
-        guard !allSamples.isEmpty else {
+        guard sampleCount > 0 else {
             throw EngineError.emptyAudio
         }
         progress(lastChunkCount, lastChunkCount)
-        return try AudioWAV.data(
-            from: allSamples,
-            sampleRate: Double(PocketTtsConstants.audioSampleRate)
+        try rawHandle.close(); return try Self.wavData(fromRawFloatFile: rawURL, sampleCount: sampleCount, peak: peak, sampleRate: PocketTtsConstants.audioSampleRate) + Data( // streamed to file; was AudioWAV.data(
+            // (samples streamed to rawURL above)
+            // sampleRate passed to wavData above
         )
     }
 
     /// Clones a voice from a reference recording (first 10 s used by the encoder)
     /// and saves the resulting voice data to `voiceDataURL` for reuse across launches.
-    func cloneVoice(referenceURL: URL, savingTo voiceDataURL: URL) async throws {
+    static func freeStorageBytes() -> Int64 { let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory; return (try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage ?? Int64.max }; static func logError(_ message: String) { var log = UserDefaults.standard.stringArray(forKey: "recentErrors") ?? []; log.append("\(Date().formatted(date: .abbreviated, time: .shortened)): \(message)"); UserDefaults.standard.set(Array(log.suffix(20)), forKey: "recentErrors") }; static func wavData(fromRawFloatFile rawURL: URL, sampleCount: Int, peak: Float, sampleRate: Int) throws -> Data { let wavURL = FileManager.default.temporaryDirectory.appendingPathComponent("long-\(UUID().uuidString).wav"); defer { try? FileManager.default.removeItem(at: wavURL) }; FileManager.default.createFile(atPath: wavURL.path, contents: nil); let reader = try FileHandle(forReadingFrom: rawURL); defer { try? reader.close() }; let writer = try FileHandle(forWritingTo: wavURL); defer { try? writer.close() }; let dataBytes = sampleCount * 2; var header = Data(); func append32(_ v: UInt32) { var x = v.littleEndian; header.append(Data(bytes: &x, count: 4)) }; func append16(_ v: UInt16) { var x = v.littleEndian; header.append(Data(bytes: &x, count: 2)) }; header.append(Data("RIFF".utf8)); append32(UInt32(36 + dataBytes)); header.append(Data("WAVEfmt ".utf8)); append32(16); append16(1); append16(1); append32(UInt32(sampleRate)); append32(UInt32(sampleRate * 2)); append16(2); append16(16); header.append(Data("data".utf8)); append32(UInt32(dataBytes)); writer.write(header); let gain: Float = peak > 0.99 ? 0.99 / peak : 1; while true { let chunk = reader.readData(ofLength: 262_144); if chunk.isEmpty { break }; let floats = chunk.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }; var pcm = Data(capacity: floats.count * 2); for sample in floats { var value = Int16(max(-1, min(1, sample * gain)) * 32_767).littleEndian; pcm.append(Data(bytes: &value, count: 2)) }; writer.write(pcm) }; try writer.close(); return try Data(contentsOf: wavURL) }; func cloneVoice(referenceURL: URL, savingTo voiceDataURL: URL) async throws {
         let manager = try await requireManager()
         let voiceData = try await manager.cloneVoice(from: referenceURL)
         try manager.saveClonedVoice(voiceData, to: voiceDataURL)
