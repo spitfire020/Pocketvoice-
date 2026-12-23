@@ -13,7 +13,8 @@ struct CloneView: View {
     @State private var isImporting = false
     @State private var isCloning = false
     @State private var errorMessage: String?
-    @State private var successMessage: String?
+    @State private var successMessage: String?   
+        @FocusState private var isKeyboardFocused: Bool
 
     private let suggestedScript = """
     The morning light came through the window as I made a cup of tea. \
@@ -69,7 +70,7 @@ struct CloneView: View {
                     .animation(.spring(response: 0.35, dampingFraction: 0.85), value: sampleURL)
                 }
             }
-            .navigationTitle("Clone")
+            .navigationTitle("Clone").scrollDismissesKeyboard(.interactively).toolbar { ToolbarItemGroup(placement: .keyboard) { Spacer(); Button("Done") { isKeyboardFocused = false } } }
             .onAppear {
                 recorder.onAutoStop = { url, duration in
                     replaceSample(url: url, duration: duration, name: "Recorded sample", isImported: false)
@@ -212,7 +213,7 @@ struct CloneView: View {
                     }
                 }
 
-                TextField("Name this voice (e.g. My Voice)", text: $voiceName)
+                TextField("Name this voice (e.g. My Voice)", text: $voiceName).focused($isKeyboardFocused)
                     .padding(12)
                     .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
                     .accessibilityLabel("Voice name")
@@ -234,7 +235,7 @@ struct CloneView: View {
                 }
                 .accessibilityLabel("Create cloned voice")
 
-                if !hasConsent {
+                if isCloning { Text("First clone downloads the voice encoder on-device — this can take a few minutes. Keep PocketVoice open.").font(.caption).foregroundStyle(.secondary) }; if !hasConsent {
                     Text("Consent is required before a voice can be cloned.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -304,16 +305,16 @@ struct CloneView: View {
         case .success(let urls):
             guard let picked = urls.first else { return }
             let accessed = picked.startAccessingSecurityScopedResource()
-            defer { if accessed { picked.stopAccessingSecurityScopedResource() } }
+            defer { if accessed { picked.stopAccessingSecurityScopedResource() } }; let copy = FileManager.default.temporaryDirectory.appendingPathComponent("import-\(UUID().uuidString).\(picked.pathExtension.isEmpty ? "wav" : picked.pathExtension)")
             do {
                 if let size = (try? picked.resourceValues(forKeys: [.fileSizeKey]).fileSize),
                    size > Self.maxImportBytes {
                     errorMessage = "That audio file is too large (maximum 50 MB). Trim it to ~10 seconds first."
                     return
                 }
-                let ext = picked.pathExtension.isEmpty ? "wav" : picked.pathExtension
-                let copy = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("import-\(UUID().uuidString).\(ext)")
+                // Import copy destination is defined above so the catch can clean it up.
+                // (copy destination hoisted above)
+                    // (see hoisted copy destination above)
                 try FileManager.default.copyItem(at: picked, to: copy)
                 let duration = await audioDuration(of: copy)
                 guard let duration else {
@@ -323,7 +324,7 @@ struct CloneView: View {
                 }
                 replaceSample(url: copy, duration: duration, name: picked.lastPathComponent, isImported: true)
             } catch {
-                errorMessage = "Import failed: \(error.localizedDescription)"
+                try? FileManager.default.removeItem(at: copy); errorMessage = "Import failed: \(error.localizedDescription)"
             }
         case .failure(let error):
             errorMessage = "Import failed: \(error.localizedDescription)"
