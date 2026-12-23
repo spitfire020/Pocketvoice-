@@ -19,6 +19,7 @@ final class AppState {
     let libraryStore = LibraryStore()
     let player = AudioPlayer()
     let liveStream = LiveStreamPlayer()
+    let pronunciationStore = PronunciationStore()
 
     var selectedTab: AppTab = .speak
     /// Populated by `pocketvoice://extract?url=...` deep links (e.g. Share Extension / Shortcuts).
@@ -59,6 +60,7 @@ final class AppState {
             ?? PresetVoices.defaultVoice.presetID
             ?? "alba"
 
+        engine.pronunciationTransform = { [weak self] in self?.pronunciationStore.apply(to: $0) ?? $0 }
         player.onWillStartPlayback = { [weak self] in
             self?.liveStream.stop(deactivateSession: false)
         }
@@ -171,6 +173,7 @@ final class AppState {
 
 @main
 struct PocketVoiceApp: App {
+    init() { BackgroundGeneration.shared.register() }
     @State private var appState = AppState()
     @Environment(\.scenePhase) private var scenePhase
 
@@ -188,9 +191,9 @@ struct PocketVoiceApp: App {
                 }
                 .task {
                     appState.consumeSharedInbox()
-                    // First launch downloads the English model pack
-                    // (several hundred MB); later launches just load it.
-                    await appState.engine.prepare()
+                    // Model load is deferred until Speak appears / Generate is
+                    // tapped (requireManager), so Library-only launches are fast
+                    // and don't hold the resident model in memory.
                 }
         }
     }

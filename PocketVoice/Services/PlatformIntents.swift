@@ -1,0 +1,57 @@
+import AppIntents
+import Foundation
+
+/// Shortcuts / Siri: "Read text with PocketVoice", "Read URL with PocketVoice".
+/// Intents stash the request in the App Group inbox (same keys the Share
+/// Extension uses) and open the app, which consumes it on activation.
+struct SpeakTextIntent: AppIntent {
+    static let title: LocalizedStringResource = "Read Text"
+    static let description = IntentDescription("Open PocketVoice and read the given text aloud on-device.")
+    static let openAppWhenRun = true
+
+    @Parameter(title: "Text")
+    var text: String
+
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        PlatformIntentInbox.store(text: text, url: nil)
+        return .result(dialog: "Opening PocketVoice to read that.")
+    }
+}
+
+struct ReadURLIntent: AppIntent {
+    static let title: LocalizedStringResource = "Read Web Page"
+    static let description = IntentDescription("Open PocketVoice and extract readable text from a web page to listen to.")
+    static let openAppWhenRun = true
+
+    @Parameter(title: "URL")
+    var url: URL
+
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        PlatformIntentInbox.store(text: nil, url: url.absoluteString)
+        return .result(dialog: "Opening PocketVoice to read that page.")
+    }
+}
+
+enum PlatformIntentInbox {
+    static func store(text: String?, url: String?) {
+        // App Group when provisioned; standard defaults as a same-app fallback.
+        let defaults = UserDefaults(suiteName: "group.com.vignesh.pocketvoice") ?? .standard
+        if let text { defaults.set(text, forKey: "pendingShareSpeakText") }
+        if let url { defaults.set(url, forKey: "pendingShareExtractURL") }
+    }
+}
+
+struct PocketVoiceShortcuts: AppShortcutsProvider {
+    static var appShortcuts: [AppShortcut] {
+        AppShortcut(
+            intent: SpeakTextIntent(),
+            phrases: ["Read text with \(.applicationName)", "Speak with \(.applicationName)"],
+            shortTitle: "Read Text",
+            systemImageName: "text.bubble.fill")
+        AppShortcut(
+            intent: ReadURLIntent(),
+            phrases: ["Read a web page with \(.applicationName)"],
+            shortTitle: "Read Web Page",
+            systemImageName: "link")
+    }
+}

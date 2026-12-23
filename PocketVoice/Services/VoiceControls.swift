@@ -304,7 +304,7 @@ extension TTSEngine {
         controls: VoiceControls,
         dialogue: Bool,
         progress: @escaping (Int, Int) -> Void
-    ) async throws -> Data {
+    ) async throws -> (url: URL, fromCache: Bool) {
         let segments = SpeechMarkup.parse(text, dialogue: dialogue)
         let speechCount = segments.filter {
             if case .speech = $0 { return true }
@@ -327,11 +327,17 @@ extension TTSEngine {
                 ))
             case .speech(let segmentText, let voiceIndex, let emphasised):
                 let voice = voices[min(voiceIndex, voices.count - 1)]
-                let wav = try await synthesizeLong(
+                let synthesis = try await synthesizeLong(
                     text: segmentText,
                     voice: voice,
                     progress: { _, _ in }
                 )
+                defer {
+                    if !synthesis.fromCache {
+                        try? FileManager.default.removeItem(at: synthesis.url)
+                    }
+                }
+                let wav = try Data(contentsOf: synthesis.url)
                 guard let decoded = VoiceAudioProcessor.decodeWAV(wav) else {
                     throw EngineError.generationFailed("Could not decode generated audio.")
                 }
@@ -354,6 +360,10 @@ extension TTSEngine {
         }
         _ = primary
         guard !samples.isEmpty else { throw EngineError.emptyAudio }
-        return VoiceAudioProcessor.encodeWAV(samples: samples, sampleRate: sampleRate)
+        let wavData = VoiceAudioProcessor.encodeWAV(samples: samples, sampleRate: sampleRate)
+        let outURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("controlled-\(UUID().uuidString).wav")
+        try wavData.write(to: outURL, options: .atomic)
+        return (outURL, false)
     }
 }
