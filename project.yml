@@ -45,6 +45,7 @@ targets:
           UIApplicationSupportsMultipleScenes: false
         UIBackgroundModes:
           - audio
+        NSCameraUsageDescription: PocketVoice scans pages with the camera and reads them aloud on this device. Scans never leave your phone.
         NSMicrophoneUsageDescription: PocketVoice records a short sample of your voice so it can clone it on this device. Recordings never leave your phone.
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait

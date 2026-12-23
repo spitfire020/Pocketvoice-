@@ -26,6 +26,12 @@ struct SpeakView: View {
     @State private var isImportingText = false   
         @FocusState private var isKeyboardFocused: Bool
     @AppStorage("streamWhileGenerating") private var streamWhileGenerating = true
+    @AppStorage("voiceSpeed") private var voiceSpeed = 1.0
+    @AppStorage("voicePitch") private var voicePitch = 0.0
+    @AppStorage("dialogueMode") private var dialogueMode = false
+    @State private var dialogueVoice: VoiceProfile?
+    @State private var isScanningDocument = false
+    @State private var isImportingDocument = false
 
     private let maxCharacters = ArticleExtractor.maxCharacters
     private static let maxImportBytes = 2_000_000
@@ -41,6 +47,7 @@ struct SpeakView: View {
                         voiceCard
                         urlSection
                         editorCard
+                        voiceControlsCard
 
                         if ArticleExtractor.looksLikeSingleURL(text) && extractedSource == nil {
                             extractSuggestion
@@ -124,10 +131,24 @@ struct SpeakView: View {
             .navigationBarTitleDisplayMode(.large)
             .fileImporter(
                 isPresented: $isImportingText,
-                allowedContentTypes: [.plainText, .text],
+                allowedContentTypes: [.plainText, .text, .pdf, UTType(filenameExtension: "docx") ?? .data],
                 allowsMultipleSelection: false
             ) { result in
                 handleTextImport(result)
+            }
+            .sheet(isPresented: $isScanningDocument) {
+                DocumentScanView(
+                    onText: { scanned in
+                        isScanningDocument = false
+                        applyImportedText(scanned)
+                    },
+                    onCancel: { isScanningDocument = false },
+                    onError: { message in
+                        isScanningDocument = false
+                        errorMessage = message
+                    }
+                )
+                .ignoresSafeArea()
             }
             .onAppear {
                 consumePendingDeepLink()
@@ -169,6 +190,11 @@ struct SpeakView: View {
         switch result {
         case .success(let urls):
             guard let picked = urls.first else { return }
+            let ext = picked.pathExtension.lowercased()
+            if ext == "docx" || ext == "pdf" {
+                importDocument(picked)
+                return
+            }
             let accessed = picked.startAccessingSecurityScopedResource()
             defer { if accessed { picked.stopAccessingSecurityScopedResource() } }
             do {
@@ -201,6 +227,104 @@ struct SpeakView: View {
             }
         case .failure(let error):
             errorMessage = "Import failed: \(error.localizedDescription)"
+        }
+    }
+
+    private func applyImportedText(_ imported: String) {
+        clearGeneratedResult()
+        withAnimation {
+            text = String(imported.prefix(maxCharacters))
+            extractedSource = nil
+            errorMessage = nil
+        }
+    }
+
+    private func importDocument(_ picked: URL) {
+        isImportingDocument = true
+        Task { @MainActor in
+            defer { isImportingDocument = false }
+            let accessed = picked.startAccessingSecurityScopedResource()
+            defer { if accessed { picked.stopAccessingSecurityScopedResource() } }
+            do {
+                let imported = try await AdvancedImporter.extractText(from: picked)
+                applyImportedText(imported)
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private var voiceControls: VoiceControls {
+        VoiceControls(speed: voiceSpeed, pitchSemitones: voicePitch)
+    }
+
+    private var usesVoiceControls: Bool {
+        !voiceControls.isDefault || dialogueMode || SpeechMarkup.containsMarkup(trimmedText)
+    }
+
+    private var voiceControlsCard: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 12) {
+                SectionTitle(title: "Voice controls")
+                HStack {
+                    Text("Speed").font(.subheadline)
+                    Slider(value: $voiceSpeed, in: 0.5...2, step: 0.05)
+                        .tint(Theme.accent)
+                        .accessibilityLabel("Generation speed")
+                    Text(String(format: "%.2f×", voiceSpeed))
+                        .font(.caption.monospacedDigit())
+                        .frame(width: 52, alignment: .trailing)
+                }
+                HStack {
+                    Text("Pitch").font(.subheadline)
+                    Slider(value: $voicePitch, in: -6...6, step: 1)
+                        .tint(Theme.accent)
+                        .accessibilityLabel("Generation pitch in semitones")
+                    Text(voicePitch == 0 ? "Normal" : String(format: "%+.0f st", voicePitch))
+                        .font(.caption.monospacedDigit())
+                        .frame(width: 52, alignment: .trailing)
+                }
+                Toggle(isOn: $dialogueMode) {
+                    Label("Dialogue mode (two voices)", systemImage: "person.2.wave.2")
+                        .font(.subheadline)
+                }
+                .tint(Theme.accent)
+                if dialogueMode {
+                    Menu {
+                        ForEach(PresetVoices.all) { voice in
+                            Button(voice.name) { dialogueVoice = voice }
+                        }
+                        if !appState.voiceStore.clonedVoices.isEmpty {
+                            Section("My cloned voices") {
+                                ForEach(appState.voiceStore.clonedVoices) { voice in
+                                    Button(voice.name) { dialogueVoice = voice }
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack {
+                            Text("Second voice: \((dialogueVoice ?? PresetVoices.all[1]).name)")
+                                .font(.subheadline)
+                            Spacer()
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .accessibilityLabel("Second dialogue voice")
+                    Text("Label lines like “A: …” and “B: …”, or paragraphs alternate automatically.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Text("Markup: [pause 1s] for silence, **words** for emphasis.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if usesVoiceControls {
+                    Text("Live playback is off while voice controls, markup or dialogue are used.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
         }
     }
 
@@ -391,14 +515,26 @@ struct SpeakView: View {
                 HStack {
                     SectionTitle(title: "Text")
                     Spacer()
-                    Button {
-                        isImportingText = true
+                    Menu {
+                        Button {
+                            isImportingText = true
+                        } label: {
+                            Label("File (.txt, .md, .pdf, .docx)", systemImage: "doc.badge.plus")
+                        }
+                        if DocumentScanView.isAvailable {
+                            Button {
+                                isScanningDocument = true
+                            } label: {
+                                Label("Scan pages with camera", systemImage: "doc.viewfinder")
+                            }
+                        }
                     } label: {
-                        Label("Import .txt / .md", systemImage: "doc.badge.plus")
+                        Label(isImportingDocument ? "Importing…" : "Import", systemImage: "doc.badge.plus")
                             .font(.caption.weight(.semibold))
                     }
                     .foregroundStyle(Theme.accent)
-                    .accessibilityLabel("Import text from a file")
+                    .disabled(isImportingDocument)
+                    .accessibilityLabel("Import text from a file or scan")
                     if !text.isEmpty {
                         Button("Clear") {
                             generationTask?.cancel()
@@ -609,22 +745,35 @@ struct SpeakView: View {
         let streamTitle = sourceSnapshot?.title ?? "Generated speech · \(voice.name)"
 
         var didStartStream = false
-        if streamWhileGenerating {
+        if streamWhileGenerating && !usesVoiceControls {
             appState.player.stop()
             didStartStream = appState.liveStream.start(title: streamTitle, subtitle: voice.name)
         }
 
         do {
-            let wavData = try await appState.engine.synthesizeLong(
-                text: inputText,
-                voice: voice,
-                progress: { done, total in
-                    chunkProgress = (done, total)
-                },
-                onFrame: didStartStream ? { samples in
-                    appState.liveStream.enqueue(samples: samples)
-                } : nil
-            )
+            let wavData: Data
+            if usesVoiceControls {
+                wavData = try await appState.engine.synthesizeControlled(
+                    text: inputText,
+                    voices: [voice, dialogueVoice ?? PresetVoices.all[1]],
+                    controls: voiceControls,
+                    dialogue: dialogueMode,
+                    progress: { done, total in
+                        chunkProgress = (done, total)
+                    }
+                )
+            } else {
+                wavData = try await appState.engine.synthesizeLong(
+                    text: inputText,
+                    voice: voice,
+                    progress: { done, total in
+                        chunkProgress = (done, total)
+                    },
+                    onFrame: didStartStream ? { samples in
+                        appState.liveStream.enqueue(samples: samples)
+                    } : nil
+                )
+            }
             try Task.checkCancellation()
             let url = try makeShareableTempURL(
                 title: sourceSnapshot?.title,
@@ -670,7 +819,8 @@ struct SpeakView: View {
                 voiceID: generatedVoiceID,
                 voicePresetID: generatedVoicePresetID,
                 sourceURL: generatedSourceURL,
-                sourceTitle: generatedSourceTitle
+                sourceTitle: generatedSourceTitle,
+                preferredRate: appState.player.playbackRate
             )
             savedToLibrary = true
         } catch {
