@@ -1,7 +1,7 @@
 import Foundation
 import ImageIO
 import UIKit
-import Vision
+@preconcurrency import Vision
 
 /// Text produced by a document, image, or scan import, together with the
 /// metadata and non-fatal warnings the UI should surface to the user.
@@ -199,8 +199,10 @@ enum OCRTextProcessor {
                 }
             }
             guard acceptable else { continue }
-            let gutterWidth = (right.map(\.boundingBox.minX).min() ?? x)
-                - (left.map(\.boundingBox.maxX).max() ?? x)
+            let gutterWidth = Double(
+                (right.map(\.boundingBox.minX).min() ?? CGFloat(x))
+                    - (left.map(\.boundingBox.maxX).max() ?? CGFloat(x))
+            )
             guard gutterWidth > 0.01 else { continue }
             let split = ColumnSplit(header: header, left: left, right: right, footer: footer)
             if best == nil || gutterWidth > best!.gutterWidth {
