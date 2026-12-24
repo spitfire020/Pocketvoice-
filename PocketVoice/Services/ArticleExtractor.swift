@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Extracts readable article text from a web page, entirely on-device with
@@ -44,6 +45,25 @@ enum ArticleExtractionError: LocalizedError {
     }
 }
 
+private final class RedirectGuardDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let url = request.url,
+              url.scheme?.lowercased() == "https",
+              let host = url.host,
+              !ArticleExtractor.isBlockedHost(host) else {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
+    }
+}
+
 enum ArticleExtractor {
     /// Hard cap on extracted characters handed to the speech pipeline.
     static let maxCharacters = 60_000
@@ -57,8 +77,44 @@ enum ArticleExtractor {
               let url = URL(string: trimmed),
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https",
-              url.host != nil else { return nil }
+              let host = url.host, !host.isEmpty else { return nil }
         return url
+    }
+
+    fileprivate static func isBlockedHost(_ rawHost: String) -> Bool {
+        let host = rawHost.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        if host.isEmpty || host == "localhost" || host.hasSuffix(".localhost")
+            || host.hasSuffix(".local") || host.hasSuffix(".internal") {
+            return true
+        }
+        var ipv4 = in_addr()
+        if inet_pton(AF_INET, host, &ipv4) == 1 {
+            let b = withUnsafeBytes(of: &ipv4) { Array($0) }
+            if b.count == 4 {
+                if b[0] == 0 || b[0] == 10 || b[0] == 127 { return true }
+                if b[0] == 169 && b[1] == 254 { return true }
+                if b[0] == 172 && (16...31).contains(b[1]) { return true }
+                if b[0] == 192 && b[1] == 168 { return true }
+            }
+        }
+        var ipv6 = in6_addr()
+        if inet_pton(AF_INET6, host, &ipv6) == 1 {
+            let b = withUnsafeBytes(of: &ipv6) { Array($0) }
+            if b.count == 16 {
+                let isAllZero = b.allSatisfy { $0 == 0 }
+                let isLoopback = b[0..<15].allSatisfy { $0 == 0 } && b[15] == 1
+                if isAllZero || isLoopback { return true }
+                if (b[0] & 0xFE) == 0xFC { return true }
+                if b[0] == 0xFE && (b[1] & 0xC0) == 0x80 { return true }
+                if b[0..<10].allSatisfy({ $0 == 0 }) && b[10] == 0xFF && b[11] == 0xFF {
+                    if b[12] == 0 || b[12] == 10 || b[12] == 127 { return true }
+                    if b[12] == 169 && b[13] == 254 { return true }
+                    if b[12] == 172 && (16...31).contains(b[13]) { return true }
+                    if b[12] == 192 && b[13] == 168 { return true }
+                }
+            }
+        }
+        return false
     }
 
     static func extract(from url: URL) async throws -> ExtractedArticle {
@@ -66,6 +122,9 @@ enum ArticleExtractor {
             throw ArticleExtractionError.invalidURL
         }
         guard scheme == "https" else { throw ArticleExtractionError.insecureURL }
+        guard let host = url.host, !isBlockedHost(host) else {
+            throw ArticleExtractionError.invalidURL
+        }
 
         var request = URLRequest(url: url, timeoutInterval: 20)
         request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) "
@@ -73,37 +132,89 @@ enum ArticleExtractor {
             forHTTPHeaderField: "User-Agent")
         request.setValue("text/html,application/xhtml+xml", forHTTPHeaderField: "Accept")
 
+        let session = URLSession(configuration: .ephemeral, delegate: RedirectGuardDelegate(), delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await URLSession.shared.data(for: request)
+            let (bytes, urlResponse) = try await session.bytes(for: request)
+            response = urlResponse
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                throw ArticleExtractionError.httpStatus(http.statusCode)
+            }
+            if let mime = response.mimeType?.lowercased(),
+               mime != "text/html", mime != "application/xhtml+xml" {
+                throw ArticleExtractionError.notHTML
+            }
+            if response.expectedContentLength > Int64(maxResponseBytes) {
+                throw ArticleExtractionError.tooLarge
+            }
+            var buffer = Data()
+            var chunk: [UInt8] = []
+            chunk.reserveCapacity(16_384)
+            for try await byte in bytes {
+                try Task.checkCancellation()
+                chunk.append(byte)
+                if chunk.count == 16_384 {
+                    guard buffer.count + chunk.count <= maxResponseBytes else {
+                        throw ArticleExtractionError.tooLarge
+                    }
+                    buffer.append(contentsOf: chunk)
+                    chunk.removeAll(keepingCapacity: true)
+                }
+            }
+            if !chunk.isEmpty {
+                guard buffer.count + chunk.count <= maxResponseBytes else {
+                    throw ArticleExtractionError.tooLarge
+                }
+                buffer.append(contentsOf: chunk)
+            }
+            data = buffer
+        } catch let error as ArticleExtractionError {
+            throw error
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
         } catch {
             throw ArticleExtractionError.network(error.localizedDescription)
         }
-        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            throw ArticleExtractionError.httpStatus(http.statusCode)
-        }
-        guard data.count <= maxResponseBytes else { throw ArticleExtractionError.tooLarge }
-        if let mime = response.mimeType?.lowercased(),
-           mime != "text/html", mime != "application/xhtml+xml" {
-            throw ArticleExtractionError.notHTML
-        }
-        let html = String(data: data, encoding: .utf8)
-            ?? String(data: data, encoding: .isoLatin1)
-            ?? String(data: data, encoding: .utf16)
+
+        let html = decodeHTML(data: data, encodingName: response.textEncodingName)
         guard let html else { throw ArticleExtractionError.notHTML }
         return try parse(html: html, sourceURL: response.url ?? url)
+    }
+
+    private static func decodeHTML(data: Data, encodingName: String?) -> String? {
+        if let encodingName {
+            let cfEncoding = CFStringConvertIANACharSetNameToEncoding(encodingName as CFString)
+            if cfEncoding != kCFStringEncodingInvalidId {
+                let encoding = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(cfEncoding))
+                if let decoded = String(data: data, encoding: encoding) { return decoded }
+            }
+        }
+        if data.count >= 2 {
+            let first = data[data.startIndex]
+            let second = data[data.index(after: data.startIndex)]
+            if (first == 0xFF && second == 0xFE) || (first == 0xFE && second == 0xFF) {
+                if let decoded = String(data: data, encoding: .utf16) { return decoded }
+            }
+        }
+        return String(data: data, encoding: .utf8)
+            ?? String(data: data, encoding: .windowsCP1252)
+            ?? String(data: data, encoding: .isoLatin1)
     }
 
     // MARK: - Parsing (internal so it stays unit-testable without network)
 
     static func parse(html: String, sourceURL: URL) throws -> ExtractedArticle {
-        let title = extractTitle(from: html)
-        var cleaned = replacing(#"<!--[\s\S]*?-->"#, in: html, with: " ")
-        cleaned = removingBlocks(tags: ["script", "style", "noscript", "svg", "iframe",
-                                        "nav", "footer", "aside", "form", "button",
-                                        "select", "textarea", "dialog", "figure"],
-                                 from: cleaned)
+        var strippedForTitle = replacing(#"<!--[\s\S]*?-->"#, in: html, with: " ")
+        strippedForTitle = removingBlocks(tags: ["script", "style", "noscript", "svg", "iframe"], from: strippedForTitle)
+        let title = extractTitle(from: strippedForTitle)
+        let cleaned = removingBlocks(tags: ["nav", "footer", "aside", "form", "button",
+                                            "select", "textarea", "dialog", "figure"],
+                                     from: strippedForTitle)
 
         // Prefer the best-scoring <article>/<main>/[role=main] candidate;
         // fall back to <body> when none holds enough real content (listing
@@ -148,10 +259,10 @@ enum ArticleExtractor {
         var candidates = innerHTML(tag: "article", in: html)
         candidates += innerHTML(tag: "main", in: html)
         if let regex = try? NSRegularExpression(
-            pattern: #"<\w+[^>]+role\s*=\s*[\"']main[\"'][^>]*>([\s\S]*?)</\w+\s*>"#,
+            pattern: #"<(\w+)[^>]+role\s*=\s*[\"']main[\"'][^>]*>([\s\S]*?)</\1\s*>"#,
             options: [.caseInsensitive]) {
             for match in regex.matches(in: html, range: NSRange(html.startIndex..., in: html)) {
-                if let range = Range(match.range(at: 1), in: html) {
+                if let range = Range(match.range(at: 2), in: html) {
                     candidates.append(String(html[range]))
                 }
             }
@@ -177,8 +288,16 @@ enum ArticleExtractor {
                   let innerRange = Range(match.range(at: 2), in: html) else { continue }
             let tag = html[tagRange].lowercased()
             let inner = String(html[innerRange])
-            // A blockquote wrapping paragraphs is captured via its <p>s.
-            if tag == "blockquote", inner.lowercased().contains("<p") { continue }
+            // Recurse into blockquotes containing paragraphs so quoted <p>s aren't lost.
+            if tag == "blockquote", inner.range(of: #"<p\b"#, options: [.regularExpression, .caseInsensitive]) != nil {
+                for nested in extractBlocks(from: inner, title: title) {
+                    let key = nested.text.lowercased().filter { $0.isLetter || $0.isNumber }
+                    if seen.insert(key).inserted {
+                        blocks.append(nested)
+                    }
+                }
+                continue
+            }
             let text = plainText(fromHTMLFragment: inner)
             guard !text.isEmpty, !isBoilerplateLine(text) else { continue }
             if let title, text.caseInsensitiveCompare(title) == .orderedSame { continue }
@@ -201,10 +320,13 @@ enum ArticleExtractor {
 
             let key = text.lowercased().filter { $0.isLetter || $0.isNumber }
             guard seen.insert(key).inserted else { continue }
-            if let last = blocks.last,
-               last.text.lowercased().contains(text.lowercased())
-                || text.lowercased().contains(last.text.lowercased()) {
-                continue
+            if let last = blocks.last {
+                let lastLower = last.text.lowercased()
+                let textLower = text.lowercased()
+                let ratio = Double(min(lastLower.count, textLower.count)) / Double(max(1, max(lastLower.count, textLower.count)))
+                if ratio > 0.8 && (lastLower.contains(textLower) || textLower.contains(lastLower)) {
+                    continue
+                }
             }
             // Longer, link-light prose scores highest; headings are a bonus
             // signal of structure, not content mass.
@@ -381,24 +503,34 @@ enum ArticleExtractor {
     }
 
     private static func decodeEntities(_ string: String) -> String {
-        var result = string
-        let named = ["&nbsp;": " ", "&amp;": "&", "&lt;": "<", "&gt;": ">",
-                     "&quot;": "\"", "&#39;": "'", "&apos;": "'", "&rsquo;": "'",
-                     "&lsquo;": "'", "&rdquo;": "\"", "&ldquo;": "\"",
-                     "&mdash;": "—", "&ndash;": "–", "&hellip;": "…",
-                     "&copy;": "©", "&reg;": "®", "&trade;": "™"]
-        for (entity, replacement) in named {
-            result = result.replacingOccurrences(of: entity, with: replacement)
+        guard let regex = try? NSRegularExpression(pattern: #"&(?:([a-zA-Z]+)|#(\d+)|#x([0-9a-fA-F]+));"#) else {
+            return string
         }
-        if let regex = try? NSRegularExpression(pattern: #"&#(\d+);|&#x([0-9a-fA-F]+);"#) {
-            let matches = regex.matches(in: result, range: NSRange(result.startIndex..., in: result))
-            for match in matches.reversed() {
-                let decimal = Range(match.range(at: 1), in: result).flatMap { UInt32(result[$0]) }
-                let hex = Range(match.range(at: 2), in: result).flatMap { UInt32(result[$0], radix: 16) }
-                if let value = decimal ?? hex, let scalar = UnicodeScalar(value),
-                   let range = Range(match.range, in: result) {
-                    result.replaceSubrange(range, with: String(scalar))
-                }
+        let named: [String: String] = [
+            "nbsp": " ", "amp": "&", "lt": "<", "gt": ">",
+            "quot": "\"", "apos": "'", "rsquo": "'",
+            "lsquo": "'", "rdquo": "\"", "ldquo": "\"",
+            "mdash": "—", "ndash": "–", "hellip": "…",
+            "copy": "©", "reg": "®", "trade": "™",
+        ]
+        var result = string
+        let matches = regex.matches(in: result, range: NSRange(result.startIndex..., in: result))
+        for match in matches.reversed() {
+            guard let fullRange = Range(match.range, in: result) else { continue }
+            var replacement: String?
+            if let nameRange = Range(match.range(at: 1), in: result) {
+                replacement = named[String(result[nameRange]).lowercased()]
+            } else if let decRange = Range(match.range(at: 2), in: result),
+                      let value = UInt32(result[decRange]),
+                      let scalar = UnicodeScalar(value) {
+                replacement = String(scalar)
+            } else if let hexRange = Range(match.range(at: 3), in: result),
+                      let value = UInt32(result[hexRange], radix: 16),
+                      let scalar = UnicodeScalar(value) {
+                replacement = String(scalar)
+            }
+            if let replacement {
+                result.replaceSubrange(fullRange, with: replacement)
             }
         }
         return result
@@ -422,11 +554,24 @@ extension ArticleExtractor {
     static func validatedURL(from raw: String) -> URL? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !trimmed.contains(where: { $0.isWhitespace }) else { return nil }
-        let candidate = trimmed.contains("://") ? trimmed : "https://" + trimmed
+        let hasExplicitScheme = trimmed.lowercased().hasPrefix("https://") || trimmed.lowercased().hasPrefix("http://")
+        let candidate = hasExplicitScheme ? trimmed : "https://" + trimmed
         guard let url = URL(string: candidate),
               let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
-              let host = url.host, host.contains(".") else { return nil }
+              scheme == "https",
+              let host = url.host,
+              !isBlockedHost(host) else { return nil }
+        if !hasExplicitScheme {
+            let parts = host.split(separator: ".")
+            guard parts.count >= 2, let tld = parts.last, tld.count >= 2,
+                  tld.allSatisfy({ $0.isASCII && $0.isLowercase }) else {
+                return nil
+            }
+            let commonTLDs: Set<Substring> = ["com", "org", "net", "io", "dev", "app", "co", "edu", "gov", "uk", "de", "fr", "in", "ai", "me", "info", "blog", "news", "substack"]
+            guard trimmed.contains("/") || host.lowercased().hasPrefix("www.") || commonTLDs.contains(tld) else {
+                return nil
+            }
+        }
         return url
     }
 }

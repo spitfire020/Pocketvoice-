@@ -10,6 +10,7 @@ struct SpeakView: View {
     @State private var showURLField = false
     @State private var isExtracting = false
     @State private var extractTask: Task<Void, Never>?
+    @State private var activeExtractID: UUID?
     @State private var extractedSource: ExtractedArticle?
     @State private var isGenerating = false
     @State private var generationTask: Task<Void, Never>?
@@ -26,18 +27,38 @@ struct SpeakView: View {
     @State private var generatedSourceDomain: String?
     @State private var savedToLibrary = false
     @State private var errorMessage: String?
+    @State private var retryAction: (() -> Void)?
+    @State private var noticeMessage: String?
     @State private var isImportingText = false
     @State private var isImportingDocument = false
-        @FocusState private var isKeyboardFocused: Bool
+    @State private var importTask: Task<Void, Never>?
+    @State private var activeImportID: UUID?
+    @FocusState private var isKeyboardFocused: Bool
     @AppStorage("streamWhileGenerating") private var streamWhileGenerating = true
     @AppStorage("voiceSpeed") private var voiceSpeed = 1.0
     @AppStorage("voicePitch") private var voicePitch = 0.0
     @AppStorage("dialogueMode") private var dialogueMode = false
-    @State private var dialogueVoice: VoiceProfile?
+    @AppStorage("dialogueVoiceKey") private var dialogueVoiceKey = ""
     @State private var isScanningDocument = false
 
     private let maxCharacters = ArticleExtractor.maxCharacters
     private static let maxImportBytes = 2_000_000
+
+    private func voiceKey(for voice: VoiceProfile) -> String {
+        voice.presetID ?? voice.id.uuidString
+    }
+
+    private var resolvedDialogueVoice: VoiceProfile {
+        if let preset = PresetVoices.all.first(where: { $0.presetID == dialogueVoiceKey }) {
+            return preset
+        }
+        if let uuid = UUID(uuidString: dialogueVoiceKey),
+           let cloned = appState.voiceStore.clonedVoices.first(where: { $0.id == uuid }) {
+            return cloned
+        }
+        return PresetVoices.all.first(where: { $0.presetID != appState.selectedVoice.presetID })
+            ?? PresetVoices.all[1]
+    }
 
     var body: some View {
         NavigationStack {
@@ -111,11 +132,34 @@ struct SpeakView: View {
                                 .transition(.move(edge: .bottom).combined(with: .opacity))
                         }
 
+                        if let noticeMessage {
+                            HStack(alignment: .top, spacing: 10) {
+                                Image(systemName: "info.circle.fill")
+                                    .foregroundStyle(Theme.accent)
+                                Text(noticeMessage)
+                                    .font(.subheadline)
+                                Spacer()
+                                Button {
+                                    self.noticeMessage = nil
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 28, height: 28)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Dismiss notice")
+                            }
+                            .padding(12)
+                            .background(Theme.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
+                        }
+
                         if let errorMessage {
                             ErrorBanner(
                                 message: errorMessage,
-                                actionTitle: trimmedText.isEmpty ? nil : "Try again",
-                                action: trimmedText.isEmpty ? nil : { startGeneration() }
+                                actionTitle: retryAction == nil ? nil : "Try again",
+                                action: retryAction
                             )
                         }
                     }
@@ -144,13 +188,23 @@ struct SpeakView: View {
             }
             .sheet(isPresented: $isScanningDocument) {
                 DocumentScanView(
+                    onScanStart: {
+                        isScanningDocument = false
+                        isImportingDocument = true
+                    },
                     onText: { scanned in
                         isScanningDocument = false
+                        isImportingDocument = false
                         applyImportedText(scanned)
                     },
-                    onCancel: { isScanningDocument = false },
+                    onCancel: {
+                        isScanningDocument = false
+                        isImportingDocument = false
+                    },
                     onError: { message in
                         isScanningDocument = false
+                        isImportingDocument = false
+                        retryAction = nil
                         errorMessage = message
                     }
                 )
@@ -159,13 +213,20 @@ struct SpeakView: View {
             .onAppear {
                 consumePendingDeepLink()
                 // Deferred model load: after first frame, only when Speak is shown.
-                Task { await appState.engine.prepare() }
+                if appState.engine.modelState == .notPrepared {
+                    Task { await appState.engine.prepare() }
+                }
             }
             .onChange(of: appState.pendingExtractURL) { _, _ in
                 consumePendingDeepLink()
             }
             .onChange(of: appState.pendingSpeakText) { _, _ in
                 consumePendingDeepLink()
+            }
+            .onChange(of: text) { _, newValue in
+                if let source = extractedSource, newValue != source.text {
+                    extractedSource = nil
+                }
             }
         }
     }
@@ -202,6 +263,7 @@ struct SpeakView: View {
                 }
                 .frame(maxWidth: 220)
                 .accessibilityLabel(isGenerating ? "Generating speech" : "Generate speech")
+                .accessibilityHint(trimmedText.count > TextChunker.maxChunkCharacters ? "Generates long text in parts" : "")
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
@@ -211,21 +273,28 @@ struct SpeakView: View {
     }
 
     private func pasteFromClipboard() {
+        guard !isExtracting else { return }
         guard let pasted = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
               !pasted.isEmpty else {
+            retryAction = nil
             errorMessage = "Clipboard is empty — copy some text or a link first."
             return
         }
         errorMessage = nil
+        retryAction = nil
+        noticeMessage = nil
         if ArticleExtractor.looksLikeSingleURL(pasted) {
             urlText = pasted
             showURLField = true
-            Task { await extract(from: pasted) }
+            startExtraction(from: pasted)
         } else {
+            cancelExtraction()
             clearGeneratedResult()
+            let wasTruncated = pasted.count > maxCharacters
             withAnimation {
                 text = String(pasted.prefix(maxCharacters))
                 extractedSource = nil
+                noticeMessage = wasTruncated ? "Pasted text was shortened to \(maxCharacters.formatted()) characters." : nil
             }
         }
     }
@@ -255,64 +324,89 @@ struct SpeakView: View {
 
     private func handleTextImport(_ result: Result<[URL], Error>) {
         errorMessage = nil
+        retryAction = nil
+        noticeMessage = nil
         switch result {
         case .success(let urls):
             guard let picked = urls.first else { return }
+            cancelExtraction()
+            let accessed = picked.startAccessingSecurityScopedResource()
             let ext = picked.pathExtension.lowercased()
             if ext == "docx" || ext == "pdf" || DocumentImporter.isDocument(picked) {
-                importDocument(picked)
+                importDocument(picked, accessed: accessed)
                 return
             }
-            let accessed = picked.startAccessingSecurityScopedResource()
             defer { if accessed { picked.stopAccessingSecurityScopedResource() } }
+            if let fileType = UTType(filenameExtension: ext),
+               fileType.conforms(to: .image) || fileType.conforms(to: .audiovisualContent) || fileType.conforms(to: .archive) {
+                errorMessage = "That file type isn't supported for text import."
+                return
+            }
             do {
                 if let size = (try? picked.resourceValues(forKeys: [.fileSizeKey]).fileSize),
                    size > Self.maxImportBytes {
                     errorMessage = "That file is too large to import (maximum 2 MB)."
                     return
                 }
-                let data = try Data(contentsOf: picked)
+                let handle = try FileHandle(forReadingFrom: picked)
+                defer { try? handle.close() }
+                let data = try handle.read(upToCount: Self.maxImportBytes + 1) ?? Data()
                 guard data.count <= Self.maxImportBytes else {
                     errorMessage = "That file is too large to import (maximum 2 MB)."
                     return
                 }
-                guard var content = String(data: data, encoding: .utf8)
-                    ?? String(data: data, encoding: .utf16)
-                    ?? String(data: data, encoding: .isoLatin1) else {
+                let decoded: String?
+                if data.count >= 2 && ((data[0] == 0xFF && data[1] == 0xFE) || (data[0] == 0xFE && data[1] == 0xFF)) {
+                    decoded = String(data: data, encoding: .utf16)
+                } else if let utf8 = String(data: data, encoding: .utf8) {
+                    decoded = utf8
+                } else if data.contains(0) {
+                    decoded = nil
+                } else {
+                    decoded = String(data: data, encoding: .isoLatin1)
+                }
+                guard let content = decoded else {
                     errorMessage = "Couldn't decode that file as text."
                     return
                 }
-                if content.count > maxCharacters {
-                    content = String(content.prefix(maxCharacters))
-                }
-                clearGeneratedResult()
-                withAnimation {
-                    text = content
-                    extractedSource = nil
-                }
+                applyImportedText(content)
             } catch {
                 errorMessage = "Couldn't read that file as text: \(error.localizedDescription)"
             }
         case .failure(let error):
-            errorMessage = "Import failed: \(error.localizedDescription)"
+            if !(error is CancellationError) {
+                errorMessage = "Import failed: \(error.localizedDescription)"
+            }
         }
     }
 
     private func applyImportedText(_ imported: String) {
+        cancelExtraction()
         clearGeneratedResult()
+        let wasTruncated = imported.count > maxCharacters
         withAnimation {
             text = String(imported.prefix(maxCharacters))
             extractedSource = nil
             errorMessage = nil
+            retryAction = nil
+            noticeMessage = wasTruncated ? "Imported text was shortened to \(maxCharacters.formatted()) characters." : nil
         }
     }
 
-    private func importDocument(_ picked: URL) {
+    private func importDocument(_ picked: URL, accessed: Bool) {
+        importTask?.cancel()
+        let importID = UUID()
+        activeImportID = importID
         isImportingDocument = true
-        Task { @MainActor in
-            defer { isImportingDocument = false }
-            let accessed = picked.startAccessingSecurityScopedResource()
-            defer { if accessed { picked.stopAccessingSecurityScopedResource() } }
+        importTask = Task { @MainActor in
+            defer {
+                if accessed { picked.stopAccessingSecurityScopedResource() }
+                if activeImportID == importID {
+                    isImportingDocument = false
+                    importTask = nil
+                    activeImportID = nil
+                }
+            }
             do {
                 let ext = picked.pathExtension.lowercased()
                 let imported: String
@@ -321,8 +415,14 @@ struct SpeakView: View {
                 } else {
                     imported = try await DocumentImporter.extractText(from: picked)
                 }
+                try Task.checkCancellation()
+                guard activeImportID == importID else { return }
                 applyImportedText(imported)
+            } catch is CancellationError {
+                return
             } catch {
+                guard !Task.isCancelled, activeImportID == importID else { return }
+                retryAction = nil
                 errorMessage = error.localizedDescription
             }
         }
@@ -364,20 +464,37 @@ struct SpeakView: View {
                 }
                 .tint(Theme.accent)
                 if dialogueMode {
+                    let secondVoice = resolvedDialogueVoice
                     Menu {
                         ForEach(PresetVoices.all) { voice in
-                            Button(voice.name) { dialogueVoice = voice }
+                            Button {
+                                dialogueVoiceKey = voiceKey(for: voice)
+                            } label: {
+                                if voiceKey(for: voice) == voiceKey(for: secondVoice) {
+                                    Label(voice.name, systemImage: "checkmark")
+                                } else {
+                                    Text(voice.name)
+                                }
+                            }
                         }
                         if !appState.voiceStore.clonedVoices.isEmpty {
                             Section("My cloned voices") {
                                 ForEach(appState.voiceStore.clonedVoices) { voice in
-                                    Button(voice.name) { dialogueVoice = voice }
+                                    Button {
+                                        dialogueVoiceKey = voiceKey(for: voice)
+                                    } label: {
+                                        if voiceKey(for: voice) == voiceKey(for: secondVoice) {
+                                            Label(voice.name, systemImage: "checkmark")
+                                        } else {
+                                            Text(voice.name)
+                                        }
+                                    }
                                 }
                             }
                         }
                     } label: {
                         HStack {
-                            Text("Second voice: \((dialogueVoice ?? PresetVoices.all[1]).name)")
+                            Text("Second voice: \(secondVoice.name)")
                                 .font(.subheadline)
                             Spacer()
                             Image(systemName: "chevron.up.chevron.down")
@@ -385,7 +502,7 @@ struct SpeakView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    .accessibilityLabel("Second dialogue voice")
+                    .accessibilityLabel("Second dialogue voice: \(secondVoice.name)")
                     Text("Label lines like “A: …” and “B: …”, or paragraphs alternate automatically.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -408,7 +525,7 @@ struct SpeakView: View {
 
     private var generateButtonTitle: String {
         if isGenerating { return "Generating…" }
-        return trimmedText.count > TextChunker.maxChunkCharacters ? "Generate long-form speech" : "Generate speech"
+        return "Generate speech"
     }
 
     // MARK: - Voice
@@ -510,7 +627,7 @@ struct SpeakView: View {
                             .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
                             .accessibilityLabel("Article URL")
                         Button {
-                            Task { await extract(from: urlText) }
+                            startExtraction(from: urlText)
                         } label: {
                             if isExtracting {
                                 ProgressView()
@@ -554,7 +671,7 @@ struct SpeakView: View {
             Button("Extract") {
                 urlText = trimmedText
                 showURLField = true
-                Task { await extract(from: trimmedText) }
+                startExtraction(from: trimmedText)
             }
             .buttonStyle(.borderedProminent)
             .tint(Theme.accent)
@@ -565,24 +682,48 @@ struct SpeakView: View {
         .transition(.opacity)
     }
 
-    private func extract(from raw: String) async {
+    private func cancelExtraction() {
+        extractTask?.cancel()
+        extractTask = nil
+        activeExtractID = nil
+        isExtracting = false
+    }
+
+    private func startExtraction(from raw: String) {
+        cancelExtraction()
+        appState.liveStream.stop()
         errorMessage = nil
+        retryAction = nil
+        noticeMessage = nil
+        let extractID = UUID()
+        activeExtractID = extractID
         isExtracting = true
-        defer { if !Task.isCancelled { isExtracting = false } }
-        do {
-            let article = try await ArticleExtractor.extract(from: raw)
-            try Task.checkCancellation()
-            clearGeneratedResult()
-            withAnimation {
-                text = article.text
-                extractedSource = article
+        extractTask = Task {
+            defer {
+                if activeExtractID == extractID {
+                    isExtracting = false
+                    extractTask = nil
+                    activeExtractID = nil
+                }
             }
-        } catch is CancellationError {
-            return
-        } catch {
-            if Task.isCancelled { return }
-            errorMessage = TTSEngine.friendlyMessage(for: error)
-            TTSEngine.logError(errorMessage ?? error.localizedDescription)
+            do {
+                let article = try await ArticleExtractor.extract(from: raw)
+                try Task.checkCancellation()
+                guard activeExtractID == extractID else { return }
+                clearGeneratedResult()
+                withAnimation {
+                    text = article.text
+                    extractedSource = article
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled, activeExtractID == extractID else { return }
+                let message = TTSEngine.friendlyMessage(for: error)
+                errorMessage = message
+                retryAction = { startExtraction(from: raw) }
+                TTSEngine.logError(message)
+            }
         }
     }
 
@@ -600,6 +741,7 @@ struct SpeakView: View {
                         } label: {
                             Label("Paste from clipboard", systemImage: "doc.on.clipboard")
                         }
+                        .disabled(isExtracting)
                         Button {
                             isImportingText = true
                         } label: {
@@ -627,12 +769,19 @@ struct SpeakView: View {
                     if !text.isEmpty {
                         Button("Clear") {
                             generationTask?.cancel()
+                            cancelExtraction()
+                            importTask?.cancel()
+                            importTask = nil
+                            activeImportID = nil
+                            isImportingDocument = false
                             clearGeneratedResult()
                             withAnimation {
                                 text = ""
                                 urlText = ""
                                 extractedSource = nil
                                 errorMessage = nil
+                                retryAction = nil
+                                noticeMessage = nil
                             }
                         }
                         .font(.caption.weight(.semibold))
@@ -670,6 +819,8 @@ struct SpeakView: View {
     /// Playback progress (0...1) of the generated clip, for sentence highlighting.
     private var sentenceProgress: Double? {
         guard appState.player.playingKey == "speak-preview",
+              appState.player.duration.isFinite,
+              appState.player.currentTime.isFinite,
               appState.player.duration > 0 else { return nil }
         return min(1, max(0, appState.player.currentTime / appState.player.duration))
     }
@@ -688,12 +839,14 @@ struct SpeakView: View {
         } else {
             // Duration unknown until loaded; estimate from text length
             // (~14 chars/sec) — AudioPlayer clamps startAt to the real duration.
-            let estimatedDuration = max(1, Double(generatedText.count) / 14.0)
+            let effectiveSpeed = usesVoiceControls ? max(0.5, voiceSpeed) : 1.0
+            let estimatedDuration = max(1, Double(generatedText.count) / (14.0 * effectiveSpeed))
             appState.player.play(
                 url: url,
                 key: "speak-preview",
                 title: title,
-                startAt: fraction * estimatedDuration
+                startAt: fraction * estimatedDuration,
+                text: generatedText
             )
         }
     }
@@ -734,7 +887,8 @@ struct SpeakView: View {
                         appState.player.toggle(
                             url: url,
                             key: "speak-preview",
-                            title: generatedSourceTitle ?? "Generated speech · \(generatedVoiceName)"
+                            title: generatedSourceTitle ?? "Generated speech · \(generatedVoiceName)",
+                            text: generatedText
                         )
                     } label: {
                         Label(
@@ -777,6 +931,9 @@ struct SpeakView: View {
 
     private func startGeneration() {
         generationTask?.cancel()
+        appState.liveStream.stop()
+        retryAction = nil
+        noticeMessage = nil
         let runID = UUID()
         activeGenerationID = runID
         generationTask = Task {
@@ -836,30 +993,38 @@ struct SpeakView: View {
         if let pendingURL = appState.pendingExtractURL {
             appState.pendingExtractURL = nil
             generationTask?.cancel()
-            extractTask?.cancel()
+            appState.liveStream.stop()
             urlText = pendingURL
             showURLField = true
-            extractTask = Task { await extract(from: pendingURL) }
+            startExtraction(from: pendingURL)
             return
         }
         if let pendingText = appState.pendingSpeakText {
             appState.pendingSpeakText = nil
             generationTask?.cancel()
-            extractTask?.cancel()
-            isExtracting = false
+            cancelExtraction()
+            importTask?.cancel()
+            importTask = nil
+            activeImportID = nil
+            isImportingDocument = false
+            errorMessage = nil
+            retryAction = nil
             clearGeneratedResult()
-            let capped = pendingText.count > maxCharacters
+            let wasTruncated = pendingText.count > maxCharacters
+            let capped = wasTruncated
                 ? String(pendingText.prefix(maxCharacters))
                 : pendingText
             withAnimation {
                 text = capped
                 extractedSource = nil
+                noticeMessage = wasTruncated ? "Shared text was shortened to \(maxCharacters.formatted()) characters." : nil
             }
         }
     }
 
     private func generate(runID: UUID) async {
         errorMessage = nil
+        retryAction = nil
         savedToLibrary = false
         isGenerating = true
         BackgroundGeneration.shared.begin(title: extractedSource?.title ?? "Generated speech")
@@ -875,6 +1040,7 @@ struct SpeakView: View {
 
         let inputText = trimmedText
         let voice = appState.selectedVoice
+        let secondVoice = resolvedDialogueVoice
         let sourceSnapshot = extractedSource
         let streamTitle = sourceSnapshot?.title ?? "Generated speech · \(voice.name)"
         let wantsStream = streamWhileGenerating && !usesVoiceControls
@@ -885,7 +1051,7 @@ struct SpeakView: View {
             if usesVoiceControls {
                 synthesis = try await appState.engine.synthesizeControlled(
                     text: inputText,
-                    voices: [voice, dialogueVoice ?? PresetVoices.all[1]],
+                    voices: [voice, secondVoice],
                     controls: voiceControls,
                     dialogue: dialogueMode,
                     progress: { done, total in
@@ -913,10 +1079,13 @@ struct SpeakView: View {
                     } : nil
                 )
             }
-            guard !Task.isCancelled, activeGenerationID == runID else {
-                if !synthesis.fromCache {
+            var moved = false
+            defer {
+                if !moved && !synthesis.fromCache {
                     try? FileManager.default.removeItem(at: synthesis.url)
                 }
+            }
+            guard !Task.isCancelled, activeGenerationID == runID else {
                 throw CancellationError()
             }
             let url = try makeShareableTempURL(
@@ -924,18 +1093,33 @@ struct SpeakView: View {
                 text: inputText,
                 voiceName: voice.name
             )
-            // File copy/move only — never load the WAV into RAM.
-            try? FileManager.default.removeItem(at: url)
-            if synthesis.fromCache {
-                try FileManager.default.copyItem(at: synthesis.url, to: url)
-            } else {
-                try FileManager.default.moveItem(at: synthesis.url, to: url)
+            // File copy/move only — never load large WAVs into RAM.
+            do {
+                try? FileManager.default.removeItem(at: url)
+                if synthesis.fromCache {
+                    try FileManager.default.copyItem(at: synthesis.url, to: url)
+                } else {
+                    try FileManager.default.moveItem(at: synthesis.url, to: url)
+                    moved = true
+                }
+                if voice.isCloned,
+                   let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize),
+                   size <= 25_000_000,
+                   let raw = try? Data(contentsOf: url) {
+                    let disclosed = CloneSafety.addingDisclosure(to: raw, voiceName: voice.name)
+                    if disclosed != raw {
+                        try disclosed.write(to: url, options: .atomic)
+                    }
+                }
+            } catch {
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                throw error
             }
             if didStartStream {
                 appState.liveStream.finishScheduling()
             }
-            // Clear only the old file/state; don't interrupt the live tail playback.
-            clearGeneratedResult(stopLiveStream: false)
+            // Clear only the old file/state; don't interrupt live tail playback from this run.
+            clearGeneratedResult(stopLiveStream: !didStartStream)
             generatedURL = url
             BackgroundGeneration.shared.finish(success: true)
             appState.activeSpeakURL = url
@@ -949,20 +1133,18 @@ struct SpeakView: View {
             generatedSourceDomain = sourceSnapshot?.domain
         } catch is CancellationError {
             if activeGenerationID == runID {
-                if didStartStream {
-                    appState.liveStream.stop()
-                }
+                appState.liveStream.stop()
                 BackgroundGeneration.shared.finish(success: false)
             }
             return
         } catch {
             if activeGenerationID == runID {
-                if didStartStream {
-                    appState.liveStream.stop()
-                }
+                appState.liveStream.stop()
                 BackgroundGeneration.shared.finish(success: false)
-                errorMessage = TTSEngine.friendlyMessage(for: error)
-                TTSEngine.logError(errorMessage ?? error.localizedDescription)
+                let message = TTSEngine.friendlyMessage(for: error)
+                errorMessage = message
+                retryAction = trimmedText.isEmpty ? nil : { startGeneration() }
+                TTSEngine.logError(message)
             }
         }
     }
@@ -977,15 +1159,23 @@ struct SpeakView: View {
                 voicePresetID: generatedVoicePresetID,
                 sourceURL: generatedSourceURL,
                 sourceTitle: generatedSourceTitle,
-                preferredRate: appState.player.playbackRate
+                preferredRate: nil
             )
             savedToLibrary = true
             if LibraryAudioFormat.preferred == .m4a {
                 Task {
-                    try? await appState.convertClipToM4A(clip)
+                    do {
+                        try await appState.convertClipToM4A(clip)
+                    } catch {
+                        let message = "Saved as WAV, but M4A conversion failed: \(error.localizedDescription)"
+                        retryAction = nil
+                        errorMessage = message
+                        TTSEngine.logError(message)
+                    }
                 }
             }
         } catch {
+            retryAction = nil
             errorMessage = "Could not save to library: \(error.localizedDescription)"
         }
     }
@@ -1048,10 +1238,13 @@ private struct SentenceHighlightView: View {
     }
 
     var body: some View {
+        let sentenceList = sentences
+        let lastID = sentenceList.last?.id
         VStack(alignment: .leading, spacing: 6) {
-            ForEach(sentences) { sentence in
-                let isCurrent = progress.map {
-                    $0 >= sentence.start && $0 < sentence.end
+            ForEach(sentenceList) { sentence in
+                let isLast = sentence.id == lastID
+                let isCurrent = progress.map { value in
+                    value.isFinite && value >= sentence.start && (isLast || sentence.end >= 1 ? value <= 1 : value < sentence.end)
                 } ?? false
                 Button {
                     onTapSentence(sentence.start)

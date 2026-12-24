@@ -45,8 +45,12 @@ targets:
         UILaunchScreen: {}
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
+        NSSupportsLiveActivities: true
         UIBackgroundModes:
           - audio
+          - processing
+        BGTaskSchedulerPermittedIdentifiers:
+          - com.vignesh.pocketvoice.generation
         NSCameraUsageDescription: PocketVoice scans pages with the camera and reads them aloud on this device. Scans never leave your phone.
         NSMicrophoneUsageDescription: PocketVoice records a short sample of your voice so it can clone it on this device. Recordings never leave your phone.
         UISupportedInterfaceOrientations:
@@ -97,6 +101,7 @@ targets:
           NSExtensionAttributes:
             NSExtensionActivationRule:
               NSExtensionActivationSupportsWebURLWithMaxCount: 1
+              NSExtensionActivationSupportsWebPageWithMaxCount: 1
               NSExtensionActivationSupportsText: true
     entitlements:
       path: PocketVoiceShare/PocketVoiceShare.entitlements

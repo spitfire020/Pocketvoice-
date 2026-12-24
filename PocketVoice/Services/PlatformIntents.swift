@@ -44,8 +44,13 @@ enum PlatformIntentInbox {
         } else {
             defaults = .standard
         }
-        if let text { defaults.set(text, forKey: "pendingShareSpeakText") }
-        if let url { defaults.set(url, forKey: "pendingShareExtractURL") }
+        if let text {
+            defaults.set(text, forKey: "pendingShareSpeakText")
+            defaults.removeObject(forKey: "pendingShareExtractURL")
+        } else if let url {
+            defaults.set(url, forKey: "pendingShareExtractURL")
+            defaults.removeObject(forKey: "pendingShareSpeakText")
+        }
     }
 }
 

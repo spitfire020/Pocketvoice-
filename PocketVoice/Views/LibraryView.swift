@@ -22,7 +22,7 @@ struct LibraryView: View {
 
     @State private var filter: Filter = .all
     @State private var sortOrder: SortOrder = .newest
-    @State private var searchText = ""; @FocusState private var isKeyboardFocused: Bool
+    @State private var searchText = ""
     @State private var clipToRename: LibraryClip?
     @State private var renameText = ""
     @State private var clipToExport: LibraryClip?
@@ -41,6 +41,8 @@ struct LibraryView: View {
         if !searchText.isEmpty {
             clips = clips.filter {
                 $0.displayTitle.localizedCaseInsensitiveContains(searchText)
+                    || ($0.sourceTitle?.localizedCaseInsensitiveContains(searchText) ?? false)
+                    || ($0.sourceURL?.localizedCaseInsensitiveContains(searchText) ?? false)
                     || $0.text.localizedCaseInsensitiveContains(searchText)
                     || $0.voiceName.localizedCaseInsensitiveContains(searchText)
             }
@@ -83,6 +85,8 @@ struct LibraryView: View {
                                 } label: {
                                     Image(systemName: "xmark.circle.fill")
                                         .foregroundStyle(.secondary)
+                                        .frame(minWidth: 44, minHeight: 44)
+                                        .contentShape(Rectangle())
                                 }
                                 .accessibilityLabel("Dismiss notice")
                             }
@@ -99,11 +103,11 @@ struct LibraryView: View {
                             Card {
                                 VStack(spacing: 12) {
                                     EmptyStateView(
-                                        systemImage: filter == .favourites ? "star.fill" : "folder.fill",
+                                        systemImage: !searchText.isEmpty ? "magnifyingglass" : (filter == .favourites ? "star.fill" : "folder.fill"),
                                         title: emptyTitle,
                                         message: emptyMessage
                                     )
-                                    if filter == .favourites || !searchText.isEmpty {
+                                    if filter != .all || !searchText.isEmpty {
                                         Button("Show all clips") {
                                             filter = .all
                                             searchText = ""
@@ -152,7 +156,7 @@ struct LibraryView: View {
                 get: { clipToRename != nil },
                 set: { if !$0 { clipToRename = nil } }
             )) {
-                TextField("Title", text: $renameText).focused($isKeyboardFocused)
+                TextField("Title", text: $renameText)
                 Button("Save") {
                     if let clipToRename {
                         appState.libraryStore.rename(clipToRename, to: renameText)
@@ -185,7 +189,7 @@ struct LibraryView: View {
                     set: { if !$0 { clipToExport = nil } }
                 ),
                 document: clipToExport.map { WAVFileDocument(url: appState.libraryStore.url(for: $0)) },
-                contentType: .wav,
+                contentType: clipToExport?.filename.lowercased().hasSuffix(".m4a") == true ? .mpeg4Audio : .wav,
                 defaultFilename: sanitizedFilename(clipToExport?.displayTitle ?? "PocketVoice clip")
             ) { result in
                 if case .failure(let error) = result {
@@ -197,6 +201,7 @@ struct LibraryView: View {
     }
 
     private var emptyTitle: String {
+        if !searchText.isEmpty { return "No matching clips" }
         switch filter {
         case .all: return "Nothing saved yet"
         case .offline: return "No offline clips"
@@ -205,6 +210,7 @@ struct LibraryView: View {
     }
 
     private var emptyMessage: String {
+        if !searchText.isEmpty { return "Try a different search term or clear your filter." }
         switch filter {
         case .all: return "Generate speech in Speak, then save it here for offline listening."
         case .offline: return "Clips you save for offline listening will appear here and play with no network."
@@ -233,6 +239,9 @@ struct LibraryView: View {
     private func clipCard(_ clip: LibraryClip) -> some View {
         let url = appState.libraryStore.url(for: clip)
         let isCurrent = appState.player.playingKey == clip.id.uuidString
+        let isConverting = appState.libraryStore.convertingIDs.contains(clip.id)
+        let isRegenerating = regeneratingID == clip.id
+        let isBusy = isConverting || isRegenerating
         return Card {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .top, spacing: 12) {
@@ -252,6 +261,8 @@ struct LibraryView: View {
                     } label: {
                         Image(systemName: clip.isFavourite ? "star.fill" : "star")
                             .foregroundStyle(clip.isFavourite ? .yellow : .secondary)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel(clip.isFavourite ? "Remove from favourites" : "Add to favourites")
                 }
@@ -306,24 +317,35 @@ struct LibraryView: View {
                                 title: clip.displayTitle,
                                 subtitle: clip.voiceName,
                                 startAt: clip.lastPosition,
+                                text: clip.text,
                                 preferredRate: clip.preferredRate
                             )
                             Task { await fillDurationIfNeeded(clip) }
                         } label: {
-                            Label(
-                                isCurrent && appState.player.isPlaying ? "Pause" : "Play",
-                                systemImage: isCurrent && appState.player.isPlaying ? "pause.fill" : "play.fill"
-                            )
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 8)
+                            if isConverting {
+                                HStack(spacing: 6) {
+                                    ProgressView().controlSize(.small)
+                                    Text("Converting…")
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                            } else {
+                                Label(
+                                    isCurrent && appState.player.isPlaying ? "Pause" : "Play",
+                                    systemImage: isCurrent && appState.player.isPlaying ? "pause.fill" : "play.fill"
+                                )
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                            }
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(Theme.accent)
+                        .disabled(isConverting)
                     } else {
                         Button {
                             Task { await regenerate(clip) }
                         } label: {
-                            if regeneratingID == clip.id {
+                            if isRegenerating {
                                 ProgressView()
                                     .frame(maxWidth: .infinity)
                                     .padding(.vertical, 8)
@@ -345,26 +367,35 @@ struct LibraryView: View {
                                     url: url,
                                     key: clip.id.uuidString,
                                     title: clip.displayTitle,
-                                    subtitle: clip.voiceName
+                                    subtitle: clip.voiceName,
+                                    text: clip.text,
+                                    preferredRate: clip.preferredRate
                                 ))
                             } label: {
                                 Label("Play next", systemImage: "text.line.first.and.arrowtriangle.forward")
                             }
+                            .disabled(isBusy)
                             Button {
                                 appState.player.enqueue(.init(
                                     url: url,
                                     key: clip.id.uuidString,
                                     title: clip.displayTitle,
-                                    subtitle: clip.voiceName
+                                    subtitle: clip.voiceName,
+                                    text: clip.text,
+                                    preferredRate: clip.preferredRate
                                 ))
                             } label: {
                                 Label("Add to queue", systemImage: "list.bullet")
                             }
+                            .disabled(isBusy)
                             ShareLink(item: url) {
                                 Label("Share audio", systemImage: "square.and.arrow.up")
                             }
+                            .disabled(isBusy)
                             if clip.filename.lowercased().hasSuffix(".wav") {
                                 Button {
+                                    errorMessage = nil
+                                    noticeMessage = nil
                                     Task {
                                         do {
                                             try await appState.convertClipToM4A(clip)
@@ -374,14 +405,16 @@ struct LibraryView: View {
                                         }
                                     }
                                 } label: {
-                                    Label("Convert to M4A (compact)", systemImage: "arrow.down.circle")
+                                    Label(isConverting ? "Converting…" : "Convert to M4A (compact)", systemImage: "arrow.down.circle")
                                 }
+                                .disabled(isBusy)
                             }
                             Button {
                                 clipToExport = clip
                             } label: {
                                 Label("Save to Files", systemImage: "folder")
                             }
+                            .disabled(isBusy)
                         }
                         Button {
                             renameText = clip.displayTitle
@@ -395,17 +428,20 @@ struct LibraryView: View {
                             } label: {
                                 Label("Delete downloaded copy", systemImage: "arrow.down.circle.dotted")
                             }
+                            .disabled(isBusy)
                         }
                         Button(role: .destructive) {
                             clipToDelete = clip
                         } label: {
                             Label("Delete clip", systemImage: "trash")
                         }
+                        .disabled(isBusy)
                     } label: {
                         Image(systemName: "ellipsis.circle")
                             .font(.title3)
                             .foregroundStyle(Theme.accent)
-                            .padding(.horizontal, 6)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel("More actions for \(clip.displayTitle)")
                 }
@@ -465,20 +501,25 @@ struct LibraryView: View {
                 }
             }
             let restored = try appState.libraryStore.restoreDownload(clip, wavFileURL: synthesis.url)
+            if restored && LibraryAudioFormat.preferred == .m4a {
+                try await appState.convertClipToM4A(clip)
+            }
             if restored && resolved.usedFallback {
                 noticeMessage = "The original voice “\(clip.voiceName)” is no longer available, so this clip was regenerated with \(resolved.voice.name)."
             }
+        } catch is CancellationError {
+            return
         } catch {
             errorMessage = "Couldn't regenerate this clip: \(error.localizedDescription)"
         }
     }
 
     private func sanitizedFilename(_ raw: String) -> String {
-        let forbidden = CharacterSet(charactersIn: "/:\\?%*|\"<>")
+        let forbidden = CharacterSet(charactersIn: "/:\\?%*|\"<>").union(.controlCharacters)
         let cleaned = raw
             .components(separatedBy: forbidden)
             .joined(separator: "-")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
         if cleaned.isEmpty { return "PocketVoice clip" }
         return String(cleaned.prefix(80))
     }
@@ -488,7 +529,8 @@ struct LibraryView: View {
     }
 
     private func timeString(_ seconds: TimeInterval) -> String {
-        let total = Int(seconds.rounded())
+        let safe = seconds.isFinite ? max(0, seconds) : 0
+        let total = Int(safe.rounded())
         if total >= 3600 {
             return String(format: "%d:%02d:%02d", total / 3600, (total % 3600) / 60, total % 60)
         }
@@ -496,9 +538,9 @@ struct LibraryView: View {
     }
 }
 
-/// FileDocument wrapper so clips can be saved to Files via fileExporter.
+/// FileDocument wrapper so clips (WAV or M4A) can be saved to Files via fileExporter.
 struct WAVFileDocument: FileDocument {
-    static var readableContentTypes: [UTType] { [.wav] }
+    static var readableContentTypes: [UTType] { [.wav, .mpeg4Audio] }
 
     var url: URL?
     var data: Data?
@@ -521,7 +563,6 @@ struct WAVFileDocument: FileDocument {
         guard let url else {
             throw CocoaError(.fileNoSuchFile)
         }
-        let fileData = try Data(contentsOf: url)
-        return FileWrapper(regularFileWithContents: fileData)
+        return try FileWrapper(url: url, options: .immediate)
     }
 }

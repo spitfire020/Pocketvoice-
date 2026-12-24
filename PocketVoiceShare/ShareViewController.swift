@@ -23,7 +23,8 @@ final class ShareViewController: UIViewController {
     /// Deep-link payloads stay short: full text travels via the App Group.
     private static let maxDeepLinkCharacters = 2_000
     private static let maxDeepLinkEncodedLength = 6_000
-    private static let maxStoredCharacters = 200_000
+    private static let maxStoredCharacters = 60_000
+    private static let maxAttachmentBytes = 12_000_000
 
     private let titleLabel = UILabel()
     private let statusLabel = UILabel()
@@ -47,7 +48,7 @@ final class ShareViewController: UIViewController {
         statusLabel.textColor = .secondaryLabel
         statusLabel.textAlignment = .center
         statusLabel.numberOfLines = 0
-        copyButton.setTitle("Copy again", for: .normal)
+        copyButton.setTitle("Copy to clipboard", for: .normal)
         copyButton.isHidden = true
         copyButton.addTarget(self, action: #selector(copyFallback), for: .touchUpInside)
         doneButton.setTitle("Done", for: .normal)
@@ -80,20 +81,20 @@ final class ShareViewController: UIViewController {
         let providers = items.flatMap { $0.attachments ?? [] }
 
         // 1. Webpage / HTML content. Safari supplies this alongside the URL
-        //    when the activation rule supports webpages.
+        //    when the activation rule supports webpages. Keep only the
+        //    extracted text so paywalled/logged-in pages aren't refetched.
         if let htmlText = await loadWebpageText(from: providers), htmlText.count >= 80 {
-            let urlString = await loadURLString(from: providers)
-            store(urlString: urlString, text: htmlText)
-            statusLabel.text = "Opening PocketVoice…"
-            openApp(text: htmlText)
+            let storedInAppGroup = store(urlString: nil, text: htmlText)
+            statusLabel.text = storedInAppGroup ? "Opening PocketVoice…" : "Tap Copy to clipboard, then open PocketVoice."
+            openApp(text: htmlText, storedInAppGroup: storedInAppGroup)
             return
         }
 
         // 2. URL: let the app fetch + extract (ArticleExtractor).
         if let urlString = await loadURLString(from: providers) {
-            store(urlString: urlString, text: nil)
-            statusLabel.text = "Opening PocketVoice…"
-            openApp(urlString: urlString)
+            let storedInAppGroup = store(urlString: urlString, text: nil)
+            statusLabel.text = storedInAppGroup ? "Opening PocketVoice…" : "Tap Copy to clipboard, then open PocketVoice."
+            openApp(urlString: urlString, storedInAppGroup: storedInAppGroup)
             return
         }
 
@@ -101,16 +102,17 @@ final class ShareViewController: UIViewController {
         for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
             if let item = await loadItem(from: provider, identifier: UTType.plainText.identifier),
                let text = Self.text(fromLoadedItem: item), !text.isEmpty {
-                store(urlString: nil, text: text)
-                statusLabel.text = "Opening PocketVoice…"
-                openApp(text: text)
+                let storedInAppGroup = store(urlString: nil, text: text)
+                statusLabel.text = storedInAppGroup ? "Opening PocketVoice…" : "Tap Copy to clipboard, then open PocketVoice."
+                openApp(text: text, storedInAppGroup: storedInAppGroup)
                 return
             }
         }
         if let attributed = items.compactMap(\.attributedContentText).first?.string,
            !attributed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            store(urlString: nil, text: attributed)
-            openApp(text: attributed)
+            let storedInAppGroup = store(urlString: nil, text: attributed)
+            statusLabel.text = storedInAppGroup ? "Opening PocketVoice…" : "Tap Copy to clipboard, then open PocketVoice."
+            openApp(text: attributed, storedInAppGroup: storedInAppGroup)
             return
         }
 
@@ -151,6 +153,7 @@ final class ShareViewController: UIViewController {
                     return text
                 }
                 if let data = await loadData(from: provider, identifier: identifier),
+                   data.count <= Self.maxAttachmentBytes,
                    let html = Self.htmlString(fromData: data),
                    let text = Self.text(fromHTML: html) {
                     return text
@@ -179,16 +182,20 @@ final class ShareViewController: UIViewController {
     private static func text(fromLoadedItem item: NSSecureCoding) -> String? {
         if let string = item as? String { return string }
         if let attributed = item as? NSAttributedString { return attributed.string }
-        if let data = item as? Data { return String(data: data, encoding: .utf8) }
+        if let data = item as? Data, data.count <= maxAttachmentBytes {
+            return String(data: data, encoding: .utf8)
+        }
         return nil
     }
 
     private static func htmlString(fromLoadedItem item: NSSecureCoding) -> String? {
         if let string = item as? String { return string }
         if let attributed = item as? NSAttributedString { return attributed.string }
-        if let data = item as? Data { return htmlString(fromData: data) }
+        if let data = item as? Data, data.count <= maxAttachmentBytes {
+            return htmlString(fromData: data)
+        }
         if let url = item as? URL, url.isFileURL,
-           let data = try? Data(contentsOf: url) { return htmlString(fromData: data) }
+           let data = readCapped(url) { return htmlString(fromData: data) }
         if let dictionary = item as? [String: Any] { return htmlString(fromDictionary: dictionary) }
         if let dictionary = item as? NSDictionary {
             return htmlString(fromDictionary: dictionary as? [String: Any] ?? [:])
@@ -196,41 +203,79 @@ final class ShareViewController: UIViewController {
         return nil
     }
 
-    private static func htmlString(fromData data: Data) -> String? {
+    private static func readCapped(_ url: URL) -> Data? {
+        if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize),
+           size > maxAttachmentBytes {
+            return nil
+        }
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        var data = Data()
+        while let chunk = (try? handle.read(upToCount: 262_144)) ?? nil, !chunk.isEmpty {
+            if data.count + chunk.count > maxAttachmentBytes { return nil }
+            data.append(chunk)
+        }
+        return data
+    }
+
+    private static func htmlString(fromData data: Data, encodingName: String? = nil) -> String? {
+        guard data.count <= maxAttachmentBytes else { return nil }
         if let plist = try? PropertyListSerialization.propertyList(from: data, format: nil),
            let dictionary = plist as? [String: Any],
            let html = htmlString(fromDictionary: dictionary) {
             return html
         }
-        for encoding in [String.Encoding.utf8, .utf16, .isoLatin1] {
-            if let string = String(data: data, encoding: encoding), string.contains("<") {
-                return string
+        if let encodingName {
+            let cfEncoding = CFStringConvertIANACharSetNameToEncoding(encodingName as CFString)
+            if cfEncoding != kCFStringEncodingInvalidId {
+                let encoding = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(cfEncoding))
+                if let string = String(data: data, encoding: encoding), string.contains("<") {
+                    return string
+                }
             }
+        }
+        if let string = String(data: data, encoding: .utf8), string.contains("<") {
+            return string
+        }
+        if data.count >= 2,
+           ((data[data.startIndex] == 0xFF && data[data.index(after: data.startIndex)] == 0xFE)
+            || (data[data.startIndex] == 0xFE && data[data.index(after: data.startIndex)] == 0xFF)),
+           let string = String(data: data, encoding: .utf16), string.contains("<") {
+            return string
         }
         return nil
     }
 
-    /// Web-archive plists nest the page under WebMainResource/WebResourceData;
-    /// Safari's webpage dictionary uses its own keys. Search recursively for
-    /// the largest HTML-looking payload rather than hard-coding one shape.
+    /// Prefer WebMainResource from Apple web-archive plists so binary
+    /// subresources (images, scripts, fonts) are never decoded as HTML.
     private static func htmlString(fromDictionary dictionary: [String: Any]) -> String? {
-        var best: String?
-        func consider(_ candidate: String?) {
-            guard let candidate, candidate.contains("<") else { return }
-            if candidate.count > (best?.count ?? 0) { best = candidate }
+        if let main = dictionary["WebMainResource"] as? [String: Any],
+           let html = htmlResource(from: main) {
+            return html
         }
-        func walk(_ value: Any) {
-            switch value {
-            case let string as String: consider(string)
-            case let data as Data: consider(htmlString(fromData: data))
-            case let dict as [String: Any]: dict.values.forEach(walk)
-            case let dict as NSDictionary: dict.allValues.forEach(walk)
-            case let array as [Any]: array.forEach(walk)
-            default: break
-            }
+        if let html = htmlResource(from: dictionary) {
+            return html
         }
-        walk(dictionary)
-        return best
+        for key in ["HTML", "html", "WebResourceData", "webpage"] {
+            if let string = dictionary[key] as? String, string.contains("<") { return string }
+            if let data = dictionary[key] as? Data, let string = htmlString(fromData: data) { return string }
+        }
+        return nil
+    }
+
+    private static func htmlResource(from resource: [String: Any]) -> String? {
+        if let mime = (resource["WebResourceMIMEType"] as? String)?.lowercased(),
+           !mime.contains("html"), !mime.contains("xml") {
+            return nil
+        }
+        let encodingName = resource["WebResourceTextEncodingName"] as? String
+        if let data = resource["WebResourceData"] as? Data {
+            return htmlString(fromData: data, encodingName: encodingName)
+        }
+        if let string = resource["WebResourceData"] as? String, string.contains("<") {
+            return string
+        }
+        return nil
     }
 
     // MARK: - HTML to text (lightweight; app-side ArticleExtractor is the
@@ -297,23 +342,33 @@ final class ShareViewController: UIViewController {
     }
 
     private static func decodeEntities(_ string: String) -> String {
-        var result = string
-        let named = ["&nbsp;": " ", "&amp;": "&", "&lt;": "<", "&gt;": ">",
-                     "&quot;": "\"", "&#39;": "'", "&apos;": "'", "&rsquo;": "'",
-                     "&lsquo;": "'", "&rdquo;": "\"", "&ldquo;": "\"",
-                     "&mdash;": "—", "&ndash;": "–", "&hellip;": "…"]
-        for (entity, replacement) in named {
-            result = result.replacingOccurrences(of: entity, with: replacement)
+        guard let regex = try? NSRegularExpression(pattern: #"&(?:([a-zA-Z]+)|#(\d+)|#x([0-9a-fA-F]+));"#) else {
+            return string
         }
-        if let regex = try? NSRegularExpression(pattern: #"&#(\d+);|&#x([0-9a-fA-F]+);"#) {
-            let matches = regex.matches(in: result, range: NSRange(result.startIndex..., in: result))
-            for match in matches.reversed() {
-                let decimal = Range(match.range(at: 1), in: result).flatMap { UInt32(result[$0]) }
-                let hex = Range(match.range(at: 2), in: result).flatMap { UInt32(result[$0], radix: 16) }
-                if let value = decimal ?? hex, let scalar = UnicodeScalar(value),
-                   let range = Range(match.range, in: result) {
-                    result.replaceSubrange(range, with: String(scalar))
-                }
+        let named: [String: String] = [
+            "nbsp": " ", "amp": "&", "lt": "<", "gt": ">",
+            "quot": "\"", "apos": "'", "rsquo": "'",
+            "lsquo": "'", "rdquo": "\"", "ldquo": "\"",
+            "mdash": "—", "ndash": "–", "hellip": "…",
+        ]
+        var result = string
+        let matches = regex.matches(in: result, range: NSRange(result.startIndex..., in: result))
+        for match in matches.reversed() {
+            guard let fullRange = Range(match.range, in: result) else { continue }
+            var replacement: String?
+            if let nameRange = Range(match.range(at: 1), in: result) {
+                replacement = named[String(result[nameRange]).lowercased()]
+            } else if let decRange = Range(match.range(at: 2), in: result),
+                      let value = UInt32(result[decRange]),
+                      let scalar = UnicodeScalar(value) {
+                replacement = String(scalar)
+            } else if let hexRange = Range(match.range(at: 3), in: result),
+                      let value = UInt32(result[hexRange], radix: 16),
+                      let scalar = UnicodeScalar(value) {
+                replacement = String(scalar)
+            }
+            if let replacement {
+                result.replaceSubrange(fullRange, with: replacement)
             }
         }
         return result
@@ -321,37 +376,49 @@ final class ShareViewController: UIViewController {
 
     // MARK: - Hand-off to the app
 
-    private func store(urlString: String?, text: String?) {
+    @discardableResult
+    private func store(urlString: String?, text: String?) -> Bool {
         let storedText = text.map { String($0.prefix(Self.maxStoredCharacters)) }
         var storedInAppGroup = false
         if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: Self.appGroupID) != nil,
            let defaults = UserDefaults(suiteName: Self.appGroupID) {
-            defaults.set(urlString, forKey: Self.pendingURLKey)
-            defaults.set(storedText, forKey: Self.pendingTextKey)
+            if let storedText {
+                defaults.set(storedText, forKey: Self.pendingTextKey)
+                defaults.removeObject(forKey: Self.pendingURLKey)
+            } else if let urlString {
+                defaults.set(urlString, forKey: Self.pendingURLKey)
+                defaults.removeObject(forKey: Self.pendingTextKey)
+            }
             storedInAppGroup = true
         }
         fallbackCopyValue = storedText ?? urlString
-        if !storedInAppGroup, let fallbackCopyValue {
-            UIPasteboard.general.string = fallbackCopyValue
-        }
-        copyButton.setTitle(storedInAppGroup ? "Also copy" : "Copy again", for: .normal)
+        copyButton.setTitle(storedInAppGroup ? "Also copy" : "Copy to clipboard", for: .normal)
         copyButton.isHidden = fallbackCopyValue == nil
+        return storedInAppGroup
     }
 
-    private func openApp(urlString: String) {
+    private func openApp(urlString: String, storedInAppGroup: Bool) {
         var components = URLComponents()
         components.scheme = "pocketvoice"
-        components.host = "extract"
-        components.queryItems = [URLQueryItem(name: "url", value: urlString)]
-        open(components)
+        if storedInAppGroup {
+            components.host = "inbox"
+        } else {
+            components.host = "extract"
+            components.queryItems = [URLQueryItem(name: "url", value: urlString)]
+        }
+        open(components, storedInAppGroup: storedInAppGroup)
     }
 
-    private func openApp(text: String) {
+    private func openApp(text: String, storedInAppGroup: Bool) {
         var components = URLComponents()
         components.scheme = "pocketvoice"
-        components.host = "speak"
-        components.queryItems = [URLQueryItem(name: "text", value: Self.cappedForDeepLink(text))]
-        open(components)
+        if storedInAppGroup {
+            components.host = "inbox"
+        } else {
+            components.host = "speak"
+            components.queryItems = [URLQueryItem(name: "text", value: Self.cappedForDeepLink(text))]
+        }
+        open(components, storedInAppGroup: storedInAppGroup)
     }
 
     /// Cap by characters and by percent-encoded length (non-ASCII text
@@ -367,10 +434,18 @@ final class ShareViewController: UIViewController {
         return capped
     }
 
-    private func open(_ components: URLComponents) {
+    private func open(_ components: URLComponents, storedInAppGroup: Bool) {
         guard let url = components.url else { finish(); return }
         extensionContext?.open(url) { [weak self] opened in
-           DispatchQueue.main.async { if opened { self?.finish() } else { self?.statusLabel.text = "Saved. Open PocketVoice." } }
+            DispatchQueue.main.async {
+                if opened {
+                    self?.finish()
+                } else {
+                    self?.statusLabel.text = storedInAppGroup
+                        ? "Saved. Open PocketVoice."
+                        : "Tap Copy to clipboard, then open PocketVoice."
+                }
+            }
         }
     }
 }

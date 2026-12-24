@@ -6,8 +6,8 @@ import UIKit
 /// All colours adapt to light/dark mode; text uses Dynamic Type styles.
 enum Theme {
     static let accent = Color(red: 0.45, green: 0.35, blue: 0.95)      // violet
-    static let accentSecondary = Color(red: 0.10, green: 0.75, blue: 0.85) // cyan
-    static let accentTertiary = Color(red: 0.95, green: 0.45, blue: 0.65)  // rose
+    static let accentSecondary = Color(red: 0.05, green: 0.50, blue: 0.65) // deep cyan
+    static let accentTertiary = Color(red: 0.85, green: 0.25, blue: 0.50)  // rose
 
     static var gradient: LinearGradient {
         LinearGradient(
@@ -21,9 +21,9 @@ enum Theme {
         let palettes: [[Color]] = [
             [accent, accentSecondary],
             [accentTertiary, accent],
-            [accentSecondary, Color(red: 0.35, green: 0.85, blue: 0.55)],
-            [Color(red: 0.98, green: 0.65, blue: 0.30), accentTertiary],
-            [accent, Color(red: 0.30, green: 0.45, blue: 0.98)],
+            [accentSecondary, Color(red: 0.10, green: 0.56, blue: 0.36)],
+            [Color(red: 0.80, green: 0.38, blue: 0.10), accentTertiary],
+            [accent, Color(red: 0.22, green: 0.38, blue: 0.88)],
         ]
         let index = abs(seed.unicodeScalars.reduce(0) { $0 + Int($1.value) }) % palettes.count
         return LinearGradient(colors: palettes[index], startPoint: .topLeading, endPoint: .bottomTrailing)
@@ -88,19 +88,19 @@ struct PrimaryButton: View {
             HStack(spacing: 8) {
                 if isLoading {
                     ProgressView()
-                        .tint(.white)
+                        .tint(isEnabled ? .white : .secondary)
                 } else if let systemImage {
                     Image(systemName: systemImage)
                 }
                 Text(title)
                     .font(.headline)
             }
-            .foregroundStyle(.white)
+            .foregroundStyle(isEnabled ? Color.white : Color.secondary)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 14)
             .frame(minHeight: 44)
             .background(
-                isEnabled ? AnyShapeStyle(Theme.gradient) : AnyShapeStyle(Color.gray.opacity(0.4)),
+                isEnabled ? AnyShapeStyle(Theme.gradient) : AnyShapeStyle(Color(.tertiarySystemFill)),
                 in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
             )
             .shadow(color: Theme.accent.opacity(isEnabled ? 0.35 : 0), radius: 12, x: 0, y: 6)

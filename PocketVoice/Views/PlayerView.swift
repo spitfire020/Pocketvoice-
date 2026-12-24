@@ -13,6 +13,11 @@ struct PlayerView: View {
     @State private var scrubPosition: Double?
     @State private var scrubClipKey: String?
     @State private var docSearch = ""
+    @State private var cachedClipID: UUID?
+    @State private var cachedChapters: [ChapterMarker] = []
+    @State private var cachedSearchQuery = ""
+    @State private var cachedSearchHits: [(snippet: String, fraction: Double)] = []
+    @FocusState private var isSearchFocused: Bool
 
     private let speeds: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 3.5, 4.0]
 
@@ -27,17 +32,8 @@ struct PlayerView: View {
                         scrubber
                         transportControls
                         optionsRow
-                        Button {
-                appState.player.nextSentence()
-            } label: {
-                Image(systemName: "forward.end.fill")
-                    .font(.title3)
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Rectangle())
-            }
-            .accessibilityLabel("Next sentence")
 
-            if !appState.player.queue.isEmpty {
+                        if !appState.player.queue.isEmpty {
                             queueSection
                         }
                         if let clip = currentClip {
@@ -47,6 +43,7 @@ struct PlayerView: View {
                     .padding(.horizontal, 24)
                     .padding(.vertical, 20)
                 }
+                .scrollDismissesKeyboard(.interactively)
             }
             .navigationTitle("Now Playing")
             .navigationBarTitleDisplayMode(.inline)
@@ -54,16 +51,61 @@ struct PlayerView: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") { dismiss() }
                 }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") { isSearchFocused = false }
+                }
             }
             .onChange(of: appState.player.isPlaying) { _, playing in
+                guard appState.player.playingKey != nil else { return }
                 AccessibilityAnnouncer.announce(playing ? "Playing" : "Paused")
             }
-            .onChange(of: appState.player.playingKey) { _, _ in
+            .onChange(of: appState.player.playingKey) { _, newKey in
                 scrubPosition = nil
                 scrubClipKey = nil
+                docSearch = ""
+                refreshNavigationCache()
+                if newKey == nil {
+                    dismiss()
+                }
+            }
+            .onChange(of: docSearch) { _, _ in
+                refreshSearchCache()
+            }
+            .onAppear {
+                refreshNavigationCache()
             }
         }
         .presentationDetents([.medium, .large])
+    }
+
+    private func refreshNavigationCache() {
+        guard let clip = currentClip else {
+            cachedClipID = nil
+            cachedChapters = []
+            cachedSearchQuery = ""
+            cachedSearchHits = []
+            return
+        }
+        if cachedClipID != clip.id {
+            cachedClipID = clip.id
+            cachedChapters = DocumentNavigation.chapters(in: clip.text)
+            cachedSearchQuery = ""
+            cachedSearchHits = []
+        }
+        refreshSearchCache()
+    }
+
+    private func refreshSearchCache() {
+        guard let clip = currentClip else {
+            cachedSearchQuery = ""
+            cachedSearchHits = []
+            return
+        }
+        if cachedSearchQuery != docSearch {
+            cachedSearchQuery = docSearch
+            cachedSearchHits = DocumentNavigation.search(docSearch, in: clip.text)
+        }
     }
 
     private var artwork: some View {
@@ -142,7 +184,7 @@ struct PlayerView: View {
     }
 
     private var transportControls: some View {
-        HStack(spacing: 18) {
+        HStack(spacing: 14) {
             Button {
                 appState.player.previousSentence()
             } label: {
@@ -187,15 +229,15 @@ struct PlayerView: View {
             }
             .accessibilityLabel("Skip forward 15 seconds")
 
-            if !appState.player.queue.isEmpty {
-                Button {
-                    appState.player.playNextInQueue()
-                } label: {
-                    Image(systemName: "forward.end.fill")
-                        .font(.title3)
-                }
-                .accessibilityLabel("Next in queue")
+            Button {
+                appState.player.nextSentence()
+            } label: {
+                Image(systemName: "forward.end.fill")
+                    .font(.title3)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
+            .accessibilityLabel("Next sentence")
         }
         .foregroundStyle(.primary)
     }
@@ -249,6 +291,7 @@ struct PlayerView: View {
         guard let key = appState.player.playingKey, let id = UUID(uuidString: key) else { return nil }
         return appState.libraryStore.clips.first { $0.id == id }
     }
+
     private func navigationSection(_ clip: LibraryClip) -> some View {
         Card {
             VStack(alignment: .leading, spacing: 12) {
@@ -262,17 +305,23 @@ struct PlayerView: View {
                             Label("\(mark.label) · \(timeString(mark.positionSeconds))", systemImage: "bookmark.fill").font(.subheadline)
                         }
                         Spacer()
-                        Button { appState.libraryStore.removeBookmark(clip, bookmarkID: mark.id) } label: { Image(systemName: "trash") }
-                            .accessibilityLabel("Delete bookmark")
+                        Button { appState.libraryStore.removeBookmark(clip, bookmarkID: mark.id) } label: {
+                            Image(systemName: "trash")
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("Delete bookmark")
                     }
                 }
-                ForEach(DocumentNavigation.chapters(in: clip.text)) { chapter in
+                ForEach(cachedChapters) { chapter in
                     Button { appState.player.seek(to: chapter.fraction * appState.player.duration) } label: {
                         Label(chapter.title, systemImage: "list.bullet.rectangle").font(.subheadline).lineLimit(1)
                     }
                 }
-                TextField("Search in document", text: $docSearch).textFieldStyle(.roundedBorder)
-                ForEach(Array(DocumentNavigation.search(docSearch, in: clip.text).enumerated()), id: \.offset) { _, hit in
+                TextField("Search in document", text: $docSearch)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($isSearchFocused)
+                ForEach(Array(cachedSearchHits.enumerated()), id: \.offset) { _, hit in
                     Button { appState.player.seek(to: hit.fraction * appState.player.duration) } label: {
                         Text(hit.snippet).font(.caption).foregroundStyle(.secondary).lineLimit(2).multilineTextAlignment(.leading)
                     }
@@ -280,10 +329,21 @@ struct PlayerView: View {
             }.frame(maxWidth: .infinity, alignment: .leading)
         }
     }
+
     private var queueSection: some View {
         Card {
             VStack(alignment: .leading, spacing: 10) {
-                SectionTitle(title: "Up next")
+                HStack {
+                    SectionTitle(title: "Up next")
+                    Spacer()
+                    Button {
+                        appState.player.playNextInQueue()
+                    } label: {
+                        Label("Play next", systemImage: "forward.end.alt.fill")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .accessibilityLabel("Skip to next item in queue")
+                }
                 ForEach(Array(appState.player.queue.enumerated()), id: \.element.id) { index, item in
                     HStack(spacing: 10) {
                         Text("\(index + 1)")
@@ -331,7 +391,11 @@ struct PlayerView: View {
     }
 
     private func timeString(_ seconds: TimeInterval) -> String {
-        let total = Int(seconds.rounded())
+        let safe = seconds.isFinite ? max(0, seconds) : 0
+        let total = Int(safe.rounded())
+        if total >= 3600 {
+            return String(format: "%d:%02d:%02d", total / 3600, (total % 3600) / 60, total % 60)
+        }
         return String(format: "%d:%02d", total / 60, total % 60)
     }
 }

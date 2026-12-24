@@ -42,7 +42,8 @@ struct ContentView: View {
     @ViewBuilder
     private var tabContainer: some View {
         if horizontalSizeClass == .regular {
-            // iPad: sidebar + detail, content capped for readability.
+            // iPad: sidebar + detail; keep tabs mounted so switching tabs
+            // preserves drafts, in-flight tasks, and active recordings.
             NavigationSplitView {
                 List(selection: Binding(
                     get: { appState.selectedTab },
@@ -52,18 +53,31 @@ struct ContentView: View {
                     Label("Clone", systemImage: "person.wave.2.fill").tag(AppTab.clone)
                     Label("Voices", systemImage: "person.2.wave.2.fill").tag(AppTab.voices)
                     Label("Library", systemImage: "folder.fill").tag(AppTab.library)
-                    Label("About", systemImage: "info.circle.fill").tag(AppTab.about)
+                    Label("Settings", systemImage: "gearshape.fill").tag(AppTab.about)
                 }
                 .navigationTitle("PocketVoice")
             } detail: {
-                Group {
-                    switch appState.selectedTab {
-                    case .speak: SpeakView()
-                    case .clone: CloneView()
-                    case .voices: VoicesView()
-                    case .library: LibraryView()
-                    case .about: AboutView()
-                    }
+                ZStack {
+                    SpeakView()
+                        .opacity(appState.selectedTab == .speak ? 1 : 0)
+                        .allowsHitTesting(appState.selectedTab == .speak)
+                        .accessibilityHidden(appState.selectedTab != .speak)
+                    CloneView()
+                        .opacity(appState.selectedTab == .clone ? 1 : 0)
+                        .allowsHitTesting(appState.selectedTab == .clone)
+                        .accessibilityHidden(appState.selectedTab != .clone)
+                    VoicesView()
+                        .opacity(appState.selectedTab == .voices ? 1 : 0)
+                        .allowsHitTesting(appState.selectedTab == .voices)
+                        .accessibilityHidden(appState.selectedTab != .voices)
+                    LibraryView()
+                        .opacity(appState.selectedTab == .library ? 1 : 0)
+                        .allowsHitTesting(appState.selectedTab == .library)
+                        .accessibilityHidden(appState.selectedTab != .library)
+                    AboutView()
+                        .opacity(appState.selectedTab == .about ? 1 : 0)
+                        .allowsHitTesting(appState.selectedTab == .about)
+                        .accessibilityHidden(appState.selectedTab != .about)
                 }
                 .frame(maxWidth: 860)
                 .frame(maxWidth: .infinity)
@@ -167,8 +181,19 @@ struct NowPlayingBar: View {
     var useGlassChrome = false
     var onOpen: () -> Void
 
+    private var safeDuration: Double {
+        let d = appState.player.duration
+        return (d.isFinite && d > 0) ? d : 0
+    }
+
+    private var safeTime: Double {
+        let t = appState.player.currentTime
+        guard t.isFinite, t > 0 else { return 0 }
+        return safeDuration > 0 ? min(t, safeDuration) : t
+    }
+
     var body: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: useGlassChrome ? 3 : 6) {
         HStack(spacing: 10) {
             Button(action: onOpen) {
                 HStack(spacing: 12) {
@@ -219,13 +244,13 @@ struct NowPlayingBar: View {
             }
             .accessibilityLabel("Close player")
         }
-        ProgressView(value: appState.player.duration > 0 ? min(max(appState.player.currentTime / appState.player.duration, 0), 1) : 0)
+        ProgressView(value: safeDuration > 0 ? min(max(safeTime / safeDuration, 0), 1) : 0)
             .tint(Theme.accent)
             .accessibilityLabel("Playback progress")
-            .accessibilityValue("\(Int(appState.player.currentTime)) of \(Int(appState.player.duration)) seconds")
+            .accessibilityValue("\(Int(safeTime)) of \(Int(safeDuration)) seconds")
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, useGlassChrome ? 4 : 8)
+        .padding(.vertical, useGlassChrome ? 2 : 8)
         .modifier(NowPlayingBackground(useGlassChrome: useGlassChrome))
     }
 }
@@ -317,6 +342,19 @@ struct OnboardingView: View {
                 .padding(.horizontal, 24)
             }
         }
+        .alert(
+            "Something went wrong",
+            isPresented: Binding(
+                get: { appState.activeServiceError != nil },
+                set: { if !$0 { appState.dismissActiveServiceError() } }
+            )
+        ) {
+            Button("OK", role: .cancel) {
+                appState.dismissActiveServiceError()
+            }
+        } message: {
+            Text(appState.activeServiceError ?? "")
+        }
     }
 
     private func downloadSizeText(progress: Double) -> String {
@@ -328,7 +366,7 @@ struct OnboardingView: View {
             let gained = progress - downloadStartProgress
             if elapsed > 3, gained > 0.01 {
                 let remaining = elapsed / gained * (1 - progress)
-                if remaining > 5 {
+                if remaining.isFinite && remaining > 5 {
                     text += remaining < 90 ? " · about \(Int(remaining.rounded()))s left" : " · about \(Int((remaining / 60).rounded())) min left"
                 }
             }
@@ -367,6 +405,7 @@ struct OnboardingView: View {
                         Text("Full ~767 MB").tag(TTSEngine.ModelPrecision.full)
                     }
                     .pickerStyle(.segmented)
+                    .disabled(appState.engine.modelState == .loading)
                     .accessibilityLabel("Model size. Compact is recommended and uses less memory.")
                     Text("Compact (int8) is recommended — smaller download, less memory. Full (fp16) may sound slightly better. Keep the app open on Wi-Fi while downloading.")
                         .font(.caption)
@@ -380,7 +419,19 @@ struct OnboardingView: View {
                     Text("Pocket TTS is downloaded and loaded. Everything works offline now.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
-                case .notPrepared, .preparing:
+                case .notPrepared:
+                    Label("On-device model ready to download", systemImage: "arrow.down.circle")
+                        .font(.headline)
+                        .foregroundStyle(Theme.accent)
+                    Text("Downloads once when you open Speak or tap Generate (\(appState.engine.precision.shortTitle)). After that, everything works offline.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Button("Download now") {
+                        Task { await appState.engine.prepare() }
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(Theme.accent)
+                case .preparing:
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 10) {
                             if appState.engine.downloadProgress == nil {
@@ -452,7 +503,27 @@ struct ModelStatusView: View {
         switch appState.engine.modelState {
         case .ready:
             EmptyView()
-        case .notPrepared, .preparing:
+        case .notPrepared:
+            Card {
+                HStack(spacing: 12) {
+                    Image(systemName: "arrow.down.circle")
+                        .foregroundStyle(Theme.accent)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("On-device model not loaded")
+                            .font(.subheadline.weight(.semibold))
+                        Text("Loads automatically when you generate speech (\(appState.engine.precision.shortTitle)).")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Load") {
+                        Task { await appState.engine.prepare() }
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(Theme.accent)
+                }
+            }
+        case .preparing:
             Card {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 10) {
@@ -482,7 +553,6 @@ struct ModelStatusView: View {
                 }
             }
             .accessibilityElement(children: .combine)
-            .accessibilityLabel("Preparing on-device model. \(appState.engine.downloadPhaseText)")
         case .loading:
             Card {
                 HStack(spacing: 12) {

@@ -36,11 +36,13 @@ final class AppState {
     /// files in About doesn't break Play, Save, or Share.
     @ObservationIgnored var activeSpeakURL: URL?
     @ObservationIgnored var activeCloneURL: URL?
+    @ObservationIgnored var activeRecordingURL: URL?
 
     var protectedTempURLs: Set<URL> {
-        var urls: Set<URL> = []
+        var urls: Set<URL> = engine.activeTempURLs
         if let activeSpeakURL { urls.insert(activeSpeakURL.standardizedFileURL) }
         if let activeCloneURL { urls.insert(activeCloneURL.standardizedFileURL) }
+        if let activeRecordingURL { urls.insert(activeRecordingURL.standardizedFileURL) }
         if let playingURL = player.currentURL { urls.insert(playingURL.standardizedFileURL) }
         for item in player.queue {
             urls.insert(item.url.standardizedFileURL)
@@ -89,16 +91,20 @@ final class AppState {
             sources.insert(groupDefaults, at: 0)
         }
         for defaults in sources {
-            if let rawURL = defaults.string(forKey: Self.sharedURLKey),
-               !rawURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                defaults.removeObject(forKey: Self.sharedURLKey)
-                pendingExtractURL = rawURL
+            let rawText = defaults.string(forKey: Self.sharedTextKey)
+            let rawURL = defaults.string(forKey: Self.sharedURLKey)
+            guard rawText != nil || rawURL != nil else { continue }
+            defaults.removeObject(forKey: Self.sharedTextKey)
+            defaults.removeObject(forKey: Self.sharedURLKey)
+            if let rawText, !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                pendingSpeakText = rawText
+                pendingExtractURL = nil
                 selectedTab = .speak
                 return
-            } else if let rawText = defaults.string(forKey: Self.sharedTextKey),
-                      !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                defaults.removeObject(forKey: Self.sharedTextKey)
-                pendingSpeakText = rawText
+            }
+            if let rawURL, !rawURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                pendingExtractURL = rawURL
+                pendingSpeakText = nil
                 selectedTab = .speak
                 return
             }
@@ -111,15 +117,19 @@ final class AppState {
             return
         }
         let host = url.host?.lowercased() ?? ""
-        if host == "extract",
-           let raw = components.queryItems?.first(where: { $0.name == "url" })?.value,
-           !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if host == "inbox" {
+            consumeSharedInbox()
+            selectedTab = .speak
+        } else if host == "extract",
+                  let raw = components.queryItems?.first(where: { $0.name == "url" })?.value,
+                  !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             pendingExtractURL = raw
             selectedTab = .speak
-        } else if host == "speak",
-                  let raw = components.queryItems?.first(where: { $0.name == "text" })?.value,
-                  !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            pendingSpeakText = raw
+        } else if host == "speak" {
+            if let raw = components.queryItems?.first(where: { $0.name == "text" })?.value,
+               !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                pendingSpeakText = raw
+            }
             selectedTab = .speak
         }
     }
@@ -167,16 +177,21 @@ final class AppState {
     }
 
     func convertClipToM4A(_ clip: LibraryClip) async throws {
-        let key = clip.id.uuidString
-        player.removeFromQueue(key: key)
-        if player.playingKey == key {
-            player.stop(persistPosition: true)
+        try await libraryStore.convertToM4A(clip) { [weak self] key in
+            guard let self else { return }
+            self.player.removeFromQueue(key: key)
+            if self.player.playingKey == key {
+                self.player.stop(persistPosition: true)
+            }
         }
-        try await libraryStore.convertToM4A(clip)
     }
 
     var activeServiceError: String? {
-        player.errorMessage ?? liveStream.errorMessage ?? voiceStore.errorMessage ?? libraryStore.errorMessage
+        player.errorMessage
+            ?? liveStream.errorMessage
+            ?? voiceStore.errorMessage
+            ?? libraryStore.errorMessage
+            ?? pronunciationStore.errorMessage
     }
 
     func dismissActiveServiceError() {
@@ -188,6 +203,8 @@ final class AppState {
             voiceStore.errorMessage = nil
         } else if libraryStore.errorMessage != nil {
             libraryStore.errorMessage = nil
+        } else if pronunciationStore.errorMessage != nil {
+            pronunciationStore.errorMessage = nil
         }
     }
 }
