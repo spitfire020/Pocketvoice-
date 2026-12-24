@@ -1,16 +1,19 @@
 name: Build iOS app (unsigned IPA)
+
 on:
   workflow_dispatch:
   push:
     branches: [main]
   pull_request:
     branches: [main]
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
+
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
       - name: Show Xcode version
@@ -51,7 +54,7 @@ jobs:
           path: PocketVoice-unsigned.ipa
           retention-days: 30
   unit-tests:
-    runs-on: macos-latest
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
       - name: Cache Swift packages
@@ -61,6 +64,8 @@ jobs:
           key: spm-tests-${{ runner.os }}-${{ hashFiles('PocketVoice.xcodeproj/project.pbxproj') }}
           restore-keys: |
             spm-tests-${{ runner.os }}-
+      - name: Show Xcode version
+        run: xcodebuild -version
       - name: Run PocketVoiceTests on Simulator
         run: |
           SIM_ID=$(xcrun simctl list devices available 'iPhone' -j | python3 -c "

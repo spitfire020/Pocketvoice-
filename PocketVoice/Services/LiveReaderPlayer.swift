@@ -23,6 +23,10 @@ struct LiveReaderSettings: Equatable {
 ///   wall-clock estimate, so sentence + word highlighting track the audio.
 /// - Only the current sentence buffer is scheduled at a time, which makes
 ///   seek and settings invalidation exact (no stale buffered audio can play).
+/// - Generation is bounded for long articles: at most
+///   `maxLookaheadSentences` ahead of the playhead, each sentence cached as
+///   a WAV file on disk (never all samples in RAM). Playback loads one
+///   sentence at a time; Save streams the cached files into one WAV.
 @Observable
 @MainActor
 final class LiveReaderPlayer {
@@ -66,8 +70,25 @@ final class LiveReaderPlayer {
     /// First sentence index that will use the latest settings.
     var appliesFromIndex: Int { min(sentences.count, currentIndex + 1) }
 
+    /// Sentences generated ahead of (and including) the playhead.
+    static let maxLookaheadSentences = 8
+
+    /// Window of sentence indices generation may work on for a playhead.
+    static func generationWindow(
+        currentIndex: Int, sentenceCount: Int,
+        lookahead: Int = maxLookaheadSentences
+    ) -> Range<Int> {
+        let start = min(max(0, currentIndex), max(0, sentenceCount))
+        let end = min(max(0, sentenceCount), start + max(1, lookahead))
+        return start..<end
+    }
+
     @ObservationIgnored private weak var engine: TTSEngine?
-    @ObservationIgnored private var samples: [Int: [Float]] = [:]
+    /// Per-sentence WAV files on disk; samples live in RAM only for the
+    /// sentence being generated or played.
+    @ObservationIgnored private var sentenceFiles: [Int: URL] = [:]
+    @ObservationIgnored private var sampleCounts: [Int: Int] = [:]
+    @ObservationIgnored private var cacheDirectory: URL?
     @ObservationIgnored private var settingsVersion = 0
     @ObservationIgnored private var sentenceVersions: [Int: Int] = [:]
     @ObservationIgnored private var generationTask: Task<Void, Never>?
@@ -154,6 +175,10 @@ final class LiveReaderPlayer {
                      estimatedDuration: max(0.6, Double($0.text.count) / 14.0))
         }
         states = Dictionary(uniqueKeysWithValues: sentences.map { ($0.id, SentenceState.pending) })
+        let cache = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LiveReaderCache-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+        cacheDirectory = cache
         currentIndex = 0
         positionInSentence = 0
         isFinished = false
@@ -182,7 +207,12 @@ final class LiveReaderPlayer {
         timePitchNode = nil
         audioEngine = nil
         format = nil
-        samples.removeAll()
+        sentenceFiles.removeAll()
+        sampleCounts.removeAll()
+        if let cacheDirectory {
+            try? FileManager.default.removeItem(at: cacheDirectory)
+        }
+        cacheDirectory = nil
         sentenceVersions.removeAll()
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
     }
@@ -255,7 +285,11 @@ final class LiveReaderPlayer {
         for i in sentences.indices where i > currentIndex {
             if case .ready = states[i] {
                 states[i] = .pending
-                samples[i] = nil
+                if let file = sentenceFiles[i] {
+                    try? FileManager.default.removeItem(at: file)
+                }
+                sentenceFiles[i] = nil
+                sampleCounts[i] = nil
                 sentenceVersions[i] = nil
             }
         }
@@ -276,18 +310,32 @@ final class LiveReaderPlayer {
     // MARK: - Generation queue
 
     private func nextGenerationTarget() -> Int? {
+        // Bounded lookahead only: current sentence plus the next few.
+        // Earlier ungenerated sentences (skipped by a seek) wait until the
+        // playhead returns to them; the window slides as playback advances.
+        let window = Self.generationWindow(
+            currentIndex: currentIndex, sentenceCount: sentences.count)
+        // A sentence in the window marked ready whose cache file vanished
+        // (temp purge) goes back to pending so it regenerates instead of
+        // stalling. Scoped to the window so this stays O(lookahead).
+        for i in window where isReady(i) && !hasCachedAudio(i) {
+            states[i] = .pending
+            sentenceFiles[i] = nil
+            sampleCounts[i] = nil
+        }
         if let priorityIndex, states[priorityIndex] != nil,
            !isReady(priorityIndex) {
             return priorityIndex
         }
-        // Current first, then forward, then backfill earlier sentences.
-        for i in currentIndex..<sentences.count where !isReady(i) && states[i] != .failed {
-            return i
-        }
-        for i in 0..<currentIndex where !isReady(i) && states[i] != .failed {
+        for i in window where !isReady(i) && states[i] != .failed {
             return i
         }
         return nil
+    }
+
+    private func hasCachedAudio(_ index: Int) -> Bool {
+        guard let file = sentenceFiles[index] else { return false }
+        return FileManager.default.fileExists(atPath: file.path)
     }
 
     private func isReady(_ index: Int) -> Bool {
@@ -372,7 +420,17 @@ final class LiveReaderPlayer {
             // Short breath between sentences.
             sentenceSamples += [Float](repeating: 0, count: Int(0.18 * sampleRate))
             guard sessionToken == token else { return }
-            samples[index] = sentenceSamples
+            // Disk-backed cache: write this sentence and drop its samples.
+            guard let cacheDirectory else {
+                throw TTSEngine.EngineError.generationFailed("Audio cache unavailable.")
+            }
+            let fileURL = cacheDirectory
+                .appendingPathComponent("sentence-\(index).wav")
+            try VoiceAudioProcessor.encodeWAV(
+                samples: sentenceSamples, sampleRate: Int(sampleRate)
+            ).write(to: fileURL, options: .atomic)
+            sentenceFiles[index] = fileURL
+            sampleCounts[index] = sentenceSamples.count
             sentenceVersions[index] = versionAtStart
             states[index] = .ready(duration: Double(sentenceSamples.count) / sampleRate)
             if priorityIndex == index { priorityIndex = nil }
@@ -414,15 +472,77 @@ final class LiveReaderPlayer {
         return (result.trimmingCharacters(in: .whitespacesAndNewlines), pause)
     }
 
-    /// Assembled WAV once every sentence is generated (for Save/Share).
-    func assembledWAV() -> Data? {
+    /// Stream the per-sentence cache files into one WAV on disk once every
+    /// sentence is generated (for Save/Share). Copies PCM payloads in
+    /// chunks, so a long article never sits in RAM as one sample array.
+    /// The caller owns the returned file.
+    func assembledWAVFileURL() -> URL? {
         guard allGenerated else { return nil }
-        var all: [Float] = []
+        var totalSamples = 0
         for i in sentences.indices {
-            guard let s = samples[i] else { return nil }
-            all += s
+            guard let count = sampleCounts[i], hasCachedAudio(i) else { return nil }
+            totalSamples += count
         }
-        return VoiceAudioProcessor.encodeWAV(samples: all, sampleRate: Int(sampleRate))
+        let destination = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LiveReaderSave-\(UUID().uuidString).wav")
+        guard FileManager.default.createFile(atPath: destination.path, contents: nil),
+              let writer = try? FileHandle(forWritingTo: destination) else {
+            return nil
+        }
+        do {
+            try writer.write(contentsOf: Self.wavHeader(
+                sampleCount: totalSamples, sampleRate: Int(sampleRate)))
+            for i in sentences.indices {
+                guard let file = sentenceFiles[i], let count = sampleCounts[i] else {
+                    throw CocoaError(.fileNoSuchFile)
+                }
+                let reader = try FileHandle(forReadingFrom: file)
+                defer { try? reader.close() }
+                // Our sentence files are canonical 44-byte-header PCM16 WAVs.
+                try reader.seek(toOffset: 44)
+                var remaining = count * 2
+                while remaining > 0 {
+                    guard let chunk = try reader.read(
+                        upToCount: min(256 * 1024, remaining)), !chunk.isEmpty else {
+                        throw CocoaError(.fileReadCorruptFile)
+                    }
+                    try writer.write(contentsOf: chunk)
+                    remaining -= chunk.count
+                }
+            }
+            try writer.close()
+            return destination
+        } catch {
+            try? writer.close()
+            try? FileManager.default.removeItem(at: destination)
+            return nil
+        }
+    }
+
+    private static func wavHeader(sampleCount: Int, sampleRate: Int) -> Data {
+        let dataBytes = sampleCount * 2
+        var data = Data(capacity: 44)
+        func append32(_ value: UInt32) {
+            var little = value.littleEndian
+            withUnsafeBytes(of: &little) { data.append(contentsOf: $0) }
+        }
+        func append16(_ value: UInt16) {
+            var little = value.littleEndian
+            withUnsafeBytes(of: &little) { data.append(contentsOf: $0) }
+        }
+        data.append(Data("RIFF".utf8))
+        append32(UInt32(clamping: 36 + dataBytes))
+        data.append(Data("WAVEfmt ".utf8))
+        append32(16)
+        append16(1) // PCM
+        append16(1) // mono
+        append32(UInt32(clamping: sampleRate))
+        append32(UInt32(clamping: sampleRate * 2))
+        append16(2)
+        append16(16)
+        data.append(Data("data".utf8))
+        append32(UInt32(clamping: dataBytes))
+        return data
     }
 
     // MARK: - Playback engine
@@ -459,7 +579,21 @@ final class LiveReaderPlayer {
 
     private func playCurrentIfReady() {
         guard wantsPlayback, !sentences.isEmpty else { return }
-        guard isReady(currentIndex), let sentenceSamples = samples[currentIndex] else {
+        // Load only the current sentence from the disk cache.
+        let sentenceSamples: [Float]?
+        if isReady(currentIndex), let file = sentenceFiles[currentIndex],
+           let data = try? Data(contentsOf: file) {
+            sentenceSamples = VoiceAudioProcessor.decodeWAV(data)?.samples
+        } else {
+            sentenceSamples = nil
+        }
+        guard let sentenceSamples, !sentenceSamples.isEmpty else {
+            if isReady(currentIndex) {
+                // Cache file missing/corrupt: regenerate rather than stall.
+                states[currentIndex] = .pending
+                sentenceFiles[currentIndex] = nil
+                sampleCounts[currentIndex] = nil
+            }
             isBuffering = true
             isPlaying = false
             priorityIndex = currentIndex

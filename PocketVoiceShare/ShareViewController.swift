@@ -18,7 +18,6 @@ import UserNotifications
 /// post an immediate tappable local notification so one tap opens PocketVoice
 /// with the full text waiting in the App Group inbox.
 final class ShareViewController: UIViewController {
-    private static let appGroupID = "group.com.vignesh.pocketvoice"
     private static let pendingURLKey = "pendingShareExtractURL"
     private static let pendingTextKey = "pendingShareSpeakText"
     private static let pendingTitleKey = "pendingShareSpeakTitle"
@@ -454,8 +453,7 @@ final class ShareViewController: UIViewController {
         let storedText = text.map { String($0.prefix(Self.maxStoredCharacters)) }
         var storedInAppGroup = false
         var didAutoCopy = false
-        if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: Self.appGroupID) != nil,
-           let defaults = UserDefaults(suiteName: Self.appGroupID) {
+        if let defaults = AppGroupResolver.defaults {
             if let storedText {
                 defaults.set(storedText, forKey: Self.pendingTextKey)
                 defaults.set(title, forKey: Self.pendingTitleKey)

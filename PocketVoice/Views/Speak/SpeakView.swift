@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 struct SpeakView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var text = ""
     @State private var urlText = ""
@@ -42,6 +43,8 @@ struct SpeakView: View {
     @State private var noticeMessage: String?
     @State private var undoDraft: SpeakDraftSnapshot?
     @State private var undoClearTask: Task<Void, Never>?
+    @State private var draftStore = SpeakDraftStore()
+    @State private var didRestoreDraft = false
     @State private var isImportingText = false
     @State private var isImportingDocument = false
     @State private var importTask: Task<Void, Never>?
@@ -355,7 +358,7 @@ struct SpeakView: View {
                         expressiveness: appState.engine.expressiveness,
                         dialogue: dialogueMode
                     ),
-                    onSave: { data in handleLiveReaderSave(data) }
+                    onSave: { fileURL in handleLiveReaderSave(fileURL) }
                 )
                 .environment(appState)
             }
@@ -408,7 +411,10 @@ struct SpeakView: View {
                 .ignoresSafeArea()
             }
             .onAppear {
-                consumePendingDeepLink()
+                // A share/deep-link payload wins over the saved draft.
+                if !consumePendingDeepLink() {
+                    restoreDraftIfNeeded()
+                }
                 appState.onSaveActiveSpeak = {
                     guard let url = generatedURL else { return nil }
                     return await saveToLibraryAsync(url: url)
@@ -419,6 +425,12 @@ struct SpeakView: View {
             }
             .onDisappear {
                 undoClearTask?.cancel()
+                draftStore.flush(currentDraft)
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase != .active {
+                    draftStore.flush(currentDraft)
+                }
             }
             .onChange(of: appState.pendingExtractURL) { _, _ in
                 consumePendingDeepLink()
@@ -428,9 +440,16 @@ struct SpeakView: View {
             }
             .onChange(of: text) { _, newValue in
                 if let source = extractedSource, newValue != source.text {
+                    // Keep article metadata with the edited draft.
+                    importedTitle = source.title
+                    importedSourceURL = source.sourceURL.absoluteString
                     extractedSource = nil
                 }
+                draftStore.scheduleSave(currentDraft)
             }
+            .onChange(of: urlText) { _, _ in draftStore.scheduleSave(currentDraft) }
+            .onChange(of: importedTitle) { _, _ in draftStore.scheduleSave(currentDraft) }
+            .onChange(of: importedSourceURL) { _, _ in draftStore.scheduleSave(currentDraft) }
             .sensoryFeedback(.success, trigger: savedToLibrary) { _, newValue in newValue }
         }
     }
@@ -659,6 +678,7 @@ struct SpeakView: View {
         isImportingDocument = false
         clearGeneratedResult()
         undoClearTask?.cancel()
+        draftStore.clear()
         withAnimation {
             text = ""
             urlText = ""
@@ -967,7 +987,31 @@ struct SpeakView: View {
         return dir.appendingPathComponent("\(baseName).wav")
     }
 
-    private func consumePendingDeepLink() {
+    private var currentDraft: SpeakDraft {
+        SpeakDraft(
+            text: text,
+            urlText: urlText,
+            importedTitle: activeSourceTitle,
+            importedSourceURL: activeSourceURLString,
+            updatedAt: Date()
+        )
+    }
+
+    private func restoreDraftIfNeeded() {
+        guard !didRestoreDraft else { return }
+        didRestoreDraft = true
+        guard text.isEmpty, let draft = draftStore.load() else { return }
+        text = String(draft.text.prefix(maxCharacters))
+        urlText = draft.urlText
+        importedTitle = draft.importedTitle
+        importedSourceURL = draft.importedSourceURL
+        noticeMessage = "Restored your draft."
+    }
+
+    /// Returns true when a share/deep-link payload was consumed, in which
+    /// case it wins over any saved draft.
+    @discardableResult
+    private func consumePendingDeepLink() -> Bool {
         if let pendingURL = appState.pendingExtractURL {
             appState.pendingExtractURL = nil
             appState.pendingSpeakTitle = nil
@@ -979,7 +1023,7 @@ struct SpeakView: View {
             urlText = pendingURL
             showURLField = true
             startExtraction(from: pendingURL)
-            return
+            return true
         }
         if let pendingText = appState.pendingSpeakText {
             let pendingTitle = appState.pendingSpeakTitle
@@ -1009,7 +1053,9 @@ struct SpeakView: View {
                 importedSourceURL = pendingSourceURL
                 noticeMessage = wasTruncated ? "Shared text was shortened to \(maxCharacters.formatted()) characters." : nil
             }
+            return true
         }
+        return false
     }
 
     private func generate(runID: UUID) async {
@@ -1171,14 +1217,20 @@ struct SpeakView: View {
         }
     }
 
-    private func handleLiveReaderSave(_ data: Data) {
+    private func handleLiveReaderSave(_ fileURL: URL) {
         do {
             let url = try makeShareableTempURL(
                 title: activeSourceTitle,
                 text: trimmedText,
                 voiceName: appState.selectedVoice.name
             )
-            try data.write(to: url, options: .atomic)
+            // Move the streamed file; never load a long article into RAM.
+            do {
+                try FileManager.default.moveItem(at: fileURL, to: url)
+            } catch {
+                try FileManager.default.copyItem(at: fileURL, to: url)
+                try? FileManager.default.removeItem(at: fileURL)
+            }
             clearGeneratedResult()
             generatedURL = url
             appState.activeSpeakURL = url

@@ -310,41 +310,50 @@ struct LibraryView: View {
     }
 
     private func enqueuePlayNext(_ clip: LibraryClip) {
-        appState.player.playNext(queueItem(for: clip))
+        if !appState.player.playNext(queueItem(for: clip)) {
+            errorMessage = appState.player.errorMessage
+        }
     }
 
     private func playAll(_ clips: [LibraryClip]) {
-        guard let first = clips.first else { return }
-        let items = clips.map(queueItem(for:))
-        appState.player.clearQueue()
-        appState.player.play(
-            url: items[0].url,
-            key: items[0].key,
-            title: items[0].title,
-            subtitle: items[0].subtitle,
-            startAt: first.lastPosition,
-            text: items[0].text,
-            preferredRate: items[0].preferredRate,
-            paragraphTimings: items[0].paragraphTimings
-        )
-        for item in items.dropFirst() {
-            appState.player.enqueue(item)
+        guard !clips.isEmpty else { return }
+        errorMessage = nil
+        // Play-all always starts at the beginning of the first playable
+        // clip; tapping a clip still resumes from its saved position.
+        // Missing/corrupt files are skipped, never stalled on.
+        let result = appState.player.playQueue(clips.map(queueItem(for:)))
+        let playable = clips.count - result.skipped
+        if result.started {
+            noticeMessage = playable == 1
+                ? "Playing 1 clip."
+                : "Playing \(playable) clips in order."
+            if result.skipped > 0 {
+                noticeMessage = (noticeMessage ?? "")
+                    + " Skipped \(result.skipped) unreadable \(result.skipped == 1 ? "clip" : "clips")."
+            }
+        } else {
+            noticeMessage = nil
+            errorMessage = appState.player.errorMessage
+                ?? "None of these clips could be played."
         }
-        noticeMessage = clips.count == 1
-            ? "Playing 1 clip."
-            : "Playing \(clips.count) clips in order."
     }
 
     private func queueAll(_ clips: [LibraryClip]) {
         guard !clips.isEmpty else { return }
         let existingKeys = Set(appState.player.queue.map(\.key) + (appState.player.playingKey.map { [$0] } ?? []))
         var added = 0
+        var skipped = 0
         for clip in clips where !existingKeys.contains(clip.id.uuidString) {
-            appState.player.enqueue(queueItem(for: clip))
-            added += 1
+            if appState.player.enqueue(queueItem(for: clip)) {
+                added += 1
+            } else {
+                skipped += 1
+            }
         }
-        if added == 0 {
+        if added == 0 && skipped == 0 {
             noticeMessage = "All visible clips are already queued."
+        } else if added == 0 {
+            noticeMessage = "Skipped \(skipped) unreadable \(skipped == 1 ? "clip" : "clips")."
         } else {
             noticeMessage = added == 1
                 ? "Added 1 clip to the queue."
@@ -518,7 +527,7 @@ struct LibraryView: View {
             }
             .disabled(isBusy)
             Button {
-                appState.player.enqueue(.init(
+                if appState.player.enqueue(.init(
                     url: url,
                     key: clip.id.uuidString,
                     title: clip.displayTitle,
@@ -526,7 +535,11 @@ struct LibraryView: View {
                     text: clip.text,
                     preferredRate: clip.preferredRate,
                     paragraphTimings: clip.paragraphTimings
-                ))
+                )) {
+                    // queued
+                } else {
+                    errorMessage = appState.player.errorMessage
+                }
             } label: {
                 Label("Add to queue", systemImage: "list.bullet")
             }

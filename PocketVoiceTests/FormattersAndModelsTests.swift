@@ -114,3 +114,102 @@ final class FormattersAndModelsTests: XCTestCase {
         XCTAssertLessThan(hits[0].fraction, hits[1].fraction)
     }
 }
+
+final class SprintAReliabilityTests: XCTestCase {
+    func testAppGroupCandidatesPreferALTAppGroupsThenLiteral() {
+        XCTAssertEqual(
+            AppGroupResolver.candidateIDs(infoDictionary: [
+                "ALTAppGroups": ["group.TEAMID.com.vignesh.pocketvoice", "  ", "group.TEAMID.com.vignesh.pocketvoice"]
+            ]),
+            ["group.TEAMID.com.vignesh.pocketvoice", "group.com.vignesh.pocketvoice"]
+        )
+        XCTAssertEqual(
+            AppGroupResolver.candidateIDs(infoDictionary: nil),
+            ["group.com.vignesh.pocketvoice"]
+        )
+        XCTAssertEqual(
+            AppGroupResolver.candidateIDs(infoDictionary: ["ALTAppGroups": "not-an-array"]),
+            ["group.com.vignesh.pocketvoice"]
+        )
+    }
+
+    @MainActor
+    func testSpeakDraftStoreRoundTripClearAndEmptyDeletes() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("draft-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = SpeakDraftStore(directory: dir, debounceSeconds: 0.05)
+        XCTAssertNil(store.load())
+
+        let draft = SpeakDraft(
+            text: "Hello draft", urlText: "",
+            importedTitle: "Title", importedSourceURL: "https://example.com",
+            updatedAt: Date(timeIntervalSince1970: 1_700_000_000))
+        store.flush(draft)
+        XCTAssertEqual(store.load(), draft)
+
+        store.clear()
+        XCTAssertNil(store.load())
+
+        store.flush(draft)
+        store.flush(SpeakDraft(text: "  ", urlText: "", importedTitle: nil,
+                                importedSourceURL: nil, updatedAt: Date()))
+        XCTAssertNil(store.load(), "empty draft deletes the file")
+    }
+
+    @MainActor
+    func testSpeakDraftStoreClearCancelsPendingSave() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("draft-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = SpeakDraftStore(directory: dir, debounceSeconds: 0.05)
+        store.scheduleSave(SpeakDraft(
+            text: "About to clear", urlText: "", importedTitle: nil,
+            importedSourceURL: nil, updatedAt: Date()))
+        store.clear()
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertNil(store.load(), "cleared draft must not be resurrected by a queued save")
+    }
+
+    func testPlayableFileValidation() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("queue-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        XCTAssertFalse(AudioPlayer.isPlayableFile(dir.appendingPathComponent("missing.wav")))
+
+        let empty = dir.appendingPathComponent("empty.wav")
+        try Data().write(to: empty)
+        XCTAssertFalse(AudioPlayer.isPlayableFile(empty))
+
+        let garbage = dir.appendingPathComponent("garbage.wav")
+        try Data("not audio at all, definitely not a wav file".utf8).write(to: garbage)
+        XCTAssertFalse(AudioPlayer.isPlayableFile(garbage))
+
+        let valid = dir.appendingPathComponent("valid.wav")
+        try VoiceAudioProcessor.encodeWAV(
+            samples: [Float](repeating: 0.1, count: 24_000), sampleRate: 24_000
+        ).write(to: valid)
+        XCTAssertTrue(AudioPlayer.isPlayableFile(valid))
+    }
+
+    @MainActor
+    func testLiveReaderGenerationWindowIsBounded() {
+        XCTAssertEqual(
+            LiveReaderPlayer.generationWindow(currentIndex: 0, sentenceCount: 500),
+            0..<8)
+        XCTAssertEqual(
+            LiveReaderPlayer.generationWindow(currentIndex: 100, sentenceCount: 500),
+            100..<108)
+        XCTAssertEqual(
+            LiveReaderPlayer.generationWindow(currentIndex: 498, sentenceCount: 500),
+            498..<500)
+        XCTAssertEqual(
+            LiveReaderPlayer.generationWindow(currentIndex: 0, sentenceCount: 3),
+            0..<3)
+        XCTAssertEqual(
+            LiveReaderPlayer.generationWindow(currentIndex: 0, sentenceCount: 0),
+            0..<0)
+    }
+}

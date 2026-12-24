@@ -20,7 +20,6 @@ struct AboutView: View {
     @State private var previewError: String?
     @FocusState private var isDictFocused: Bool
 
-    private static let appGroupID = "group.com.vignesh.pocketvoice"
     private static let autoCopyKey = "autoCopySharedText"
 
     var body: some View {
@@ -68,16 +67,14 @@ struct AboutView: View {
     }
 
     private static func readAutoCopyPreference() -> Bool {
-        if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) != nil,
-           let group = UserDefaults(suiteName: appGroupID) {
+        if let group = AppGroupResolver.defaults {
             return group.bool(forKey: autoCopyKey)
         }
         return false
     }
 
     private static func writeAutoCopyPreference(_ enabled: Bool) {
-        if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) != nil,
-           let group = UserDefaults(suiteName: appGroupID) {
+        if let group = AppGroupResolver.defaults {
             group.set(enabled, forKey: autoCopyKey)
         }
     }
@@ -613,6 +610,7 @@ struct AboutView: View {
             "PocketVoice diagnostics",
             "App: \(version) (\(build))",
             "Theme: \(ThemeManager.shared.palette.rawValue)",
+            "App group: \(AppGroupResolver.diagnosticDescription)",
             "Model state: \(String(describing: appState.engine.modelState))",
             "Precision: \(appState.engine.precision.title)",
             "Free storage: \(freeText)",
