@@ -21,6 +21,8 @@ struct VoicePickerGrid: View {
     var onPreviewStart: (() -> Void)? = nil
     /// Optional delete action for cloned voices (Voices tab).
     var onDelete: ((VoiceProfile) -> Void)? = nil
+    /// Hide the "Voices" title where a navigation title already shows it.
+    var showsTitle = true
 
     @AppStorage("voicePickerLayout") private var layoutRaw = Layout.grid.rawValue
     @State private var searchText = ""
@@ -162,9 +164,11 @@ struct VoicePickerGrid: View {
 
     private var headerRow: some View {
         HStack(spacing: 12) {
-            Text("Voices")
-                .font(.title2.weight(.bold))
-                .accessibilityAddTraits(.isHeader)
+            if showsTitle {
+                Text("Voices")
+                    .font(.title2.weight(.bold))
+                    .accessibilityAddTraits(.isHeader)
+            }
             Spacer()
             Button {
                 favouritesOnly.toggle()

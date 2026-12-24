@@ -40,7 +40,8 @@ struct VoicesView: View {
                                 },
                                 onDelete: { voice in
                                     voiceToDelete = voice
-                                }
+                                },
+                                showsTitle: false
                             )
                         }
                     }
