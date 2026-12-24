@@ -47,6 +47,9 @@
 		BB20000130A749A8FD887911 /* SpeechTextNormalizer.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB20000230A749A8FD887912 /* SpeechTextNormalizer.swift */; };
 		BB20000330A749A8FD887913 /* TranscriptHighlightView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB20000430A749A8FD887914 /* TranscriptHighlightView.swift */; };
 		BB20000530A749A8FD887915 /* ExtractPage.js in Resources */ = {isa = PBXBuildFile; fileRef = BB20000630A749A8FD887916 /* ExtractPage.js */; };
+		CC30000130A749A8FD887921 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = CC30000230A749A8FD887922 /* PrivacyInfo.xcprivacy */; };
+		CC30000330A749A8FD887923 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = CC30000230A749A8FD887922 /* PrivacyInfo.xcprivacy */; };
+		CC30000430A749A8FD887924 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = CC30000230A749A8FD887922 /* PrivacyInfo.xcprivacy */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -127,6 +130,7 @@
 		BB20000230A749A8FD887912 /* SpeechTextNormalizer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeechTextNormalizer.swift; sourceTree = "<group>"; };
 		BB20000430A749A8FD887914 /* TranscriptHighlightView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptHighlightView.swift; sourceTree = "<group>"; };
 		BB20000630A749A8FD887916 /* ExtractPage.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = ExtractPage.js; sourceTree = "<group>"; };
+		CC30000230A749A8FD887922 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -166,6 +170,7 @@
 				A6A6EB8B14DB5784B2AFD2B5 /* Views */,
 				A790BB479B2477E3A634A1EB /* Assets.xcassets */,
 				FD27DF19A03CF406D30D71D5 /* Localizable.xcstrings */,
+				CC30000230A749A8FD887922 /* PrivacyInfo.xcprivacy */,
 				C7406AD5F185423691E6286F /* Info.plist */,
 				41DDDF3777C0C54515F15558 /* PocketVoice.entitlements */,
 			);
@@ -364,6 +369,7 @@
 			files = (
 				A6070B9CF28E71610AA267AE /* Assets.xcassets in Resources */,
 				F7A241154AED054242584AFD /* Localizable.xcstrings in Resources */,
+				CC30000130A749A8FD887921 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -372,6 +378,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				BB20000530A749A8FD887915 /* ExtractPage.js in Resources */,
+				CC30000330A749A8FD887923 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -379,6 +386,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				CC30000430A749A8FD887924 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

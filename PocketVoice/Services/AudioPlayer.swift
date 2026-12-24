@@ -520,6 +520,11 @@ final class AudioPlayer: NSObject {
         progressTimer = nil
     }
 
+    /// Forces persistence of the active clip's resume position (e.g. on backgrounding).
+    func persistCurrentPosition() {
+        reportPosition(force: true)
+    }
+
     private func reportPosition(force: Bool) {
         guard let key = playingKey, player != nil || engine != nil else { return }
         let position = currentPlaybackTime

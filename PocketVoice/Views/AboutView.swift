@@ -422,10 +422,22 @@ struct AboutView: View {
                     VStack(spacing: 8) {
                         TextField("Word or name", text: $newWord)
                             .focused($isDictFocused)
+                            .submitLabel(.next)
                             .padding(10)
                             .background(Theme.palette.surface(for: .subtle, scheme: colorScheme), in: shape)
                         TextField("Sounds like", text: $newSpoken)
                             .focused($isDictFocused)
+                            .submitLabel(.done)
+                            .onSubmit {
+                                if !newWord.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !newSpoken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    appState.pronunciationStore.add(word: newWord, spoken: newSpoken)
+                                    Self.clearVoicePreviewsCache()
+                                    newWord = ""
+                                    newSpoken = ""
+                                    showAddPronunciation = false
+                                    isDictFocused = false
+                                }
+                            }
                             .padding(10)
                             .background(Theme.palette.surface(for: .subtle, scheme: colorScheme), in: shape)
                         PrimaryButton(

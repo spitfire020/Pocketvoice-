@@ -2,6 +2,7 @@ import CryptoKit
 import Foundation
 import FluidAudio
 import Observation
+import os
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -410,6 +411,7 @@ final class TTSEngine {
         let hex = digest.map { String(format: "%02x", $0) }.joined()
         let dir = synthesisCacheDirectory
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        AppDirectories.excludeFromBackup(dir)
         return dir.appendingPathComponent("\(hex).wav")
     }
 
@@ -830,7 +832,10 @@ final class TTSEngine {
             .volumeAvailableCapacityForImportantUsage
     }
 
+    private static let logger = Logger(subsystem: "com.vignesh.pocketvoice", category: "TTSEngine")
+
     static func logError(_ message: String) {
+        logger.error("\(message, privacy: .private)")
         var log = UserDefaults.standard.stringArray(forKey: "recentErrors") ?? []
         log.append("\(Date().formatted(date: .abbreviated, time: .shortened)): \(message)")
         UserDefaults.standard.set(Array(log.suffix(20)), forKey: "recentErrors")

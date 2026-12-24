@@ -280,6 +280,8 @@ struct CloneView: View {
 
                 TextField("Name this voice (e.g. Alex)", text: $voiceName)
                     .focused($isKeyboardFocused)
+                    .submitLabel(.done)
+                    .onSubmit { isKeyboardFocused = false }
                     .padding(12)
                     .background(Theme.palette.surface(for: .subtle, scheme: colorScheme), in: shape)
                     .overlay(shape.strokeBorder(Theme.hairlineBorder(for: .subtle, scheme: colorScheme), lineWidth: 0.6))
