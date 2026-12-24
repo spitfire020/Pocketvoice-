@@ -30,6 +30,9 @@ final class BackgroundGeneration {
 
     func register() {
         BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.taskIdentifier, using: nil) { task in
+            task.expirationHandler = {
+                task.setTaskCompleted(success: false)
+            }
             task.setTaskCompleted(success: true)
         }
     }
@@ -48,10 +51,10 @@ final class BackgroundGeneration {
         let box = TaskIDBox()
         let id = UIApplication.shared.beginBackgroundTask(withName: "PocketVoice generation") { [weak self] in
             let expiredID = box.take()
-            if expiredID != .invalid {
-                UIApplication.shared.endBackgroundTask(expiredID)
-            }
             Task { @MainActor [weak self] in
+                if expiredID != .invalid {
+                    UIApplication.shared.endBackgroundTask(expiredID)
+                }
                 if self?.backgroundTaskID == expiredID {
                     self?.backgroundTaskID = .invalid
                 }

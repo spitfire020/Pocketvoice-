@@ -329,6 +329,7 @@ enum AccessibilityAnnouncer {
 struct AppBackground: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let palette = Theme.palette
@@ -377,7 +378,7 @@ struct AppBackground: View {
             }
         }
         .ignoresSafeArea()
-        .animation(.easeInOut(duration: 0.35), value: palette)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: palette)
     }
 }
 

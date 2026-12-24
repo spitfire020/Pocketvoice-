@@ -638,6 +638,13 @@ struct SpeakView: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
+                        .submitLabel(.go)
+                        .onSubmit {
+                            if !isExtracting && !urlText.trimmingCharacters(in: .whitespaces).isEmpty {
+                                isKeyboardFocused = false
+                                startExtraction(from: urlText)
+                            }
+                        }
                         .padding(11)
                         .background(Theme.palette.surface(for: .subtle, scheme: colorScheme), in: shape)
                         .accessibilityLabel("Article URL")

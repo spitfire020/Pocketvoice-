@@ -73,6 +73,7 @@ targets:
         excludes:
           - Info.plist
           - PocketVoiceShare.entitlements
+      - path: PocketVoice/PrivacyInfo.xcprivacy
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.vignesh.pocketvoice.ShareExtension
@@ -118,6 +119,7 @@ targets:
           - Info.plist
           - PocketVoiceWidgets.entitlements
       - path: PocketVoice/Services/NowPlayingAttributes.swift
+      - path: PocketVoice/PrivacyInfo.xcprivacy
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.vignesh.pocketvoice.Widgets

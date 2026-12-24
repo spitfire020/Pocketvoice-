@@ -175,8 +175,23 @@ enum AppDirectories {
     static var library: URL { documents.appendingPathComponent("Library", isDirectory: true) }
 
     static func ensureCreated() {
+        let attributes: [FileAttributeKey: Any] = [
+            .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication
+        ]
         for url in [voices, library] {
-            try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            try? FileManager.default.createDirectory(
+                at: url,
+                withIntermediateDirectories: true,
+                attributes: attributes
+            )
+            try? FileManager.default.setAttributes(attributes, ofItemAtPath: url.path)
         }
+    }
+
+    static func excludeFromBackup(_ url: URL) {
+        var mutableURL = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? mutableURL.setResourceValues(values)
     }
 }

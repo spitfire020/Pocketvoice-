@@ -145,6 +145,7 @@ struct TranscriptHighlightView: View {
     var onTapSentence: ((Double) -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var cachedSpans: [SentenceSpan] = []
     @State private var isExpanded = false
     @State private var autoFollow = true
@@ -298,6 +299,6 @@ struct TranscriptHighlightView: View {
                 isCurrent ? accent.opacity(colorScheme == .dark ? 0.20 : 0.13) : Color.clear,
                 in: RoundedRectangle(cornerRadius: 9, style: .continuous)
             )
-            .animation(.easeInOut(duration: 0.18), value: isCurrent)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: isCurrent)
     }
 }

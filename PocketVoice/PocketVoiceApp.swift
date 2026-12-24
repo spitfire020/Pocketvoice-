@@ -243,6 +243,8 @@ struct PocketVoiceApp: App {
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .active {
                         appState.consumeSharedInbox()
+                    } else if phase == .background || phase == .inactive {
+                        appState.player.persistCurrentPosition()
                     }
                 }
                 .task {

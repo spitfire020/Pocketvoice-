@@ -192,6 +192,7 @@ struct VoicesView: View {
         let dir = caches.appendingPathComponent("VoicePreviews", isDirectory: true)
         if createDirectory {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            AppDirectories.excludeFromBackup(dir)
         }
         return dir.appendingPathComponent("\(key).wav")
     }
@@ -274,6 +275,13 @@ struct VoicesView: View {
         )
         .contentShape(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
         .onTapGesture {
+            if !selected {
+                appState.select(voice)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
+        .accessibilityAction(named: Text(selected ? "Selected" : "Use \(voice.name)")) {
             if !selected {
                 appState.select(voice)
             }
