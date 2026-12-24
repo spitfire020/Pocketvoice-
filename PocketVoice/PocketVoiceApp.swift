@@ -165,7 +165,7 @@ final class AppState {
     ///
     /// Gating, so ordinary activations never raise the iOS paste prompt:
     /// the changeCount guard skips unchanged clipboards, then we check
-    /// for the PocketVoice pasteboard type and run `detectPatterns`
+    /// for the PocketVoice pasteboard type and run pattern detection (`detectedPatterns`)
     /// (probable web URL) — neither reads clipboard content. Only a
     /// recognised PocketVoice share payload is ever read; unrelated
     /// copies (including copied URLs) are left unread and unprompted.
@@ -186,7 +186,7 @@ final class AppState {
             // Pattern detection inspects without reading content and
             // without prompting; it distinguishes a copied link from
             // other unrelated copies, neither of which we read.
-            let patterns = (try? await pasteboard.detectPatterns(for: [.probableWebURL])) ?? []
+            let patterns = (try? await pasteboard.detectedPatterns(for: [.probableWebURL])) ?? []
             // The clipboard may have changed while detecting; if so,
             // re-evaluate the new content instead of acting on stale
             // signals or marking the new copy as seen.

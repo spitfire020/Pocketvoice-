@@ -102,7 +102,7 @@ struct ClipboardSharePayload: Equatable {
                 } else if line.hasPrefix("URL: ") {
                     sourceURL = String(line.dropFirst("URL: ".count))
                 } else if line.hasPrefix("Expires: "),
-                          let seconds = TimeInterval(line.dropFirst("Expires: ".count)) {
+                          let seconds = TimeInterval(String(line.dropFirst("Expires: ".count))) {
                     expiresAt = Date(timeIntervalSince1970: seconds)
                 }
             }
