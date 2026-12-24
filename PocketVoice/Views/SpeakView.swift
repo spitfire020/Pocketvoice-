@@ -690,10 +690,13 @@ struct SpeakView: View {
             Text("That looks like a link. Pull the article text?")
                 .font(.subheadline)
             Spacer()
-            Button("Extract") {
+            Button {
                 urlText = trimmedText
                 showURLField = true
                 startExtraction(from: trimmedText)
+            } label: {
+                Text("Extract")
+                    .foregroundStyle(Theme.palette.primaryButtonForeground(for: colorScheme))
             }
             .buttonStyle(.borderedProminent)
             .tint(accent)
@@ -773,6 +776,7 @@ struct SpeakView: View {
                                     appState.liveStream.isPaused ? "Resume" : "Pause",
                                     systemImage: appState.liveStream.isPaused ? "play.fill" : "pause.fill"
                                 )
+                                .foregroundStyle(Theme.palette.primaryButtonForeground(for: colorScheme))
                                 .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.borderedProminent)
@@ -816,6 +820,7 @@ struct SpeakView: View {
                             }
                         } label: {
                             Image(systemName: appState.liveStream.isPaused ? "play.fill" : "pause.fill")
+                                .foregroundStyle(Theme.palette.primaryButtonForeground(for: colorScheme))
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(accent)

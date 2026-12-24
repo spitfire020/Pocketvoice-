@@ -133,8 +133,11 @@ struct CloneView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            Button("Speak") {
+            Button {
                 appState.selectedTab = .speak
+            } label: {
+                Text("Speak")
+                    .foregroundStyle(Theme.palette.primaryButtonForeground(for: colorScheme))
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.small)

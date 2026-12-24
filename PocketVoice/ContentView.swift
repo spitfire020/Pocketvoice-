@@ -569,7 +569,7 @@ struct OnboardingView: View {
                     Label("One-time model download", systemImage: "arrow.down.circle")
                         .font(.headline)
                         .foregroundStyle(accent)
-                    Text("Downloads once (\(appState.engine.precision.shortTitle)) over Wi-Fi, then runs completely offline.")
+                    Text("Downloads once · \(appState.engine.precision.shortTitle) · over Wi-Fi, then runs completely offline.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                     Button("Download now") {
@@ -626,8 +626,11 @@ struct OnboardingView: View {
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                     HStack(spacing: 10) {
-                        Button("Try again") {
+                        Button {
                             Task { await appState.engine.prepare() }
+                        } label: {
+                            Text("Try again")
+                                .foregroundStyle(Theme.palette.primaryButtonForeground(for: colorScheme))
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(accent)
@@ -664,7 +667,7 @@ struct ModelStatusView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Model not loaded")
                             .font(.subheadline.weight(.semibold))
-                        Text("Loads automatically when you generate (\(appState.engine.precision.shortTitle)).")
+                        Text("Loads automatically when you generate · \(appState.engine.precision.shortTitle).")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }

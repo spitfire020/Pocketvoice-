@@ -92,6 +92,7 @@ struct PhraseBoardView: View {
                 } label: {
                     Label("Add", systemImage: "plus")
                         .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.palette.primaryButtonForeground(for: colorScheme))
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)

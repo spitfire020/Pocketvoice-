@@ -197,8 +197,8 @@ enum SentenceTiming {
                 attributed[attrRange].foregroundColor = Color.primary
                 attributed[attrRange].font = spokenFont
             } else if idx == activeWordIndex {
-                attributed[attrRange].foregroundColor = accent
-                attributed[attrRange].backgroundColor = accent.opacity(colorScheme == .dark ? 0.30 : 0.16)
+                attributed[attrRange].foregroundColor = colorScheme == .dark ? Color.white : accent
+                attributed[attrRange].backgroundColor = accent.opacity(colorScheme == .dark ? 0.36 : 0.16)
                 attributed[attrRange].font = currentWordFont
             }
         }
@@ -652,15 +652,15 @@ struct TranscriptHighlightView: View {
     ) -> some View {
         let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
         let horizontalPad: CGFloat = compact && !isExpanded ? 10 : 12
-        let verticalPad: CGFloat = isCurrent ? (compact && !isExpanded ? 9 : 11) : (compact && !isExpanded ? 5 : 7)
+        let verticalPad: CGFloat = compact && !isExpanded ? 7 : 9
 
         return HStack(alignment: .top, spacing: 10) {
-            if isCurrent {
-                Capsule()
-                    .fill(Theme.gradient(for: colorScheme))
-                    .frame(width: 3.5)
-                    .padding(.vertical, 2)
-            }
+            Capsule()
+                .fill(Theme.gradient(for: colorScheme))
+                .frame(width: 3.5)
+                .padding(.vertical, 2)
+                .opacity(isCurrent ? 1 : 0)
+
             Group {
                 if isCurrent, let progress {
                     Text(
@@ -707,6 +707,5 @@ struct TranscriptHighlightView: View {
             x: 0,
             y: 4
         )
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: isCurrent)
     }
 }

@@ -259,8 +259,11 @@ struct VoicesView: View {
                 .accessibilityLabel(isFav ? "Remove \(voice.name) from favourites" : "Add \(voice.name) to favourites")
 
                 if !selected {
-                    Button("Use") {
+                    Button {
                         appState.select(voice)
+                    } label: {
+                        Text("Use")
+                            .foregroundStyle(Theme.palette.primaryButtonForeground(for: colorScheme))
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
