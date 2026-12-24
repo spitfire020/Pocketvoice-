@@ -87,6 +87,28 @@ final class AudioPlayer: NSObject {
     /// Called on remote pause/toggle commands when no AVAudioPlayer is loaded; returns true if handled.
     @ObservationIgnored var onRemotePauseFallback: (() -> Bool)?
 
+    /// Commands the LiveReader can consume from the lock screen /
+    /// Control Centre / headset. `AudioPlayer` stays the single owner
+    /// of the `MPRemoteCommandCenter` targets (registering a second set
+    /// in the reader would double-fire play/pause and let next-track
+    /// stop the session); while a reader handler is installed it gets
+    /// first refusal on every command.
+    enum ReaderRemoteAction {
+        case play
+        case pause
+        case togglePlayPause
+        case nextTrack
+        case previousTrack
+        case skipForward(seconds: Double)
+        case skipBackward(seconds: Double)
+        case changePosition(seconds: Double)
+        case changeRate(Float)
+    }
+
+    @ObservationIgnored var readerRemoteHandler: ((ReaderRemoteAction) -> Bool)? {
+        didSet { updateRemoteCommandAvailability() }
+    }
+
     @ObservationIgnored private var player: AVAudioPlayer?
     @ObservationIgnored private var engine: AVAudioEngine?
     @ObservationIgnored private var engineNode: AVAudioPlayerNode?
@@ -800,8 +822,20 @@ final class AudioPlayer: NSObject {
 
     private func updateRemoteCommandAvailability() {
         let center = MPRemoteCommandCenter.shared()
-        center.nextTrackCommand.isEnabled = !queue.isEmpty
-        center.changePlaybackPositionCommand.isEnabled = player != nil || engine != nil
+        let readerActive = readerRemoteHandler != nil
+        center.playCommand.isEnabled = true
+        center.pauseCommand.isEnabled = true
+        center.togglePlayPauseCommand.isEnabled = true
+        center.nextTrackCommand.isEnabled = readerActive || !queue.isEmpty
+        center.previousTrackCommand.isEnabled = readerActive
+        center.skipForwardCommand.isEnabled = readerActive || player != nil || engine != nil
+        center.skipBackwardCommand.isEnabled = readerActive || player != nil || engine != nil
+        center.changePlaybackPositionCommand.isEnabled =
+            readerActive || player != nil || engine != nil
+        center.changePlaybackRateCommand.isEnabled =
+            readerActive || player != nil || engine != nil
+        center.changePlaybackRateCommand.supportedPlaybackRates =
+            [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0].map { NSNumber(value: $0) }
     }
 
     private func updateNowPlayingInfo() {
@@ -825,6 +859,9 @@ final class AudioPlayer: NSObject {
         remoteTargets.append((center.playCommand, center.playCommand.addTarget { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
+                if self.readerRemoteHandler?(.play) == true {
+                    return
+                }
                 if self.player != nil || self.engine != nil {
                     self.resume()
                 } else {
@@ -836,6 +873,9 @@ final class AudioPlayer: NSObject {
         remoteTargets.append((center.pauseCommand, center.pauseCommand.addTarget { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
+                if self.readerRemoteHandler?(.pause) == true {
+                    return
+                }
                 if self.isPlaying {
                     self.pause()
                 } else {
@@ -847,6 +887,9 @@ final class AudioPlayer: NSObject {
         remoteTargets.append((center.togglePlayPauseCommand, center.togglePlayPauseCommand.addTarget { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
+                if self.readerRemoteHandler?(.togglePlayPause) == true {
+                    return
+                }
                 if self.isPlaying {
                     self.pause()
                 } else if self.player != nil || self.engine != nil {
@@ -858,23 +901,76 @@ final class AudioPlayer: NSObject {
             return .success
         }))
         center.skipForwardCommand.preferredIntervals = [15]
-        remoteTargets.append((center.skipForwardCommand, center.skipForwardCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.skip(by: 15) }
+        remoteTargets.append((center.skipForwardCommand, center.skipForwardCommand.addTarget { [weak self] event in
+            let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 15
+            Task { @MainActor in
+                guard let self else { return }
+                if self.readerRemoteHandler?(.skipForward(seconds: interval)) == true {
+                    return
+                }
+                self.skip(by: interval)
+            }
             return .success
         }))
         center.skipBackwardCommand.preferredIntervals = [15]
-        remoteTargets.append((center.skipBackwardCommand, center.skipBackwardCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.skip(by: -15) }
+        remoteTargets.append((center.skipBackwardCommand, center.skipBackwardCommand.addTarget { [weak self] event in
+            let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 15
+            Task { @MainActor in
+                guard let self else { return }
+                if self.readerRemoteHandler?(.skipBackward(seconds: interval)) == true {
+                    return
+                }
+                self.skip(by: -interval)
+            }
             return .success
         }))
         remoteTargets.append((center.changePlaybackPositionCommand, center.changePlaybackPositionCommand.addTarget { [weak self] event in
             guard let event = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
             let position = event.positionTime
-            Task { @MainActor in self?.seek(to: position) }
+            Task { @MainActor in
+                guard let self else { return }
+                if self.readerRemoteHandler?(.changePosition(seconds: position)) == true {
+                    return
+                }
+                self.seek(to: position)
+            }
             return .success
         }))
         remoteTargets.append((center.nextTrackCommand, center.nextTrackCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.playNextInQueue() }
+            Task { @MainActor in
+                guard let self else { return }
+                if self.readerRemoteHandler?(.nextTrack) == true {
+                    return
+                }
+                // With nothing loaded and no queue, next-track must not
+                // stop() and tear down another surface's session.
+                guard self.player != nil || self.engine != nil || !self.queue.isEmpty else {
+                    return
+                }
+                self.playNextInQueue()
+            }
+            return .success
+        }))
+        remoteTargets.append((center.previousTrackCommand, center.previousTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                if self.readerRemoteHandler?(.previousTrack) == true {
+                    return
+                }
+                self.previousSentence()
+            }
+            return .success
+        }))
+        remoteTargets.append((center.changePlaybackRateCommand, center.changePlaybackRateCommand.addTarget { [weak self] event in
+            guard let event = event as? MPChangePlaybackRateCommandEvent else { return .commandFailed }
+            let rate = event.playbackRate
+            Task { @MainActor in
+                guard let self else { return }
+                if self.readerRemoteHandler?(.changeRate(rate)) == true {
+                    return
+                }
+                self.playbackRate = rate
+            }
             return .success
         }))
     }
