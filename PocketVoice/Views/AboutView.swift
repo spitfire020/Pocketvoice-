@@ -2,6 +2,7 @@ import SwiftUI
 
 struct AboutView: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.colorScheme) private var colorScheme
     @AppStorage("libraryAudioFormat") private var libraryAudioFormatRaw = LibraryAudioFormat.wav.rawValue
     @AppStorage("voicePolishPreset") private var voicePolishRaw = VoicePolishPreset.natural.rawValue
     @State private var autoCopySharedText = false
@@ -11,6 +12,9 @@ struct AboutView: View {
     @State private var synthesisCacheBytes: Int64 = 0
     @State private var newWord = ""
     @State private var newSpoken = ""
+    @State private var showAddPronunciation = false
+    @State private var showDiagnostics = false
+    @State private var showAttribution = false
     @State private var previewingID: UUID?
     @State private var previewTask: Task<Void, Never>?
     @State private var previewError: String?
@@ -24,19 +28,20 @@ struct AboutView: View {
             ZStack {
                 AppBackground()
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
+                    VStack(alignment: .leading, spacing: 14) {
                         appCard
                         ModelStatusView()
-                        safariShareCard
-                        diagnosticsCard
-                        pronunciationCard
+                        appearanceCard
                         storageCard
+                        safariShareCard
+                        pronunciationCard
                         privacyCard
+                        diagnosticsCard
                         attributionCard
                     }
-                    .padding(.horizontal, 20)
-                    .padding(.top, 16)
-                    .padding(.bottom, 24)
+                    .padding(.horizontal, 18)
+                    .padding(.top, 8)
+                    .padding(.bottom, 28)
                 }
                 .scrollDismissesKeyboard(.interactively)
             }
@@ -82,12 +87,264 @@ struct AboutView: View {
         try? FileManager.default.removeItem(at: caches.appendingPathComponent("VoicePreviews", isDirectory: true))
     }
 
+    // MARK: - Brand Card
+
+    private var appCard: some View {
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+        return Card(style: .hero) {
+            HStack(spacing: 14) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(Theme.gradient(for: colorScheme))
+                        .frame(width: 56, height: 56)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.28), lineWidth: 0.9)
+                        )
+                    Image(systemName: "waveform")
+                        .font(.title2.weight(.bold))
+                        .foregroundStyle(Theme.palette.primaryButtonForeground(for: colorScheme))
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        Text("PocketVoice")
+                            .font(.system(.title3, design: .rounded).weight(.bold))
+                        StatusPill(title: "v\(version)")
+                    }
+                    Text("On-device English speech & voice cloning with Pocket TTS.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+        }
+    }
+
+    // MARK: - Live Studio Theme Switcher
+
+    private var appearanceCard: some View {
+        Card(style: .standard) {
+            VStack(alignment: .leading, spacing: 12) {
+                SectionTitle(
+                    title: "Studio theme",
+                    subtitle: "Switch color atmosphere live across the whole app."
+                )
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                    ForEach(StudioPalette.allCases) { option in
+                        let isSelected = ThemeManager.shared.palette == option
+                        let optionAccent = colorScheme == .dark ? option.primaryDark : option.primaryLight
+                        let shape = RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.28)) {
+                                ThemeManager.shared.palette = option
+                            }
+                        } label: {
+                            HStack(spacing: 10) {
+                                Circle()
+                                    .fill(option.swatchGradient(for: colorScheme))
+                                    .frame(width: 30, height: 30)
+                                    .overlay(Circle().strokeBorder(Color.white.opacity(0.32), lineWidth: 0.8))
+                                    .overlay {
+                                        if isSelected {
+                                            Image(systemName: "checkmark")
+                                                .font(.caption2.weight(.bold))
+                                                .foregroundStyle(option.primaryButtonForeground(for: colorScheme))
+                                        }
+                                    }
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(option.title)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Text(option.tagline)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 10)
+                            .background(
+                                isSelected
+                                    ? optionAccent.opacity(colorScheme == .dark ? 0.18 : 0.10)
+                                    : Theme.palette.surface(for: .subtle, scheme: colorScheme),
+                                in: shape
+                            )
+                            .overlay(
+                                shape.strokeBorder(
+                                    isSelected
+                                        ? AnyShapeStyle(optionAccent.opacity(0.55))
+                                        : AnyShapeStyle(Theme.hairlineBorder(for: .subtle, scheme: colorScheme)),
+                                    lineWidth: isSelected ? 1.25 : 0.7
+                                )
+                            )
+                        }
+                        .buttonStyle(PressableButtonStyle())
+                        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+                    }
+                }
+            }
+        }
+        .sensoryFeedback(.selection, trigger: ThemeManager.shared.palette)
+    }
+
+    // MARK: - Audio, Model & Storage
+
+    private var storageCard: some View {
+        let accent = Theme.adaptiveAccent(for: colorScheme)
+        return Card {
+            VStack(alignment: .leading, spacing: 14) {
+                SectionTitle(
+                    title: "Audio, model & storage",
+                    subtitle: "Once downloaded, everything runs offline."
+                )
+
+                storageRow(
+                    icon: "cpu.fill",
+                    title: "Pocket TTS model",
+                    detail: modelDetail,
+                    accent: accent
+                )
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Model size & precision")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Picker(
+                        "Model precision",
+                        selection: Binding(
+                            get: { appState.engine.precision },
+                            set: { newValue in
+                                Self.clearVoicePreviewsCache()
+                                Task { await appState.engine.setPrecision(newValue) }
+                            }
+                        )
+                    ) {
+                        ForEach(TTSEngine.ModelPrecision.allCases) { option in
+                            Text(option.shortTitle).tag(option)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .disabled(appState.engine.modelState == .loading || appState.engine.modelState == .preparing)
+                }
+
+                Toggle(isOn: Binding(
+                    get: { appState.engine.useCompatibilityComputeUnits },
+                    set: { enabled in
+                        Task { await appState.engine.setCompatibilityComputeUnits(enabled) }
+                    }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Compatibility mode (skip Neural Engine)")
+                            .font(.subheadline)
+                        Text("Enable if generation stalls or fails to load.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .tint(accent)
+                .disabled(appState.engine.modelState == .loading || appState.engine.modelState == .preparing)
+
+                Divider().opacity(0.4)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Voice expressiveness")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Picker(
+                        "Voice expressiveness",
+                        selection: Binding(
+                            get: { appState.engine.expressiveness },
+                            set: { newValue in
+                                appState.engine.expressiveness = newValue
+                                Self.clearVoicePreviewsCache()
+                            }
+                        )
+                    ) {
+                        ForEach(TTSEngine.Expressiveness.allCases) { option in
+                            Text(option.title).tag(option)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Studio voice polish (on save)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Picker(
+                        "Studio voice polish",
+                        selection: Binding(
+                            get: { VoicePolishPreset(rawValue: voicePolishRaw) ?? .natural },
+                            set: { voicePolishRaw = $0.rawValue }
+                        )
+                    ) {
+                        ForEach(VoicePolishPreset.allCases) { option in
+                            Text(option.title).tag(option)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Library audio format")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Picker("Library audio format", selection: Binding(
+                        get: { LibraryAudioFormat(rawValue: libraryAudioFormatRaw) ?? .wav },
+                        set: { libraryAudioFormatRaw = $0.rawValue }
+                    )) {
+                        ForEach(LibraryAudioFormat.allCases) { Text($0.title).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                }
+
+                Divider().opacity(0.4)
+
+                storageRow(
+                    icon: "arrow.down.circle.fill",
+                    title: "Offline library",
+                    detail: "\(appState.libraryStore.clips.filter(\.isDownloaded).count) clips · \(PocketFormatters.bytes(appState.libraryStore.downloadedBytes))",
+                    accent: accent
+                )
+                storageRow(
+                    icon: "person.wave.2.fill",
+                    title: "Cloned voices",
+                    detail: "\(appState.voiceStore.clonedVoices.count) voices · \(PocketFormatters.bytes(voicesBytes))",
+                    accent: accent
+                )
+                storageRow(
+                    icon: "tray.fill",
+                    title: "Temporary files & cache",
+                    detail: PocketFormatters.bytes(tempBytes + synthesisCacheBytes),
+                    accent: accent
+                )
+
+                Button {
+                    Task { await clearTemporaryFiles() }
+                } label: {
+                    Label(cacheCleared ? "Temporary files cleared" : "Clear temporary files & cache",
+                          systemImage: cacheCleared ? "checkmark" : "trash")
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                }
+                .buttonStyle(.bordered)
+                .tint(accent)
+                .disabled(cacheCleared && tempBytes == 0 && synthesisCacheBytes == 0)
+            }
+        }
+    }
+
+    // MARK: - Safari Share & Shortcuts
+
     private var safariShareCard: some View {
-        Card {
+        let accent = Theme.adaptiveAccent(for: colorScheme)
+        return Card {
             VStack(alignment: .leading, spacing: 10) {
                 SectionTitle(
                     title: "Safari Share & Shortcuts",
-                    subtitle: "Share from Safari copies the rendered page text and title (even on logged-in pages)."
+                    subtitle: "Extracts rendered page text and title — never just a raw URL."
                 )
                 Toggle(isOn: Binding(
                     get: { autoCopySharedText },
@@ -99,85 +356,163 @@ struct AboutView: View {
                     Text("Also copy shared webpage text to clipboard")
                         .font(.subheadline)
                 }
-                .tint(Theme.accent)
-                Text("On iOS 18+, Apple prevents Share Extensions from force-opening their app. PocketVoice posts a tappable notification instead (when allowed). For instant 1-tap launch from Safari's Share Sheet, create an Apple Shortcut: Get Details of Safari Web Page (Body) → PocketVoice: Read Text.")
+                .tint(accent)
+                Text("On iOS 18+, Share Extensions cannot force-open their app. PocketVoice posts a tappable notification when allowed. For 1-tap Safari launch, build a Shortcut: Get Details of Safari Web Page (Body) → PocketVoice: Read Text.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
         }
     }
 
-    private var appCard: some View {
-        Card {
-            HStack(spacing: 14) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(Theme.gradient)
-                        .frame(width: 60, height: 60)
-                    Image(systemName: "waveform")
-                        .font(.title2.weight(.bold))
-                        .foregroundStyle(.white)
-                }
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("PocketVoice")
-                        .font(.system(.title3, design: .rounded).weight(.bold))
-                    Text("English text-to-speech and voice cloning, fully on-device with Pocket TTS.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-            }
-        }
-    }
+    // MARK: - Pronunciation Dictionary
 
     private var pronunciationCard: some View {
-        Card {
+        let accent = Theme.adaptiveAccent(for: colorScheme)
+        let entries = appState.pronunciationStore.entries
+        let shape = RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
+        return Card {
             VStack(alignment: .leading, spacing: 12) {
-                SectionTitle(title: "Pronunciation dictionary", subtitle: "Names and words are spoken the way you write them here, in every generation.")
-                ForEach(appState.pronunciationStore.entries) { entry in
+                HStack {
+                    SectionTitle(
+                        title: "Pronunciation dictionary",
+                        subtitle: "Custom spoken spellings used in every generation."
+                    )
+                    Spacer()
+                    if !entries.isEmpty {
+                        Button(showAddPronunciation ? "Close" : "Add") {
+                            withAnimation { showAddPronunciation.toggle() }
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(accent)
+                    }
+                }
+
+                ForEach(entries) { entry in
                     HStack {
-                        VStack(alignment: .leading) {
+                        VStack(alignment: .leading, spacing: 1) {
                             Text(entry.word).font(.subheadline.weight(.semibold))
-                            Text("sounds like \(entry.spoken)").font(.caption).foregroundStyle(.secondary)
+                            Text("sounds like “\(entry.spoken)”").font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
                         Button { preview(entry) } label: {
                             Group {
-                                if previewingID == entry.id { ProgressView() } else { Image(systemName: "play.circle") }
+                                if previewingID == entry.id { ProgressView().controlSize(.small) } else { Image(systemName: "play.circle.fill") }
                             }
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
+                            .foregroundStyle(accent)
+                            .frame(minWidth: 38, minHeight: 38)
                         }
+                        .buttonStyle(.plain)
                         .accessibilityLabel("Preview \(entry.word)")
                         Button(role: .destructive) { deletePronunciation(entry) } label: {
                             Image(systemName: "trash")
-                                .frame(minWidth: 44, minHeight: 44)
-                                .contentShape(Rectangle())
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .frame(minWidth: 36, minHeight: 38)
                         }
+                        .buttonStyle(.plain)
                         .accessibilityLabel("Delete \(entry.word)")
                     }
                 }
+
                 if let previewError {
                     ErrorBanner(message: previewError)
                 }
-                TextField("Word or name", text: $newWord)
-                    .textFieldStyle(.roundedBorder)
-                    .focused($isDictFocused)
-                TextField("Sounds like", text: $newSpoken)
-                    .textFieldStyle(.roundedBorder)
-                    .focused($isDictFocused)
-                Button("Add pronunciation") {
-                    appState.pronunciationStore.add(word: newWord, spoken: newSpoken)
-                    Self.clearVoicePreviewsCache()
-                    newWord = ""
-                    newSpoken = ""
-                    isDictFocused = false
+
+                if entries.isEmpty || showAddPronunciation {
+                    VStack(spacing: 8) {
+                        TextField("Word or name", text: $newWord)
+                            .focused($isDictFocused)
+                            .padding(10)
+                            .background(Theme.palette.surface(for: .subtle, scheme: colorScheme), in: shape)
+                        TextField("Sounds like", text: $newSpoken)
+                            .focused($isDictFocused)
+                            .padding(10)
+                            .background(Theme.palette.surface(for: .subtle, scheme: colorScheme), in: shape)
+                        PrimaryButton(
+                            title: "Add pronunciation",
+                            systemImage: "plus.circle.fill",
+                            isEnabled: !newWord.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !newSpoken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ) {
+                            appState.pronunciationStore.add(word: newWord, spoken: newSpoken)
+                            Self.clearVoicePreviewsCache()
+                            newWord = ""
+                            newSpoken = ""
+                            showAddPronunciation = false
+                            isDictFocused = false
+                        }
+                    }
                 }
-                .buttonStyle(.borderedProminent).tint(Theme.accent)
-                .disabled(newWord.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || newSpoken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
     }
+
+    // MARK: - Privacy, Diagnostics & Attribution
+
+    private var privacyCard: some View {
+        Card(style: .subtle) {
+            VStack(alignment: .leading, spacing: 8) {
+                Label("Private & on-device", systemImage: "lock.shield.fill")
+                    .font(.system(.subheadline, design: .rounded).weight(.bold))
+                    .foregroundStyle(.green)
+                Text("No account, no backend, no analytics. Only the one-time model download and URLs you explicitly extract touch the network. Only clone voices you own or have permission to use.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var diagnosticsCard: some View {
+        Card(style: .subtle) {
+            DisclosureGroup("Advanced diagnostics", isExpanded: $showDiagnostics) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(diagnosticsText)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .padding(.top, 6)
+                    ShareLink(item: diagnosticsText) {
+                        Label("Export diagnostics", systemImage: "square.and.arrow.up")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                }
+            }
+            .tint(Theme.adaptiveAccent(for: colorScheme))
+        }
+    }
+
+    private var attributionCard: some View {
+        Card(style: .subtle) {
+            DisclosureGroup("Attribution & licences", isExpanded: $showAttribution) {
+                VStack(alignment: .leading, spacing: 10) {
+                    attributionRow(
+                        title: "Pocket TTS by Kyutai",
+                        detail: "Model weights licensed CC BY 4.0 (kyutai.org). Preset voices are CC BY 4.0 or CC0 recordings."
+                    )
+                    attributionRow(
+                        title: "FluidAudio",
+                        detail: "On-device CoreML runtime by Fluid Inference, Apache License 2.0 (github.com/FluidInference/FluidAudio)."
+                    )
+                    attributionRow(
+                        title: "Your audio",
+                        detail: "Speech you generate with your own cloned voice is yours to use, subject to the licences above."
+                    )
+                }
+                .padding(.top, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .tint(Theme.adaptiveAccent(for: colorScheme))
+        }
+    }
+
+    private func attributionRow(title: String, detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(.subheadline.weight(.semibold))
+            Text(detail).font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    // MARK: - Helpers
 
     private func deletePronunciation(_ entry: PronunciationEntry) {
         if previewingID == entry.id {
@@ -228,151 +563,6 @@ struct AboutView: View {
         }
     }
 
-    private var storageCard: some View {
-        Card {
-            VStack(alignment: .leading, spacing: 12) {
-                SectionTitle(
-                    title: "Storage, audio & model",
-                    subtitle: "Once the model is downloaded, the whole app works offline."
-                )
-                storageRow(
-                    icon: "cpu.fill",
-                    title: "Pocket TTS model",
-                    detail: modelDetail
-                )
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Model size & precision")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Picker(
-                        "Model precision",
-                        selection: Binding(
-                            get: { appState.engine.precision },
-                            set: { newValue in
-                                Self.clearVoicePreviewsCache()
-                                Task { await appState.engine.setPrecision(newValue) }
-                            }
-                        )
-                    ) {
-                        ForEach(TTSEngine.ModelPrecision.allCases) { option in
-                            Text(option.shortTitle).tag(option)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .disabled(appState.engine.modelState == .loading || appState.engine.modelState == .preparing)
-                    .accessibilityLabel("Model precision")
-                    Text("Compact (int8) saves ~217 MB and uses less RAM. Full (fp16) preserves maximum prosody fidelity on newer iPhones.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Toggle(isOn: Binding(
-                    get: { appState.engine.useCompatibilityComputeUnits },
-                    set: { enabled in
-                        Task { await appState.engine.setCompatibilityComputeUnits(enabled) }
-                    }
-                )) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Compatibility mode (skip Neural Engine)")
-                            .font(.subheadline)
-                        Text("Enable if generation stalls or fails to load on your device.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .tint(Theme.accent)
-                .disabled(appState.engine.modelState == .loading || appState.engine.modelState == .preparing)
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Voice expressiveness")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Picker(
-                        "Voice expressiveness",
-                        selection: Binding(
-                            get: { appState.engine.expressiveness },
-                            set: { newValue in
-                                appState.engine.expressiveness = newValue
-                                Self.clearVoicePreviewsCache()
-                            }
-                        )
-                    ) {
-                        ForEach(TTSEngine.Expressiveness.allCases) { option in
-                            Text(option.title).tag(option)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    Text("Natural (0.3) matches Kyutai's recommended setting. Expressive and Lively add more inflection.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Studio voice polish (on save)")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Picker(
-                        "Studio voice polish",
-                        selection: Binding(
-                            get: { VoicePolishPreset(rawValue: voicePolishRaw) ?? .natural },
-                            set: { voicePolishRaw = $0.rawValue }
-                        )
-                    ) {
-                        ForEach(VoicePolishPreset.allCases) { option in
-                            Text(option.title).tag(option)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    Text("Natural adds gentle rumble filtering and loudness leveling; Warm adds subtle vocal fullness.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Library audio format")
-                        .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                    Picker("Library audio format", selection: Binding(
-                        get: { LibraryAudioFormat(rawValue: libraryAudioFormatRaw) ?? .wav },
-                        set: { libraryAudioFormatRaw = $0.rawValue }
-                    )) {
-                        ForEach(LibraryAudioFormat.allCases) { Text($0.title).tag($0) }
-                    }
-                    .pickerStyle(.segmented)
-                    Text("M4A is ~6x smaller. Convert existing clips from Library \u{2192} \u{2026} \u{2192} Convert to M4A. Silence is trimmed and loudness normalised on save.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                storageRow(
-                    icon: "arrow.down.circle.fill",
-                    title: "Offline library",
-                    detail: "\(appState.libraryStore.clips.filter(\.isDownloaded).count) clips · \(formattedBytes(appState.libraryStore.downloadedBytes))"
-                )
-                storageRow(
-                    icon: "person.wave.2.fill",
-                    title: "Cloned voices",
-                    detail: "\(appState.voiceStore.clonedVoices.count) voices · \(formattedBytes(voicesBytes))"
-                )
-                storageRow(
-                    icon: "tray.fill",
-                    title: "Temporary files & cache",
-                    detail: formattedBytes(tempBytes + synthesisCacheBytes)
-                )
-                Button {
-                    Task { await clearTemporaryFiles() }
-                } label: {
-                    Label(cacheCleared ? "Temporary files cleared" : "Clear temporary files & cache",
-                          systemImage: cacheCleared ? "checkmark" : "trash")
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                }
-                .buttonStyle(.bordered)
-                .tint(Theme.accent)
-                .disabled(cacheCleared && tempBytes == 0 && synthesisCacheBytes == 0)
-                Text("Clearing temporary files skips active previews, recordings, and in-flight generations, and never deletes your library, cloned voices, or the downloaded model.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-        }
-    }
-
     private var modelDetail: String {
         switch appState.engine.modelState {
         case .ready:
@@ -388,17 +578,14 @@ struct AboutView: View {
         }
     }
 
-    private func storageRow(icon: String, title: String, detail: String) -> some View {
+    private func storageRow(icon: String, title: String, detail: String, accent: Color) -> some View {
         HStack(spacing: 12) {
             Image(systemName: icon)
-                .foregroundStyle(Theme.accent)
-                .frame(width: 26)
+                .foregroundStyle(accent)
+                .frame(width: 24)
             VStack(alignment: .leading, spacing: 1) {
-                Text(title)
-                    .font(.subheadline.weight(.medium))
-                Text(detail)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Text(title).font(.subheadline.weight(.medium))
+                Text(detail).font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
         }
@@ -409,80 +596,20 @@ struct AboutView: View {
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
         let errors = UserDefaults.standard.stringArray(forKey: "recentErrors") ?? []
-        let freeText = TTSEngine.freeStorageBytes().map { formattedBytes($0) } ?? "Unknown"
+        let freeText = TTSEngine.freeStorageBytes().map { PocketFormatters.bytes($0) } ?? "Unknown"
         return [
             "PocketVoice diagnostics",
             "App: \(version) (\(build))",
+            "Theme: \(ThemeManager.shared.palette.rawValue)",
             "Model state: \(String(describing: appState.engine.modelState))",
             "Precision: \(appState.engine.precision.title)",
             "Free storage: \(freeText)",
-            "Library: \(appState.libraryStore.clips.count) clips, \(formattedBytes(appState.libraryStore.downloadedBytes)) downloaded",
-            "Cloned voices: \(appState.voiceStore.clonedVoices.count), \(formattedBytes(voicesBytes))",
-            "Temporary files & cache: \(formattedBytes(tempBytes + synthesisCacheBytes))",
+            "Library: \(appState.libraryStore.clips.count) clips, \(PocketFormatters.bytes(appState.libraryStore.downloadedBytes)) downloaded",
+            "Cloned voices: \(appState.voiceStore.clonedVoices.count), \(PocketFormatters.bytes(voicesBytes))",
+            "Temporary files & cache: \(PocketFormatters.bytes(tempBytes + synthesisCacheBytes))",
             "Recent errors:",
             errors.isEmpty ? "None recorded" : errors.joined(separator: " | ")
         ].joined(separator: " | ")
-    }
-
-    private var diagnosticsCard: some View {
-        Card {
-            VStack(alignment: .leading, spacing: 10) {
-                SectionTitle(title: "Diagnostics")
-                Text(diagnosticsText)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-                ShareLink(item: diagnosticsText) {
-                    Label("Export diagnostics", systemImage: "square.and.arrow.up")
-                }
-            }
-        }
-    }
-
-    private var privacyCard: some View {
-        Card {
-            VStack(alignment: .leading, spacing: 10) {
-                SectionTitle(title: "Privacy")
-                Text("No account, no backend, no analytics, no API keys. Text, voice samples, cloned voices, and generated audio stay on this phone. The only network use is the one-time model download and pages you explicitly extract text from.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                Text("Only clone voices you own or have permission to use, and don't present generated audio as a genuine recording of a real person.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-
-    private var attributionCard: some View {
-        Card {
-            VStack(alignment: .leading, spacing: 10) {
-                SectionTitle(title: "Attribution & licences")
-                attributionRow(
-                    title: "Pocket TTS by Kyutai",
-                    detail: "Model weights licensed CC BY 4.0. PocketVoice is built on Kyutai's Pocket TTS (kyutai.org). Preset voices are CC BY 4.0 or CC0 recordings; the non-commercial upstream voices are not included."
-                )
-                attributionRow(
-                    title: "FluidAudio",
-                    detail: "On-device CoreML runtime by Fluid Inference, Apache License 2.0 (github.com/FluidInference/FluidAudio)."
-                )
-                attributionRow(
-                    title: "Your audio",
-                    detail: "Speech you generate with your own cloned voice is yours to use, subject to the licences above."
-                )
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-
-    private func attributionRow(title: String, detail: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title)
-                .font(.subheadline.weight(.semibold))
-            Text(detail)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
     }
 
     private func refreshStorage() async {
@@ -520,10 +647,6 @@ struct AboutView: View {
         }.value
         await refreshStorage()
         cacheCleared = true
-    }
-
-    private func formattedBytes(_ bytes: Int64) -> String {
-        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 }
 

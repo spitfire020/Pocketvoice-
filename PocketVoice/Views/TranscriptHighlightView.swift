@@ -144,6 +144,7 @@ struct TranscriptHighlightView: View {
     /// Nil during read-only live streaming.
     var onTapSentence: ((Double) -> Void)? = nil
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var cachedSpans: [SentenceSpan] = []
     @State private var isExpanded = false
     @State private var autoFollow = true
@@ -179,6 +180,7 @@ struct TranscriptHighlightView: View {
     }
 
     var body: some View {
+        let accent = Theme.adaptiveAccent(for: colorScheme)
         VStack(alignment: .leading, spacing: 8) {
             if !compact || isExpanded {
                 HStack {
@@ -195,19 +197,19 @@ struct TranscriptHighlightView: View {
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 4)
                                 .background(
-                                    autoFollow ? Theme.accent.opacity(0.14) : Color(.tertiarySystemFill),
+                                    autoFollow ? accent.opacity(colorScheme == .dark ? 0.20 : 0.14) : Color(.tertiarySystemFill),
                                     in: Capsule()
                                 )
                         }
                         .buttonStyle(.plain)
-                        .foregroundStyle(autoFollow ? Theme.accent : .secondary)
+                        .foregroundStyle(autoFollow ? accent : .secondary)
                     }
                     if compact && cachedSpans.count > 6 {
                         Button("Collapse") {
                             withAnimation(.easeInOut(duration: 0.2)) { isExpanded = false }
                         }
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(Theme.accent)
+                        .foregroundStyle(accent)
                     }
                 }
             }
@@ -215,7 +217,7 @@ struct TranscriptHighlightView: View {
             if let maxHeight, (!compact || isExpanded) {
                 ScrollViewReader { proxy in
                     ScrollView {
-                        sentenceList(spans: visibleSpans, currentID: activeID)
+                        sentenceList(spans: visibleSpans, currentID: activeID, accent: accent)
                     }
                     .frame(maxHeight: maxHeight)
                     .onChange(of: activeID) { _, newID in
@@ -231,7 +233,7 @@ struct TranscriptHighlightView: View {
                     }
                 }
             } else {
-                sentenceList(spans: visibleSpans, currentID: activeID)
+                sentenceList(spans: visibleSpans, currentID: activeID, accent: accent)
             }
 
             HStack {
@@ -246,7 +248,7 @@ struct TranscriptHighlightView: View {
                         withAnimation(.easeInOut(duration: 0.2)) { isExpanded = true }
                     }
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(Theme.accent)
+                    .foregroundStyle(accent)
                 }
             }
         }
@@ -259,7 +261,7 @@ struct TranscriptHighlightView: View {
     }
 
     @ViewBuilder
-    private func sentenceList(spans: [SentenceSpan], currentID: Int?) -> some View {
+    private func sentenceList(spans: [SentenceSpan], currentID: Int?, accent: Color) -> some View {
         LazyVStack(alignment: .leading, spacing: 6) {
             ForEach(spans) { span in
                 let isCurrent = span.id == currentID
@@ -268,14 +270,14 @@ struct TranscriptHighlightView: View {
                         autoFollow = true
                         onTapSentence(span.start)
                     } label: {
-                        sentenceRow(span, isCurrent: isCurrent)
+                        sentenceRow(span, isCurrent: isCurrent, accent: accent)
                     }
                     .buttonStyle(.plain)
                     .id(span.id)
                     .accessibilityLabel("Play from: \(span.text)")
                     .accessibilityAddTraits(isCurrent ? [.isSelected] : [])
                 } else {
-                    sentenceRow(span, isCurrent: isCurrent)
+                    sentenceRow(span, isCurrent: isCurrent, accent: accent)
                         .id(span.id)
                         .accessibilityAddTraits(isCurrent ? [.isSelected] : [])
                 }
@@ -283,18 +285,18 @@ struct TranscriptHighlightView: View {
         }
     }
 
-    private func sentenceRow(_ span: SentenceSpan, isCurrent: Bool) -> some View {
+    private func sentenceRow(_ span: SentenceSpan, isCurrent: Bool, accent: Color) -> some View {
         Text(span.text)
             .font(.subheadline)
-            .foregroundStyle(isCurrent ? Theme.accent : Color.secondary)
+            .foregroundStyle(isCurrent ? accent : Color.secondary)
             .fontWeight(isCurrent ? .semibold : .regular)
             .multilineTextAlignment(.leading)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
             .background(
-                isCurrent ? Theme.accent.opacity(0.14) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                isCurrent ? accent.opacity(colorScheme == .dark ? 0.20 : 0.13) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
             )
             .animation(.easeInOut(duration: 0.18), value: isCurrent)
     }

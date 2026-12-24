@@ -2,12 +2,14 @@ import SwiftUI
 
 struct ContentView: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.colorScheme) private var colorScheme
     @AppStorage("hasSeenOnboarding") private var hasSeenOnboarding = false
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     var body: some View {
+        let accent = Theme.adaptiveAccent(for: colorScheme)
         tabContainer
-            .tint(Theme.accent)
+            .tint(accent)
             .sheet(isPresented: Binding(
                 get: { appState.presentPlayer },
                 set: { appState.presentPlayer = $0 }
@@ -44,8 +46,6 @@ struct ContentView: View {
     @ViewBuilder
     private var tabContainer: some View {
         if horizontalSizeClass == .regular {
-            // iPad: sidebar + detail; keep tabs mounted so switching tabs
-            // preserves drafts, in-flight tasks, and active recordings.
             NavigationSplitView {
                 List(selection: Binding(
                     get: { appState.selectedTab },
@@ -212,9 +212,10 @@ private extension View {
     }
 }
 
-/// Mini now-playing bar shown above the tab bar for both file playback and live streaming.
+/// Floating studio mini-player with top-edge progress line, live streaming controls, and glass rim.
 struct NowPlayingBar: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.colorScheme) private var colorScheme
     var useGlassChrome = false
     var isInlinePlacement = false
     var onOpen: () -> Void
@@ -245,23 +246,45 @@ struct NowPlayingBar: View {
         return safeDuration > 0 ? min(t, safeDuration) : t
     }
 
+    private var progressFraction: Double {
+        safeDuration > 0 ? min(max(safeTime / safeDuration, 0), 1) : 0
+    }
+
     var body: some View {
-        VStack(spacing: useGlassChrome ? 3 : 6) {
+        let accent = Theme.adaptiveAccent(for: colorScheme)
+        VStack(spacing: 0) {
+            if !isInlinePlacement && !useGlassChrome {
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(Color.secondary.opacity(0.16))
+                        Capsule()
+                            .fill(Theme.gradient(for: colorScheme))
+                            .frame(width: max(0, geo.size.width * progressFraction))
+                    }
+                }
+                .frame(height: 2.5)
+                .padding(.horizontal, 14)
+                .padding(.top, 2)
+                .accessibilityLabel("Playback progress")
+                .accessibilityValue("\(Int(safeTime)) of \(Int(safeDuration)) seconds")
+            }
+
             HStack(spacing: isInlinePlacement ? 6 : 8) {
                 Button(action: onOpen) {
                     HStack(spacing: 10) {
                         if !isInlinePlacement {
-                            WaveformView(isActive: activeIsPlaying, barCount: 10)
-                                .frame(width: 36)
+                            WaveformView(isActive: activeIsPlaying, barCount: 9)
+                                .frame(width: 32, height: 28)
                         }
                         VStack(alignment: .leading, spacing: 1) {
                             Text(activeTitle)
-                                .font(.subheadline.weight(.medium))
+                                .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
                             if !isInlinePlacement {
                                 Text(subtitleText)
-                                    .font(.caption2.weight(.semibold))
+                                    .font(.caption2.weight(.medium))
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
                             }
@@ -279,9 +302,9 @@ struct NowPlayingBar: View {
                         appState.player.skip(by: -15)
                     } label: {
                         Image(systemName: "gobackward.15")
-                            .font(.body)
+                            .font(.subheadline.weight(.medium))
                             .foregroundStyle(.primary)
-                            .frame(minWidth: 36, minHeight: 40)
+                            .frame(minWidth: 34, minHeight: 38)
                             .contentShape(Rectangle())
                     }
                     .accessibilityLabel("Skip back 15 seconds")
@@ -302,8 +325,8 @@ struct NowPlayingBar: View {
                 } label: {
                     Image(systemName: activeIsPlaying ? "pause.circle.fill" : "play.circle.fill")
                         .font(.title2)
-                        .foregroundStyle(Theme.accent)
-                        .frame(minWidth: 40, minHeight: 40)
+                        .foregroundStyle(accent)
+                        .frame(minWidth: 38, minHeight: 38)
                         .contentShape(Rectangle())
                 }
                 .accessibilityLabel(activeIsPlaying ? "Pause playback" : "Resume playback")
@@ -313,9 +336,9 @@ struct NowPlayingBar: View {
                         appState.player.skip(by: 15)
                     } label: {
                         Image(systemName: "goforward.15")
-                            .font(.body)
+                            .font(.subheadline.weight(.medium))
                             .foregroundStyle(.primary)
-                            .frame(minWidth: 36, minHeight: 40)
+                            .frame(minWidth: 34, minHeight: 38)
                             .contentShape(Rectangle())
                     }
                     .accessibilityLabel("Skip forward 15 seconds")
@@ -331,20 +354,14 @@ struct NowPlayingBar: View {
                     Image(systemName: "xmark.circle.fill")
                         .font(.title3)
                         .foregroundStyle(.secondary)
-                        .frame(minWidth: 36, minHeight: 40)
+                        .frame(minWidth: 34, minHeight: 38)
                         .contentShape(Rectangle())
                 }
                 .accessibilityLabel(isLive ? "Stop live playback" : "Close player")
             }
-            if !isInlinePlacement {
-                ProgressView(value: safeDuration > 0 ? min(max(safeTime / safeDuration, 0), 1) : 0)
-                    .tint(Theme.accent)
-                    .accessibilityLabel("Playback progress")
-                    .accessibilityValue("\(Int(safeTime)) of \(Int(safeDuration)) seconds")
-            }
+            .padding(.horizontal, isInlinePlacement ? 10 : 12)
+            .padding(.vertical, useGlassChrome ? 2 : 7)
         }
-        .padding(.horizontal, isInlinePlacement ? 10 : 12)
-        .padding(.vertical, useGlassChrome ? 2 : 8)
         .modifier(NowPlayingBackground(useGlassChrome: useGlassChrome))
     }
 
@@ -352,30 +369,35 @@ struct NowPlayingBar: View {
         if isLive {
             return appState.liveStream.isPaused ? "Live · Paused" : "Live stream"
         }
-        if appState.player.playbackRate != 1 {
-            return String(format: "%.2g× · Tap for player", appState.player.playbackRate)
+        if abs(appState.player.playbackRate - 1) > 0.01 {
+            return "\(PocketFormatters.speed(appState.player.playbackRate)) · \(PocketFormatters.time(safeTime))"
         }
         return "Tap for player & transcript"
     }
 }
 
 private struct NowPlayingBackground: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
     var useGlassChrome: Bool
 
     func body(content: Content) -> some View {
         if useGlassChrome {
             content
         } else {
+            let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
             content
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .shadow(color: .black.opacity(0.12), radius: 12, x: 0, y: 4)
+                .background(.ultraThinMaterial, in: shape)
+                .background(Theme.palette.surface(for: .hero, scheme: colorScheme), in: shape)
+                .overlay(shape.strokeBorder(Theme.hairlineBorder(for: .hero, scheme: colorScheme), lineWidth: 0.85))
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.36 : 0.12), radius: 14, x: 0, y: 6)
         }
     }
 }
 
-/// First-launch onboarding: explains the app and the one-time model download.
+/// First-launch onboarding tuned for crisp above-the-fold clarity on all iPhones.
 struct OnboardingView: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.colorScheme) private var colorScheme
     var onFinish: () -> Void
     @State private var downloadStartedAt: Date?
     @State private var downloadStartProgress: Double = 0
@@ -384,45 +406,53 @@ struct OnboardingView: View {
         ZStack {
             AppBackground()
             ScrollView {
-                VStack(spacing: 24) {
-                    Spacer(minLength: 32)
+                VStack(spacing: 18) {
+                    Spacer(minLength: 16)
 
                     ZStack {
-                        Circle()
-                            .fill(Theme.gradient)
-                            .frame(width: 108, height: 108)
-                            .shadow(color: Theme.accent.opacity(0.45), radius: 24, x: 0, y: 12)
+                        RoundedRectangle(cornerRadius: 24, style: .continuous)
+                            .fill(Theme.gradient(for: colorScheme))
+                            .frame(width: 84, height: 84)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.3), lineWidth: 1)
+                            )
+                            .shadow(color: Theme.adaptiveAccent(for: colorScheme).opacity(0.4), radius: 22, x: 0, y: 10)
                         Image(systemName: "waveform")
-                            .font(.system(size: 46, weight: .bold))
-                            .foregroundStyle(.white)
+                            .font(.system(size: 38, weight: .bold))
+                            .foregroundStyle(Theme.palette.primaryButtonForeground(for: colorScheme))
                     }
                     .accessibilityHidden(true)
 
-                    VStack(spacing: 8) {
+                    VStack(spacing: 6) {
                         Text("PocketVoice")
                             .font(.system(.largeTitle, design: .rounded).weight(.bold))
-                        Text("Text-to-speech and voice cloning,\nrunning entirely on your iPhone.")
+                        Text("Private on-device speech and voice cloning.")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                     }
 
-                    VStack(spacing: 14) {
-                        featureRow(
-                            icon: "text.bubble.fill",
-                            title: "Speak anything",
-                            message: "Type, paste, or extract text from a web page and hear it read aloud in English."
-                        )
-                        featureRow(
-                            icon: "person.wave.2.fill",
-                            title: "Clone your voice",
-                            message: "Record 5–10 seconds and PocketVoice learns your voice on-device."
-                        )
-                        featureRow(
-                            icon: "lock.shield.fill",
-                            title: "Private by design",
-                            message: "No account, no cloud, no API keys. Your voice samples never leave this phone."
-                        )
+                    Card(style: .standard, padding: 14) {
+                        VStack(spacing: 14) {
+                            featureRow(
+                                icon: "text.bubble.fill",
+                                title: "Speak anything",
+                                message: "Type, scan, or share Safari articles for lifelike English speech."
+                            )
+                            Divider().opacity(0.4)
+                            featureRow(
+                                icon: "person.wave.2.fill",
+                                title: "Clone your voice",
+                                message: "Record 5–10 seconds and speak in your voice offline."
+                            )
+                            Divider().opacity(0.4)
+                            featureRow(
+                                icon: "lock.shield.fill",
+                                title: "Private by design",
+                                message: "No account, no cloud, no API keys — everything stays on-device."
+                            )
+                        }
                     }
 
                     modelCard
@@ -441,9 +471,9 @@ struct OnboardingView: View {
                     )
                     .accessibilityLabel("Continue to PocketVoice")
 
-                    Spacer(minLength: 24)
+                    Spacer(minLength: 16)
                 }
-                .padding(.horizontal, 24)
+                .padding(.horizontal, 22)
             }
         }
         .alert(
@@ -471,7 +501,7 @@ struct OnboardingView: View {
             if elapsed > 3, gained > 0.01 {
                 let remaining = elapsed / gained * (1 - progress)
                 if remaining.isFinite && remaining > 5 {
-                    text += remaining < 90 ? " · about \(Int(remaining.rounded()))s left" : " · about \(Int((remaining / 60).rounded())) min left"
+                    text += " · " + PocketFormatters.eta(remaining)
                 }
             }
         }
@@ -479,17 +509,17 @@ struct OnboardingView: View {
     }
 
     private func featureRow(icon: String, title: String, message: String) -> some View {
-        HStack(alignment: .top, spacing: 14) {
+        HStack(alignment: .center, spacing: 12) {
             Image(systemName: icon)
-                .font(.title3)
-                .foregroundStyle(.white)
-                .frame(width: 44, height: 44)
-                .background(Theme.gradient, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            VStack(alignment: .leading, spacing: 3) {
+                .font(.body.weight(.semibold))
+                .foregroundStyle(Theme.palette.primaryButtonForeground(for: colorScheme))
+                .frame(width: 38, height: 38)
+                .background(Theme.gradient(for: colorScheme), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(.system(.headline, design: .rounded))
+                    .font(.system(.subheadline, design: .rounded).weight(.bold))
                 Text(message)
-                    .font(.subheadline)
+                    .font(.caption)
                     .foregroundStyle(.secondary)
             }
             Spacer()
@@ -498,7 +528,8 @@ struct OnboardingView: View {
     }
 
     private var modelCard: some View {
-        Card {
+        let accent = Theme.adaptiveAccent(for: colorScheme)
+        return Card(style: .hero) {
             VStack(alignment: .leading, spacing: 10) {
                 if !appState.engine.isReady {
                     Picker("Model size", selection: Binding(
@@ -510,8 +541,7 @@ struct OnboardingView: View {
                     }
                     .pickerStyle(.segmented)
                     .disabled(appState.engine.modelState == .loading)
-                    .accessibilityLabel("Model size. Compact is recommended and uses less memory.")
-                    Text("Compact (int8) is recommended — smaller download, less memory. Full (fp16) may sound slightly better. Keep the app open on Wi-Fi while downloading.")
+                    Text("Compact (int8) is recommended — smaller download, less RAM.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -520,48 +550,44 @@ struct OnboardingView: View {
                     Label("On-device model ready", systemImage: "checkmark.circle.fill")
                         .font(.headline)
                         .foregroundStyle(.green)
-                    Text("Pocket TTS is downloaded and loaded. Everything works offline now.")
+                    Text("Everything works offline now.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 case .notPrepared:
-                    Label("On-device model ready to download", systemImage: "arrow.down.circle")
+                    Label("One-time model download", systemImage: "arrow.down.circle")
                         .font(.headline)
-                        .foregroundStyle(Theme.accent)
-                    Text("Downloads once when you open Speak or tap Generate (\(appState.engine.precision.shortTitle)). After that, everything works offline.")
+                        .foregroundStyle(accent)
+                    Text("Downloads once (\(appState.engine.precision.shortTitle)) over Wi-Fi, then runs completely offline.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                     Button("Download now") {
                         Task { await appState.engine.prepare() }
                     }
                     .buttonStyle(.bordered)
-                    .tint(Theme.accent)
+                    .tint(accent)
                 case .preparing:
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 10) {
                             if appState.engine.downloadProgress == nil {
                                 ProgressView()
                             }
-                            Text(appState.engine.downloadPhaseText.isEmpty ? "Downloading the English model…" : appState.engine.downloadPhaseText)
+                            Text(appState.engine.downloadPhaseText.isEmpty ? "Downloading English model…" : appState.engine.downloadPhaseText)
                                 .font(.headline)
                             Spacer()
                             if let progress = appState.engine.downloadProgress {
                                 Text("\(Int((progress * 100).rounded()))%")
-                                    .font(.subheadline.weight(.semibold))
-                                    .monospacedDigit()
-                                    .foregroundStyle(Theme.accent)
+                                    .font(.subheadline.weight(.bold).monospacedDigit())
+                                    .foregroundStyle(accent)
                             }
                         }
                         if let progress = appState.engine.downloadProgress {
                             ProgressView(value: progress)
-                                .tint(Theme.accent)
+                                .tint(accent)
                             Text(downloadSizeText(progress: progress))
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    Text("One-time download over Wi-Fi is recommended (\(appState.engine.precision.shortTitle)). You can keep exploring while it finishes; generation unlocks when it's ready.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
                     Button("Cancel download", role: .destructive) {
                         appState.engine.cancelPrepare()
                     }
@@ -577,8 +603,8 @@ struct OnboardingView: View {
                         }
                         .font(.caption.weight(.semibold))
                     }
-                    Text("Download complete. Compiling and loading CoreML models can take up to a minute on first launch.")
-                        .font(.subheadline)
+                    Text("Compiling CoreML models can take up to a minute on first launch.")
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                 case .failed(let message):
                     Label("Download failed", systemImage: "exclamationmark.triangle.fill")
@@ -592,13 +618,13 @@ struct OnboardingView: View {
                             Task { await appState.engine.prepare() }
                         }
                         .buttonStyle(.borderedProminent)
-                        .tint(Theme.accent)
+                        .tint(accent)
                         if appState.engine.precision == .full {
                             Button("Switch to Compact") {
                                 Task { await appState.engine.setPrecision(.compact) }
                             }
                             .buttonStyle(.bordered)
-                            .tint(Theme.accent)
+                            .tint(accent)
                         }
                     }
                 }
@@ -611,20 +637,22 @@ struct OnboardingView: View {
 /// Compact banner showing model preparation state inside the app.
 struct ModelStatusView: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
+        let accent = Theme.adaptiveAccent(for: colorScheme)
         switch appState.engine.modelState {
         case .ready:
             EmptyView()
         case .notPrepared:
-            Card {
+            Card(style: .standard, padding: 12) {
                 HStack(spacing: 12) {
                     Image(systemName: "arrow.down.circle")
-                        .foregroundStyle(Theme.accent)
+                        .foregroundStyle(accent)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("On-device model not loaded")
+                        Text("Model not loaded")
                             .font(.subheadline.weight(.semibold))
-                        Text("Loads automatically when you generate speech (\(appState.engine.precision.shortTitle)).")
+                        Text("Loads automatically when you generate (\(appState.engine.precision.shortTitle)).")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -633,24 +661,24 @@ struct ModelStatusView: View {
                         Task { await appState.engine.prepare() }
                     }
                     .buttonStyle(.bordered)
-                    .tint(Theme.accent)
+                    .controlSize(.small)
+                    .tint(accent)
                 }
             }
         case .preparing:
-            Card {
+            Card(style: .hero, padding: 14) {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 10) {
                         if appState.engine.downloadProgress == nil {
                             ProgressView()
                         }
-                        Text(appState.engine.downloadPhaseText.isEmpty ? "Preparing on-device model" : appState.engine.downloadPhaseText)
+                        Text(appState.engine.downloadPhaseText.isEmpty ? "Preparing model…" : appState.engine.downloadPhaseText)
                             .font(.subheadline.weight(.semibold))
                         Spacer()
                         if let progress = appState.engine.downloadProgress {
                             Text("\(Int((progress * 100).rounded()))%")
-                                .font(.caption.weight(.semibold))
-                                .monospacedDigit()
-                                .foregroundStyle(Theme.accent)
+                                .font(.caption.weight(.bold).monospacedDigit())
+                                .foregroundStyle(accent)
                         }
                         Button("Cancel", role: .destructive) {
                             appState.engine.cancelPrepare()
@@ -659,25 +687,22 @@ struct ModelStatusView: View {
                     }
                     if let progress = appState.engine.downloadProgress {
                         ProgressView(value: progress)
-                            .tint(Theme.accent)
+                            .tint(accent)
                         Text("\(Int((progress * Double(appState.engine.precision.approximateMB)).rounded())) of ~\(appState.engine.precision.approximateMB) MB")
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
-                    Text("First launch downloads the English Pocket TTS pack (\(appState.engine.precision.shortTitle)). After that, everything works offline.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                 }
             }
             .accessibilityElement(children: .combine)
         case .loading:
-            Card {
+            Card(style: .hero, padding: 14) {
                 HStack(spacing: 12) {
                     ProgressView()
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Loading on-device model…")
                             .font(.subheadline.weight(.semibold))
-                        Text("Warming up CoreML models — can take up to a minute on first launch.")
+                        Text("Warming up CoreML — up to a minute on first launch.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -691,7 +716,7 @@ struct ModelStatusView: View {
             .accessibilityElement(children: .combine)
             .accessibilityLabel("Loading on-device model.")
         case .failed(let message):
-            Card {
+            Card(style: .standard, padding: 14) {
                 HStack(spacing: 12) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
@@ -709,13 +734,14 @@ struct ModelStatusView: View {
                             Task { await appState.engine.prepare() }
                         }
                         .buttonStyle(.bordered)
-                        .tint(Theme.accent)
+                        .controlSize(.small)
+                        .tint(accent)
                         if appState.engine.precision == .full {
-                            Button("Use Compact") {
+                            Button("Compact") {
                                 Task { await appState.engine.setPrecision(.compact) }
                             }
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(Theme.accent)
+                            .foregroundStyle(accent)
                         }
                     }
                 }

@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 
 struct CloneView: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.colorScheme) private var colorScheme
     @State private var recorder = AudioRecorder()
 
     @State private var sampleURL: URL?
@@ -15,7 +16,7 @@ struct CloneView: View {
     @State private var isCloning = false
     @State private var isAnalysing = false
     @State private var errorMessage: String?
-    @State private var successMessage: String?
+    @State private var lastCreatedVoiceName: String?
     @FocusState private var isKeyboardFocused: Bool
 
     private let suggestedScript = """
@@ -40,26 +41,34 @@ struct CloneView: View {
             && !recorder.isRecording
     }
 
+    private var currentStep: Int {
+        if canSave || isCloning { return 2 }
+        if sampleURL != nil { return 1 }
+        return 0
+    }
+
     var body: some View {
         NavigationStack {
             ZStack {
                 AppBackground()
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
-                        header
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text("Record or import 5–10 seconds of clear speech. Your sample never leaves this phone.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+
+                        StepIndicator(steps: ["Capture", "Check", "Save"], currentIndex: currentStep)
+                            .padding(.vertical, 4)
+
                         ModelStatusView()
-                        recordCard
-                        importCard
+                        captureCard
+
                         if sampleURL != nil {
                             detailsCard
                         }
-                        if let successMessage {
-                            Label(successMessage, systemImage: "checkmark.circle.fill")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(.green)
-                                .padding(12)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(Color.green.opacity(0.10), in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
+
+                        if let lastCreatedVoiceName {
+                            successCard(voiceName: lastCreatedVoiceName)
                         }
                         if let errorMessage {
                             ErrorBanner(message: errorMessage)
@@ -68,13 +77,21 @@ struct CloneView: View {
                             ErrorBanner(message: recorderError)
                         }
                     }
-                    .padding(.horizontal, 20)
-                    .padding(.top, 16)
-                    .padding(.bottom, 24)
+                    .padding(.horizontal, 18)
+                    .padding(.top, 8)
+                    .padding(.bottom, 28)
                     .animation(.spring(response: 0.35, dampingFraction: 0.85), value: sampleURL)
+                    .animation(.easeInOut(duration: 0.2), value: currentStep)
                 }
             }
-            .navigationTitle("Clone").scrollDismissesKeyboard(.interactively).toolbar { ToolbarItemGroup(placement: .keyboard) { Spacer(); Button("Done") { isKeyboardFocused = false } } }
+            .navigationTitle("Clone")
+            .scrollDismissesKeyboard(.interactively)
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") { isKeyboardFocused = false }
+                }
+            }
             .onAppear {
                 recorder.onActiveURLChange = { url in
                     appState.activeRecordingURL = url
@@ -101,23 +118,47 @@ struct CloneView: View {
         }
     }
 
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("Clone a voice")
-                .font(.system(.title2, design: .rounded).weight(.bold))
-            Text("Record or import 5–10 seconds of clean speech (longer clips use the first 10 s). Cloning happens on this phone — the sample never leaves it.")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
+    private func successCard(voiceName: String) -> some View {
+        let shape = RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+        return HStack(spacing: 12) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.title2)
+                .foregroundStyle(.green)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("“\(voiceName)” is ready")
+                    .font(.subheadline.weight(.bold))
+                Text("Selected privately on-device in Speak.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("Speak") {
+                appState.selectedTab = .speak
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .tint(Theme.adaptiveAccent(for: colorScheme))
         }
+        .padding(14)
+        .background(Color.green.opacity(colorScheme == .dark ? 0.14 : 0.09), in: shape)
+        .overlay(shape.strokeBorder(Color.green.opacity(0.26), lineWidth: 0.8))
     }
 
-    private var recordCard: some View {
-        Card {
+    private var captureCard: some View {
+        let accent = Theme.adaptiveAccent(for: colorScheme)
+        let shape = RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
+        return Card(style: .hero) {
             VStack(alignment: .leading, spacing: 14) {
-                SectionTitle(
-                    title: "Record a sample",
-                    subtitle: "Quiet room, phone 20–30 cm away, natural pace."
-                )
+                HStack {
+                    SectionTitle(
+                        title: sampleURL == nil ? "Capture a voice sample" : "Re-record or replace",
+                        subtitle: "Quiet room · phone 20–30 cm away · natural pace."
+                    )
+                    Spacer()
+                    if recorder.isRecording {
+                        StatusPill(title: "REC", systemImage: "record.circle", tint: .red)
+                    }
+                }
 
                 Text("“\(suggestedScript)”")
                     .font(.subheadline)
@@ -125,37 +166,41 @@ struct CloneView: View {
                     .foregroundStyle(.secondary)
                     .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
+                    .background(Theme.palette.surface(for: .subtle, scheme: colorScheme), in: shape)
+                    .overlay(shape.strokeBorder(Theme.hairlineBorder(for: .subtle, scheme: colorScheme), lineWidth: 0.6))
 
-                WaveformView(isActive: recorder.isRecording, color: .red, level: recorder.level)
+                WaveformView(isActive: recorder.isRecording, color: recorder.isRecording ? .red : nil, level: recorder.level)
                     .frame(maxWidth: .infinity)
 
                 let displayedTime = recorder.isRecording ? recorder.elapsed : min(sampleDuration ?? 0, AudioRecorder.maxDuration)
                 HStack {
-                    Text(timeString(displayedTime))
-                        .font(.title3.monospacedDigit().weight(.semibold))
+                    Text(PocketFormatters.time(displayedTime))
+                        .font(.title3.monospacedDigit().weight(.bold))
                     Text("/ 0:10")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                     Spacer()
                     if recorder.isRecording {
-                        Text(recorder.elapsed < 5 ? "Keep going…" : "Good length")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(recorder.elapsed < 5 ? .orange : .green)
+                        StatusPill(
+                            title: recorder.elapsed < 5 ? "Keep going…" : "Great length",
+                            systemImage: recorder.elapsed < 5 ? "hourglass" : "checkmark",
+                            tint: recorder.elapsed < 5 ? .orange : .green
+                        )
                     }
                 }
                 .accessibilityElement(children: .combine)
-                .accessibilityLabel("Recording time \(timeString(displayedTime)) of 10 seconds")
+                .accessibilityLabel("Recording time \(PocketFormatters.time(displayedTime)) of 10 seconds")
 
                 Button {
                     Task { await toggleRecording() }
                 } label: {
                     HStack(spacing: 8) {
                         Image(systemName: recorder.isRecording ? "stop.fill" : "mic.fill")
+                            .font(.subheadline.weight(.semibold))
                         Text(recorder.isRecording ? "Stop recording" : "Start recording")
-                            .font(.headline)
+                            .font(.headline.weight(.semibold))
                     }
-                    .foregroundStyle(.white)
+                    .foregroundStyle(isCloning ? Color.secondary : (recorder.isRecording ? Color.white : Theme.palette.primaryButtonForeground(for: colorScheme)))
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 14)
                     .background(
@@ -163,54 +208,52 @@ struct CloneView: View {
                             ? AnyShapeStyle(Color(.tertiarySystemFill))
                             : (recorder.isRecording
                                 ? AnyShapeStyle(Color.red.gradient)
-                                : AnyShapeStyle(Theme.gradient)),
-                        in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
+                                : AnyShapeStyle(Theme.gradient(for: colorScheme))),
+                        in: shape
                     )
+                    .shadow(color: (recorder.isRecording ? Color.red : accent).opacity(isCloning ? 0 : 0.28), radius: 12, x: 0, y: 6)
                 }
                 .buttonStyle(PressableButtonStyle())
                 .disabled(isCloning)
                 .sensoryFeedback(.impact(weight: .medium), trigger: recorder.isRecording)
                 .accessibilityLabel(recorder.isRecording ? "Stop recording" : "Start recording")
-            }
-        }
-    }
 
-    private var importCard: some View {
-        Card {
-            HStack(spacing: 12) {
-                Image(systemName: "square.and.arrow.down.fill")
-                    .font(.title3)
-                    .foregroundStyle(.white)
-                    .frame(width: 44, height: 44)
-                    .background(Theme.gradient, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Import audio")
-                        .font(.system(.headline, design: .rounded))
-                    Text("WAV, MP3, M4A and other formats (first 10 s used).")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                HStack {
+                    Spacer()
+                    Button {
+                        isImporting = true
+                    } label: {
+                        Label("Import audio file (WAV, MP3, M4A)", systemImage: "square.and.arrow.down")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(accent)
+                            .padding(.vertical, 4)
+                    }
+                    .disabled(recorder.isRecording || isCloning)
+                    Spacer()
                 }
-                Spacer()
-                Button("Choose file") {
-                    isImporting = true
-                }
-                .buttonStyle(.bordered)
-                .tint(Theme.accent)
-                .disabled(recorder.isRecording || isCloning)
             }
         }
     }
 
     private var detailsCard: some View {
-        Card {
+        let accent = Theme.adaptiveAccent(for: colorScheme)
+        let trimmedName = voiceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shape = RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
+
+        return Card(style: .hero) {
             VStack(alignment: .leading, spacing: 14) {
-                SectionTitle(title: "Your cloned voice")
+                SectionTitle(title: "Review & save")
 
                 HStack(spacing: 12) {
-                    VoiceAvatar(name: voiceName.isEmpty ? "My Voice" : voiceName, isCloned: true)
+                    VoiceAvatar(
+                        name: trimmedName,
+                        size: 46,
+                        isCloned: true,
+                        isPlaceholder: trimmedName.isEmpty
+                    )
                     VStack(alignment: .leading, spacing: 2) {
                         Text(sampleName.isEmpty ? "Reference sample" : sampleName)
-                            .font(.subheadline.weight(.medium))
+                            .font(.subheadline.weight(.semibold))
                             .lineLimit(1)
                         if let sampleDuration {
                             Text(durationDescription(for: sampleDuration))
@@ -226,7 +269,7 @@ struct CloneView: View {
                             Image(systemName: appState.player.isPlaying && appState.player.playingKey == "clone-preview"
                                   ? "stop.circle.fill" : "play.circle.fill")
                                 .font(.title)
-                                .foregroundStyle(Theme.accent)
+                                .foregroundStyle(accent)
                                 .frame(minWidth: 44, minHeight: 44)
                                 .contentShape(Rectangle())
                         }
@@ -235,9 +278,11 @@ struct CloneView: View {
                     }
                 }
 
-                TextField("Name this voice (e.g. My Voice)", text: $voiceName).focused($isKeyboardFocused)
+                TextField("Name this voice (e.g. Alex)", text: $voiceName)
+                    .focused($isKeyboardFocused)
                     .padding(12)
-                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
+                    .background(Theme.palette.surface(for: .subtle, scheme: colorScheme), in: shape)
+                    .overlay(shape.strokeBorder(Theme.hairlineBorder(for: .subtle, scheme: colorScheme), lineWidth: 0.6))
                     .accessibilityLabel("Voice name")
 
                 if isAnalysing {
@@ -249,20 +294,36 @@ struct CloneView: View {
                     }
                 } else if let quality {
                     Label(quality.summary, systemImage: quality.isUsable ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
-                        .font(.caption).foregroundStyle(quality.isUsable ? .green : .orange)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(quality.isUsable ? .green : .orange)
                 } else if sampleURL != nil {
                     Label("This sample couldn't be analysed. Try recording again or choosing another WAV, MP3, or M4A file.", systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption).foregroundStyle(.orange)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
                 }
-                Text("Please read aloud / confirm: \u{201C}\(CloneSafety.consentPhrase)\u{201D}")
-                    .font(.caption).foregroundStyle(.secondary)
-                Toggle(isOn: $hasConsent) {
-                    Text("I confirm the consent statement above")
-                        .font(.subheadline)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Please confirm: “\(CloneSafety.consentPhrase)”")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Toggle(isOn: $hasConsent) {
+                        Text("I confirm the consent statement above")
+                            .font(.subheadline.weight(.medium))
+                    }
+                    .tint(accent)
+                    .disabled(isCloning)
+                    .accessibilityLabel("Consent: this is my voice or I have permission to clone it")
                 }
-                .tint(Theme.accent)
-                .disabled(isCloning)
-                .accessibilityLabel("Consent: this is my voice or I have permission to clone it")
+                .padding(12)
+                .background(Theme.palette.surface(for: .subtle, scheme: colorScheme), in: shape)
+                .overlay(
+                    shape.strokeBorder(
+                        hasConsent
+                            ? AnyShapeStyle(Color.green.opacity(0.32))
+                            : AnyShapeStyle(Theme.hairlineBorder(for: .subtle, scheme: colorScheme)),
+                        lineWidth: 0.7
+                    )
+                )
 
                 PrimaryButton(
                     title: isCloning ? "Cloning on-device…" : "Create cloned voice",
@@ -275,7 +336,7 @@ struct CloneView: View {
                 .accessibilityLabel("Create cloned voice")
 
                 if isCloning {
-                    Text("First clone downloads the voice encoder on-device — this can take a few minutes. Keep PocketVoice open.")
+                    Text("First clone downloads the voice encoder on-device — keep PocketVoice open.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else if let reason = disabledReason {
@@ -303,15 +364,15 @@ struct CloneView: View {
 
     private func durationDescription(for duration: TimeInterval) -> String {
         if duration < 3 {
-            return "\(timeString(duration)) · too short (need at least 3 s)"
+            return "\(PocketFormatters.time(duration)) · too short (need at least 3 s)"
         }
         if duration < 5 {
-            return "\(timeString(duration)) · short — aim for 5–10 s"
+            return "\(PocketFormatters.time(duration)) · short — aim for 5–10 s"
         }
         if duration > 10.5 {
-            return "\(timeString(duration)) · first 10 s will be used"
+            return "\(PocketFormatters.time(duration)) · first 10 s will be used"
         }
-        return "\(timeString(duration)) · good length"
+        return "\(PocketFormatters.time(duration)) · great length"
     }
 
     private func replaceSample(url: URL, duration: TimeInterval?, name: String, isImported: Bool) {
@@ -325,9 +386,9 @@ struct CloneView: View {
         appState.activeCloneURL = url
         sampleDuration = duration
         sampleName = name
-        // Require explicit consent for each new voice sample.
         hasConsent = false
         quality = nil
+        lastCreatedVoiceName = nil
         isAnalysing = true
         let targetURL = url
         Task {
@@ -338,7 +399,6 @@ struct CloneView: View {
             quality = report
             isAnalysing = false
         }
-        if voiceName.isEmpty { voiceName = "My Voice" }
         if isImported && duration == nil {
             errorMessage = "That file's duration couldn't be read. Try a WAV, MP3, or M4A file."
         }
@@ -346,15 +406,13 @@ struct CloneView: View {
 
     private func toggleRecording() async {
         errorMessage = nil
-        successMessage = nil
+        lastCreatedVoiceName = nil
         if recorder.isRecording {
             if let result = recorder.stopRecording() {
                 replaceSample(url: result.url, duration: result.duration, name: "Recorded sample", isImported: false)
             }
         } else {
-            if appState.player.playingKey == "clone-preview" {
-                appState.player.stop()
-            } else if appState.player.isPlaying {
+            if appState.player.playingKey == "clone-preview" || appState.player.isPlaying {
                 appState.player.stop()
             }
             if appState.liveStream.isActive {
@@ -368,7 +426,7 @@ struct CloneView: View {
 
     private func handlePickedImport(_ picked: URL, accessed: Bool) async {
         errorMessage = nil
-        successMessage = nil
+        lastCreatedVoiceName = nil
         defer { if accessed { picked.stopAccessingSecurityScopedResource() } }
         let copy = FileManager.default.temporaryDirectory
             .appendingPathComponent("import-\(UUID().uuidString).\(picked.pathExtension.isEmpty ? "wav" : picked.pathExtension)")
@@ -404,7 +462,7 @@ struct CloneView: View {
         let trimmedName = voiceName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else { return }
         errorMessage = nil
-        successMessage = nil
+        lastCreatedVoiceName = nil
         isCloning = true
         defer { isCloning = false }
 
@@ -417,7 +475,6 @@ struct CloneView: View {
         do {
             AppDirectories.ensureCreated()
             try FileManager.default.copyItem(at: clonedSampleURL, to: referenceDestination)
-            // First clone also downloads the Mimi encoder model.
             try await appState.engine.cloneVoice(
                 referenceURL: referenceDestination,
                 savingTo: voiceDataDestination
@@ -433,8 +490,7 @@ struct CloneView: View {
             )
             appState.voiceStore.add(voice)
             appState.select(voice)
-            successMessage = "“\(voice.name)” is ready — it's selected in Speak. The first clone may have downloaded the voice encoder; everything now works offline."
-            // Reset for the next clone only if the user hasn't started a new sample.
+            lastCreatedVoiceName = voice.name
             if self.sampleURL == clonedSampleURL {
                 if appState.player.playingKey == "clone-preview" {
                     appState.player.stop()
@@ -459,11 +515,5 @@ struct CloneView: View {
             errorMessage = "Cloning failed: \(TTSEngine.friendlyMessage(for: error))"
             TTSEngine.logError(errorMessage ?? error.localizedDescription)
         }
-    }
-
-    private func timeString(_ seconds: TimeInterval) -> String {
-        let safe = seconds.isFinite ? max(0, seconds) : 0
-        let total = Int(safe.rounded())
-        return String(format: "%d:%02d", total / 60, total % 60)
     }
 }

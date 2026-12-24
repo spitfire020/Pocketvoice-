@@ -1,11 +1,11 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Saved clips for offline listening. Generation is on-device, so "offline"
-/// here is explicit storage management: downloaded clips are WAV files in
-/// the app's Documents folder, badged and counted, and play with no network.
+/// Saved clips for offline listening with scannable podcast-style rows,
+/// native swipe actions, and an inline storage summary.
 struct LibraryView: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.colorScheme) private var colorScheme
 
     enum Filter: String, CaseIterable {
         case all = "All"
@@ -56,26 +56,43 @@ struct LibraryView: View {
         return clips
     }
 
+    private var downloadedCount: Int {
+        appState.libraryStore.clips.filter(\.isDownloaded).count
+    }
+
     var body: some View {
+        let accent = Theme.adaptiveAccent(for: colorScheme)
         NavigationStack {
             ZStack {
                 AppBackground()
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 16) {
-                        storageCard
-
+                List {
+                    Section {
                         Picker("Filter", selection: $filter) {
                             ForEach(Filter.allCases, id: \.self) { option in
                                 Text(option.rawValue).tag(option)
                             }
                         }
                         .pickerStyle(.segmented)
+                        .sensoryFeedback(.selection, trigger: filter)
                         .accessibilityLabel("Library filter")
+
+                        HStack(spacing: 8) {
+                            StatusPill(
+                                title: "\(downloadedCount) offline · \(PocketFormatters.bytes(appState.libraryStore.downloadedBytes))",
+                                systemImage: "arrow.down.circle.fill",
+                                tint: accent
+                            )
+                            Spacer()
+                            Text("\(visibleClips.count) \(visibleClips.count == 1 ? "clip" : "clips")")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.top, 2)
 
                         if let noticeMessage {
                             HStack(spacing: 10) {
                                 Image(systemName: "info.circle.fill")
-                                    .foregroundStyle(Theme.accent)
+                                    .foregroundStyle(accent)
                                 Text(noticeMessage)
                                     .font(.subheadline)
                                     .foregroundStyle(.secondary)
@@ -83,58 +100,88 @@ struct LibraryView: View {
                                 Button {
                                     self.noticeMessage = nil
                                 } label: {
-                                    Image(systemName: "xmark.circle.fill")
+                                    Image(systemName: "xmark")
+                                        .font(.caption.weight(.semibold))
                                         .foregroundStyle(.secondary)
-                                        .frame(minWidth: 44, minHeight: 44)
-                                        .contentShape(Rectangle())
+                                        .frame(width: 28, height: 28)
                                 }
+                                .buttonStyle(.plain)
                                 .accessibilityLabel("Dismiss notice")
                             }
                             .padding(12)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Theme.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
+                            .background(accent.opacity(colorScheme == .dark ? 0.14 : 0.09), in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
                         }
 
                         if let errorMessage {
                             ErrorBanner(message: errorMessage)
                         }
+                    }
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                    .listRowInsets(EdgeInsets(top: 6, leading: 18, bottom: 6, trailing: 18))
 
-                        if visibleClips.isEmpty {
-                            Card {
-                                VStack(spacing: 12) {
-                                    EmptyStateView(
-                                        systemImage: !searchText.isEmpty ? "magnifyingglass" : (filter == .favourites ? "star.fill" : "folder.fill"),
-                                        title: emptyTitle,
-                                        message: emptyMessage
-                                    )
-                                    if filter != .all || !searchText.isEmpty {
-                                        Button("Show all clips") {
-                                            filter = .all
-                                            searchText = ""
-                                        }
-                                        .buttonStyle(.borderedProminent)
-                                        .tint(Theme.accent)
-                                        .padding(.bottom, 12)
-                                    } else {
-                                        Button("Generate speech") {
-                                            appState.selectedTab = .speak
-                                        }
-                                        .buttonStyle(.borderedProminent)
-                                        .tint(Theme.accent)
-                                        .padding(.bottom, 12)
+                    if visibleClips.isEmpty {
+                        Card(style: .subtle) {
+                            VStack(spacing: 12) {
+                                EmptyStateView(
+                                    systemImage: !searchText.isEmpty ? "magnifyingglass" : (filter == .favourites ? "star.fill" : "folder.fill"),
+                                    title: emptyTitle,
+                                    message: emptyMessage
+                                )
+                                if filter != .all || !searchText.isEmpty {
+                                    PrimaryButton(title: "Show all clips", systemImage: "line.3.horizontal.decrease.circle") {
+                                        filter = .all
+                                        searchText = ""
                                     }
+                                    .frame(maxWidth: 220)
+                                    .padding(.bottom, 8)
+                                } else {
+                                    PrimaryButton(title: "Generate speech", systemImage: "text.bubble.fill") {
+                                        appState.selectedTab = .speak
+                                    }
+                                    .frame(maxWidth: 220)
+                                    .padding(.bottom, 8)
                                 }
                             }
-                        } else {
-                            ForEach(visibleClips) { clip in
-                                clipCard(clip)
-                            }
+                        }
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                        .listRowInsets(EdgeInsets(top: 8, leading: 18, bottom: 8, trailing: 18))
+                    } else {
+                        ForEach(visibleClips) { clip in
+                            clipRow(clip, accent: accent)
+                                .listRowBackground(Color.clear)
+                                .listRowSeparator(.hidden)
+                                .listRowInsets(EdgeInsets(top: 5, leading: 18, bottom: 5, trailing: 18))
+                                .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                                    Button {
+                                        appState.libraryStore.toggleFavourite(clip)
+                                    } label: {
+                                        Label(clip.isFavourite ? "Unstar" : "Star", systemImage: clip.isFavourite ? "star.slash" : "star.fill")
+                                    }
+                                    .tint(.yellow)
+
+                                    if clip.isDownloaded {
+                                        Button {
+                                            enqueuePlayNext(clip)
+                                        } label: {
+                                            Label("Next", systemImage: "text.line.first.and.arrowtriangle.forward")
+                                        }
+                                        .tint(accent)
+                                    }
+                                }
+                                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                    Button(role: .destructive) {
+                                        clipToDelete = clip
+                                    } label: {
+                                        Label("Delete", systemImage: "trash")
+                                    }
+                                }
                         }
                     }
-                    .padding(.horizontal, 20)
-                    .padding(.top, 16)
-                    .padding(.bottom, 24)
                 }
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
             }
             .navigationTitle("Library")
             .searchable(text: $searchText, prompt: "Search clips")
@@ -147,7 +194,7 @@ struct LibraryView: View {
                             }
                         }
                     } label: {
-                        Image(systemName: "arrow.up.arrow.down")
+                        Image(systemName: "arrow.up.arrow.down.circle")
                     }
                     .accessibilityLabel("Sort clips")
                 }
@@ -213,104 +260,39 @@ struct LibraryView: View {
         if !searchText.isEmpty { return "Try a different search term or clear your filter." }
         switch filter {
         case .all: return "Generate speech in Speak, then save it here for offline listening."
-        case .offline: return "Clips you save for offline listening will appear here and play with no network."
-        case .favourites: return "Tap the star on a clip to keep it here."
+        case .offline: return "Clips you save for offline listening appear here and play with no network."
+        case .favourites: return "Swipe or tap the star on any clip to keep it close."
         }
     }
 
-    private var storageCard: some View {
-        Card {
-            HStack(spacing: 12) {
-                Image(systemName: "arrow.down.circle.fill")
-                    .font(.title2)
-                    .foregroundStyle(Theme.accent)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Offline listening")
-                        .font(.system(.headline, design: .rounded))
-                    Text("\(appState.libraryStore.clips.filter(\.isDownloaded).count) clips downloaded · \(formattedBytes(appState.libraryStore.downloadedBytes)) on this phone. Once the model is downloaded, the whole app works offline.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-            }
-        }
+    private func enqueuePlayNext(_ clip: LibraryClip) {
+        let url = appState.libraryStore.url(for: clip)
+        appState.player.playNext(.init(
+            url: url,
+            key: clip.id.uuidString,
+            title: clip.displayTitle,
+            subtitle: clip.voiceName,
+            text: clip.text,
+            preferredRate: clip.preferredRate
+        ))
     }
 
-    private func clipCard(_ clip: LibraryClip) -> some View {
+    private func clipRow(_ clip: LibraryClip, accent: Color) -> some View {
         let url = appState.libraryStore.url(for: clip)
         let isCurrent = appState.player.playingKey == clip.id.uuidString
+        let isPlayingThis = isCurrent && appState.player.isPlaying
         let isConverting = appState.libraryStore.convertingIDs.contains(clip.id)
         let isRegenerating = regeneratingID == clip.id
         let isBusy = isConverting || isRegenerating
-        return Card {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .top, spacing: 12) {
-                    VoiceAvatar(name: clip.voiceName, size: 42, isCloned: clip.voiceID != nil)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(clip.displayTitle)
-                            .font(.system(.headline, design: .rounded))
-                            .lineLimit(2)
-                        Text(clipMeta(clip))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                    }
-                    Spacer()
+        let isM4A = clip.filename.lowercased().hasSuffix(".m4a")
+
+        return Card(style: isCurrent ? .hero : .standard, padding: 12) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 12) {
+                    // Leading circular play / download button.
                     Button {
-                        appState.libraryStore.toggleFavourite(clip)
-                    } label: {
-                        Image(systemName: clip.isFavourite ? "star.fill" : "star")
-                            .foregroundStyle(clip.isFavourite ? .yellow : .secondary)
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel(clip.isFavourite ? "Remove from favourites" : "Add to favourites")
-                }
-
-                if isCurrent && appState.player.isPlaying {
-                    WaveformView(isActive: true, barCount: 24)
-                        .frame(maxWidth: .infinity)
-                        .transition(.opacity)
-                }
-
-                HStack(spacing: 8) {
-                    if clip.isDownloaded {
-                        Label("Offline", systemImage: "arrow.down.circle.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.green)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Color.green.opacity(0.12), in: Capsule())
-                    } else {
-                        Label("Not downloaded", systemImage: "icloud.slash")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Color.secondary.opacity(0.12), in: Capsule())
-                    }
-                    if clip.lastPosition > 1 && clip.isDownloaded {
-                        Text("Resume at \(timeString(clip.lastPosition))")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    if let size = appState.libraryStore.fileSize(of: clip) {
-                        Text(formattedBytes(size))
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                if clip.isDownloaded, clip.lastPosition > 1, let duration = clip.durationSeconds, duration > 0 {
-                    ProgressView(value: min(clip.lastPosition, duration), total: duration)
-                        .tint(Theme.accent)
-                        .accessibilityLabel("Playback progress \(Int((min(clip.lastPosition, duration) / duration * 100).rounded())) percent")
-                }
-
-                HStack(spacing: 10) {
-                    if clip.isDownloaded {
-                        Button {
+                        if clip.isDownloaded {
+                            guard !isConverting else { return }
                             appState.player.toggle(
                                 url: url,
                                 key: clip.id.uuidString,
@@ -321,142 +303,206 @@ struct LibraryView: View {
                                 preferredRate: clip.preferredRate
                             )
                             Task { await fillDurationIfNeeded(clip) }
-                        } label: {
-                            if isConverting {
-                                HStack(spacing: 6) {
-                                    ProgressView().controlSize(.small)
-                                    Text("Converting…")
-                                }
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 8)
-                            } else {
-                                Label(
-                                    isCurrent && appState.player.isPlaying ? "Pause" : "Play",
-                                    systemImage: isCurrent && appState.player.isPlaying ? "pause.fill" : "play.fill"
-                                )
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 8)
-                            }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(Theme.accent)
-                        .disabled(isConverting)
-                    } else {
-                        Button {
+                        } else {
                             Task { await regenerate(clip) }
-                        } label: {
-                            if isRegenerating {
-                                ProgressView()
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 8)
+                        }
+                    } label: {
+                        ZStack {
+                            Circle()
+                                .fill(
+                                    isPlayingThis
+                                        ? AnyShapeStyle(Theme.gradient(for: colorScheme))
+                                        : AnyShapeStyle(accent.opacity(colorScheme == .dark ? 0.18 : 0.11))
+                                )
+                                .frame(width: 44, height: 44)
+                            if isBusy {
+                                ProgressView().controlSize(.small).tint(isPlayingThis ? .white : accent)
+                            } else if clip.isDownloaded {
+                                Image(systemName: isPlayingThis ? "pause.fill" : "play.fill")
+                                    .font(.subheadline.weight(.bold))
+                                    .foregroundStyle(isPlayingThis ? Theme.palette.primaryButtonForeground(for: colorScheme) : accent)
                             } else {
-                                Label("Download again", systemImage: "arrow.down.circle")
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 8)
+                                Image(systemName: "arrow.down")
+                                    .font(.subheadline.weight(.bold))
+                                    .foregroundStyle(accent)
                             }
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(Theme.accent)
-                        .disabled(regeneratingID != nil)
                     }
+                    .buttonStyle(PressableButtonStyle())
+                    .disabled(isConverting || (!clip.isDownloaded && regeneratingID != nil))
+                    .accessibilityLabel(clip.isDownloaded ? (isPlayingThis ? "Pause \(clip.displayTitle)" : "Play \(clip.displayTitle)") : "Download \(clip.displayTitle)")
+
+                    // Body tap opens full PlayerView.
+                    Button {
+                        guard clip.isDownloaded, !isConverting else { return }
+                        if !isCurrent {
+                            appState.player.play(
+                                url: url,
+                                key: clip.id.uuidString,
+                                title: clip.displayTitle,
+                                subtitle: clip.voiceName,
+                                startAt: clip.lastPosition,
+                                text: clip.text,
+                                preferredRate: clip.preferredRate
+                            )
+                            Task { await fillDurationIfNeeded(clip) }
+                        }
+                        appState.presentPlayer = true
+                    } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 5) {
+                                Text(clip.displayTitle)
+                                    .font(.system(.subheadline, design: .rounded).weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+                                if clip.isFavourite {
+                                    Image(systemName: "star.fill")
+                                        .font(.caption2)
+                                        .foregroundStyle(.yellow)
+                                }
+                            }
+                            Text(clipMeta(clip))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            HStack(spacing: 6) {
+                                if clip.isDownloaded {
+                                    StatusPill(title: isM4A ? "M4A" : "Offline", systemImage: "arrow.down.circle.fill", tint: .green)
+                                } else {
+                                    StatusPill(title: "Not downloaded", systemImage: "icloud.slash", tint: .secondary)
+                                }
+                                if clip.lastPosition > 1 && clip.isDownloaded {
+                                    Text("Resume \(PocketFormatters.time(clip.lastPosition))")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(accent)
+                                }
+                                if let size = appState.libraryStore.fileSize(of: clip) {
+                                    Text(PocketFormatters.bytes(size))
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.tertiary)
+                                }
+                            }
+                            .padding(.top, 2)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
 
                     Menu {
-                        if clip.isDownloaded {
-                            Button {
-                                appState.player.playNext(.init(
-                                    url: url,
-                                    key: clip.id.uuidString,
-                                    title: clip.displayTitle,
-                                    subtitle: clip.voiceName,
-                                    text: clip.text,
-                                    preferredRate: clip.preferredRate
-                                ))
-                            } label: {
-                                Label("Play next", systemImage: "text.line.first.and.arrowtriangle.forward")
-                            }
-                            .disabled(isBusy)
-                            Button {
-                                appState.player.enqueue(.init(
-                                    url: url,
-                                    key: clip.id.uuidString,
-                                    title: clip.displayTitle,
-                                    subtitle: clip.voiceName,
-                                    text: clip.text,
-                                    preferredRate: clip.preferredRate
-                                ))
-                            } label: {
-                                Label("Add to queue", systemImage: "list.bullet")
-                            }
-                            .disabled(isBusy)
-                            ShareLink(item: url) {
-                                Label("Share audio", systemImage: "square.and.arrow.up")
-                            }
-                            .disabled(isBusy)
-                            if clip.filename.lowercased().hasSuffix(".wav") {
-                                Button {
-                                    errorMessage = nil
-                                    noticeMessage = nil
-                                    Task {
-                                        do {
-                                            try await appState.convertClipToM4A(clip)
-                                            noticeMessage = "Converted to compact M4A."
-                                        } catch {
-                                            errorMessage = "M4A conversion failed: \(error.localizedDescription)"
-                                        }
-                                    }
-                                } label: {
-                                    Label(isConverting ? "Converting…" : "Convert to M4A (compact)", systemImage: "arrow.down.circle")
-                                }
-                                .disabled(isBusy)
-                            }
-                            Button {
-                                clipToExport = clip
-                            } label: {
-                                Label("Save to Files", systemImage: "folder")
-                            }
-                            .disabled(isBusy)
-                        }
-                        Button {
-                            renameText = clip.displayTitle
-                            clipToRename = clip
-                        } label: {
-                            Label("Rename", systemImage: "pencil")
-                        }
-                        if clip.isDownloaded {
-                            Button(role: .destructive) {
-                                appState.deleteClipDownload(clip)
-                            } label: {
-                                Label("Delete downloaded copy", systemImage: "arrow.down.circle.dotted")
-                            }
-                            .disabled(isBusy)
-                        }
-                        Button(role: .destructive) {
-                            clipToDelete = clip
-                        } label: {
-                            Label("Delete clip", systemImage: "trash")
-                        }
-                        .disabled(isBusy)
+                        clipMenuContent(clip: clip, url: url, isBusy: isBusy, isConverting: isConverting)
                     } label: {
-                        Image(systemName: "ellipsis.circle")
-                            .font(.title3)
-                            .foregroundStyle(Theme.accent)
-                            .frame(minWidth: 44, minHeight: 44)
+                        Image(systemName: "ellipsis")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 34, height: 44)
                             .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
                     .accessibilityLabel("More actions for \(clip.displayTitle)")
+                }
+
+                if clip.isDownloaded, clip.lastPosition > 1, let duration = clip.durationSeconds, duration > 0 {
+                    ProgressView(value: min(clip.lastPosition, duration), total: duration)
+                        .tint(accent)
+                        .accessibilityLabel("Playback progress \(Int((min(clip.lastPosition, duration) / duration * 100).rounded())) percent")
                 }
             }
         }
-        .animation(.easeInOut(duration: 0.25), value: isCurrent)
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                .strokeBorder(isCurrent ? accent.opacity(0.55) : .clear, lineWidth: 1.25)
+        )
+        .animation(.easeInOut(duration: 0.2), value: isCurrent)
+    }
+
+    @ViewBuilder
+    private func clipMenuContent(clip: LibraryClip, url: URL, isBusy: Bool, isConverting: Bool) -> some View {
+        Button {
+            appState.libraryStore.toggleFavourite(clip)
+        } label: {
+            Label(clip.isFavourite ? "Unfavourite" : "Favourite", systemImage: clip.isFavourite ? "star.slash" : "star")
+        }
+        if clip.isDownloaded {
+            Button {
+                enqueuePlayNext(clip)
+            } label: {
+                Label("Play next", systemImage: "text.line.first.and.arrowtriangle.forward")
+            }
+            .disabled(isBusy)
+            Button {
+                appState.player.enqueue(.init(
+                    url: url,
+                    key: clip.id.uuidString,
+                    title: clip.displayTitle,
+                    subtitle: clip.voiceName,
+                    text: clip.text,
+                    preferredRate: clip.preferredRate
+                ))
+            } label: {
+                Label("Add to queue", systemImage: "list.bullet")
+            }
+            .disabled(isBusy)
+            ShareLink(item: url) {
+                Label("Share audio", systemImage: "square.and.arrow.up")
+            }
+            .disabled(isBusy)
+            if clip.filename.lowercased().hasSuffix(".wav") {
+                Button {
+                    errorMessage = nil
+                    noticeMessage = nil
+                    Task {
+                        do {
+                            try await appState.convertClipToM4A(clip)
+                            noticeMessage = "Converted to compact M4A."
+                        } catch {
+                            errorMessage = "M4A conversion failed: \(error.localizedDescription)"
+                        }
+                    }
+                } label: {
+                    Label(isConverting ? "Converting…" : "Convert to M4A (compact)", systemImage: "arrow.down.circle")
+                }
+                .disabled(isBusy)
+            }
+            Button {
+                clipToExport = clip
+            } label: {
+                Label("Save to Files", systemImage: "folder")
+            }
+            .disabled(isBusy)
+        }
+        Button {
+            renameText = clip.displayTitle
+            clipToRename = clip
+        } label: {
+            Label("Rename", systemImage: "pencil")
+        }
+        if clip.isDownloaded {
+            Button(role: .destructive) {
+                appState.deleteClipDownload(clip)
+            } label: {
+                Label("Delete downloaded copy", systemImage: "arrow.down.circle.dotted")
+            }
+            .disabled(isBusy)
+        }
+        Button(role: .destructive) {
+            clipToDelete = clip
+        } label: {
+            Label("Delete clip", systemImage: "trash")
+        }
+        .disabled(isBusy)
     }
 
     private func clipMeta(_ clip: LibraryClip) -> String {
-        var parts = [clip.voiceName, clip.createdAt.formatted(date: .abbreviated, time: .shortened)]
+        var parts = [clip.voiceName]
         if let duration = clip.durationSeconds {
-            parts.append(timeString(duration))
+            parts.append(PocketFormatters.time(duration))
         }
-        if let sourceURL = clip.sourceURL, let host = URL(string: sourceURL)?.host {
-            parts.append(host)
+        if let domain = PocketFormatters.cleanDomain(from: clip.sourceURL) {
+            parts.append(domain)
+        } else {
+            parts.append(clip.createdAt.formatted(date: .abbreviated, time: .omitted))
         }
         return parts.joined(separator: " · ")
     }
@@ -478,7 +524,6 @@ struct LibraryView: View {
            let cloned = appState.voiceStore.clonedVoices.first(where: { $0.id == voiceID }) {
             return (cloned, false)
         }
-        // Fallback by name only for legacy clips created before voiceID/voicePresetID were saved.
         if clip.voiceID == nil && clip.voicePresetID == nil,
            let match = appState.voiceStore.allVoices.first(where: { $0.name == clip.voiceName }) {
             return (match, false)
@@ -486,7 +531,6 @@ struct LibraryView: View {
         return (PresetVoices.defaultVoice, true)
     }
 
-    /// Regenerates a deleted download from the stored text and original voice.
     private func regenerate(_ clip: LibraryClip) async {
         errorMessage = nil
         noticeMessage = nil
@@ -522,19 +566,6 @@ struct LibraryView: View {
             .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
         if cleaned.isEmpty { return "PocketVoice clip" }
         return String(cleaned.prefix(80))
-    }
-
-    private func formattedBytes(_ bytes: Int64) -> String {
-        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
-    }
-
-    private func timeString(_ seconds: TimeInterval) -> String {
-        let safe = seconds.isFinite ? max(0, seconds) : 0
-        let total = Int(safe.rounded())
-        if total >= 3600 {
-            return String(format: "%d:%02d:%02d", total / 3600, (total % 3600) / 60, total % 60)
-        }
-        return String(format: "%d:%02d", total / 60, total % 60)
     }
 }
 

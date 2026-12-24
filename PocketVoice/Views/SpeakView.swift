@@ -4,10 +4,50 @@ import UniformTypeIdentifiers
 
 struct SpeakView: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.colorScheme) private var colorScheme
+
+    private struct DraftSnapshot {
+        var text: String
+        var urlText: String
+        var extractedSource: ExtractedArticle?
+        var importedTitle: String?
+        var importedSourceURL: String?
+    }
+
+    private struct StarterPrompt: Identifiable {
+        let id: String
+        let label: String
+        let icon: String
+        let text: String
+        var enableDialogue: Bool = false
+    }
+
+    private let starterPrompts: [StarterPrompt] = [
+        StarterPrompt(
+            id: "briefing",
+            label: "Morning briefing",
+            icon: "sun.horizon.fill",
+            text: "Good morning! Here is your quick focus note for today. Start with the single task that matters most, silence distractions for forty-five minutes, and take a real break before lunch."
+        ),
+        StarterPrompt(
+            id: "story",
+            label: "Expressive story",
+            icon: "sparkles",
+            text: "The harbor was quiet before sunrise, save for the soft creak of wooden masts and the distant hum of a ferry returning home. [pause 0.8s] Then, all at once, the first warm band of light spilled across the water."
+        ),
+        StarterPrompt(
+            id: "dialogue",
+            label: "Two-voice dialogue",
+            icon: "person.2.wave.2.fill",
+            text: "A: Did you hear that the whole voice runs completely offline on the phone?\nB: Yeah! No cloud, no waiting on a server, and you can even follow every sentence live.",
+            enableDialogue: true
+        ),
+    ]
 
     @State private var text = ""
     @State private var urlText = ""
     @State private var showURLField = false
+    @State private var showControlsSheet = false
     @State private var isExtracting = false
     @State private var extractTask: Task<Void, Never>?
     @State private var activeExtractID: UUID?
@@ -36,6 +76,8 @@ struct SpeakView: View {
     @State private var errorMessage: String?
     @State private var retryAction: (() -> Void)?
     @State private var noticeMessage: String?
+    @State private var undoDraft: DraftSnapshot?
+    @State private var undoClearTask: Task<Void, Never>?
     @State private var isImportingText = false
     @State private var isImportingDocument = false
     @State private var importTask: Task<Void, Never>?
@@ -51,6 +93,7 @@ struct SpeakView: View {
 
     private let maxCharacters = ArticleExtractor.maxCharacters
     private static let maxImportBytes = 2_000_000
+    private let previewSpeeds: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 3.5, 4.0]
 
     private var activeSourceTitle: String? {
         extractedSource?.title ?? importedTitle
@@ -61,14 +104,33 @@ struct SpeakView: View {
     }
 
     private var activeSourceDomain: String? {
-        if let domain = extractedSource?.domain {
-            return domain
+        extractedSource?.domain ?? PocketFormatters.cleanDomain(from: importedSourceURL)
+    }
+
+    private var selectedPolish: VoicePolishPreset {
+        VoicePolishPreset(rawValue: voicePolishRaw) ?? .natural
+    }
+
+    private var trimmedText: String {
+        text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var voiceControls: VoiceControls {
+        VoiceControls(speed: voiceSpeed, pitchSemitones: voicePitch)
+    }
+
+    private var usesVoiceControls: Bool {
+        !voiceControls.isDefault || dialogueMode || SpeechMarkup.containsMarkup(trimmedText)
+    }
+
+    private var shouldShowStickyGenerateBar: Bool {
+        if isGenerating { return true }
+        guard !trimmedText.isEmpty else { return false }
+        // Step out of the way when the generated clip matches the editor so NowPlayingBar doesn't stack.
+        if generatedURL != nil && trimmedText == generatedText {
+            return false
         }
-        guard let importedSourceURL,
-              let host = URL(string: importedSourceURL)?.host else {
-            return nil
-        }
-        return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+        return true
     }
 
     private func voiceKey(for voice: VoiceProfile) -> String {
@@ -87,210 +149,121 @@ struct SpeakView: View {
             ?? PresetVoices.all[1]
     }
 
+    private var isSpeakPreviewLoaded: Bool {
+        appState.player.playingKey == "speak-preview" && appState.player.currentURL == generatedURL
+    }
+
+    private var isSpeakPreviewPlaying: Bool {
+        isSpeakPreviewLoaded && appState.player.isPlaying
+    }
+
+    private var sentenceProgress: Double? {
+        guard isSpeakPreviewLoaded,
+              appState.player.duration.isFinite,
+              appState.player.currentTime.isFinite,
+              appState.player.duration > 0 else { return nil }
+        return min(1, max(0, appState.player.currentTime / appState.player.duration))
+    }
+
+    private var liveSentenceProgress: Double? {
+        guard appState.liveStream.isActive else { return nil }
+        let estimated = max(appState.liveStream.estimatedDuration, generationProgress?.estimatedTotalAudioSeconds ?? 0)
+        guard estimated.isFinite, estimated > 0 else { return nil }
+        return min(1, max(0, appState.liveStream.elapsedSeconds / estimated))
+    }
+
     var body: some View {
+        let accent = Theme.adaptiveAccent(for: colorScheme)
         NavigationStack {
             ZStack {
                 AppBackground()
                 ScrollViewReader { proxy in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
-                        header
-                        ModelStatusView()
-                        voiceCard
-                        urlSection
-                        editorCard
-                        voiceControlsCard
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 14) {
+                            ModelStatusView()
+                            topVoiceAndControlsRow
+                            editorCard
+                            controlsChipStrip
 
-                        if ArticleExtractor.looksLikeSingleURL(text) && extractedSource == nil {
-                            extractSuggestion
-                        }
-
-                        Toggle(isOn: $streamWhileGenerating) {
-                            Label("Play audio live while generating", systemImage: "dot.radiowaves.left.and.right")
-                                .font(.subheadline)
-                        }
-                        .tint(Theme.accent)
-                        .accessibilityLabel("Play audio live while generating")
-
-                        if isGenerating {
-                            Card {
-                                VStack(alignment: .leading, spacing: 10) {
-                                    HStack(spacing: 8) {
-                                        if let p = generationProgress, p.chunkTotal > 1 {
-                                            Text("Generating part \(min(p.chunkDone + 1, p.chunkTotal)) of \(p.chunkTotal)…")
-                                                .font(.subheadline.weight(.semibold))
-                                        } else if let chunkProgress, chunkProgress.total > 1 {
-                                            Text("Generating part \(min(chunkProgress.done + 1, chunkProgress.total)) of \(chunkProgress.total)…")
-                                                .font(.subheadline.weight(.semibold))
-                                        } else if appState.liveStream.isActive {
-                                            Text(appState.liveStream.isPaused ? "Live playback paused" : "Streaming audio live…")
-                                                .font(.subheadline.weight(.semibold))
-                                        } else {
-                                            Text("Generating speech…")
-                                                .font(.subheadline.weight(.semibold))
-                                        }
-                                        Spacer()
-                                        Text("\(Int(((generationProgress?.fraction ?? 0) * 100).rounded()))%")
-                                            .font(.caption.weight(.semibold).monospacedDigit())
-                                            .foregroundStyle(Theme.accent)
-                                    }
-
-                                    ProgressView(value: min(1, max(0, generationProgress?.fraction ?? 0)), total: 1)
-                                        .tint(Theme.accent)
-
-                                    HStack {
-                                        if let p = generationProgress {
-                                            if p.fraction >= 0.96 {
-                                                Text("Finishing up…")
-                                            } else if let eta = p.etaSeconds {
-                                                Text(formatETA(eta))
-                                            } else {
-                                                Text("Estimating time…")
-                                            }
-                                            Spacer()
-                                            let speedSuffix = p.speedRTFx.map { " · \(String(format: "%.1f×", $0)) speed" } ?? ""
-                                            Text("\(formatElapsed(p.elapsedSeconds)) elapsed\(speedSuffix)")
-                                                .monospacedDigit()
-                                        } else {
-                                            Text("Estimating time…")
-                                            Spacer()
-                                        }
-                                    }
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-
-                                    HStack(spacing: 10) {
-                                        if appState.liveStream.isActive {
-                                            Button {
-                                                if appState.liveStream.isPaused {
-                                                    appState.liveStream.resume()
-                                                } else {
-                                                    appState.liveStream.pause()
-                                                }
-                                            } label: {
-                                                Label(
-                                                    appState.liveStream.isPaused ? "Resume" : "Pause",
-                                                    systemImage: appState.liveStream.isPaused ? "play.fill" : "pause.fill"
-                                                )
-                                                .frame(maxWidth: .infinity)
-                                            }
-                                            .buttonStyle(.borderedProminent)
-                                            .tint(Theme.accent)
-                                        }
-                                        Button(role: .destructive) {
-                                            appState.liveStream.stop()
-                                            generationTask?.cancel()
-                                        } label: {
-                                            Label(appState.liveStream.isActive ? "Stop" : "Cancel generation", systemImage: "stop.fill")
-                                                .frame(maxWidth: appState.liveStream.isActive ? .infinity : nil)
-                                        }
-                                        .buttonStyle(.bordered)
-                                    }
-
-                                    if appState.liveStream.isActive && !activeGenerationText.isEmpty {
-                                        TranscriptHighlightView(
-                                            text: activeGenerationText,
-                                            progress: liveSentenceProgress,
-                                            compact: true,
-                                            hintText: "Live preview — full controls appear when complete."
-                                        )
-                                    }
-                                }
+                            if showURLField {
+                                urlCard
+                                    .transition(.opacity.combined(with: .move(edge: .top)))
+                            } else if ArticleExtractor.looksLikeSingleURL(text) && extractedSource == nil {
+                                extractSuggestion
                             }
-                            .transition(.opacity)
-                        } else if appState.liveStream.isActive {
-                            Card {
-                                VStack(alignment: .leading, spacing: 10) {
-                                    HStack(spacing: 12) {
-                                        WaveformView(isActive: !appState.liveStream.isPaused, barCount: 12)
-                                            .frame(width: 48)
-                                        Text(appState.liveStream.isPaused ? "Live playback paused" : "Finishing live playback…")
-                                            .font(.subheadline.weight(.medium))
-                                        Spacer()
-                                        Button {
-                                            if appState.liveStream.isPaused {
-                                                appState.liveStream.resume()
-                                            } else {
-                                                appState.liveStream.pause()
-                                            }
-                                        } label: {
-                                            Image(systemName: appState.liveStream.isPaused ? "play.fill" : "pause.fill")
-                                        }
-                                        .buttonStyle(.borderedProminent)
-                                        .tint(Theme.accent)
-                                        .accessibilityLabel(appState.liveStream.isPaused ? "Resume live playback" : "Pause live playback")
-                                        Button("Stop") {
-                                            appState.liveStream.stop()
-                                        }
-                                        .buttonStyle(.bordered)
-                                        .tint(Theme.accent)
-                                    }
-                                    if !activeGenerationText.isEmpty {
-                                        TranscriptHighlightView(
-                                            text: activeGenerationText,
-                                            progress: liveSentenceProgress,
-                                            compact: true,
-                                            hintText: "Live preview — full controls appear when complete."
-                                        )
-                                    }
-                                }
+
+                            if let undoDraft {
+                                undoClearBanner(undoDraft)
+                                    .transition(.opacity.combined(with: .move(edge: .top)))
                             }
-                            .transition(.opacity)
-                        }
 
-                        if let generatedURL {
-                            resultCard(url: generatedURL)
-                                .id("generatedResult")
-                                .transition(.move(edge: .bottom).combined(with: .opacity))
-                        }
-
-                        if let noticeMessage {
-                            HStack(alignment: .top, spacing: 10) {
-                                Image(systemName: "info.circle.fill")
-                                    .foregroundStyle(Theme.accent)
-                                Text(noticeMessage)
-                                    .font(.subheadline)
-                                Spacer()
-                                Button {
-                                    self.noticeMessage = nil
-                                } label: {
-                                    Image(systemName: "xmark")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.secondary)
-                                        .frame(width: 28, height: 28)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("Dismiss notice")
+                            if isGenerating || appState.liveStream.isActive {
+                                generationStatusCard
+                                    .transition(.opacity)
                             }
-                            .padding(12)
-                            .background(Theme.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
-                        }
 
-                        if let errorMessage {
-                            ErrorBanner(
-                                message: errorMessage,
-                                actionTitle: retryAction == nil ? nil : "Try again",
-                                action: retryAction
-                            )
+                            if let generatedURL {
+                                resultCard(url: generatedURL)
+                                    .id("generatedResult")
+                                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                            }
+
+                            if let noticeMessage {
+                                noticeBanner(noticeMessage, accent: accent)
+                            }
+
+                            if let errorMessage {
+                                ErrorBanner(
+                                    message: errorMessage,
+                                    actionTitle: retryAction == nil ? nil : "Try again",
+                                    action: retryAction
+                                )
+                            }
+                        }
+                        .padding(.horizontal, 18)
+                        .padding(.top, 8)
+                        .padding(.bottom, 28)
+                        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: generatedURL)
+                        .animation(.easeInOut(duration: 0.22), value: isGenerating)
+                        .animation(.easeInOut(duration: 0.22), value: showURLField)
+                        .animation(.easeInOut(duration: 0.2), value: undoDraft != nil)
+                    }
+                    .onChange(of: generatedURL) { _, newValue in
+                        if newValue != nil {
+                            withAnimation { proxy.scrollTo("generatedResult", anchor: .bottom) }
                         }
                     }
-                    .padding(.horizontal, 20)
-                    .padding(.top, 16)
-                    .padding(.bottom, 24)
-                    .animation(.spring(response: 0.35, dampingFraction: 0.85), value: generatedURL)
-                    .animation(.easeInOut(duration: 0.25), value: isGenerating)
-                }
-                .onChange(of: generatedURL) { _, newValue in
-                    if newValue != nil {
-                        withAnimation { proxy.scrollTo("generatedResult", anchor: .bottom) }
-                    }
-                }
                 }
             }
             .safeAreaInset(edge: .bottom) { stickyGenerateBar }
-            .navigationTitle("Speak").scrollDismissesKeyboard(.interactively).toolbar { ToolbarItemGroup(placement: .keyboard) { Spacer(); Button("Done") { isKeyboardFocused = false } } }
+            .navigationTitle("Speak")
             .navigationBarTitleDisplayMode(.large)
+            .scrollDismissesKeyboard(.interactively)
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") { isKeyboardFocused = false }
+                }
+            }
+            .sheet(isPresented: $showControlsSheet) {
+                SpeakControlsSheet(
+                    voiceSpeed: $voiceSpeed,
+                    voicePitch: $voicePitch,
+                    dialogueMode: $dialogueMode,
+                    dialogueVoiceKey: $dialogueVoiceKey,
+                    voicePolishRaw: $voicePolishRaw,
+                    streamWhileGenerating: $streamWhileGenerating,
+                    usesVoiceControls: usesVoiceControls,
+                    resolvedDialogueVoice: resolvedDialogueVoice,
+                    voiceKeyProvider: voiceKey(for:),
+                    onInsertMarkup: { snippet in
+                        appendSnippet(snippet)
+                    }
+                )
+                .environment(appState)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+            }
             .fileImporter(
                 isPresented: $isImportingText,
                 allowedContentTypes: [.plainText, .text, .pdf, .image, DocumentImporter.epubType, UTType(filenameExtension: "docx") ?? .data],
@@ -324,10 +297,12 @@ struct SpeakView: View {
             }
             .onAppear {
                 consumePendingDeepLink()
-                // Deferred model load: after first frame, only when Speak is shown.
                 if appState.engine.modelState == .notPrepared {
                     Task { await appState.engine.prepare() }
                 }
+            }
+            .onDisappear {
+                undoClearTask?.cancel()
             }
             .onChange(of: appState.pendingExtractURL) { _, _ in
                 consumePendingDeepLink()
@@ -340,47 +315,888 @@ struct SpeakView: View {
                     extractedSource = nil
                 }
             }
+            .sensoryFeedback(.success, trigger: savedToLibrary) { _, newValue in newValue }
         }
     }
 
-    @ViewBuilder
-    private var stickyGenerateBar: some View {
-        if !trimmedText.isEmpty || isGenerating {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(appState.selectedVoice.name)
+    // MARK: - Top Voice & Controls Row
+
+    private var topVoiceAndControlsRow: some View {
+        let shape = Capsule()
+        return HStack(spacing: 10) {
+            Menu {
+                Section("Preset voices") {
+                    ForEach(PresetVoices.all) { voice in
+                        Button {
+                            appState.select(voice)
+                        } label: {
+                            if appState.isSelected(voice) {
+                                Label(voice.name, systemImage: "checkmark")
+                            } else {
+                                Text(voice.name)
+                            }
+                        }
+                    }
+                }
+                if !appState.voiceStore.clonedVoices.isEmpty {
+                    Section("My cloned voices") {
+                        ForEach(appState.voiceStore.clonedVoices) { voice in
+                            Button {
+                                appState.select(voice)
+                            } label: {
+                                if appState.isSelected(voice) {
+                                    Label(voice.name, systemImage: "checkmark")
+                                } else {
+                                    Text(voice.name)
+                                }
+                            }
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    VoiceAvatar(
+                        name: appState.selectedVoice.name,
+                        size: 30,
+                        isCloned: appState.selectedVoice.isCloned
+                    )
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(appState.selectedVoice.name)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text(appState.selectedVoice.isCloned ? "Cloned" : "Preset")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.leading, 2)
+                }
+                .padding(.leading, 6)
+                .padding(.trailing, 12)
+                .padding(.vertical, 6)
+                .frame(minHeight: 44)
+                .background(Theme.palette.surface(for: .standard, scheme: colorScheme), in: shape)
+                .overlay(shape.strokeBorder(Theme.hairlineBorder(for: .standard, scheme: colorScheme), lineWidth: 0.75))
+            }
+            .accessibilityLabel("Voice: \(appState.selectedVoice.name). Tap to change.")
+
+            Spacer(minLength: 4)
+
+            Button {
+                showControlsSheet = true
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "slider.horizontal.3")
                         .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
+                    Text("Controls")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .foregroundStyle(usesVoiceControls ? Theme.adaptiveAccent(for: colorScheme) : .primary)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .frame(minHeight: 44)
+                .background(
+                    usesVoiceControls
+                        ? Theme.adaptiveAccent(for: colorScheme).opacity(colorScheme == .dark ? 0.18 : 0.11)
+                        : Theme.palette.surface(for: .standard, scheme: colorScheme),
+                    in: shape
+                )
+                .overlay(
+                    shape.strokeBorder(
+                        usesVoiceControls
+                            ? Theme.adaptiveAccent(for: colorScheme).opacity(0.32)
+                            : Color.clear,
+                        lineWidth: 0.75
+                    )
+                )
+            }
+            .buttonStyle(PressableButtonStyle())
+            .accessibilityLabel("Open voice and audio controls")
+        }
+    }
+
+    // MARK: - Hero Editor
+
+    private var editorCard: some View {
+        let accent = Theme.adaptiveAccent(for: colorScheme)
+        return Card(style: .hero, padding: 14) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
                     Text(wordCountSummary)
-                        .font(.caption)
+                        .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                    Spacer()
+                    Menu {
+                        Button {
+                            pasteFromClipboard()
+                        } label: {
+                            Label("Paste from clipboard", systemImage: "doc.on.clipboard")
+                        }
+                        .disabled(isExtracting)
+                        Button {
+                            isImportingText = true
+                        } label: {
+                            Label("File (.txt, .md, .pdf, .docx, .epub, image)", systemImage: "doc.badge.plus")
+                        }
+                        if DocumentScanView.isAvailable {
+                            Button {
+                                isScanningDocument = true
+                            } label: {
+                                Label("Scan pages with camera", systemImage: "doc.viewfinder")
+                            }
+                        }
+                        Button {
+                            withAnimation { showURLField = true }
+                        } label: {
+                            Label("Extract from URL", systemImage: "link")
+                        }
+                    } label: {
+                        Label(isImportingDocument ? "Importing…" : "Import", systemImage: "plus.circle.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(accent)
+                    }
+                    .disabled(isImportingDocument)
+                    .accessibilityLabel("Import text from clipboard, file, scan, or URL")
+
+                    if !text.isEmpty {
+                        Button("Clear") {
+                            clearDraftWithUndo()
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    }
                 }
-                Spacer()
-                if isGenerating {
-                    Button("Cancel", role: .destructive) {
-                        appState.liveStream.stop()
-                        generationTask?.cancel()
+
+                if activeSourceTitle != nil || activeSourceDomain != nil {
+                    StatusPill(
+                        title: [activeSourceTitle ?? "Shared page", activeSourceDomain].compactMap { $0 }.joined(separator: " · "),
+                        systemImage: extractedSource != nil ? "doc.text.fill" : "safari"
+                    )
+                }
+
+                ZStack(alignment: .topLeading) {
+                    if text.isEmpty {
+                        Text("Type, paste, or share an article to hear it read aloud in English…")
+                            .font(.body)
+                            .foregroundStyle(.tertiary)
+                            .padding(.top, 8)
+                            .padding(.leading, 5)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                    TextEditor(text: $text)
+                        .focused($isKeyboardFocused)
+                        .font(.body)
+                        .frame(minHeight: text.isEmpty ? 132 : 168)
+                        .scrollContentBackground(.hidden)
+                        .accessibilityLabel("Text to speak")
+                }
+
+                if text.isEmpty {
+                    Divider()
+                        .opacity(0.45)
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            QuickActionChip(title: "Paste", systemImage: "doc.on.clipboard") {
+                                pasteFromClipboard()
+                            }
+                            QuickActionChip(title: "URL", systemImage: "link") {
+                                withAnimation { showURLField.toggle() }
+                            }
+                            QuickActionChip(title: "File", systemImage: "doc.text") {
+                                isImportingText = true
+                            }
+                            if DocumentScanView.isAvailable {
+                                QuickActionChip(title: "Scan", systemImage: "doc.viewfinder") {
+                                    isScanningDocument = true
+                                }
+                            }
+                        }
+                    }
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(starterPrompts) { prompt in
+                                Button {
+                                    applyStarterPrompt(prompt)
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: prompt.icon)
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(accent)
+                                        Text(prompt.label)
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(Theme.palette.surface(for: .subtle, scheme: colorScheme), in: Capsule())
+                                }
+                                .buttonStyle(PressableButtonStyle())
+                            }
+                        }
+                    }
+                } else {
+                    HStack {
+                        if let generatedURL, trimmedText == generatedText {
+                            Label("Ready to play below", systemImage: "checkmark.circle.fill")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.green)
+                        }
+                        Spacer()
+                        Text("\(text.count.formatted()) / \(maxCharacters.formatted())")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(text.count > maxCharacters ? .red : .secondary)
+                            .accessibilityLabel("\(text.count) of \(maxCharacters) characters")
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Active Controls Chip Strip
+
+    private var controlsChipStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                QuickActionChip(
+                    title: appState.engine.expressiveness.title,
+                    systemImage: "waveform.path.ecg",
+                    isActive: appState.engine.expressiveness != .natural
+                ) {
+                    showControlsSheet = true
+                }
+                QuickActionChip(
+                    title: "Polish: \(selectedPolish.title)",
+                    systemImage: "wand.and.stars",
+                    isActive: selectedPolish != .off
+                ) {
+                    showControlsSheet = true
+                }
+                QuickActionChip(
+                    title: (!voiceControls.isDefault)
+                        ? "\(PocketFormatters.speed(Float(voiceSpeed))) · \(voicePitch == 0 ? "0 st" : String(format: "%+.0f st", voicePitch))"
+                        : "Speed & pitch",
+                    systemImage: "gauge.with.dots.needle.50percent",
+                    isActive: !voiceControls.isDefault
+                ) {
+                    showControlsSheet = true
+                }
+                if dialogueMode {
+                    QuickActionChip(
+                        title: "Dialogue: \(resolvedDialogueVoice.name)",
+                        systemImage: "person.2.wave.2.fill",
+                        isActive: true
+                    ) {
+                        showControlsSheet = true
+                    }
+                }
+                QuickActionChip(
+                    title: streamWhileGenerating && !usesVoiceControls ? "Live on" : "Live off",
+                    systemImage: streamWhileGenerating && !usesVoiceControls ? "dot.radiowaves.left.and.right" : "wave.3.left",
+                    isActive: streamWhileGenerating && !usesVoiceControls
+                ) {
+                    if usesVoiceControls {
+                        showControlsSheet = true
+                    } else {
+                        streamWhileGenerating.toggle()
+                    }
+                }
+                .sensoryFeedback(.selection, trigger: streamWhileGenerating)
+            }
+        }
+    }
+
+    // MARK: - URL Extraction Card
+
+    private var urlCard: some View {
+        let shape = RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
+        return Card(style: .standard, padding: 14) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Label("Extract from URL", systemImage: "link")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Button {
+                        withAnimation { showURLField = false }
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                            .frame(width: 28, height: 28)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Hide URL extractor")
+                }
+                HStack(spacing: 10) {
+                    TextField("https://example.com/article", text: $urlText)
+                        .focused($isKeyboardFocused)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                        .padding(11)
+                        .background(Theme.palette.surface(for: .subtle, scheme: colorScheme), in: shape)
+                        .accessibilityLabel("Article URL")
+                    Button {
+                        startExtraction(from: urlText)
+                    } label: {
+                        if isExtracting {
+                            ProgressView()
+                                .tint(Theme.palette.primaryButtonForeground(for: colorScheme))
+                                .frame(width: 72, height: 42)
+                        } else {
+                            Text("Extract")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Theme.palette.primaryButtonForeground(for: colorScheme))
+                                .frame(width: 72, height: 42)
+                        }
+                    }
+                    .background(Theme.gradient(for: colorScheme), in: shape)
+                    .buttonStyle(PressableButtonStyle())
+                    .disabled(isExtracting || urlText.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .accessibilityLabel("Extract article text")
+                }
+            }
+        }
+    }
+
+    private var extractSuggestion: some View {
+        let accent = Theme.adaptiveAccent(for: colorScheme)
+        let shape = RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
+        return HStack(spacing: 10) {
+            Image(systemName: "wand.and.stars")
+                .foregroundStyle(accent)
+            Text("That looks like a link. Pull the article text?")
+                .font(.subheadline)
+            Spacer()
+            Button("Extract") {
+                urlText = trimmedText
+                showURLField = true
+                startExtraction(from: trimmedText)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(accent)
+            .disabled(isExtracting)
+        }
+        .padding(12)
+        .background(accent.opacity(colorScheme == .dark ? 0.16 : 0.09), in: shape)
+        .overlay(shape.strokeBorder(accent.opacity(0.22), lineWidth: 0.7))
+        .transition(.opacity)
+    }
+
+    // MARK: - Generation & Live Stream Status Card
+
+    @ViewBuilder
+    private var generationStatusCard: some View {
+        let accent = Theme.adaptiveAccent(for: colorScheme)
+        if isGenerating {
+            Card(style: .hero) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        if let p = generationProgress, p.chunkTotal > 1 {
+                            Text("Part \(min(p.chunkDone + 1, p.chunkTotal)) of \(p.chunkTotal)")
+                                .font(.subheadline.weight(.semibold))
+                        } else if let chunkProgress, chunkProgress.total > 1 {
+                            Text("Part \(min(chunkProgress.done + 1, chunkProgress.total)) of \(chunkProgress.total)")
+                                .font(.subheadline.weight(.semibold))
+                        } else if appState.liveStream.isActive {
+                            Text(appState.liveStream.isPaused ? "Live playback paused" : "Streaming live")
+                                .font(.subheadline.weight(.semibold))
+                        } else {
+                            Text("Generating speech…")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        if appState.liveStream.isActive && !appState.liveStream.isPaused {
+                            StatusPill(title: "Live", systemImage: "dot.radiowaves.left.and.right", tint: accent)
+                        }
+                        Spacer()
+                        Text("\(Int(((generationProgress?.fraction ?? 0) * 100).rounded()))%")
+                            .font(.subheadline.weight(.bold).monospacedDigit())
+                            .foregroundStyle(accent)
+                    }
+
+                    ProgressView(value: min(1, max(0, generationProgress?.fraction ?? 0)), total: 1)
+                        .tint(accent)
+
+                    HStack {
+                        if let p = generationProgress {
+                            if p.fraction >= 0.96 {
+                                Text("Finishing up…")
+                            } else if let eta = p.etaSeconds {
+                                Text(PocketFormatters.eta(eta))
+                            } else {
+                                Text("Estimating time…")
+                            }
+                            Spacer()
+                            let speedSuffix = p.speedRTFx.map { " · \(String(format: "%.1f×", $0))" } ?? ""
+                            Text("\(PocketFormatters.elapsed(p.elapsedSeconds)) elapsed\(speedSuffix)")
+                                .monospacedDigit()
+                        } else {
+                            Text("Estimating time…")
+                            Spacer()
+                        }
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                    HStack(spacing: 10) {
+                        if appState.liveStream.isActive {
+                            Button {
+                                if appState.liveStream.isPaused {
+                                    appState.liveStream.resume()
+                                } else {
+                                    appState.liveStream.pause()
+                                }
+                            } label: {
+                                Label(
+                                    appState.liveStream.isPaused ? "Resume" : "Pause",
+                                    systemImage: appState.liveStream.isPaused ? "play.fill" : "pause.fill"
+                                )
+                                .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(accent)
+                        }
+                        Button(role: .destructive) {
+                            appState.liveStream.stop()
+                            generationTask?.cancel()
+                        } label: {
+                            Label(appState.liveStream.isActive ? "Stop" : "Cancel generation", systemImage: "stop.fill")
+                                .frame(maxWidth: appState.liveStream.isActive ? .infinity : nil)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+
+                    if appState.liveStream.isActive && !activeGenerationText.isEmpty {
+                        TranscriptHighlightView(
+                            text: activeGenerationText,
+                            progress: liveSentenceProgress,
+                            compact: true,
+                            hintText: "Live preview — full controls appear when complete."
+                        )
+                    }
+                }
+            }
+        } else if appState.liveStream.isActive {
+            Card(style: .hero) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 12) {
+                        WaveformView(isActive: !appState.liveStream.isPaused, barCount: 12)
+                            .frame(width: 48)
+                        Text(appState.liveStream.isPaused ? "Live playback paused" : "Finishing live playback…")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Button {
+                            if appState.liveStream.isPaused {
+                                appState.liveStream.resume()
+                            } else {
+                                appState.liveStream.pause()
+                            }
+                        } label: {
+                            Image(systemName: appState.liveStream.isPaused ? "play.fill" : "pause.fill")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(accent)
+                        .accessibilityLabel(appState.liveStream.isPaused ? "Resume live playback" : "Pause live playback")
+                        Button("Stop") {
+                            appState.liveStream.stop()
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(accent)
+                    }
+                    if !activeGenerationText.isEmpty {
+                        TranscriptHighlightView(
+                            text: activeGenerationText,
+                            progress: liveSentenceProgress,
+                            compact: true,
+                            hintText: "Live preview — full controls appear when complete."
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Result Card (Clean 2-Row Transport, Zero Truncation)
+
+    private func resultCard(url: URL) -> some View {
+        let accent = Theme.adaptiveAccent(for: colorScheme)
+        return Card(style: .hero) {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 12) {
+                    VoiceAvatar(name: generatedVoiceName, size: 40, isCloned: generatedVoiceIsCloned)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(generatedSourceTitle ?? "Generated with \(generatedVoiceName)")
+                            .font(.system(.headline, design: .rounded).weight(.bold))
+                            .lineLimit(1)
+                        Text([generatedVoiceName, generatedSourceDomain].compactMap { $0 }.joined(separator: " · "))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    WaveformView(isActive: isSpeakPreviewPlaying, barCount: 12)
+                        .frame(width: 54)
+                }
+
+                TranscriptHighlightView(
+                    text: generatedText,
+                    progress: sentenceProgress,
+                    compact: true,
+                    onTapSentence: { fraction in
+                        playGenerated(url: url, fromFraction: fraction)
+                    }
+                )
+
+                if isSpeakPreviewLoaded && appState.player.duration > 0 {
+                    VStack(spacing: 4) {
+                        Slider(
+                            value: Binding(
+                                get: { resultScrubPosition ?? appState.player.currentTime },
+                                set: { resultScrubPosition = $0 }
+                            ),
+                            in: 0...max(appState.player.duration, 1)
+                        ) { editing in
+                            if editing {
+                                resultScrubActive = true
+                            } else {
+                                if resultScrubActive, let pos = resultScrubPosition, isSpeakPreviewLoaded {
+                                    appState.player.seek(to: pos)
+                                }
+                                resultScrubActive = false
+                                resultScrubPosition = nil
+                            }
+                        }
+                        .tint(accent)
+                        .accessibilityLabel("Playback position")
+                        HStack {
+                            Text(PocketFormatters.time(resultScrubPosition ?? appState.player.currentTime))
+                            Spacer()
+                            Text("-" + PocketFormatters.time(max(0, appState.player.duration - (resultScrubPosition ?? appState.player.currentTime))))
+                        }
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    }
+                }
+
+                // Row 1: Primary transport — generous width, never clips on 375 pt iPhones.
+                HStack(spacing: 12) {
+                    Button {
+                        appState.player.skip(by: -15)
+                    } label: {
+                        Image(systemName: "gobackward.15")
+                            .font(.title3.weight(.medium))
+                            .frame(width: 48, height: 46)
                     }
                     .buttonStyle(.bordered)
+                    .tint(accent)
+                    .disabled(!isSpeakPreviewLoaded)
+                    .accessibilityLabel("Skip back 15 seconds")
+
+                    PrimaryButton(
+                        title: isSpeakPreviewPlaying ? "Pause" : "Play",
+                        systemImage: isSpeakPreviewPlaying ? "pause.fill" : "play.fill"
+                    ) {
+                        appState.player.toggle(
+                            url: url,
+                            key: "speak-preview",
+                            title: generatedSourceTitle ?? "Generated speech · \(generatedVoiceName)",
+                            subtitle: generatedVoiceName,
+                            text: generatedText
+                        )
+                    }
+
+                    Button {
+                        appState.player.skip(by: 15)
+                    } label: {
+                        Image(systemName: "goforward.15")
+                            .font(.title3.weight(.medium))
+                            .frame(width: 48, height: 46)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(accent)
+                    .disabled(!isSpeakPreviewLoaded)
+                    .accessibilityLabel("Skip forward 15 seconds")
                 }
-                PrimaryButton(
-                    title: generateButtonTitle,
-                    systemImage: streamWhileGenerating ? "play.fill" : "waveform",
-                    isLoading: isGenerating,
-                    isEnabled: !trimmedText.isEmpty && text.count <= maxCharacters && !isGenerating
-                ) {
-                    isKeyboardFocused = false
-                    startGeneration()
+
+                // Row 2: Secondary utilities.
+                HStack(spacing: 8) {
+                    Menu {
+                        ForEach(previewSpeeds, id: \.self) { speed in
+                            Button {
+                                appState.player.playbackRate = speed
+                            } label: {
+                                if abs(appState.player.playbackRate - speed) < 0.01 {
+                                    Label(PocketFormatters.speed(speed), systemImage: "checkmark")
+                                } else {
+                                    Text(PocketFormatters.speed(speed))
+                                }
+                            }
+                        }
+                    } label: {
+                        Label(PocketFormatters.speed(appState.player.playbackRate), systemImage: "gauge.with.dots.needle.50percent")
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .frame(maxWidth: .infinity, minHeight: 38)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(accent)
+                    .accessibilityLabel("Playback speed \(PocketFormatters.speed(appState.player.playbackRate))")
+
+                    Button {
+                        if !isSpeakPreviewLoaded {
+                            appState.player.play(
+                                url: url,
+                                key: "speak-preview",
+                                title: generatedSourceTitle ?? "Generated speech · \(generatedVoiceName)",
+                                subtitle: generatedVoiceName,
+                                text: generatedText
+                            )
+                        }
+                        appState.presentPlayer = true
+                    } label: {
+                        Label("Player", systemImage: "arrow.up.left.and.arrow.down.right")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 38)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(accent)
+                    .accessibilityLabel("Open full player")
+
+                    Button {
+                        saveToLibrary(url: url)
+                    } label: {
+                        if isSavingToLibrary {
+                            ProgressView()
+                                .controlSize(.small)
+                                .frame(maxWidth: .infinity, minHeight: 38)
+                        } else {
+                            Label(savedToLibrary ? "Saved" : "Save", systemImage: savedToLibrary ? "checkmark.circle.fill" : "arrow.down.circle")
+                                .font(.caption.weight(.semibold))
+                                .frame(maxWidth: .infinity, minHeight: 38)
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(savedToLibrary ? .green : accent)
+                    .disabled(savedToLibrary || isSavingToLibrary)
+
+                    ShareLink(item: url) {
+                        Label("Share", systemImage: "square.and.arrow.up")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 38)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(accent)
+                    .accessibilityLabel("Share generated WAV file")
                 }
-                .frame(maxWidth: 220)
-                .accessibilityLabel(isGenerating ? "Generating speech" : "Generate speech")
-                .accessibilityHint(trimmedText.count > TextChunker.maxChunkCharacters ? "Generates long text in parts" : "")
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .background(.regularMaterial)
+        }
+    }
+
+    // MARK: - Sticky Generate Bar
+
+    @ViewBuilder
+    private var stickyGenerateBar: some View {
+        let accent = Theme.adaptiveAccent(for: colorScheme)
+        if shouldShowStickyGenerateBar {
+            VStack(spacing: 0) {
+                Divider().opacity(0.4)
+                HStack(spacing: 12) {
+                    VoiceAvatar(name: appState.selectedVoice.name, size: 32, isCloned: appState.selectedVoice.isCloned)
+                    VStack(alignment: .leading, spacing: 1) {
+                        if isGenerating, let p = generationProgress {
+                            Text("\(Int((p.fraction * 100).rounded()))% complete")
+                                .font(.subheadline.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(accent)
+                            Text(p.etaSeconds.map { PocketFormatters.eta($0) } ?? "Estimating time…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        } else {
+                            Text(appState.selectedVoice.name)
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
+                            Text(streamWhileGenerating && !usesVoiceControls ? "Live stream · \(shortEstimate)" : shortEstimate)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer()
+                    if isGenerating {
+                        Button("Cancel", role: .destructive) {
+                            appState.liveStream.stop()
+                            generationTask?.cancel()
+                        }
+                        .buttonStyle(.bordered)
+                    } else {
+                        PrimaryButton(
+                            title: "Generate",
+                            systemImage: streamWhileGenerating && !usesVoiceControls ? "play.fill" : "waveform",
+                            isLoading: isGenerating,
+                            isEnabled: !trimmedText.isEmpty && text.count <= maxCharacters
+                        ) {
+                            isKeyboardFocused = false
+                            startGeneration()
+                        }
+                        .frame(maxWidth: 168)
+                        .accessibilityLabel("Generate speech")
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+            }
+            .background(.ultraThinMaterial)
             .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+
+    // MARK: - Banners
+
+    private func undoClearBanner(_ snapshot: DraftSnapshot) -> some View {
+        let accent = Theme.adaptiveAccent(for: colorScheme)
+        let shape = RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
+        return HStack(spacing: 10) {
+            Image(systemName: "arrow.uturn.backward.circle.fill")
+                .foregroundStyle(accent)
+            Text("Draft cleared")
+                .font(.subheadline.weight(.medium))
+            Spacer()
+            Button("Undo") {
+                undoClearTask?.cancel()
+                withAnimation {
+                    text = snapshot.text
+                    urlText = snapshot.urlText
+                    extractedSource = snapshot.extractedSource
+                    importedTitle = snapshot.importedTitle
+                    importedSourceURL = snapshot.importedSourceURL
+                    undoDraft = nil
+                }
+            }
+            .font(.subheadline.weight(.bold))
+            .foregroundStyle(accent)
+            Button {
+                undoClearTask?.cancel()
+                withAnimation { undoDraft = nil }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 28)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss undo notice")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(Theme.palette.surface(for: .standard, scheme: colorScheme), in: shape)
+        .overlay(shape.strokeBorder(Theme.hairlineBorder(for: .standard, scheme: colorScheme), lineWidth: 0.75))
+    }
+
+    private func noticeBanner(_ message: String, accent: Color) -> some View {
+        let shape = RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
+        return HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "info.circle.fill")
+                .foregroundStyle(accent)
+            Text(message)
+                .font(.subheadline)
+            Spacer()
+            Button {
+                self.noticeMessage = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss notice")
+        }
+        .padding(12)
+        .background(accent.opacity(colorScheme == .dark ? 0.14 : 0.09), in: shape)
+        .overlay(shape.strokeBorder(accent.opacity(0.20), lineWidth: 0.6))
+    }
+
+    // MARK: - Helpers & Actions
+
+    private var shortEstimate: String {
+        let words = trimmedText.split(whereSeparator: { $0.isWhitespace }).count
+        guard words > 0 else { return "Ready" }
+        let minutes = Double(words) / 150.0
+        return minutes < 1 ? "<1 min listen" : "~\(Int(minutes.rounded())) min listen"
+    }
+
+    private var wordCountSummary: String {
+        let words = trimmedText.split(whereSeparator: { $0.isWhitespace }).count
+        guard words > 0 else { return "Ready to speak" }
+        return "\(words.formatted()) \(words == 1 ? "word" : "words") · \(shortEstimate)"
+    }
+
+    private func appendSnippet(_ snippet: String) {
+        if text.isEmpty || text.hasSuffix(" ") || text.hasSuffix("\n") {
+            text += snippet
+        } else {
+            text += " " + snippet
+        }
+    }
+
+    private func applyStarterPrompt(_ prompt: StarterPrompt) {
+        cancelExtraction()
+        clearGeneratedResult()
+        undoDraft = nil
+        undoClearTask?.cancel()
+        withAnimation {
+            text = prompt.text
+            extractedSource = nil
+            importedTitle = nil
+            importedSourceURL = nil
+            if prompt.enableDialogue {
+                dialogueMode = true
+            }
+            errorMessage = nil
+            retryAction = nil
+            noticeMessage = nil
+        }
+    }
+
+    private func clearDraftWithUndo() {
+        let snapshot = DraftSnapshot(
+            text: text,
+            urlText: urlText,
+            extractedSource: extractedSource,
+            importedTitle: importedTitle,
+            importedSourceURL: importedSourceURL
+        )
+        generationTask?.cancel()
+        cancelExtraction()
+        importTask?.cancel()
+        importTask = nil
+        activeImportID = nil
+        isImportingDocument = false
+        clearGeneratedResult()
+        undoClearTask?.cancel()
+        withAnimation {
+            text = ""
+            urlText = ""
+            extractedSource = nil
+            importedTitle = nil
+            importedSourceURL = nil
+            activeGenerationText = ""
+            errorMessage = nil
+            retryAction = nil
+            noticeMessage = nil
+            undoDraft = snapshot.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : snapshot
+        }
+        undoClearTask = Task {
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                withAnimation { undoDraft = nil }
+            }
         }
     }
 
@@ -395,6 +1211,8 @@ struct SpeakView: View {
         errorMessage = nil
         retryAction = nil
         noticeMessage = nil
+        undoDraft = nil
+        undoClearTask?.cancel()
         if ArticleExtractor.looksLikeSingleURL(pasted) {
             urlText = pasted
             showURLField = true
@@ -411,29 +1229,6 @@ struct SpeakView: View {
                 noticeMessage = wasTruncated ? "Pasted text was shortened to \(maxCharacters.formatted()) characters." : nil
             }
         }
-    }
-
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("What should I say?")
-                .font(.system(.title2, design: .rounded).weight(.bold))
-            Text("Type, paste, or pull text from a web page — generated on-device in English.")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-        }
-    }
-
-    private var wordCountSummary: String {
-        let words = trimmedText.split(whereSeparator: { $0.isWhitespace }).count
-        guard words > 0 else {
-            return "Shorter sentences sound best. Long articles are generated in parts."
-        }
-        // Pocket TTS reads at roughly 150 words per minute.
-        let minutes = Double(words) / 150.0
-        let estimate = minutes < 1
-            ? "under a minute"
-            : "about \(Int(minutes.rounded())) min"
-        return "\(words.formatted()) words · \(estimate) of listening"
     }
 
     private func handleTextImport(_ result: Result<[URL], Error>) {
@@ -497,6 +1292,8 @@ struct SpeakView: View {
     private func applyImportedText(_ imported: String) {
         cancelExtraction()
         clearGeneratedResult()
+        undoDraft = nil
+        undoClearTask?.cancel()
         let wasTruncated = imported.count > maxCharacters
         withAnimation {
             text = String(imported.prefix(maxCharacters))
@@ -544,296 +1341,6 @@ struct SpeakView: View {
         }
     }
 
-    private var voiceControls: VoiceControls {
-        VoiceControls(speed: voiceSpeed, pitchSemitones: voicePitch)
-    }
-
-    private var usesVoiceControls: Bool {
-        !voiceControls.isDefault || dialogueMode || SpeechMarkup.containsMarkup(trimmedText)
-    }
-
-    private var voiceControlsCard: some View {
-        Card {
-            VStack(alignment: .leading, spacing: 12) {
-                SectionTitle(title: "Voice controls")
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Expressiveness")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Picker(
-                        "Expressiveness",
-                        selection: Binding(
-                            get: { appState.engine.expressiveness },
-                            set: { appState.engine.expressiveness = $0 }
-                        )
-                    ) {
-                        ForEach(TTSEngine.Expressiveness.allCases) { option in
-                            Text(option.title).tag(option)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .accessibilityLabel("Voice expressiveness")
-                }
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Voice polish (on save)")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Picker(
-                        "Voice polish",
-                        selection: Binding(
-                            get: { VoicePolishPreset(rawValue: voicePolishRaw) ?? .natural },
-                            set: { voicePolishRaw = $0.rawValue }
-                        )
-                    ) {
-                        ForEach(VoicePolishPreset.allCases) { option in
-                            Text(option.title).tag(option)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .accessibilityLabel("Studio voice polish preset")
-                }
-                HStack {
-                    Text("Speed").font(.subheadline)
-                    Slider(value: $voiceSpeed, in: 0.5...2, step: 0.05)
-                        .tint(Theme.accent)
-                        .accessibilityLabel("Generation speed")
-                    Text(String(format: "%.2f×", voiceSpeed))
-                        .font(.caption.monospacedDigit())
-                        .frame(width: 52, alignment: .trailing)
-                }
-                HStack {
-                    Text("Pitch").font(.subheadline)
-                    Slider(value: $voicePitch, in: -6...6, step: 1)
-                        .tint(Theme.accent)
-                        .accessibilityLabel("Generation pitch in semitones")
-                    Text(voicePitch == 0 ? "Normal" : String(format: "%+.0f st", voicePitch))
-                        .font(.caption.monospacedDigit())
-                        .frame(width: 52, alignment: .trailing)
-                }
-                Toggle(isOn: $dialogueMode) {
-                    Label("Dialogue mode (two voices)", systemImage: "person.2.wave.2")
-                        .font(.subheadline)
-                }
-                .tint(Theme.accent)
-                if dialogueMode {
-                    let secondVoice = resolvedDialogueVoice
-                    Menu {
-                        ForEach(PresetVoices.all) { voice in
-                            Button {
-                                dialogueVoiceKey = voiceKey(for: voice)
-                            } label: {
-                                if voiceKey(for: voice) == voiceKey(for: secondVoice) {
-                                    Label(voice.name, systemImage: "checkmark")
-                                } else {
-                                    Text(voice.name)
-                                }
-                            }
-                        }
-                        if !appState.voiceStore.clonedVoices.isEmpty {
-                            Section("My cloned voices") {
-                                ForEach(appState.voiceStore.clonedVoices) { voice in
-                                    Button {
-                                        dialogueVoiceKey = voiceKey(for: voice)
-                                    } label: {
-                                        if voiceKey(for: voice) == voiceKey(for: secondVoice) {
-                                            Label(voice.name, systemImage: "checkmark")
-                                        } else {
-                                            Text(voice.name)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    } label: {
-                        HStack {
-                            Text("Second voice: \(secondVoice.name)")
-                                .font(.subheadline)
-                            Spacer()
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .accessibilityLabel("Second dialogue voice: \(secondVoice.name)")
-                    Text("Label lines like “A: …” and “B: …”, or paragraphs alternate automatically.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Text("Markup: [pause 1s] for silence, **words** for emphasis.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                if usesVoiceControls {
-                    Text("Live playback is off while voice controls, markup or dialogue are used.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-        }
-    }
-
-    private var trimmedText: String {
-        text.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var generateButtonTitle: String {
-        if isGenerating { return "Generating…" }
-        return "Generate speech"
-    }
-
-    // MARK: - Voice
-
-    private var voiceCard: some View {
-        Card {
-            VStack(alignment: .leading, spacing: 12) {
-                SectionTitle(title: "Voice")
-                Menu {
-                    Section("Preset voices") {
-                        ForEach(PresetVoices.all) { voice in
-                            Button {
-                                appState.select(voice)
-                            } label: {
-                                if appState.isSelected(voice) {
-                                    Label(voice.name, systemImage: "checkmark")
-                                } else {
-                                    Text(voice.name)
-                                }
-                            }
-                        }
-                    }
-                    if !appState.voiceStore.clonedVoices.isEmpty {
-                        Section("My cloned voices") {
-                            ForEach(appState.voiceStore.clonedVoices) { voice in
-                                Button {
-                                    appState.select(voice)
-                                } label: {
-                                    if appState.isSelected(voice) {
-                                        Label(voice.name, systemImage: "checkmark")
-                                    } else {
-                                        Text(voice.name)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 12) {
-                        VoiceAvatar(
-                            name: appState.selectedVoice.name,
-                            isCloned: appState.selectedVoice.isCloned
-                        )
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(appState.selectedVoice.name)
-                                .font(.system(.headline, design: .rounded))
-                                .foregroundStyle(.primary)
-                            Text(appState.selectedVoice.isCloned ? "Cloned voice · on-device" : "Preset voice · English")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .accessibilityLabel("Voice: \(appState.selectedVoice.name). Tap to change.")
-            }
-        }
-    }
-
-    // MARK: - URL extraction
-
-    private var urlSection: some View {
-        Card {
-            VStack(alignment: .leading, spacing: 12) {
-                Button {
-                    withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
-                        showURLField.toggle()
-                    }
-                } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: "link")
-                            .foregroundStyle(Theme.accent)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Extract text from a URL")
-                                .font(.system(.headline, design: .rounded))
-                                .foregroundStyle(.primary)
-                            Text("Read an article aloud — fetched on-device, no reader service.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Image(systemName: showURLField ? "chevron.up" : "chevron.down")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .accessibilityLabel(showURLField ? "Hide URL extraction" : "Extract text from a URL")
-
-                if showURLField {
-                    HStack(spacing: 10) {
-                        TextField("https://example.com/article", text: $urlText).focused($isKeyboardFocused)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .keyboardType(.URL)
-                            .padding(12)
-                            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
-                            .accessibilityLabel("Article URL")
-                        Button {
-                            startExtraction(from: urlText)
-                        } label: {
-                            if isExtracting {
-                                ProgressView()
-                                    .tint(.white)
-                                    .frame(width: 64, height: 44)
-                            } else {
-                                Text("Extract")
-                                    .font(.subheadline.weight(.semibold))
-                                    .frame(width: 64, height: 44)
-                            }
-                        }
-                        .foregroundStyle(.white)
-                        .background(Theme.gradient, in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
-                        .buttonStyle(PressableButtonStyle())
-                        .disabled(isExtracting || urlText.trimmingCharacters(in: .whitespaces).isEmpty)
-                        .accessibilityLabel("Extract article text")
-                    }
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-
-                    if let extractedSource {
-                        Label(
-                            "\(extractedSource.title ?? "Article") · \(extractedSource.domain)",
-                            systemImage: "doc.text.fill"
-                        )
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                    }
-                }
-            }
-        }
-    }
-
-    private var extractSuggestion: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "wand.and.stars")
-                .foregroundStyle(Theme.accent)
-            Text("That looks like a link. Extract the article text?")
-                .font(.subheadline)
-            Spacer()
-            Button("Extract") {
-                urlText = trimmedText
-                showURLField = true
-                startExtraction(from: trimmedText)
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(Theme.accent)
-            .disabled(isExtracting)
-        }
-        .padding(12)
-        .background(Theme.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
-        .transition(.opacity)
-    }
-
     private func cancelExtraction() {
         extractTask?.cancel()
         extractTask = nil
@@ -868,6 +1375,7 @@ struct SpeakView: View {
                     extractedSource = article
                     importedTitle = nil
                     importedSourceURL = nil
+                    showURLField = false
                 }
             } catch is CancellationError {
                 return
@@ -881,373 +1389,26 @@ struct SpeakView: View {
         }
     }
 
-    // MARK: - Editor
-
-    private var editorCard: some View {
-        Card {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    SectionTitle(title: "Text")
-                    Spacer()
-                    Menu {
-                        Button {
-                            pasteFromClipboard()
-                        } label: {
-                            Label("Paste from clipboard", systemImage: "doc.on.clipboard")
-                        }
-                        .disabled(isExtracting)
-                        Button {
-                            isImportingText = true
-                        } label: {
-                            Label("File (.txt, .md, .pdf, .docx, .epub, image)", systemImage: "doc.badge.plus")
-                        }
-                        if DocumentScanView.isAvailable {
-                            Button {
-                                isScanningDocument = true
-                            } label: {
-                                Label("Scan pages with camera", systemImage: "doc.viewfinder")
-                            }
-                        }
-                        Button {
-                            withAnimation { showURLField = true }
-                        } label: {
-                            Label("Extract from URL", systemImage: "link")
-                        }
-                    } label: {
-                        Label(isImportingDocument ? "Importing…" : "Import", systemImage: "doc.badge.plus")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .foregroundStyle(Theme.accent)
-                    .disabled(isImportingDocument)
-                    .accessibilityLabel("Import text from clipboard, file, scan, or URL")
-                    if !text.isEmpty {
-                        Button("Clear") {
-                            generationTask?.cancel()
-                            cancelExtraction()
-                            importTask?.cancel()
-                            importTask = nil
-                            activeImportID = nil
-                            isImportingDocument = false
-                            clearGeneratedResult()
-                            withAnimation {
-                                text = ""
-                                urlText = ""
-                                extractedSource = nil
-                                importedTitle = nil
-                                importedSourceURL = nil
-                                activeGenerationText = ""
-                                errorMessage = nil
-                                retryAction = nil
-                                noticeMessage = nil
-                            }
-                        }
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Theme.accent)
-                    }
-                }
-                if extractedSource == nil, (importedTitle != nil || activeSourceDomain != nil) {
-                    Label(
-                        [importedTitle ?? "Shared page", activeSourceDomain].compactMap { $0 }.joined(separator: " · "),
-                        systemImage: "safari"
-                    )
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                }
-                ZStack(alignment: .topLeading) {
-                    if text.isEmpty {
-                        Text("Type or paste English text here…")
-                            .foregroundStyle(.tertiary)
-                            .padding(.top, 8)
-                            .padding(.leading, 5)
-                            .allowsHitTesting(false)
-                            .accessibilityHidden(true)
-                    }
-                    TextEditor(text: $text).focused($isKeyboardFocused)
-                        .frame(minHeight: 150)
-                        .scrollContentBackground(.hidden)
-                        .accessibilityLabel("Text to speak")
-                }
-                HStack {
-                    Text(wordCountSummary)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text("\(text.count.formatted()) / \(maxCharacters.formatted())")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(text.count > maxCharacters ? .red : .secondary)
-                        .accessibilityLabel("\(text.count) of \(maxCharacters) characters")
-                }
-            }
-        }
-    }
-
-    /// Playback progress (0...1) of the generated clip, for sentence highlighting.
-    private var isSpeakPreviewLoaded: Bool {
-        appState.player.playingKey == "speak-preview" && appState.player.currentURL == generatedURL
-    }
-
-    private var isSpeakPreviewPlaying: Bool {
-        isSpeakPreviewLoaded && appState.player.isPlaying
-    }
-
-    private var sentenceProgress: Double? {
-        guard isSpeakPreviewLoaded,
-              appState.player.duration.isFinite,
-              appState.player.currentTime.isFinite,
-              appState.player.duration > 0 else { return nil }
-        return min(1, max(0, appState.player.currentTime / appState.player.duration))
-    }
-
-    private var liveSentenceProgress: Double? {
-        guard appState.liveStream.isActive else { return nil }
-        let estimated = max(appState.liveStream.estimatedDuration, generationProgress?.estimatedTotalAudioSeconds ?? 0)
-        guard estimated.isFinite, estimated > 0 else { return nil }
-        return min(1, max(0, appState.liveStream.elapsedSeconds / estimated))
-    }
-
-    private let previewSpeeds: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 3.5, 4.0]
-
-    private func formatTime(_ seconds: TimeInterval) -> String {
-        guard seconds.isFinite && seconds > 0 else { return "0:00" }
-        let total = Int(seconds.rounded(.down))
-        return String(format: "%d:%02d", total / 60, total % 60)
-    }
-
-    private func formatETA(_ seconds: Double) -> String {
-        guard seconds.isFinite else { return "Estimating time…" }
-        if seconds < 1 { return "Almost done" }
-        let rounded = Int(seconds.rounded())
-        if rounded < 60 { return "About \(rounded)s left" }
-        let mins = rounded / 60
-        let secs = rounded % 60
-        return secs == 0 ? "About \(mins)m left" : "About \(mins)m \(secs)s left"
-    }
-
-    private func formatElapsed(_ seconds: Double) -> String {
-        guard seconds.isFinite, seconds >= 0 else { return "0s" }
-        let rounded = Int(seconds.rounded(.down))
-        if rounded < 60 { return "\(rounded)s" }
-        return "\(rounded / 60)m \(String(format: "%02d", rounded % 60))s"
-    }
-
-    private func rateLabel(_ rate: Float) -> String {
-        rate.truncatingRemainder(dividingBy: 1) == 0
-            ? String(format: "%.0f×", rate)
-            : String(format: "%.2g×", rate)
-    }
-
-    /// Starts (or seeks) generated-clip playback at a sentence's position.
-    /// Sentence timing is weighted by character count, punctuation, and pauses.
     private func playGenerated(url: URL, fromFraction fraction: Double) {
         let title = generatedSourceTitle ?? "Generated speech · \(generatedVoiceName)"
-        if isSpeakPreviewLoaded,
-           appState.player.duration > 0 {
+        if isSpeakPreviewLoaded, appState.player.duration > 0 {
             appState.player.seek(to: fraction * appState.player.duration)
             if !appState.player.isPlaying {
                 appState.player.resume()
             }
         } else {
-            // Duration unknown until loaded; estimate from text length
-            // (~14 chars/sec) — AudioPlayer clamps startAt to the real duration.
             let effectiveSpeed = usesVoiceControls ? max(0.5, voiceSpeed) : 1.0
             let estimatedDuration = max(1, Double(generatedText.count) / (14.0 * effectiveSpeed))
             appState.player.play(
                 url: url,
                 key: "speak-preview",
                 title: title,
+                subtitle: generatedVoiceName,
                 startAt: fraction * estimatedDuration,
                 text: generatedText
             )
         }
     }
-
-    // MARK: - Result
-
-    private func resultCard(url: URL) -> some View {
-        Card {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 12) {
-                    VoiceAvatar(name: generatedVoiceName, size: 40, isCloned: generatedVoiceIsCloned)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(generatedSourceTitle ?? "Generated with \(generatedVoiceName)")
-                            .font(.system(.headline, design: .rounded))
-                            .lineLimit(1)
-                        Text([generatedVoiceName, generatedSourceDomain].compactMap { $0 }.joined(separator: " · "))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                    Spacer()
-                    WaveformView(
-                        isActive: isSpeakPreviewPlaying,
-                        barCount: 14
-                    )
-                    .frame(width: 64)
-                }
-
-                TranscriptHighlightView(
-                    text: generatedText,
-                    progress: sentenceProgress,
-                    compact: true,
-                    onTapSentence: { fraction in
-                        playGenerated(url: url, fromFraction: fraction)
-                    }
-                )
-
-                if isSpeakPreviewLoaded && appState.player.duration > 0 {
-                    VStack(spacing: 4) {
-                        Slider(
-                            value: Binding(
-                                get: { resultScrubPosition ?? appState.player.currentTime },
-                                set: { resultScrubPosition = $0 }
-                            ),
-                            in: 0...max(appState.player.duration, 1)
-                        ) { editing in
-                            if editing {
-                                resultScrubActive = true
-                            } else {
-                                if resultScrubActive, let pos = resultScrubPosition, isSpeakPreviewLoaded {
-                                    appState.player.seek(to: pos)
-                                }
-                                resultScrubActive = false
-                                resultScrubPosition = nil
-                            }
-                        }
-                        .tint(Theme.accent)
-                        .accessibilityLabel("Playback position")
-                        HStack {
-                            Text(formatTime(resultScrubPosition ?? appState.player.currentTime))
-                            Spacer()
-                            Text("-" + formatTime(max(0, appState.player.duration - (resultScrubPosition ?? appState.player.currentTime))))
-                        }
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                    }
-                }
-
-                HStack(spacing: 8) {
-                    Button {
-                        appState.player.skip(by: -15)
-                    } label: {
-                        Image(systemName: "gobackward.15")
-                            .font(.title3)
-                            .frame(width: 40, height: 40)
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(Theme.accent)
-                    .disabled(!isSpeakPreviewLoaded)
-                    .accessibilityLabel("Skip back 15 seconds")
-
-                    Button {
-                        appState.player.toggle(
-                            url: url,
-                            key: "speak-preview",
-                            title: generatedSourceTitle ?? "Generated speech · \(generatedVoiceName)",
-                            subtitle: generatedVoiceName,
-                            text: generatedText
-                        )
-                    } label: {
-                        Label(
-                            isSpeakPreviewPlaying ? "Pause" : "Play",
-                            systemImage: isSpeakPreviewPlaying ? "pause.fill" : "play.fill"
-                        )
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Theme.accent)
-
-                    Button {
-                        appState.player.skip(by: 15)
-                    } label: {
-                        Image(systemName: "goforward.15")
-                            .font(.title3)
-                            .frame(width: 40, height: 40)
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(Theme.accent)
-                    .disabled(!isSpeakPreviewLoaded)
-                    .accessibilityLabel("Skip forward 15 seconds")
-
-                    Menu {
-                        ForEach(previewSpeeds, id: \.self) { speed in
-                            Button {
-                                appState.player.playbackRate = speed
-                            } label: {
-                                if abs(appState.player.playbackRate - speed) < 0.01 {
-                                    Label(rateLabel(speed), systemImage: "checkmark")
-                                } else {
-                                    Text(rateLabel(speed))
-                                }
-                            }
-                        }
-                    } label: {
-                        Text(rateLabel(appState.player.playbackRate))
-                            .font(.caption.weight(.semibold).monospacedDigit())
-                            .frame(width: 44, height: 40)
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(Theme.accent)
-                    .accessibilityLabel("Playback speed \(rateLabel(appState.player.playbackRate))")
-
-                    Button {
-                        if !isSpeakPreviewLoaded {
-                            appState.player.play(
-                                url: url,
-                                key: "speak-preview",
-                                title: generatedSourceTitle ?? "Generated speech · \(generatedVoiceName)",
-                                subtitle: generatedVoiceName,
-                                text: generatedText
-                            )
-                        }
-                        appState.presentPlayer = true
-                    } label: {
-                        Image(systemName: "arrow.up.left.and.arrow.down.right")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(width: 40, height: 40)
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(Theme.accent)
-                    .accessibilityLabel("Open full player")
-                }
-
-                HStack(spacing: 10) {
-                    Button {
-                        saveToLibrary(url: url)
-                    } label: {
-                        if isSavingToLibrary {
-                            HStack(spacing: 6) {
-                                ProgressView()
-                                    .controlSize(.small)
-                                Text("Saving…")
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 8)
-                        } else {
-                            Label(savedToLibrary ? "Saved offline" : "Save offline", systemImage: savedToLibrary ? "checkmark.circle.fill" : "arrow.down.circle.fill")
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 8)
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(Theme.accent)
-                    .disabled(savedToLibrary || isSavingToLibrary)
-
-                    ShareLink(item: url) {
-                        Label("Share", systemImage: "square.and.arrow.up")
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 8)
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(Theme.accent)
-                    .accessibilityLabel("Share generated WAV file")
-                }
-            }
-        }
-    }
-
-    // MARK: - Actions
 
     private func startGeneration() {
         generationTask?.cancel()
@@ -1339,6 +1500,8 @@ struct SpeakView: View {
             isImportingDocument = false
             errorMessage = nil
             retryAction = nil
+            undoDraft = nil
+            undoClearTask?.cancel()
             clearGeneratedResult()
             let wasTruncated = pendingText.count > maxCharacters
             let capped = wasTruncated
@@ -1446,7 +1609,6 @@ struct SpeakView: View {
                 text: inputText,
                 voiceName: voice.name
             )
-            // File copy/move and optional disclosure watermarking run off the main actor.
             do {
                 let fromCache = synthesis.fromCache
                 let sourceFile = synthesis.url
@@ -1479,7 +1641,6 @@ struct SpeakView: View {
             if didStartStream {
                 appState.liveStream.finishScheduling()
             }
-            // Clear only the old file/state; don't interrupt live tail playback from this run.
             clearGeneratedResult(stopLiveStream: !didStartStream)
             generatedURL = url
             BackgroundGeneration.shared.finish(success: true)
@@ -1551,3 +1712,198 @@ struct SpeakView: View {
     }
 }
 
+// MARK: - Voice & Audio Controls Sheet
+
+private struct SpeakControlsSheet: View {
+    @Environment(AppState.self) private var appState
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+
+    @Binding var voiceSpeed: Double
+    @Binding var voicePitch: Double
+    @Binding var dialogueMode: Bool
+    @Binding var dialogueVoiceKey: String
+    @Binding var voicePolishRaw: String
+    @Binding var streamWhileGenerating: Bool
+    var usesVoiceControls: Bool
+    var resolvedDialogueVoice: VoiceProfile
+    var voiceKeyProvider: (VoiceProfile) -> String
+    var onInsertMarkup: (String) -> Void
+
+    var body: some View {
+        let accent = Theme.adaptiveAccent(for: colorScheme)
+        NavigationStack {
+            ZStack {
+                AppBackground()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Card {
+                            VStack(alignment: .leading, spacing: 12) {
+                                SectionTitle(title: "Delivery", subtitle: "Controls inflection and broadcast warmth.")
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("Expressiveness")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                    Picker(
+                                        "Expressiveness",
+                                        selection: Binding(
+                                            get: { appState.engine.expressiveness },
+                                            set: { appState.engine.expressiveness = $0 }
+                                        )
+                                    ) {
+                                        ForEach(TTSEngine.Expressiveness.allCases) { option in
+                                            Text(option.title).tag(option)
+                                        }
+                                    }
+                                    .pickerStyle(.segmented)
+                                }
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("Studio voice polish (on save)")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                    Picker(
+                                        "Voice polish",
+                                        selection: Binding(
+                                            get: { VoicePolishPreset(rawValue: voicePolishRaw) ?? .natural },
+                                            set: { voicePolishRaw = $0.rawValue }
+                                        )
+                                    ) {
+                                        ForEach(VoicePolishPreset.allCases) { option in
+                                            Text(option.title).tag(option)
+                                        }
+                                    }
+                                    .pickerStyle(.segmented)
+                                }
+                                Toggle(isOn: $streamWhileGenerating) {
+                                    Label("Stream live while generating", systemImage: "dot.radiowaves.left.and.right")
+                                        .font(.subheadline)
+                                }
+                                .tint(accent)
+                            }
+                        }
+
+                        Card {
+                            VStack(alignment: .leading, spacing: 12) {
+                                HStack {
+                                    SectionTitle(title: "Speed & pitch")
+                                    Spacer()
+                                    if voiceSpeed != 1.0 || voicePitch != 0.0 {
+                                        Button("Reset") {
+                                            voiceSpeed = 1.0
+                                            voicePitch = 0.0
+                                        }
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(accent)
+                                    }
+                                }
+                                HStack {
+                                    Text("Speed").font(.subheadline)
+                                    Slider(value: $voiceSpeed, in: 0.5...2, step: 0.05)
+                                        .tint(accent)
+                                    Text(PocketFormatters.speed(Float(voiceSpeed)))
+                                        .font(.caption.monospacedDigit().weight(.semibold))
+                                        .frame(width: 52, alignment: .trailing)
+                                }
+                                HStack {
+                                    Text("Pitch").font(.subheadline)
+                                    Slider(value: $voicePitch, in: -6...6, step: 1)
+                                        .tint(accent)
+                                    Text(voicePitch == 0 ? "Normal" : String(format: "%+.0f st", voicePitch))
+                                        .font(.caption.monospacedDigit().weight(.semibold))
+                                        .frame(width: 52, alignment: .trailing)
+                                }
+                            }
+                        }
+
+                        Card {
+                            VStack(alignment: .leading, spacing: 12) {
+                                Toggle(isOn: $dialogueMode) {
+                                    Label("Dialogue mode (two voices)", systemImage: "person.2.wave.2")
+                                        .font(.subheadline.weight(.medium))
+                                }
+                                .tint(accent)
+                                if dialogueMode {
+                                    Menu {
+                                        ForEach(PresetVoices.all) { voice in
+                                            Button {
+                                                dialogueVoiceKey = voiceKeyProvider(voice)
+                                            } label: {
+                                                if voiceKeyProvider(voice) == voiceKeyProvider(resolvedDialogueVoice) {
+                                                    Label(voice.name, systemImage: "checkmark")
+                                                } else {
+                                                    Text(voice.name)
+                                                }
+                                            }
+                                        }
+                                        if !appState.voiceStore.clonedVoices.isEmpty {
+                                            Section("My cloned voices") {
+                                                ForEach(appState.voiceStore.clonedVoices) { voice in
+                                                    Button {
+                                                        dialogueVoiceKey = voiceKeyProvider(voice)
+                                                    } label: {
+                                                        if voiceKeyProvider(voice) == voiceKeyProvider(resolvedDialogueVoice) {
+                                                            Label(voice.name, systemImage: "checkmark")
+                                                        } else {
+                                                            Text(voice.name)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } label: {
+                                        HStack {
+                                            Text("Second voice")
+                                                .font(.subheadline)
+                                                .foregroundStyle(.secondary)
+                                            Spacer()
+                                            Text(resolvedDialogueVoice.name)
+                                                .font(.subheadline.weight(.semibold))
+                                            Image(systemName: "chevron.up.chevron.down")
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    Text("Label lines “A: …” and “B: …”, or paragraphs alternate automatically.")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+
+                        Card(style: .subtle) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("Insert speech markup")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                HStack(spacing: 8) {
+                                    QuickActionChip(title: "Pause 1s", systemImage: "pause.circle") {
+                                        onInsertMarkup("[pause 1s]")
+                                        dismiss()
+                                    }
+                                    QuickActionChip(title: "Emphasis", systemImage: "bold") {
+                                        onInsertMarkup("**emphasis**")
+                                        dismiss()
+                                    }
+                                }
+                                if usesVoiceControls {
+                                    Text("Live playback pauses automatically while speed/pitch, markup, or dialogue mode are active.")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                    .padding(18)
+                }
+            }
+            .navigationTitle("Voice & Audio")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                        .fontWeight(.semibold)
+                }
+            }
+        }
+    }
+}
