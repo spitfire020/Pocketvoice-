@@ -13,38 +13,153 @@ enum LibraryAudioFormat: String, CaseIterable, Identifiable {
     }
 }
 
-/// Post-processing for generated speech: silence trimming, loudness
-/// normalisation, and M4A/AAC export.
+/// Optional mastering preset applied when saving/polishing generated speech.
+enum VoicePolishPreset: String, CaseIterable, Identifiable {
+    case off
+    case natural
+    case warm
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .off: return "Off"
+        case .natural: return "Natural"
+        case .warm: return "Warm"
+        }
+    }
+    static var preferred: VoicePolishPreset {
+        get { VoicePolishPreset(rawValue: UserDefaults.standard.string(forKey: "voicePolishPreset") ?? "") ?? .natural }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: "voicePolishPreset") }
+    }
+}
+
+/// Post-processing for generated speech: silence trimming, optional broadcast
+/// warmth/leveling polish, loudness normalisation, and M4A/AAC export.
 enum AudioProcessing {
-    /// Trims leading/trailing silence and peak-normalises to -1 dBFS.
-    /// Handles 16-bit PCM WAV (Pocket TTS output); other formats pass through.
-    static func processedWAV(_ wavData: Data) -> Data {
+    /// Trims leading/trailing silence, applies optional voice polish DSP, and
+    /// peak-normalises to -1 dBFS. Handles 16-bit PCM WAV; others pass through.
+    static func processedWAV(_ wavData: Data, polish: VoicePolishPreset = VoicePolishPreset.preferred) -> Data {
         guard let parsed = parsePCM16(wavData) else { return wavData }
-        var samples = parsed.samples
+        let rawSamples = parsed.samples
         let threshold: Int16 = 328 // ~ -40 dBFS
-        var lo = 0, hi = samples.count
-        while lo < hi, abs(Int(samples[lo])) <= Int(threshold) { lo += 1 }
-        while hi > lo, abs(Int(samples[hi - 1])) <= Int(threshold) { hi -= 1 }
-        samples = Array(samples[lo..<hi])
-        guard !samples.isEmpty else { return wavData }
+        var lo = 0, hi = rawSamples.count
+        while lo < hi, abs(Int(rawSamples[lo])) <= Int(threshold) { lo += 1 }
+        while hi > lo, abs(Int(rawSamples[hi - 1])) <= Int(threshold) { hi -= 1 }
+        guard lo < hi else { return wavData }
+
         // Keep 80 ms of head/tail room so words are not clipped.
         let pad = min(parsed.sampleRate * 80 / 1000, 4096)
-        samples = Array(repeating: 0, count: pad) + samples + Array(repeating: 0, count: pad)
-        var peak = 0
-        for s in samples {
-            let amplitude = abs(Int(s))
-            if amplitude > peak { peak = amplitude }
+        let trimmedCount = hi - lo
+        var floats = [Float](repeating: 0, count: pad + trimmedCount + pad)
+        for i in 0..<trimmedCount {
+            floats[pad + i] = Float(rawSamples[lo + i]) / 32_767.0
         }
-        if peak > 0 {
-            let target = 29204.0 // -1 dBFS
-            let gain = min(target / Double(peak), 4.0)
-            if gain > 1.01 || gain < 0.99 {
-                for i in samples.indices {
-                    samples[i] = Int16(max(-32768, min(32767, (Double(samples[i]) * gain).rounded())))
-                }
+
+        if polish != .off && parsed.sampleRate > 0 {
+            applyHighPass(&floats, sampleRate: Float(parsed.sampleRate), cutoffHz: 75)
+            if polish == .warm {
+                applyLowShelf(&floats, sampleRate: Float(parsed.sampleRate), freqHz: 180, gainDB: 1.5)
+                applyPeakingEQ(&floats, sampleRate: Float(parsed.sampleRate), freqHz: 3000, q: 1.0, gainDB: 1.0)
+            }
+            applySoftLeveler(&floats, sampleRate: Float(parsed.sampleRate))
+        }
+
+        // Gentle 8 ms fade-in / fade-out at clip boundaries.
+        let fade = min(floats.count / 4, max(0, parsed.sampleRate * 8 / 1000))
+        if fade > 0 {
+            for i in 0..<fade {
+                let g = Float(0.5 - 0.5 * cos(Double.pi * Double(i) / Double(fade)))
+                floats[i] *= g
+                floats[floats.count - 1 - i] *= g
             }
         }
+
+        var peak: Float = 0
+        for s in floats where s.isFinite {
+            let mag = abs(s)
+            if mag > peak { peak = mag }
+        }
+        let target: Float = 0.891 // -1 dBFS
+        let gain: Float = peak > 0 ? min(target / peak, 4.0) : 1.0
+
+        var samples = [Int16](repeating: 0, count: floats.count)
+        for i in floats.indices {
+            let v = floats[i].isFinite ? floats[i] * gain : 0
+            samples[i] = Int16(max(-32_768, min(32_767, (v * 32_767.0).rounded())))
+        }
         return makeWAV(samples: samples, sampleRate: parsed.sampleRate, channels: parsed.channels)
+    }
+
+    private static func applyHighPass(_ x: inout [Float], sampleRate: Float, cutoffHz: Float) {
+        let rc = 1.0 / (2.0 * Float.pi * cutoffHz)
+        let dt = 1.0 / sampleRate
+        let alpha = rc / (rc + dt)
+        var prevX: Float = 0
+        var prevY: Float = 0
+        for i in x.indices {
+            let cur = x[i]
+            let y = alpha * (prevY + cur - prevX)
+            prevX = cur
+            prevY = y
+            x[i] = y
+        }
+    }
+
+    private static func applyLowShelf(_ x: inout [Float], sampleRate: Float, freqHz: Float, gainDB: Float) {
+        let a = powf(10, gainDB / 40)
+        let w0 = 2 * Float.pi * freqHz / sampleRate
+        let cosW = cosf(w0)
+        let alpha = sinf(w0) / 2 * sqrtf(2)
+        let twoSqrtAAlpha = 2 * sqrtf(a) * alpha
+        let b0 = a * ((a + 1) - (a - 1) * cosW + twoSqrtAAlpha)
+        let b1 = 2 * a * ((a - 1) - (a + 1) * cosW)
+        let b2 = a * ((a + 1) - (a - 1) * cosW - twoSqrtAAlpha)
+        let a0 = (a + 1) + (a - 1) * cosW + twoSqrtAAlpha
+        let a1 = -2 * ((a - 1) + (a + 1) * cosW)
+        let a2 = (a + 1) + (a - 1) * cosW - twoSqrtAAlpha
+        applyBiquad(&x, b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0)
+    }
+
+    private static func applyPeakingEQ(_ x: inout [Float], sampleRate: Float, freqHz: Float, q: Float, gainDB: Float) {
+        let a = powf(10, gainDB / 40)
+        let w0 = 2 * Float.pi * freqHz / sampleRate
+        let cosW = cosf(w0)
+        let alpha = sinf(w0) / (2 * q)
+        let b0 = 1 + alpha * a
+        let b1 = -2 * cosW
+        let b2 = 1 - alpha * a
+        let a0 = 1 + alpha / a
+        let a1 = -2 * cosW
+        let a2 = 1 - alpha / a
+        applyBiquad(&x, b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0)
+    }
+
+    private static func applyBiquad(_ x: inout [Float], b0: Float, b1: Float, b2: Float, a1: Float, a2: Float) {
+        var z1: Float = 0, z2: Float = 0
+        for i in x.indices {
+            let input = x[i]
+            let output = b0 * input + z1
+            z1 = b1 * input - a1 * output + z2
+            z2 = b2 * input - a2 * output
+            x[i] = output
+        }
+    }
+
+    /// Gentle 2:1 soft-knee leveler so quieter trailing phrases match main speech level.
+    private static func applySoftLeveler(_ x: inout [Float], sampleRate: Float) {
+        let threshold: Float = 0.125 // ~ -18 dBFS
+        let attack = expf(-1.0 / (sampleRate * 0.015))
+        let release = expf(-1.0 / (sampleRate * 0.180))
+        var env: Float = 0
+        for i in x.indices {
+            let mag = abs(x[i])
+            env = mag > env ? attack * env + (1 - attack) * mag : release * env + (1 - release) * mag
+            if env > threshold {
+                let ratio = env / threshold
+                let compressed = powf(ratio, -0.5)
+                x[i] *= compressed
+            }
+        }
     }
 
     /// Exports any AVFoundation-readable audio file as M4A/AAC.

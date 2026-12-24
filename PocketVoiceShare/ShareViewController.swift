@@ -1,25 +1,29 @@
 import UIKit
 import UniformTypeIdentifiers
+import UserNotifications
 
-/// Safari Share Extension that hands a shared webpage, URL or text to the app.
+/// Safari Share Extension that hands a shared webpage's rendered text, title,
+/// and URL to the app.
 ///
 /// Attachments handled, in order:
-/// 1. Webpage content (`public.html`, `public.xhtml`, `com.apple.webarchive`)
-///    when the host app (e.g. Safari) provides it — enabled by
-///    `NSExtensionActivationSupportsWebPageWithMaxCount` in Info.plist.
-///    Text is extracted here so paywalled / logged-in pages keep the content
-///    the user was actually looking at, instead of relying on a refetch.
-/// 2. `public.url` — the app fetches and extracts it (`pocketvoice://extract`).
-/// 3. `public.plain-text` (plus `attributedContentText` as a fallback).
+/// 0. `NSExtensionJavaScriptPreprocessingResultsKey` from `ExtractPage.js`
+///    (`com.apple.property-list`) — extracts the live DOM / user selection
+///    directly inside Safari (including logged-in and JS-rendered pages).
+/// 1. Webpage content (`public.html`, `public.xhtml`, `com.apple.webarchive`).
+/// 2. Plain text / `attributedContentText`.
+/// 3. `public.url` (last resort only when no readable text is present).
 ///
-/// The full payload is stashed in the shared App Group container (the
-/// sanctioned channel between extension and app); a length-capped copy rides
-/// the `pocketvoice://` deep link that opens the app, and the clipboard is
-/// the fallback if the App Group entitlement is missing.
+/// Because iOS 18+ blocks Share Extensions from force-foregrounding their
+/// host app via `extensionContext?.open(_:)`, when `open` returns `false` we
+/// post an immediate tappable local notification so one tap opens PocketVoice
+/// with the full text waiting in the App Group inbox.
 final class ShareViewController: UIViewController {
     private static let appGroupID = "group.com.vignesh.pocketvoice"
     private static let pendingURLKey = "pendingShareExtractURL"
     private static let pendingTextKey = "pendingShareSpeakText"
+    private static let pendingTitleKey = "pendingShareSpeakTitle"
+    private static let pendingSourceURLKey = "pendingShareSpeakSourceURL"
+    private static let autoCopyKey = "autoCopySharedText"
     /// Deep-link payloads stay short: full text travels via the App Group.
     private static let maxDeepLinkCharacters = 2_000
     private static let maxDeepLinkEncodedLength = 6_000
@@ -43,12 +47,12 @@ final class ShareViewController: UIViewController {
         titleLabel.text = "Read with PocketVoice"
         titleLabel.font = .preferredFont(forTextStyle: .headline)
         titleLabel.textAlignment = .center
-        statusLabel.text = "Saving for PocketVoice…"
+        statusLabel.text = "Copying page text for PocketVoice…"
         statusLabel.font = .preferredFont(forTextStyle: .subheadline)
         statusLabel.textColor = .secondaryLabel
         statusLabel.textAlignment = .center
         statusLabel.numberOfLines = 0
-        copyButton.setTitle("Copy to clipboard", for: .normal)
+        copyButton.setTitle("Copy text", for: .normal)
         copyButton.isHidden = true
         copyButton.addTarget(self, action: #selector(copyFallback), for: .touchUpInside)
         doneButton.setTitle("Done", for: .normal)
@@ -67,7 +71,7 @@ final class ShareViewController: UIViewController {
 
     @objc private func copyFallback() {
         if let fallbackCopyValue { UIPasteboard.general.string = fallbackCopyValue }
-        statusLabel.text = "Copied. Open PocketVoice and paste."
+        statusLabel.text = "Copied! Open PocketVoice to listen."
     }
 
     @objc private func finish() {
@@ -80,60 +84,106 @@ final class ShareViewController: UIViewController {
         let items = (extensionContext?.inputItems as? [NSExtensionItem]) ?? []
         let providers = items.flatMap { $0.attachments ?? [] }
 
-        // 1. Webpage / HTML content. Safari supplies this alongside the URL
-        //    when the activation rule supports webpages. Keep only the
-        //    extracted text so paywalled/logged-in pages aren't refetched.
-        if let htmlText = await loadWebpageText(from: providers), htmlText.count >= 80 {
-            let storedInAppGroup = store(urlString: nil, text: htmlText)
-            statusLabel.text = storedInAppGroup ? "Opening PocketVoice…" : "Tap Copy to clipboard, then open PocketVoice."
-            openApp(text: htmlText, storedInAppGroup: storedInAppGroup)
+        // 0. Live Safari DOM extraction via ExtractPage.js (preferred!).
+        if let page = await loadPreprocessedPage(from: providers) {
+            let cleanText = page.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if cleanText.count >= 10 {
+                let storedInAppGroup = store(
+                    urlString: nil,
+                    text: cleanText,
+                    title: page.title,
+                    sourceURL: page.url
+                )
+                statusLabel.text = storedInAppGroup
+                    ? "Copied page text. Opening PocketVoice…"
+                    : "Tap Copy text, then open PocketVoice."
+                openApp(text: cleanText, title: page.title, storedInAppGroup: storedInAppGroup)
+                return
+            }
+            if let pageURL = page.url, Self.isHTTPURLString(pageURL) {
+                let storedInAppGroup = store(urlString: pageURL, text: nil, title: page.title, sourceURL: pageURL)
+                statusLabel.text = storedInAppGroup
+                    ? "Saved link. Opening PocketVoice…"
+                    : "Tap Copy text, then open PocketVoice."
+                openApp(urlString: pageURL, title: page.title, storedInAppGroup: storedInAppGroup)
+                return
+            }
+        }
+
+        // 1. Webpage / HTML / webarchive attachment fallback.
+        if let htmlText = await loadWebpageText(from: providers), htmlText.count >= 40 {
+            let fallbackURL = await loadURLString(from: providers)
+            let storedInAppGroup = store(urlString: nil, text: htmlText, title: nil, sourceURL: fallbackURL)
+            statusLabel.text = storedInAppGroup
+                ? "Copied page text. Opening PocketVoice…"
+                : "Tap Copy text, then open PocketVoice."
+            openApp(text: htmlText, title: nil, storedInAppGroup: storedInAppGroup)
             return
         }
 
-        // 2. URL: let the app fetch + extract (ArticleExtractor).
-        if let urlString = await loadURLString(from: providers) {
-            let storedInAppGroup = store(urlString: urlString, text: nil)
-            statusLabel.text = storedInAppGroup ? "Opening PocketVoice…" : "Tap Copy to clipboard, then open PocketVoice."
-            openApp(urlString: urlString, storedInAppGroup: storedInAppGroup)
-            return
-        }
-
-        // 3. Plain text, then the item's attributed content text.
+        // 2. Plain text, then the item's attributed content text.
         for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
             if let item = await loadItem(from: provider, identifier: UTType.plainText.identifier),
                let text = Self.text(fromLoadedItem: item), !text.isEmpty {
-                let storedInAppGroup = store(urlString: nil, text: text)
-                statusLabel.text = storedInAppGroup ? "Opening PocketVoice…" : "Tap Copy to clipboard, then open PocketVoice."
-                openApp(text: text, storedInAppGroup: storedInAppGroup)
+                let storedInAppGroup = store(urlString: nil, text: text, title: nil, sourceURL: nil)
+                statusLabel.text = storedInAppGroup ? "Opening PocketVoice…" : "Tap Copy text, then open PocketVoice."
+                openApp(text: text, title: nil, storedInAppGroup: storedInAppGroup)
                 return
             }
         }
         if let attributed = items.compactMap(\.attributedContentText).first?.string,
            !attributed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let storedInAppGroup = store(urlString: nil, text: attributed)
-            statusLabel.text = storedInAppGroup ? "Opening PocketVoice…" : "Tap Copy to clipboard, then open PocketVoice."
-            openApp(text: attributed, storedInAppGroup: storedInAppGroup)
+            let storedInAppGroup = store(urlString: nil, text: attributed, title: nil, sourceURL: nil)
+            statusLabel.text = storedInAppGroup ? "Opening PocketVoice…" : "Tap Copy text, then open PocketVoice."
+            openApp(text: attributed, title: nil, storedInAppGroup: storedInAppGroup)
+            return
+        }
+
+        // 3. URL fallback (only when no readable text was provided).
+        if let urlString = await loadURLString(from: providers) {
+            let storedInAppGroup = store(urlString: urlString, text: nil, title: nil, sourceURL: urlString)
+            statusLabel.text = storedInAppGroup ? "Opening PocketVoice…" : "Tap Copy text, then open PocketVoice."
+            openApp(urlString: urlString, title: nil, storedInAppGroup: storedInAppGroup)
             return
         }
 
         statusLabel.text = "Nothing readable was shared."
     }
 
+    private func loadPreprocessedPage(from providers: [NSItemProvider]) async -> (text: String, title: String?, url: String?)? {
+        let plistID = UTType.propertyList.identifier
+        for provider in providers where provider.hasItemConformingToTypeIdentifier(plistID) {
+            guard let item = await loadItem(from: provider, identifier: plistID),
+                  let dict = item as? NSDictionary,
+                  let results = dict[NSExtensionJavaScriptPreprocessingResultsKey] as? NSDictionary else {
+                continue
+            }
+            let text = (results["text"] as? String) ?? ""
+            let rawTitle = (results["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawURL = (results["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (text, (rawTitle?.isEmpty == false) ? rawTitle : nil, (rawURL?.isEmpty == false) ? rawURL : nil)
+        }
+        return nil
+    }
+
+    private static func isHTTPURLString(_ string: String) -> Bool {
+        guard let url = URL(string: string),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty else {
+            return false
+        }
+        return true
+    }
+
     private func loadURLString(from providers: [NSItemProvider]) async -> String? {
         for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
             if let item = await loadItem(from: provider, identifier: UTType.url.identifier) {
-                if let url = item as? URL,
-                   let scheme = url.scheme?.lowercased(),
-                   scheme == "http" || scheme == "https",
-                   let host = url.host, !host.isEmpty {
+                if let url = item as? URL, Self.isHTTPURLString(url.absoluteString) {
                     return url.absoluteString
                 }
-                if let string = item as? String,
-                   let url = URL(string: string),
-                   let scheme = url.scheme?.lowercased(),
-                   scheme == "http" || scheme == "https",
-                   let host = url.host, !host.isEmpty {
-                    return url.absoluteString
+                if let string = item as? String, Self.isHTTPURLString(string) {
+                    return string
                 }
             }
         }
@@ -163,18 +213,41 @@ final class ShareViewController: UIViewController {
         return nil
     }
 
+    /// Thread-safe one-shot continuation guard so stalled host callbacks never hang.
+    private final class OnceBox<T>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var resumed = false
+        private let continuation: CheckedContinuation<T, Never>
+        init(_ continuation: CheckedContinuation<T, Never>) { self.continuation = continuation }
+        func resume(_ value: T) {
+            lock.lock()
+            guard !resumed else { lock.unlock(); return }
+            resumed = true
+            lock.unlock()
+            continuation.resume(returning: value)
+        }
+    }
+
     private func loadItem(from provider: NSItemProvider, identifier: String) async -> NSSecureCoding? {
         await withCheckedContinuation { continuation in
+            let box = OnceBox(continuation)
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5) {
+                box.resume(nil)
+            }
             provider.loadItem(forTypeIdentifier: identifier, options: nil) { item, _ in
-                continuation.resume(returning: item)
+                box.resume(item)
             }
         }
     }
 
     private func loadData(from provider: NSItemProvider, identifier: String) async -> Data? {
         await withCheckedContinuation { continuation in
+            let box = OnceBox(continuation)
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5) {
+                box.resume(nil)
+            }
             _ = provider.loadDataRepresentation(forTypeIdentifier: identifier) { data, _ in
-                continuation.resume(returning: data)
+                box.resume(data)
             }
         }
     }
@@ -377,27 +450,40 @@ final class ShareViewController: UIViewController {
     // MARK: - Hand-off to the app
 
     @discardableResult
-    private func store(urlString: String?, text: String?) -> Bool {
+    private func store(urlString: String?, text: String?, title: String?, sourceURL: String?) -> Bool {
         let storedText = text.map { String($0.prefix(Self.maxStoredCharacters)) }
         var storedInAppGroup = false
+        var didAutoCopy = false
         if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: Self.appGroupID) != nil,
            let defaults = UserDefaults(suiteName: Self.appGroupID) {
             if let storedText {
                 defaults.set(storedText, forKey: Self.pendingTextKey)
+                defaults.set(title, forKey: Self.pendingTitleKey)
+                defaults.set(sourceURL, forKey: Self.pendingSourceURLKey)
                 defaults.removeObject(forKey: Self.pendingURLKey)
+                if defaults.bool(forKey: Self.autoCopyKey) {
+                    UIPasteboard.general.string = storedText
+                    didAutoCopy = true
+                }
             } else if let urlString {
                 defaults.set(urlString, forKey: Self.pendingURLKey)
                 defaults.removeObject(forKey: Self.pendingTextKey)
+                defaults.removeObject(forKey: Self.pendingTitleKey)
+                defaults.removeObject(forKey: Self.pendingSourceURLKey)
             }
             storedInAppGroup = true
         }
         fallbackCopyValue = storedText ?? urlString
-        copyButton.setTitle(storedInAppGroup ? "Also copy" : "Copy to clipboard", for: .normal)
+        if didAutoCopy {
+            copyButton.setTitle("Copied to clipboard", for: .normal)
+        } else {
+            copyButton.setTitle(storedInAppGroup ? "Copy text" : "Copy to clipboard", for: .normal)
+        }
         copyButton.isHidden = fallbackCopyValue == nil
         return storedInAppGroup
     }
 
-    private func openApp(urlString: String, storedInAppGroup: Bool) {
+    private func openApp(urlString: String, title: String?, storedInAppGroup: Bool) {
         var components = URLComponents()
         components.scheme = "pocketvoice"
         if storedInAppGroup {
@@ -406,10 +492,10 @@ final class ShareViewController: UIViewController {
             components.host = "extract"
             components.queryItems = [URLQueryItem(name: "url", value: urlString)]
         }
-        open(components, storedInAppGroup: storedInAppGroup)
+        open(components, title: title, storedInAppGroup: storedInAppGroup)
     }
 
-    private func openApp(text: String, storedInAppGroup: Bool) {
+    private func openApp(text: String, title: String?, storedInAppGroup: Bool) {
         var components = URLComponents()
         components.scheme = "pocketvoice"
         if storedInAppGroup {
@@ -418,7 +504,7 @@ final class ShareViewController: UIViewController {
             components.host = "speak"
             components.queryItems = [URLQueryItem(name: "text", value: Self.cappedForDeepLink(text))]
         }
-        open(components, storedInAppGroup: storedInAppGroup)
+        open(components, title: title, storedInAppGroup: storedInAppGroup)
     }
 
     /// Cap by characters and by percent-encoded length (non-ASCII text
@@ -434,17 +520,50 @@ final class ShareViewController: UIViewController {
         return capped
     }
 
-    private func open(_ components: URLComponents, storedInAppGroup: Bool) {
+    private func open(_ components: URLComponents, title: String?, storedInAppGroup: Bool) {
         guard let url = components.url else { finish(); return }
         extensionContext?.open(url) { [weak self] opened in
             DispatchQueue.main.async {
                 if opened {
                     self?.finish()
+                } else if storedInAppGroup {
+                    self?.postLaunchNotificationIfAuthorized(title: title) { notified in
+                        DispatchQueue.main.async {
+                            self?.statusLabel.text = notified
+                                ? "Page text saved. Tap the notification or open PocketVoice to listen."
+                                : "Page text saved. Open PocketVoice to listen (or use the Read Text Shortcut for 1-tap launch)."
+                        }
+                    }
                 } else {
-                    self?.statusLabel.text = storedInAppGroup
-                        ? "Saved. Open PocketVoice."
-                        : "Tap Copy to clipboard, then open PocketVoice."
+                    self?.statusLabel.text = "Tap Copy to clipboard, then open PocketVoice."
                 }
+            }
+        }
+    }
+
+    private func postLaunchNotificationIfAuthorized(title: String?, completion: @escaping (Bool) -> Void) {
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { settings in
+            guard settings.authorizationStatus == .authorized
+                    || settings.authorizationStatus == .provisional
+                    || settings.authorizationStatus == .ephemeral else {
+                completion(false)
+                return
+            }
+            let content = UNMutableNotificationContent()
+            content.title = "Ready to read in PocketVoice"
+            if let title, !title.isEmpty {
+                content.body = title
+            } else {
+                content.body = "Tap to open PocketVoice with the copied page text."
+            }
+            let request = UNNotificationRequest(
+                identifier: "pocketvoice-share-\(UUID().uuidString)",
+                content: content,
+                trigger: nil
+            )
+            center.add(request) { error in
+                completion(error == nil)
             }
         }
     }

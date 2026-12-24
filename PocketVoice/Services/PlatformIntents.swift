@@ -12,8 +12,19 @@ struct SpeakTextIntent: AppIntent {
     @Parameter(title: "Text")
     var text: String
 
+    @Parameter(title: "Title")
+    var pageTitle: String?
+
+    @Parameter(title: "Source URL")
+    var sourceURL: URL?
+
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        PlatformIntentInbox.store(text: text, url: nil)
+        PlatformIntentInbox.store(
+            text: text,
+            url: nil,
+            title: pageTitle,
+            sourceURL: sourceURL?.absoluteString
+        )
         return .result(dialog: "Opening PocketVoice to read that.")
     }
 }
@@ -27,7 +38,7 @@ struct ReadURLIntent: AppIntent {
     var url: URL
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        PlatformIntentInbox.store(text: nil, url: url.absoluteString)
+        PlatformIntentInbox.store(text: nil, url: url.absoluteString, title: nil, sourceURL: nil)
         return .result(dialog: "Opening PocketVoice to read that page.")
     }
 }
@@ -35,7 +46,7 @@ struct ReadURLIntent: AppIntent {
 enum PlatformIntentInbox {
     private static let appGroupID = "group.com.vignesh.pocketvoice"
 
-    static func store(text: String?, url: String?) {
+    static func store(text: String?, url: String?, title: String? = nil, sourceURL: String? = nil) {
         // App Group when provisioned; standard defaults as a same-app fallback.
         let defaults: UserDefaults
         if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) != nil,
@@ -46,10 +57,14 @@ enum PlatformIntentInbox {
         }
         if let text {
             defaults.set(text, forKey: "pendingShareSpeakText")
+            defaults.set(title, forKey: "pendingShareSpeakTitle")
+            defaults.set(sourceURL, forKey: "pendingShareSpeakSourceURL")
             defaults.removeObject(forKey: "pendingShareExtractURL")
         } else if let url {
             defaults.set(url, forKey: "pendingShareExtractURL")
             defaults.removeObject(forKey: "pendingShareSpeakText")
+            defaults.removeObject(forKey: "pendingShareSpeakTitle")
+            defaults.removeObject(forKey: "pendingShareSpeakSourceURL")
         }
     }
 }

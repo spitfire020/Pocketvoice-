@@ -145,7 +145,7 @@ final class LibraryStore {
         AppDirectories.library.appendingPathComponent(clip.filename)
     }
 
-    private static func fileSize(at url: URL) -> Int64 {
+    nonisolated private static func fileSize(at url: URL) -> Int64 {
         Int64((try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
     }
 
@@ -202,6 +202,64 @@ final class LibraryStore {
         return clip
     }
 
+    /// Async wrapper that trims, polishes, and embeds clone disclosure off the main thread.
+    @discardableResult
+    func addAsync(
+        wavFileURL: URL,
+        text: String,
+        voiceName: String,
+        voiceID: UUID? = nil,
+        voicePresetID: String? = nil,
+        sourceURL: String? = nil,
+        sourceTitle: String? = nil,
+        preferredRate: Float? = nil
+    ) async throws -> LibraryClip {
+        let id = UUID()
+        let filename = "\(id.uuidString).wav"
+        let destination = AppDirectories.library.appendingPathComponent(filename)
+        let polish = VoicePolishPreset.preferred
+        let (size, duration) = try await Task.detached(priority: .userInitiated) { () -> (Int64, TimeInterval?) in
+            try? FileManager.default.removeItem(at: destination)
+            if Self.fileSize(at: wavFileURL) <= 25_000_000,
+               let raw = try? Data(contentsOf: wavFileURL) {
+                var processed = AudioProcessing.processedWAV(raw, polish: polish)
+                if voiceID != nil {
+                    processed = CloneSafety.addingDisclosure(to: processed, voiceName: voiceName)
+                }
+                try processed.write(to: destination, options: .atomic)
+            } else {
+                try FileManager.default.copyItem(at: wavFileURL, to: destination)
+            }
+            return (Self.fileSize(at: destination), WAVStitcher.duration(ofFileAt: destination))
+        }.value
+
+        let clip = LibraryClip(
+            id: id,
+            text: text,
+            voiceName: voiceName,
+            voiceID: voiceID,
+            voicePresetID: voicePresetID,
+            filename: filename,
+            createdAt: Date(),
+            sourceURL: sourceURL,
+            sourceTitle: sourceTitle,
+            durationSeconds: duration,
+            preferredRate: preferredRate
+        )
+        clips.insert(clip, at: 0)
+        fileSizes[id] = size
+        recomputeDownloadedBytes()
+        if !save() {
+            clips.removeAll { $0.id == id }
+            fileSizes.removeValue(forKey: id)
+            recomputeDownloadedBytes()
+            try? FileManager.default.removeItem(at: destination)
+            throw NSError(domain: "PocketVoice", code: 4,
+                          userInfo: [NSLocalizedDescriptionKey: errorMessage ?? "Could not save clip metadata."])
+        }
+        return clip
+    }
+
     /// Deletes the clip and its audio file entirely.
     func delete(_ clip: LibraryClip) {
         try? FileManager.default.removeItem(at: url(for: clip))
@@ -234,7 +292,11 @@ final class LibraryStore {
         do {
             if Self.fileSize(at: wavFileURL) <= 25_000_000,
                let raw = try? Data(contentsOf: wavFileURL) {
-                try AudioProcessing.processedWAV(raw).write(to: staging, options: .atomic)
+                var processed = AudioProcessing.processedWAV(raw)
+                if current.voiceID != nil {
+                    processed = CloneSafety.addingDisclosure(to: processed, voiceName: current.voiceName)
+                }
+                try processed.write(to: staging, options: .atomic)
             } else {
                 try FileManager.default.copyItem(at: wavFileURL, to: staging)
             }

@@ -22,10 +22,13 @@ final class AppState {
     let pronunciationStore = PronunciationStore()
 
     var selectedTab: AppTab = .speak
+    var presentPlayer = false
     /// Populated by `pocketvoice://extract?url=...` deep links (e.g. Share Extension / Shortcuts).
     var pendingExtractURL: String?
-    /// Populated by `pocketvoice://speak?text=...` deep links.
+    /// Populated by `pocketvoice://speak?text=...` deep links or Safari DOM extraction.
     var pendingSpeakText: String?
+    var pendingSpeakTitle: String?
+    var pendingSpeakSourceURL: String?
 
     /// Selected voice, persisted by preset ID or cloned-voice UUID string.
     var selectedVoiceKey: String {
@@ -55,6 +58,8 @@ final class AppState {
     private static let appGroupID = "group.com.vignesh.pocketvoice"
     private static let sharedURLKey = "pendingShareExtractURL"
     private static let sharedTextKey = "pendingShareSpeakText"
+    private static let sharedTitleKey = "pendingShareSpeakTitle"
+    private static let sharedSourceURLKey = "pendingShareSpeakSourceURL"
     @ObservationIgnored private var lastSavedPositions: [UUID: TimeInterval] = [:]
 
     init() {
@@ -66,9 +71,14 @@ final class AppState {
         player.onWillStartPlayback = { [weak self] in
             self?.liveStream.stop(deactivateSession: false)
         }
+        player.onRemotePlayFallback = { [weak self] in
+            guard let self, self.liveStream.isActive, self.liveStream.isPaused else { return false }
+            self.liveStream.resume()
+            return true
+        }
         player.onRemotePauseFallback = { [weak self] in
-            guard let self, self.liveStream.isActive else { return false }
-            self.liveStream.stop(deactivateSession: true)
+            guard let self, self.liveStream.isActive, !self.liveStream.isPaused else { return false }
+            self.liveStream.pause()
             return true
         }
 
@@ -93,11 +103,17 @@ final class AppState {
         for defaults in sources {
             let rawText = defaults.string(forKey: Self.sharedTextKey)
             let rawURL = defaults.string(forKey: Self.sharedURLKey)
+            let rawTitle = defaults.string(forKey: Self.sharedTitleKey)
+            let rawSourceURL = defaults.string(forKey: Self.sharedSourceURLKey)
             guard rawText != nil || rawURL != nil else { continue }
             defaults.removeObject(forKey: Self.sharedTextKey)
             defaults.removeObject(forKey: Self.sharedURLKey)
+            defaults.removeObject(forKey: Self.sharedTitleKey)
+            defaults.removeObject(forKey: Self.sharedSourceURLKey)
             if let rawText, !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 pendingSpeakText = rawText
+                pendingSpeakTitle = (rawTitle?.isEmpty == false) ? rawTitle : nil
+                pendingSpeakSourceURL = (rawSourceURL?.isEmpty == false) ? rawSourceURL : nil
                 pendingExtractURL = nil
                 selectedTab = .speak
                 return
@@ -105,6 +121,8 @@ final class AppState {
             if let rawURL, !rawURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 pendingExtractURL = rawURL
                 pendingSpeakText = nil
+                pendingSpeakTitle = nil
+                pendingSpeakSourceURL = nil
                 selectedTab = .speak
                 return
             }
