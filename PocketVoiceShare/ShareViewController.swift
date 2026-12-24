@@ -473,6 +473,20 @@ final class ShareViewController: UIViewController {
             }
             storedInAppGroup = true
         }
+        // Clipboard-first handoff: free sideload signing does not provision
+        // the App Group, so the pasteboard is the reliable channel. The
+        // marker lets the app recognise (and only import) PocketVoice shares.
+        if let storedText {
+            var payload = "PocketVoiceShare:v1\n"
+            if let title, !title.isEmpty { payload += "Title: \(title)\n" }
+            if let sourceURL, !sourceURL.isEmpty { payload += "URL: \(sourceURL)\n" }
+            payload += "---\n" + storedText
+            UIPasteboard.general.string = payload
+            didAutoCopy = true
+        } else if let urlString {
+            UIPasteboard.general.string = "PocketVoiceShare:v1\n---\n" + urlString
+            didAutoCopy = true
+        }
         fallbackCopyValue = storedText ?? urlString
         if didAutoCopy {
             copyButton.setTitle("Copied to clipboard", for: .normal)
@@ -535,7 +549,16 @@ final class ShareViewController: UIViewController {
                         }
                     }
                 } else {
-                    self?.statusLabel.text = "Tap Copy to clipboard, then open PocketVoice."
+                    // No App Group (free signing): text is on the clipboard
+                    // with a PocketVoice marker; notification tap opens the
+                    // app, which imports it automatically.
+                    self?.postLaunchNotificationIfAuthorized(title: title) { notified in
+                        DispatchQueue.main.async {
+                            self?.statusLabel.text = notified
+                                ? "Copied. Tap the notification or open PocketVoice to listen."
+                                : "Copied. Open PocketVoice to listen."
+                        }
+                    }
                 }
             }
         }

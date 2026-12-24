@@ -1,5 +1,6 @@
 import Observation
 import SwiftUI
+import UIKit
 
 enum AppTab: Hashable {
     case speak
@@ -159,6 +160,44 @@ final class AppState {
         }
     }
 
+    /// Clipboard handoff fallback for free-signing installs where the App
+    /// Group is not provisioned. The Share Extension copies a marked
+    /// payload; we import it once (changeCount-guarded so ordinary
+    /// activations don't trigger paste prompts).
+    func consumeClipboardShare() {
+        let pasteboard = UIPasteboard.general
+        let defaults = UserDefaults.standard
+        let lastSeen = defaults.integer(forKey: "lastClipboardChangeCount")
+        guard pasteboard.changeCount != lastSeen, pasteboard.hasStrings else { return }
+        defaults.set(pasteboard.changeCount, forKey: "lastClipboardChangeCount")
+        guard let raw = pasteboard.string,
+              raw.hasPrefix("PocketVoiceShare:v1") else { return }
+        var title: String?
+        var sourceURL: String?
+        var body = raw
+        if let separator = raw.range(of: "\n---\n") {
+            let header = String(raw[..<separator.lowerBound])
+            body = String(raw[separator.upperBound...])
+            for line in header.split(separator: "\n") {
+                if line.hasPrefix("Title: ") { title = String(line.dropFirst(7)) }
+                if line.hasPrefix("URL: ") { sourceURL = String(line.dropFirst(5)) }
+            }
+        }
+        let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://"),
+           !trimmed.contains(" "), !trimmed.contains("\n") {
+            pendingExtractURL = trimmed
+            pendingSpeakText = nil
+        } else {
+            pendingSpeakText = trimmed
+            pendingSpeakTitle = title
+            pendingSpeakSourceURL = sourceURL
+            pendingExtractURL = nil
+        }
+        selectedTab = .speak
+    }
+
     func handleIncomingURL(_ url: URL) {
         guard url.scheme?.lowercased() == "pocketvoice",
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
@@ -274,6 +313,7 @@ struct PocketVoiceApp: App {
                     if phase == .active {
                         appState.player.setUIUpdatesPaused(false)
                         appState.consumeSharedInbox()
+                        appState.consumeClipboardShare()
                     } else if phase == .background {
                         appState.player.setUIUpdatesPaused(true)
                         appState.player.persistCurrentPosition()
@@ -283,6 +323,7 @@ struct PocketVoiceApp: App {
                 }
                 .task {
                     appState.consumeSharedInbox()
+                    appState.consumeClipboardShare()
                     // Model load is deferred until Speak appears / Generate is
                     // tapped (requireManager), so Library-only launches are fast
                     // and don't hold the resident model in memory.
