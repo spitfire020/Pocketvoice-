@@ -185,7 +185,6 @@ enum SurfaceStyle {
 final class ThemeManager {
     static let shared = ThemeManager()
     private static let defaultsKey = "studioPalette"
-    private static let appGroupID = "group.com.vignesh.pocketvoice"
 
     var palette: StudioPalette {
         didSet {
@@ -202,8 +201,7 @@ final class ThemeManager {
     }
 
     private static func syncToAppGroup(_ rawValue: String) {
-        if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) != nil,
-           let group = UserDefaults(suiteName: appGroupID) {
+        if let group = AppGroupResolver.defaults {
             group.set(rawValue, forKey: defaultsKey)
         }
     }

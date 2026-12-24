@@ -20,9 +20,7 @@ struct NowPlayingProvider: TimelineProvider {
         completion(Timeline(entries: [entry()], policy: .never))
     }
     private func entry() -> NowPlayingEntry {
-        let appGroupID = WidgetPalette.appGroupID
-        guard FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) != nil,
-              let defaults = UserDefaults(suiteName: appGroupID) else {
+        guard let defaults = AppGroupResolver.defaults else {
             return NowPlayingEntry(date: .now, title: nil, isPlaying: false)
         }
         return NowPlayingEntry(

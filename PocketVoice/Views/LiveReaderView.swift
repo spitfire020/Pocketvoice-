@@ -22,8 +22,8 @@ struct LiveReaderView: View {
     let text: String
     let title: String
     let initialSettings: LiveReaderSettings
-    /// Called with assembled WAV data when the user taps Save (all generated).
-    var onSave: ((Data) -> Void)? = nil
+    /// Called with a streamed WAV file when the user taps Save (all generated).
+    var onSave: ((URL) -> Void)? = nil
 
     @State private var reader = LiveReaderPlayer()
     @State private var settings: LiveReaderSettings
@@ -33,7 +33,7 @@ struct LiveReaderView: View {
     @State private var saved = false
 
     init(text: String, title: String, initialSettings: LiveReaderSettings,
-         onSave: ((Data) -> Void)? = nil) {
+         onSave: ((URL) -> Void)? = nil) {
         self.text = text
         self.title = title
         self.initialSettings = initialSettings
@@ -98,8 +98,8 @@ struct LiveReaderView: View {
             .accessibilityLabel(followPlayback ? "Following playback" : "Free scroll")
             if reader.allGenerated, let onSave {
                 Button(saved ? "Saved" : "Save") {
-                    if let data = reader.assembledWAV() {
-                        onSave(data)
+                    if let fileURL = reader.assembledWAVFileURL() {
+                        onSave(fileURL)
                         saved = true
                     }
                 }

@@ -50,6 +50,10 @@
 		88A21021B3BEEC8BE38B51A8 /* NowPlayingAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F825C23058C7D63B1F814AB /* NowPlayingAttributes.swift */; };
 		76FBFD00F27BA49BA2C197B2 /* NowPlayingActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8145B8D821A597116EB467B /* NowPlayingActivity.swift */; };
 		4E6126F2265B6954EFD930CE /* PlatformIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7AD4E475598EFAAA1F14B31F /* PlatformIntents.swift */; };
+		EE60000130A749A8FD8879A1 /* AppGroupResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = EE60000330A749A8FD8879A3 /* AppGroupResolver.swift */; };
+		EE60000230A749A8FD8879A2 /* AppGroupResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = EE60000330A749A8FD8879A3 /* AppGroupResolver.swift */; };
+		EE60000530A749A8FD8879A5 /* AppGroupResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = EE60000430A749A8FD8879A4 /* AppGroupResolver.swift */; };
+		EE60000730A749A8FD8879A7 /* SpeakDraftStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = EE60000630A749A8FD8879A6 /* SpeakDraftStore.swift */; };
 		F7A241154AED054242584AFD /* Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = FD27DF19A03CF406D30D71D5 /* Localizable.xcstrings */; };
 		344267B4638424F95AA2BBB9 /* PocketVoiceWidgets.swift in Sources */ = {isa = PBXBuildFile; fileRef = 88E846EEAFABE6152B72B46D /* PocketVoiceWidgets.swift */; };
 		18FF9740D0446DE3E5D3A644 /* NowPlayingAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F825C23058C7D63B1F814AB /* NowPlayingAttributes.swift */; };
@@ -140,6 +144,7 @@
 		C7406AD5F185423691E6286F /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		41DDDF3777C0C54515F15558 /* PocketVoice.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = PocketVoice.entitlements; sourceTree = "<group>"; };
 		960853BAAC23CE1F163D1D52 /* ShareViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareViewController.swift; sourceTree = "<group>"; };
+		EE60000430A749A8FD8879A4 /* AppGroupResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppGroupResolver.swift; sourceTree = "<group>"; };
 		2828663C30D6161D99F8A724 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		CB2851B43DBBADEE2FDCEFEA /* PocketVoiceShare.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = PocketVoiceShare.entitlements; sourceTree = "<group>"; };
 		075D64541CA856F7EF509BB3 /* PocketVoiceShare.appex */ = {isa = PBXFileReference; explicitFileType = wrapper.app-extension; includeInIndex = 0; path = PocketVoiceShare.appex; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -150,6 +155,8 @@
 		7F825C23058C7D63B1F814AB /* NowPlayingAttributes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NowPlayingAttributes.swift; sourceTree = "<group>"; };
 		F8145B8D821A597116EB467B /* NowPlayingActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NowPlayingActivity.swift; sourceTree = "<group>"; };
 		7AD4E475598EFAAA1F14B31F /* PlatformIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlatformIntents.swift; sourceTree = "<group>"; };
+		EE60000330A749A8FD8879A3 /* AppGroupResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppGroupResolver.swift; sourceTree = "<group>"; };
+		EE60000630A749A8FD8879A6 /* SpeakDraftStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeakDraftStore.swift; sourceTree = "<group>"; };
 		FD27DF19A03CF406D30D71D5 /* Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localizable.xcstrings; sourceTree = "<group>"; };
 		88E846EEAFABE6152B72B46D /* PocketVoiceWidgets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PocketVoiceWidgets.swift; sourceTree = "<group>"; };
 		3BCD21266E835C8CE6F6B1C2 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
@@ -230,6 +237,8 @@
 				7F825C23058C7D63B1F814AB /* NowPlayingAttributes.swift */,
 				F8145B8D821A597116EB467B /* NowPlayingActivity.swift */,
 				7AD4E475598EFAAA1F14B31F /* PlatformIntents.swift */,
+				EE60000330A749A8FD8879A3 /* AppGroupResolver.swift */,
+				EE60000630A749A8FD8879A6 /* SpeakDraftStore.swift */,
 				AA10000430A749A8FD887904 /* CarPlaySceneDelegate.swift */,
 				AA10000230A749A8FD887902 /* BackgroundGeneration.swift */,
 				D0C1A0022B3C4D5E6F700002 /* DocumentImporter.swift */,
@@ -259,6 +268,7 @@
 			isa = PBXGroup;
 			children = (
 				960853BAAC23CE1F163D1D52 /* ShareViewController.swift */,
+				EE60000430A749A8FD8879A4 /* AppGroupResolver.swift */,
 				2828663C30D6161D99F8A724 /* Info.plist */,
 				CB2851B43DBBADEE2FDCEFEA /* PocketVoiceShare.entitlements */,
 				BB20000630A749A8FD887916 /* ExtractPage.js */,
@@ -526,6 +536,8 @@
 				88A21021B3BEEC8BE38B51A8 /* NowPlayingAttributes.swift in Sources */,
 				76FBFD00F27BA49BA2C197B2 /* NowPlayingActivity.swift in Sources */,
 				4E6126F2265B6954EFD930CE /* PlatformIntents.swift in Sources */,
+				EE60000130A749A8FD8879A1 /* AppGroupResolver.swift in Sources */,
+				EE60000730A749A8FD8879A7 /* SpeakDraftStore.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -534,6 +546,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				B970088EEAF0BD22E61B301F /* ShareViewController.swift in Sources */,
+				EE60000530A749A8FD8879A5 /* AppGroupResolver.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -543,6 +556,7 @@
 			files = (
 				344267B4638424F95AA2BBB9 /* PocketVoiceWidgets.swift in Sources */,
 				18FF9740D0446DE3E5D3A644 /* NowPlayingAttributes.swift in Sources */,
+				EE60000230A749A8FD8879A2 /* AppGroupResolver.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

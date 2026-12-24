@@ -119,6 +119,7 @@ targets:
           - Info.plist
           - PocketVoiceWidgets.entitlements
       - path: PocketVoice/Services/NowPlayingAttributes.swift
+      - path: PocketVoice/Services/AppGroupResolver.swift
       - path: PocketVoice/PrivacyInfo.xcprivacy
     settings:
       base:

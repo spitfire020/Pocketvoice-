@@ -46,7 +46,11 @@ final class AudioPlayer: NSObject {
             if let item = currentItem, (player != nil || engine != nil), (engine != nil) != needsEngine {
                 let position = playbackTime(atRate: previousRate)
                 let wasPlaying = isPlaying
-                start(item, startAt: position, autoPlay: wasPlaying)
+                if wasPlaying {
+                    _ = startWithQueueFallback(item, startAt: position)
+                } else {
+                    _ = start(item, startAt: position, autoPlay: false)
+                }
                 return
             } else if engine != nil {
                 engineOffset = playbackTime(atRate: previousRate)
@@ -136,6 +140,19 @@ final class AudioPlayer: NSObject {
 
     // MARK: - Playback
 
+    /// A queue/play target is only usable if the file exists, is a regular
+    /// non-empty file, and AVFoundation can open it with frames to play.
+    /// Checking up front lets the queue skip missing/corrupt clips instead
+    /// of stalling on them.
+    nonisolated static func isPlayableFile(_ url: URL) -> Bool {
+        let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        guard values?.isRegularFile == true, (values?.fileSize ?? 0) > 0,
+              let file = try? AVAudioFile(forReading: url) else {
+            return false
+        }
+        return file.length > 0 && file.processingFormat.sampleRate > 0
+    }
+
     func play(
         url: URL,
         key: String? = nil,
@@ -162,7 +179,65 @@ final class AudioPlayer: NSObject {
             playbackRate = preferredRate
             suppressRateRestart = false
         }
-        start(item, startAt: startAt, autoPlay: true)
+        _ = startWithQueueFallback(item, startAt: startAt)
+    }
+
+    /// Play a whole list from the beginning of the first playable item
+    /// (play-all never resumes mid-clip; tapping a clip still resumes).
+    /// Invalid files are dropped up front and start failures skip forward,
+    /// so the queue can never stall on a missing/corrupt clip.
+    /// - Returns: whether playback started, and how many items were skipped.
+    @discardableResult
+    func playQueue(_ items: [QueueItem]) -> (started: Bool, skipped: Int) {
+        let valid = items.filter { Self.isPlayableFile($0.url) }
+        var skipped = items.count - valid.count
+        guard let first = valid.first else {
+            clearQueue()
+            stop()
+            if !items.isEmpty {
+                errorMessage = "None of these clips could be played — the audio files are missing or unreadable."
+            }
+            return (false, skipped)
+        }
+        queue = Array(valid.dropFirst())
+        pendingText = first.text
+        pendingParagraphTimings = first.paragraphTimings
+        if let preferredRate = first.preferredRate {
+            suppressRateRestart = true
+            playbackRate = preferredRate
+            suppressRateRestart = false
+        }
+        let result = startWithQueueFallback(first, startAt: 0)
+        skipped += result.failures
+        return (result.started, skipped)
+    }
+
+    /// Start `item`; on failure, skip to queued items until one starts.
+    /// Bounded by construction: every skip removes one queue item, so at
+    /// most `1 + queue.count` attempts happen and the queue is left empty
+    /// (with an error) rather than orphaned if everything fails.
+    private func startWithQueueFallback(
+        _ item: QueueItem, startAt: TimeInterval
+    ) -> (started: Bool, failures: Int) {
+        var candidate = item
+        var candidateStartAt = startAt
+        var failures = 0
+        while true {
+            if start(candidate, startAt: candidateStartAt, autoPlay: true) {
+                return (true, failures)
+            }
+            failures += 1
+            guard !queue.isEmpty else { return (false, failures) }
+            candidate = queue.removeFirst()
+            candidateStartAt = 0
+            pendingText = candidate.text
+            pendingParagraphTimings = candidate.paragraphTimings
+            if let preferredRate = candidate.preferredRate {
+                suppressRateRestart = true
+                playbackRate = preferredRate
+                suppressRateRestart = false
+            }
+        }
     }
 
     func toggle(
@@ -219,13 +294,18 @@ final class AudioPlayer: NSObject {
         try session.setActive(true)
     }
 
-    private func start(_ item: QueueItem, startAt: TimeInterval, autoPlay: Bool = true) {
+    @discardableResult
+    private func start(_ item: QueueItem, startAt: TimeInterval, autoPlay: Bool = true) -> Bool {
         if autoPlay { onWillStartPlayback?() }
         stopEngine()
         player?.stop(); player = nil
+        guard Self.isPlayableFile(item.url) else {
+            clearPlaybackStateAfterFailure()
+            errorMessage = "\u{201C}\(item.title)\u{201D} could not be played — the audio file is missing or unreadable."
+            return false
+        }
         if playbackRate > 2 {
-            startEngine(item, startAt: startAt, autoPlay: autoPlay)
-            return
+            return startEngine(item, startAt: startAt, autoPlay: autoPlay)
         }
         do {
             if autoPlay { try activatePlaybackSession() }
@@ -241,7 +321,7 @@ final class AudioPlayer: NSObject {
                 guard player.play() else {
                     clearPlaybackStateAfterFailure()
                     errorMessage = "Playback could not start."
-                    return
+                    return false
                 }
             } else {
                 player.prepareToPlay()
@@ -270,13 +350,16 @@ final class AudioPlayer: NSObject {
                 stopProgressTimer()
             }
             updateNowPlayingInfo()
+            return true
         } catch {
             clearPlaybackStateAfterFailure()
             errorMessage = "Playback failed: \(error.localizedDescription)"
+            return false
         }
     }
 
-    private func startEngine(_ item: QueueItem, startAt: TimeInterval, autoPlay: Bool = true) {
+    @discardableResult
+    private func startEngine(_ item: QueueItem, startAt: TimeInterval, autoPlay: Bool = true) -> Bool {
         let engine = AVAudioEngine()
         let node = AVAudioPlayerNode()
         do {
@@ -287,7 +370,7 @@ final class AudioPlayer: NSObject {
             guard totalFrames > 0, sampleRate > 0 else {
                 clearPlaybackStateAfterFailure()
                 errorMessage = "This audio file is empty."
-                return
+                return false
             }
             let pitch = AVAudioUnitTimePitch()
             pitch.rate = playbackRate
@@ -304,7 +387,7 @@ final class AudioPlayer: NSObject {
                 node.stop(); engine.stop()
                 clearPlaybackStateAfterFailure()
                 errorMessage = "This audio file is empty."
-                return
+                return false
             }
             engineGeneration += 1
             let generation = engineGeneration
@@ -337,10 +420,12 @@ final class AudioPlayer: NSObject {
                 stopProgressTimer()
             }
             updateNowPlayingInfo()
+            return true
         } catch {
             node.stop(); engine.stop()
             clearPlaybackStateAfterFailure()
             errorMessage = "Playback failed: \(error.localizedDescription)"
+            return false
         }
     }
 
@@ -464,7 +549,11 @@ final class AudioPlayer: NSObject {
                 return
             }
             let wasPlaying = isPlaying
-            start(item, startAt: safeTime, autoPlay: wasPlaying)
+            if wasPlaying {
+                _ = startWithQueueFallback(item, startAt: safeTime)
+            } else {
+                _ = start(item, startAt: safeTime, autoPlay: false)
+            }
             if player != nil || engine != nil {
                 reportPosition(force: true)
                 updateNowPlayingInfo()
@@ -508,12 +597,24 @@ final class AudioPlayer: NSObject {
 
     // MARK: - Queue
 
-    func playNext(_ item: QueueItem) {
+    @discardableResult
+    func playNext(_ item: QueueItem) -> Bool {
+        guard Self.isPlayableFile(item.url) else {
+            errorMessage = "\u{201C}\(item.title)\u{201D} could not be queued — the audio file is missing or unreadable."
+            return false
+        }
         queue.insert(item, at: 0)
+        return true
     }
 
-    func enqueue(_ item: QueueItem) {
+    @discardableResult
+    func enqueue(_ item: QueueItem) -> Bool {
+        guard Self.isPlayableFile(item.url) else {
+            errorMessage = "\u{201C}\(item.title)\u{201D} could not be queued — the audio file is missing or unreadable."
+            return false
+        }
         queue.append(item)
+        return true
     }
 
     func removeFromQueue(_ item: QueueItem) {
@@ -541,7 +642,7 @@ final class AudioPlayer: NSObject {
             playbackRate = preferredRate
             suppressRateRestart = false
         }
-        start(next, startAt: 0, autoPlay: true)
+        _ = startWithQueueFallback(next, startAt: 0)
     }
 
     // MARK: - Sleep timer
@@ -786,7 +887,11 @@ extension AudioPlayer: AVAudioPlayerDelegate {
             guard let current = self.player, ObjectIdentifier(current) == finishedID else { return }
             guard flag else {
                 self.errorMessage = "Playback stopped unexpectedly."
-                self.pause()
+                if self.queue.isEmpty {
+                    self.pause()
+                } else {
+                    self.playNextInQueue()
+                }
                 return
             }
             // Finished clips resume from the start next time.
@@ -806,7 +911,11 @@ extension AudioPlayer: AVAudioPlayerDelegate {
         Task { @MainActor in
             guard let current = self.player, ObjectIdentifier(current) == failedID else { return }
             self.errorMessage = "This audio file could not be played."
-            self.stop(persistPosition: false)
+            if self.queue.isEmpty {
+                self.stop(persistPosition: false)
+            } else {
+                self.playNextInQueue()
+            }
         }
     }
 }

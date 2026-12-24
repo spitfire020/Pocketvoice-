@@ -59,7 +59,6 @@ final class AppState {
 
     private static let selectedVoiceDefaultsKey = "selectedVoiceKey"
     private static let positionSaveInterval: TimeInterval = 10
-    private static let appGroupID = "group.com.vignesh.pocketvoice"
     private static let sharedURLKey = "pendingShareExtractURL"
     private static let sharedTextKey = "pendingShareSpeakText"
     private static let sharedTitleKey = "pendingShareSpeakTitle"
@@ -127,8 +126,7 @@ final class AppState {
 
     func consumeSharedInbox() {
         var sources: [UserDefaults] = [.standard]
-        if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: Self.appGroupID) != nil,
-           let groupDefaults = UserDefaults(suiteName: Self.appGroupID) {
+        if let groupDefaults = AppGroupResolver.defaults {
             sources.insert(groupDefaults, at: 0)
         }
         for defaults in sources {

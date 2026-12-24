@@ -17,13 +17,13 @@ struct NowPlayingAttributes: ActivityAttributes {
 /// Shared App Group palette key + color lookup so widgets and Live Activities
 /// match the user's selected StudioPalette live without extra target files.
 enum WidgetPalette {
-    static let appGroupID = "group.com.vignesh.pocketvoice"
+    /// Resolved (provisioned) App Group, or nil. See AppGroupResolver.
+    static var appGroupID: String? { AppGroupResolver.resolvedID }
     static let defaultsKey = "studioPalette"
 
     static func accentColor(for scheme: ColorScheme = .dark) -> Color {
         var raw: String?
-        if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) != nil,
-           let group = UserDefaults(suiteName: appGroupID) {
+        if let group = AppGroupResolver.defaults {
             raw = group.string(forKey: defaultsKey)
         }
         let palette = raw ?? UserDefaults.standard.string(forKey: defaultsKey) ?? "iris"
