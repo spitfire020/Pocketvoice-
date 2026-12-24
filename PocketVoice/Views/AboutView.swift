@@ -465,7 +465,7 @@ struct AboutView: View {
             VStack(alignment: .leading, spacing: 8) {
                 Label("Private & on-device", systemImage: "lock.shield.fill")
                     .font(.system(.subheadline, design: .rounded).weight(.bold))
-                    .foregroundStyle(.green)
+                    .foregroundStyle(Theme.success(for: colorScheme))
                 Text("No account, no backend, no analytics. Only the one-time model download and URLs you explicitly extract touch the network. Only clone voices you own or have permission to use.")
                     .font(.caption)
                     .foregroundStyle(.secondary)

@@ -214,7 +214,7 @@ struct VoicesView: View {
                             .font(.system(.headline, design: .rounded).weight(.semibold))
                             .lineLimit(1)
                         if selected {
-                            StatusPill(title: "Active", systemImage: "checkmark", tint: .green)
+                            StatusPill(title: "Active", systemImage: "checkmark", tint: Theme.success(for: colorScheme))
                         }
                     }
                     Text(voice.isCloned ? "Cloned · on-device" : "Preset · English")
@@ -259,8 +259,11 @@ struct VoicesView: View {
                 .accessibilityLabel(isFav ? "Remove \(voice.name) from favourites" : "Add \(voice.name) to favourites")
 
                 if !selected {
-                    Button("Use") {
+                    Button {
                         appState.select(voice)
+                    } label: {
+                        Text("Use")
+                            .foregroundStyle(Theme.palette.primaryButtonForeground(for: colorScheme))
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)

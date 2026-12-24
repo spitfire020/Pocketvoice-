@@ -368,7 +368,7 @@ struct LibraryView: View {
                                 .lineLimit(1)
                             HStack(spacing: 6) {
                                 if clip.isDownloaded {
-                                    StatusPill(title: isM4A ? "M4A" : "Offline", systemImage: "arrow.down.circle.fill", tint: .green)
+                                    StatusPill(title: isM4A ? "M4A" : "Offline", systemImage: "arrow.down.circle.fill", tint: Theme.success(for: colorScheme))
                                 } else {
                                     StatusPill(title: "Not downloaded", systemImage: "icloud.slash", tint: .secondary)
                                 }

@@ -120,10 +120,11 @@ struct CloneView: View {
 
     private func successCard(voiceName: String) -> some View {
         let shape = RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+        let success = Theme.success(for: colorScheme)
         return HStack(spacing: 12) {
             Image(systemName: "checkmark.circle.fill")
                 .font(.title2)
-                .foregroundStyle(.green)
+                .foregroundStyle(success)
             VStack(alignment: .leading, spacing: 2) {
                 Text("“\(voiceName)” is ready")
                     .font(.subheadline.weight(.bold))
@@ -132,16 +133,19 @@ struct CloneView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            Button("Speak") {
+            Button {
                 appState.selectedTab = .speak
+            } label: {
+                Text("Speak")
+                    .foregroundStyle(Theme.palette.primaryButtonForeground(for: colorScheme))
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
             .tint(Theme.adaptiveAccent(for: colorScheme))
         }
         .padding(14)
-        .background(Color.green.opacity(colorScheme == .dark ? 0.14 : 0.09), in: shape)
-        .overlay(shape.strokeBorder(Color.green.opacity(0.26), lineWidth: 0.8))
+        .background(success.opacity(colorScheme == .dark ? 0.14 : 0.09), in: shape)
+        .overlay(shape.strokeBorder(success.opacity(0.26), lineWidth: 0.8))
     }
 
     private var captureCard: some View {
@@ -184,7 +188,7 @@ struct CloneView: View {
                         StatusPill(
                             title: recorder.elapsed < 5 ? "Keep going…" : "Great length",
                             systemImage: recorder.elapsed < 5 ? "hourglass" : "checkmark",
-                            tint: recorder.elapsed < 5 ? .orange : .green
+                            tint: recorder.elapsed < 5 ? .orange : Theme.success(for: colorScheme)
                         )
                     }
                 }
@@ -237,6 +241,7 @@ struct CloneView: View {
 
     private var detailsCard: some View {
         let accent = Theme.adaptiveAccent(for: colorScheme)
+        let success = Theme.success(for: colorScheme)
         let trimmedName = voiceName.trimmingCharacters(in: .whitespacesAndNewlines)
         let shape = RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
 
@@ -297,7 +302,7 @@ struct CloneView: View {
                 } else if let quality {
                     Label(quality.summary, systemImage: quality.isUsable ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
                         .font(.caption.weight(.medium))
-                        .foregroundStyle(quality.isUsable ? .green : .orange)
+                        .foregroundStyle(quality.isUsable ? success : .orange)
                 } else if sampleURL != nil {
                     Label("This sample couldn't be analysed. Try recording again or choosing another WAV, MP3, or M4A file.", systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
@@ -321,7 +326,7 @@ struct CloneView: View {
                 .overlay(
                     shape.strokeBorder(
                         hasConsent
-                            ? AnyShapeStyle(Color.green.opacity(0.32))
+                            ? AnyShapeStyle(success.opacity(0.32))
                             : AnyShapeStyle(Theme.hairlineBorder(for: .subtle, scheme: colorScheme)),
                         lineWidth: 0.7
                     )

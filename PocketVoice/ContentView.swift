@@ -270,12 +270,17 @@ struct NowPlayingBar: View {
                 .accessibilityValue("\(Int(safeTime)) of \(Int(safeDuration)) seconds")
             }
 
-            HStack(spacing: isInlinePlacement ? 6 : 8) {
+            HStack(spacing: isInlinePlacement ? 6 : (useGlassChrome ? 10 : 8)) {
                 Button(action: onOpen) {
-                    HStack(spacing: 10) {
+                    HStack(spacing: useGlassChrome ? 9 : 10) {
                         if !isInlinePlacement {
-                            WaveformView(isActive: activeIsPlaying, barCount: 9)
-                                .frame(width: 32, height: 28)
+                            WaveformView(
+                                isActive: activeIsPlaying,
+                                barCount: useGlassChrome ? 5 : 9,
+                                maxHeight: useGlassChrome ? 22 : 28
+                            )
+                            .frame(width: useGlassChrome ? 27 : 51, height: useGlassChrome ? 22 : 28)
+                            .clipped()
                         }
                         VStack(alignment: .leading, spacing: 1) {
                             Text(activeTitle)
@@ -284,7 +289,7 @@ struct NowPlayingBar: View {
                                 .lineLimit(1)
                             if !isInlinePlacement {
                                 Text(subtitleText)
-                                    .font(.caption2.weight(.medium))
+                                    .font(.caption2.weight(.medium).monospacedDigit())
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
                             }
@@ -297,7 +302,7 @@ struct NowPlayingBar: View {
                 .accessibilityLabel("Now playing: \(activeTitle)")
                 .accessibilityHint(isLive ? "Shows live speech generation" : "Opens full player")
 
-                if !isLive && !isInlinePlacement {
+                if !isLive && !isInlinePlacement && !useGlassChrome {
                     Button {
                         appState.player.skip(by: -15)
                     } label: {
@@ -326,12 +331,12 @@ struct NowPlayingBar: View {
                     Image(systemName: activeIsPlaying ? "pause.circle.fill" : "play.circle.fill")
                         .font(.title2)
                         .foregroundStyle(accent)
-                        .frame(minWidth: 38, minHeight: 38)
+                        .frame(minWidth: 36, minHeight: 36)
                         .contentShape(Rectangle())
                 }
                 .accessibilityLabel(activeIsPlaying ? "Pause playback" : "Resume playback")
 
-                if !isLive && !isInlinePlacement {
+                if !isLive && !isInlinePlacement && !useGlassChrome {
                     Button {
                         appState.player.skip(by: 15)
                     } label: {
@@ -354,13 +359,13 @@ struct NowPlayingBar: View {
                     Image(systemName: "xmark.circle.fill")
                         .font(.title3)
                         .foregroundStyle(.secondary)
-                        .frame(minWidth: 34, minHeight: 38)
+                        .frame(minWidth: 34, minHeight: 36)
                         .contentShape(Rectangle())
                 }
                 .accessibilityLabel(isLive ? "Stop live playback" : "Close player")
             }
-            .padding(.horizontal, isInlinePlacement ? 10 : 12)
-            .padding(.vertical, useGlassChrome ? 2 : 7)
+            .padding(.horizontal, isInlinePlacement ? 10 : (useGlassChrome ? 14 : 12))
+            .padding(.vertical, useGlassChrome ? 4 : 7)
         }
         .modifier(NowPlayingBackground(useGlassChrome: useGlassChrome))
     }
@@ -369,10 +374,17 @@ struct NowPlayingBar: View {
         if isLive {
             return appState.liveStream.isPaused ? "Live · Paused" : "Live stream"
         }
-        if abs(appState.player.playbackRate - 1) > 0.01 {
-            return "\(PocketFormatters.speed(appState.player.playbackRate)) · \(PocketFormatters.time(safeTime))"
+        var parts: [String] = []
+        if let voice = appState.player.nowPlayingSubtitle, !voice.isEmpty {
+            parts.append(voice)
         }
-        return "Tap for player & transcript"
+        if safeDuration > 0 {
+            parts.append("\(PocketFormatters.time(safeTime)) / \(PocketFormatters.time(safeDuration))")
+        }
+        if abs(appState.player.playbackRate - 1) > 0.01 {
+            parts.append(PocketFormatters.speed(appState.player.playbackRate))
+        }
+        return parts.isEmpty ? "Tap for player" : parts.joined(separator: " · ")
     }
 }
 
@@ -429,7 +441,7 @@ struct OnboardingView: View {
                             .font(.system(.largeTitle, design: .rounded).weight(.bold))
                         Text("Private on-device speech and voice cloning.")
                             .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(colorScheme == .dark ? Color.secondary : Color.primary.opacity(0.68))
                             .multilineTextAlignment(.center)
                     }
 
@@ -549,7 +561,7 @@ struct OnboardingView: View {
                 case .ready:
                     Label("On-device model ready", systemImage: "checkmark.circle.fill")
                         .font(.headline)
-                        .foregroundStyle(.green)
+                        .foregroundStyle(Theme.success(for: colorScheme))
                     Text("Everything works offline now.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
@@ -557,7 +569,7 @@ struct OnboardingView: View {
                     Label("One-time model download", systemImage: "arrow.down.circle")
                         .font(.headline)
                         .foregroundStyle(accent)
-                    Text("Downloads once (\(appState.engine.precision.shortTitle)) over Wi-Fi, then runs completely offline.")
+                    Text("Downloads once · \(appState.engine.precision.shortTitle) · over Wi-Fi, then runs completely offline.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                     Button("Download now") {
@@ -614,8 +626,11 @@ struct OnboardingView: View {
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                     HStack(spacing: 10) {
-                        Button("Try again") {
+                        Button {
                             Task { await appState.engine.prepare() }
+                        } label: {
+                            Text("Try again")
+                                .foregroundStyle(Theme.palette.primaryButtonForeground(for: colorScheme))
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(accent)
@@ -652,7 +667,7 @@ struct ModelStatusView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Model not loaded")
                             .font(.subheadline.weight(.semibold))
-                        Text("Loads automatically when you generate (\(appState.engine.precision.shortTitle)).")
+                        Text("Loads automatically when you generate · \(appState.engine.precision.shortTitle).")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }

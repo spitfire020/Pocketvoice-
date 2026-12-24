@@ -222,7 +222,7 @@ struct SpeakView: View {
                         }
                         .padding(.horizontal, 18)
                         .padding(.top, 8)
-                        .padding(.bottom, 28)
+                        .padding(.bottom, (appState.player.playingKey != nil || appState.liveStream.isActive) ? 88 : 28)
                         .animation(.spring(response: 0.35, dampingFraction: 0.85), value: generatedURL)
                         .animation(.easeInOut(duration: 0.22), value: isGenerating)
                         .animation(.easeInOut(duration: 0.22), value: showURLField)
@@ -363,15 +363,15 @@ struct SpeakView: View {
                     VStack(alignment: .leading, spacing: 0) {
                         Text(appState.selectedVoice.name)
                             .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
+                            .foregroundStyle(Color.primary)
                             .lineLimit(1)
                         Text(appState.selectedVoice.isCloned ? "Cloned" : "Preset")
                             .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color.secondary)
                     }
                     Image(systemName: "chevron.up.chevron.down")
                         .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.secondary)
                         .padding(.leading, 2)
                 }
                 .padding(.leading, 6)
@@ -381,6 +381,7 @@ struct SpeakView: View {
                 .background(Theme.palette.surface(for: .standard, scheme: colorScheme), in: shape)
                 .overlay(shape.strokeBorder(Theme.hairlineBorder(for: .standard, scheme: colorScheme), lineWidth: 0.75))
             }
+            .tint(.primary)
             .accessibilityLabel("Voice: \(appState.selectedVoice.name). Tap to change.")
 
             Spacer(minLength: 4)
@@ -424,7 +425,7 @@ struct SpeakView: View {
         let accent = Theme.adaptiveAccent(for: colorScheme)
         return Card(style: .hero, padding: 14) {
             VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
+                HStack(spacing: 4) {
                     Text(wordCountSummary)
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
@@ -458,16 +459,25 @@ struct SpeakView: View {
                         Label(isImportingDocument ? "Importing…" : "Import", systemImage: "plus.circle.fill")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(accent)
+                            .padding(.vertical, 8)
+                            .padding(.horizontal, 6)
+                            .contentShape(Rectangle())
                     }
                     .disabled(isImportingDocument)
                     .accessibilityLabel("Import text from clipboard, file, scan, or URL")
 
                     if !text.isEmpty {
-                        Button("Clear") {
+                        Button {
                             clearDraftWithUndo()
+                        } label: {
+                            Text("Clear")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .padding(.vertical, 8)
+                                .padding(.horizontal, 6)
+                                .contentShape(Rectangle())
                         }
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                        .buttonStyle(.plain)
                     }
                 }
 
@@ -546,7 +556,7 @@ struct SpeakView: View {
                         if let generatedURL, trimmedText == generatedText {
                             Label("Ready to play below", systemImage: "checkmark.circle.fill")
                                 .font(.caption2.weight(.medium))
-                                .foregroundStyle(.green)
+                                .foregroundStyle(Theme.success(for: colorScheme))
                         }
                         Spacer()
                         Text("\(text.count.formatted()) / \(maxCharacters.formatted())")
@@ -680,10 +690,13 @@ struct SpeakView: View {
             Text("That looks like a link. Pull the article text?")
                 .font(.subheadline)
             Spacer()
-            Button("Extract") {
+            Button {
                 urlText = trimmedText
                 showURLField = true
                 startExtraction(from: trimmedText)
+            } label: {
+                Text("Extract")
+                    .foregroundStyle(Theme.palette.primaryButtonForeground(for: colorScheme))
             }
             .buttonStyle(.borderedProminent)
             .tint(accent)
@@ -763,6 +776,7 @@ struct SpeakView: View {
                                     appState.liveStream.isPaused ? "Resume" : "Pause",
                                     systemImage: appState.liveStream.isPaused ? "play.fill" : "pause.fill"
                                 )
+                                .foregroundStyle(Theme.palette.primaryButtonForeground(for: colorScheme))
                                 .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.borderedProminent)
@@ -792,8 +806,9 @@ struct SpeakView: View {
             Card(style: .hero) {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 12) {
-                        WaveformView(isActive: !appState.liveStream.isPaused, barCount: 12)
-                            .frame(width: 48)
+                        WaveformView(isActive: !appState.liveStream.isPaused, barCount: 8, maxHeight: 24)
+                            .frame(width: 45, height: 24)
+                            .clipped()
                         Text(appState.liveStream.isPaused ? "Live playback paused" : "Finishing live playback…")
                             .font(.subheadline.weight(.semibold))
                         Spacer()
@@ -805,6 +820,7 @@ struct SpeakView: View {
                             }
                         } label: {
                             Image(systemName: appState.liveStream.isPaused ? "play.fill" : "pause.fill")
+                                .foregroundStyle(Theme.palette.primaryButtonForeground(for: colorScheme))
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(accent)
@@ -832,6 +848,9 @@ struct SpeakView: View {
 
     private func resultCard(url: URL) -> some View {
         let accent = Theme.adaptiveAccent(for: colorScheme)
+        let success = Theme.success(for: colorScheme)
+        let tileShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+
         return Card(style: .hero) {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 12) {
@@ -846,8 +865,9 @@ struct SpeakView: View {
                             .lineLimit(1)
                     }
                     Spacer()
-                    WaveformView(isActive: isSpeakPreviewPlaying, barCount: 12)
-                        .frame(width: 54)
+                    WaveformView(isActive: isSpeakPreviewPlaying, barCount: 10, maxHeight: 28)
+                        .frame(width: 57, height: 28)
+                        .clipped()
                 }
 
                 TranscriptHighlightView(
@@ -890,17 +910,29 @@ struct SpeakView: View {
                     }
                 }
 
-                // Row 1: Primary transport — generous width, never clips on 375 pt iPhones.
+                // Row 1: Primary transport — true circles flanking Play/Pause.
                 HStack(spacing: 12) {
                     Button {
                         appState.player.skip(by: -15)
                     } label: {
                         Image(systemName: "gobackward.15")
-                            .font(.title3.weight(.medium))
-                            .frame(width: 48, height: 46)
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(isSpeakPreviewLoaded ? accent : .secondary)
+                            .frame(width: 48, height: 48)
+                            .background(
+                                isSpeakPreviewLoaded
+                                    ? accent.opacity(colorScheme == .dark ? 0.18 : 0.11)
+                                    : Color(.tertiarySystemFill),
+                                in: Circle()
+                            )
+                            .overlay(
+                                Circle().strokeBorder(
+                                    isSpeakPreviewLoaded ? accent.opacity(0.26) : Color.clear,
+                                    lineWidth: 0.7
+                                )
+                            )
                     }
-                    .buttonStyle(.bordered)
-                    .tint(accent)
+                    .buttonStyle(PressableButtonStyle())
                     .disabled(!isSpeakPreviewLoaded)
                     .accessibilityLabel("Skip back 15 seconds")
 
@@ -921,16 +953,28 @@ struct SpeakView: View {
                         appState.player.skip(by: 15)
                     } label: {
                         Image(systemName: "goforward.15")
-                            .font(.title3.weight(.medium))
-                            .frame(width: 48, height: 46)
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(isSpeakPreviewLoaded ? accent : .secondary)
+                            .frame(width: 48, height: 48)
+                            .background(
+                                isSpeakPreviewLoaded
+                                    ? accent.opacity(colorScheme == .dark ? 0.18 : 0.11)
+                                    : Color(.tertiarySystemFill),
+                                in: Circle()
+                            )
+                            .overlay(
+                                Circle().strokeBorder(
+                                    isSpeakPreviewLoaded ? accent.opacity(0.26) : Color.clear,
+                                    lineWidth: 0.7
+                                )
+                            )
                     }
-                    .buttonStyle(.bordered)
-                    .tint(accent)
+                    .buttonStyle(PressableButtonStyle())
                     .disabled(!isSpeakPreviewLoaded)
                     .accessibilityLabel("Skip forward 15 seconds")
                 }
 
-                // Row 2: Secondary utilities.
+                // Row 2: Secondary utility tiles — icon above label so words never break mid-line.
                 HStack(spacing: 8) {
                     Menu {
                         ForEach(previewSpeeds, id: \.self) { speed in
@@ -945,12 +989,13 @@ struct SpeakView: View {
                             }
                         }
                     } label: {
-                        Label(PocketFormatters.speed(appState.player.playbackRate), systemImage: "gauge.with.dots.needle.50percent")
-                            .font(.caption.weight(.semibold).monospacedDigit())
-                            .frame(maxWidth: .infinity, minHeight: 38)
+                        resultTileLabel(
+                            title: PocketFormatters.speed(appState.player.playbackRate),
+                            systemImage: "gauge.with.dots.needle.50percent",
+                            tint: accent,
+                            shape: tileShape
+                        )
                     }
-                    .buttonStyle(.bordered)
-                    .tint(accent)
                     .accessibilityLabel("Playback speed \(PocketFormatters.speed(appState.player.playbackRate))")
 
                     Button {
@@ -965,42 +1010,76 @@ struct SpeakView: View {
                         }
                         appState.presentPlayer = true
                     } label: {
-                        Label("Player", systemImage: "arrow.up.left.and.arrow.down.right")
-                            .font(.caption.weight(.semibold))
-                            .frame(maxWidth: .infinity, minHeight: 38)
+                        resultTileLabel(
+                            title: "Player",
+                            systemImage: "arrow.up.left.and.arrow.down.right",
+                            tint: accent,
+                            shape: tileShape
+                        )
                     }
-                    .buttonStyle(.bordered)
-                    .tint(accent)
+                    .buttonStyle(PressableButtonStyle())
                     .accessibilityLabel("Open full player")
 
                     Button {
                         saveToLibrary(url: url)
                     } label: {
                         if isSavingToLibrary {
-                            ProgressView()
-                                .controlSize(.small)
-                                .frame(maxWidth: .infinity, minHeight: 38)
+                            VStack(spacing: 4) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("Saving")
+                                    .font(.caption2.weight(.semibold))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(accent)
+                            .frame(maxWidth: .infinity, minHeight: 50)
+                            .background(accent.opacity(colorScheme == .dark ? 0.16 : 0.10), in: tileShape)
+                            .overlay(tileShape.strokeBorder(accent.opacity(0.22), lineWidth: 0.7))
                         } else {
-                            Label(savedToLibrary ? "Saved" : "Save", systemImage: savedToLibrary ? "checkmark.circle.fill" : "arrow.down.circle")
-                                .font(.caption.weight(.semibold))
-                                .frame(maxWidth: .infinity, minHeight: 38)
+                            resultTileLabel(
+                                title: savedToLibrary ? "Saved" : "Save",
+                                systemImage: savedToLibrary ? "checkmark.circle.fill" : "arrow.down.circle",
+                                tint: savedToLibrary ? success : accent,
+                                shape: tileShape
+                            )
                         }
                     }
-                    .buttonStyle(.bordered)
-                    .tint(savedToLibrary ? .green : accent)
+                    .buttonStyle(PressableButtonStyle())
                     .disabled(savedToLibrary || isSavingToLibrary)
 
                     ShareLink(item: url) {
-                        Label("Share", systemImage: "square.and.arrow.up")
-                            .font(.caption.weight(.semibold))
-                            .frame(maxWidth: .infinity, minHeight: 38)
+                        resultTileLabel(
+                            title: "Share",
+                            systemImage: "square.and.arrow.up",
+                            tint: accent,
+                            shape: tileShape
+                        )
                     }
-                    .buttonStyle(.bordered)
-                    .tint(accent)
+                    .buttonStyle(PressableButtonStyle())
                     .accessibilityLabel("Share generated WAV file")
                 }
             }
         }
+    }
+
+    private func resultTileLabel(
+        title: String,
+        systemImage: String,
+        tint: Color,
+        shape: RoundedRectangle
+    ) -> some View {
+        VStack(spacing: 4) {
+            Image(systemName: systemImage)
+                .font(.subheadline.weight(.semibold))
+            Text(title)
+                .font(.caption2.weight(.semibold).monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.82)
+        }
+        .foregroundStyle(tint)
+        .frame(maxWidth: .infinity, minHeight: 50)
+        .background(tint.opacity(colorScheme == .dark ? 0.16 : 0.10), in: shape)
+        .overlay(shape.strokeBorder(tint.opacity(0.22), lineWidth: 0.7))
     }
 
     // MARK: - Sticky Generate Bar
@@ -1026,7 +1105,7 @@ struct SpeakView: View {
                             Text(appState.selectedVoice.name)
                                 .font(.subheadline.weight(.semibold))
                                 .lineLimit(1)
-                            Text(streamWhileGenerating && !usesVoiceControls ? "Live stream · \(shortEstimate)" : shortEstimate)
+                            Text(streamWhileGenerating && !usesVoiceControls ? "Live · \(compactEstimate)" : shortEstimate)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -1129,6 +1208,13 @@ struct SpeakView: View {
     }
 
     // MARK: - Helpers & Actions
+
+    private var compactEstimate: String {
+        let words = trimmedText.split(whereSeparator: { $0.isWhitespace }).count
+        guard words > 0 else { return "Ready" }
+        let minutes = Double(words) / 150.0
+        return minutes < 1 ? "<1 min" : "~\(Int(minutes.rounded())) min"
+    }
 
     private var shortEstimate: String {
         let words = trimmedText.split(whereSeparator: { $0.isWhitespace }).count
