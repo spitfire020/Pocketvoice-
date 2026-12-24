@@ -217,7 +217,6 @@ struct LiveReaderView: View {
                     // the primary cue if a word repeats.
                     result[range].backgroundColor = accent.opacity(0.45)
                     result[range].font = .system(size: bodySize, design: .serif).weight(.semibold)
-                    result[range].underlineStyle = .single
                 }
                 break
             }
@@ -320,7 +319,7 @@ struct LiveReaderView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
-        .background(reduceTransparency ? AnyShapeStyle(Color(.systemBackground)) : AnyShapeStyle(.ultraThinMaterial), in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 26, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
         .shadow(color: .black.opacity(0.16), radius: 20, y: 8)
     }
