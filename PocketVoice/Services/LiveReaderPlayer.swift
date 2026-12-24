@@ -1,0 +1,553 @@
+import AVFoundation
+import Foundation
+import MediaPlayer
+import Observation
+
+/// Settings that shape *generation*. Changing any of these mid-read applies
+/// from the next unplayed sentence: buffered audio generated with the old
+/// settings is invalidated, the sentence currently playing is never cut.
+struct LiveReaderSettings: Equatable {
+    var voice: VoiceProfile
+    var secondVoice: VoiceProfile
+    var controls: VoiceControls
+    var expressiveness: TTSEngine.Expressiveness
+    var dialogue: Bool
+}
+
+/// Sentence-level live reader: generation queue + player in one.
+///
+/// - Text is split into sentences; each sentence is synthesized separately
+///   (priority: current sentence, then forward, seek target jumps the queue),
+///   so highlighting/seeking/settings all operate on real sentence bounds.
+/// - Playback position comes from the player node's sample time, never a
+///   wall-clock estimate, so sentence + word highlighting track the audio.
+/// - Only the current sentence buffer is scheduled at a time, which makes
+///   seek and settings invalidation exact (no stale buffered audio can play).
+@Observable
+@MainActor
+final class LiveReaderPlayer {
+    struct Sentence: Identifiable, Equatable {
+        let id: Int
+        let text: String
+        /// Rough duration before generation (chars / speaking rate).
+        let estimatedDuration: Double
+    }
+
+    enum SentenceState: Equatable {
+        case pending
+        case generating
+        case ready(duration: Double)
+        case failed
+    }
+
+    private(set) var sentences: [Sentence] = []
+    private(set) var states: [Int: SentenceState] = [:]
+    private(set) var currentIndex = 0
+    /// Seconds played inside the current sentence (sample-accurate).
+    private(set) var positionInSentence: Double = 0
+    private(set) var isPlaying = false
+    private(set) var isBuffering = false
+    private(set) var isFinished = false
+    private(set) var title = "PocketVoice"
+    var errorMessage: String?
+
+    /// Playback rate applies immediately (time-pitch node), unlike
+    /// generation settings which apply from the next unplayed sentence.
+    var playbackRate: Float = 1.0 {
+        didSet {
+            let clamped = playbackRate.isFinite ? min(4.0, max(0.5, playbackRate)) : 1.0
+            if clamped != playbackRate { playbackRate = clamped; return }
+            timePitchNode?.rate = clamped
+            updateNowPlaying()
+        }
+    }
+
+    private(set) var settings: LiveReaderSettings?
+    /// First sentence index that will use the latest settings.
+    var appliesFromIndex: Int { min(sentences.count, currentIndex + 1) }
+
+    @ObservationIgnored private weak var engine: TTSEngine?
+    @ObservationIgnored private var samples: [Int: [Float]] = [:]
+    @ObservationIgnored private var settingsVersion = 0
+    @ObservationIgnored private var sentenceVersions: [Int: Int] = [:]
+    @ObservationIgnored private var generationTask: Task<Void, Never>?
+    @ObservationIgnored private var generationID = 0
+    @ObservationIgnored private var generatingIndex: Int?
+    @ObservationIgnored private var priorityIndex: Int?
+    @ObservationIgnored private var sessionToken = 0
+
+    @ObservationIgnored private let sampleRate: Double = 24_000
+    @ObservationIgnored private var audioEngine: AVAudioEngine?
+    @ObservationIgnored private var playerNode: AVAudioPlayerNode?
+    @ObservationIgnored private var timePitchNode: AVAudioUnitTimePitch?
+    @ObservationIgnored private var format: AVAudioFormat?
+    @ObservationIgnored private var scheduledIndex: Int?
+    @ObservationIgnored private var baseOffsetSeconds: Double = 0
+    @ObservationIgnored private var positionTimer: Timer?
+    @ObservationIgnored private var wantsPlayback = false
+
+    // MARK: - Derived progress (three-zone scrubber)
+
+    func duration(of index: Int) -> Double {
+        if case .ready(let d) = states[index] { return d }
+        return sentences.indices.contains(index) ? sentences[index].estimatedDuration : 0
+    }
+
+    var totalDuration: Double { sentences.indices.reduce(0) { $0 + duration(of: $1) } }
+
+    var elapsedDuration: Double {
+        sentences.indices.prefix(currentIndex).reduce(0) { $0 + duration(of: $1) } + positionInSentence
+    }
+
+    /// Contiguous generated frontier from the start, as a 0...1 fraction.
+    var generatedFraction: Double {
+        guard totalDuration > 0 else { return 0 }
+        var seconds = 0.0
+        for i in sentences.indices {
+            guard case .ready = states[i] else { break }
+            seconds += duration(of: i)
+        }
+        return min(1, seconds / totalDuration)
+    }
+
+    var playedFraction: Double {
+        guard totalDuration > 0 else { return 0 }
+        return min(1, max(0, elapsedDuration / totalDuration))
+    }
+
+    var generatedCount: Int {
+        states.values.filter { if case .ready = $0 { return true }; return false }.count
+    }
+
+    var allGenerated: Bool { !sentences.isEmpty && generatedCount == sentences.count }
+
+    /// Word-highlight fraction inside the current sentence.
+    var currentSentenceFraction: Double {
+        let d = duration(of: currentIndex)
+        guard d > 0 else { return 0 }
+        return min(1, max(0, positionInSentence / d))
+    }
+
+    func sentenceIndex(forFraction fraction: Double) -> Int {
+        guard !sentences.isEmpty else { return 0 }
+        let target = min(1, max(0, fraction)) * totalDuration
+        var cursor = 0.0
+        for i in sentences.indices {
+            let d = duration(of: i)
+            if target < cursor + d { return i }
+            cursor += d
+        }
+        return sentences.count - 1
+    }
+
+    // MARK: - Lifecycle
+
+    func start(text: String, title: String, settings: LiveReaderSettings, engine: TTSEngine) {
+        stop()
+        self.engine = engine
+        self.title = title
+        self.settings = settings
+        settingsVersion = 0
+        let spans = SentenceTiming.spans(for: text)
+        sentences = spans.map {
+            Sentence(id: $0.id, text: $0.text,
+                     estimatedDuration: max(0.6, Double($0.text.count) / 14.0))
+        }
+        states = Dictionary(uniqueKeysWithValues: sentences.map { ($0.id, SentenceState.pending) })
+        currentIndex = 0
+        positionInSentence = 0
+        isFinished = false
+        errorMessage = nil
+        wantsPlayback = true
+        ensureAudioEngine()
+        kickGeneration()
+        playCurrentIfReady()
+    }
+
+    func stop() {
+        sessionToken += 1
+        generationTask?.cancel()
+        generationTask = nil
+        generatingIndex = nil
+        priorityIndex = nil
+        wantsPlayback = false
+        isPlaying = false
+        isBuffering = false
+        scheduledIndex = nil
+        positionTimer?.invalidate()
+        positionTimer = nil
+        playerNode?.stop()
+        audioEngine?.stop()
+        playerNode = nil
+        timePitchNode = nil
+        audioEngine = nil
+        format = nil
+        samples.removeAll()
+        sentenceVersions.removeAll()
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+    }
+
+    // MARK: - Transport
+
+    func togglePlayPause() {
+        if isFinished { seek(toSentence: 0); return }
+        if isPlaying { pause() } else { resume() }
+    }
+
+    func pause() {
+        wantsPlayback = false
+        isPlaying = false
+        playerNode?.pause()
+        updatePositionFromNode()
+        updateNowPlaying()
+    }
+
+    func resume() {
+        wantsPlayback = true
+        if scheduledIndex == currentIndex, let playerNode {
+            activateSession()
+            playerNode.play()
+            isPlaying = true
+            startPositionTimer()
+            updateNowPlaying()
+        } else {
+            playCurrentIfReady()
+        }
+    }
+
+    /// Tap-a-sentence / scrub target. Seeking beyond the generated frontier
+    /// prioritises generation at the target sentence.
+    func seek(toSentence index: Int, autoplay: Bool = true) {
+        guard sentences.indices.contains(index) else { return }
+        sessionToken += 1
+        generationTask?.cancel()
+        generationTask = nil
+        generatingIndex = nil
+        if let g = states.first(where: { $0.value == .generating })?.key {
+            states[g] = .pending
+        }
+        playerNode?.stop()
+        scheduledIndex = nil
+        currentIndex = index
+        positionInSentence = 0
+        baseOffsetSeconds = 0
+        isFinished = false
+        isPlaying = false
+        if autoplay { wantsPlayback = true }
+        priorityIndex = index
+        kickGeneration()
+        playCurrentIfReady()
+        updateNowPlaying()
+    }
+
+    func next() { seek(toSentence: min(sentences.count - 1, currentIndex + 1)) }
+    func previous() { seek(toSentence: max(0, currentIndex - 1)) }
+
+    // MARK: - Settings (apply to unplayed sentences only)
+
+    func applySettings(_ newSettings: LiveReaderSettings) {
+        guard let current = settings, newSettings != current else { return }
+        settings = newSettings
+        settingsVersion += 1
+        // Invalidate buffered audio for unplayed sentences only. The current
+        // sentence (scheduled/playing) and already-played sentences keep
+        // their audio, so playback is never interrupted.
+        for i in sentences.indices where i > currentIndex {
+            if case .ready = states[i] {
+                states[i] = .pending
+                samples[i] = nil
+                sentenceVersions[i] = nil
+            }
+        }
+        // If we are generating an unplayed sentence with old settings, restart
+        // generation so the new settings take effect as early as possible.
+        if let generatingIndex, generatingIndex > currentIndex {
+            generationTask?.cancel()
+            generationTask = nil
+            generationID += 1
+            self.generatingIndex = nil
+            if case .generating = states[generatingIndex] {
+                states[generatingIndex] = .pending
+            }
+        }
+        kickGeneration()
+    }
+
+    // MARK: - Generation queue
+
+    private func nextGenerationTarget() -> Int? {
+        if let priorityIndex, states[priorityIndex] != nil,
+           !isReady(priorityIndex) {
+            return priorityIndex
+        }
+        // Current first, then forward, then backfill earlier sentences.
+        for i in currentIndex..<sentences.count where !isReady(i) && states[i] != .failed {
+            return i
+        }
+        for i in 0..<currentIndex where !isReady(i) && states[i] != .failed {
+            return i
+        }
+        return nil
+    }
+
+    private func isReady(_ index: Int) -> Bool {
+        if case .ready = states[index] { return true }
+        return false
+    }
+
+    private func kickGeneration() {
+        guard generationTask == nil, settings != nil, engine != nil else { return }
+        let token = sessionToken
+        generationID += 1
+        let id = generationID
+        generationTask = Task { [weak self] in
+            await self?.generationLoop(token: token, id: id)
+        }
+    }
+
+    private func generationLoop(token: Int, id: Int) async {
+        defer {
+            if generationID == id {
+                generationTask = nil
+                generatingIndex = nil
+            }
+        }
+        while !Task.isCancelled, sessionToken == token {
+            guard let target = nextGenerationTarget() else { return }
+            await generateSentence(target, token: token)
+        }
+    }
+
+    private func generateSentence(_ index: Int, token: Int) async {
+        guard let settings, let engine, sentences.indices.contains(index) else { return }
+        generatingIndex = index
+        states[index] = .generating
+        let versionAtStart = settingsVersion
+        let sentence = sentences[index]
+        let voice = (settings.dialogue && index % 2 == 1) ? settings.secondVoice : settings.voice
+        let (spokenText, pauseSeconds) = Self.stripMarkup(sentence.text)
+        do {
+            engine.expressiveness = settings.expressiveness
+            let wav: Data
+            if spokenText.count > 400 {
+                let result = try await engine.synthesizeLong(
+                    text: spokenText, voice: voice, progress: { _, _ in }
+                )
+                wav = try Data(contentsOf: result.url)
+                if !result.fromCache { try? FileManager.default.removeItem(at: result.url) }
+            } else {
+                wav = try await engine.synthesize(text: spokenText, voice: voice)
+            }
+            try Task.checkCancellation()
+            guard sessionToken == token else { return }
+            // Settings changed while generating an unplayed sentence: discard
+            // stale audio; the loop will regenerate it with new settings.
+            if versionAtStart != settingsVersion, index > currentIndex {
+                states[index] = .pending
+                return
+            }
+            guard let decoded = VoiceAudioProcessor.decodeWAV(wav) else {
+                throw TTSEngine.EngineError.generationFailed("Could not decode generated audio.")
+            }
+            var sentenceSamples = decoded.samples
+            if decoded.sampleRate != Int(sampleRate), decoded.sampleRate > 0 {
+                sentenceSamples = VoiceAudioProcessor.resample(
+                    sentenceSamples, factor: Double(decoded.sampleRate) / sampleRate
+                )
+            }
+            if !settings.controls.isDefault {
+                let speed = settings.controls.speed
+                let pitch = settings.controls.pitchSemitones
+                let input = sentenceSamples
+                sentenceSamples = await Task.detached(priority: .userInitiated) {
+                    VoiceAudioProcessor.apply(
+                        VoiceControls(speed: speed, pitchSemitones: pitch),
+                        to: input, sampleRate: 24_000
+                    )
+                }.value
+            }
+            if pauseSeconds > 0 {
+                sentenceSamples += [Float](repeating: 0, count: Int(pauseSeconds * sampleRate))
+            }
+            // Short breath between sentences.
+            sentenceSamples += [Float](repeating: 0, count: Int(0.18 * sampleRate))
+            guard sessionToken == token else { return }
+            samples[index] = sentenceSamples
+            sentenceVersions[index] = versionAtStart
+            states[index] = .ready(duration: Double(sentenceSamples.count) / sampleRate)
+            if priorityIndex == index { priorityIndex = nil }
+            if index == currentIndex {
+                playCurrentIfReady()
+            }
+        } catch is CancellationError {
+            if sessionToken == token, case .generating = states[index] {
+                states[index] = .pending
+            }
+        } catch {
+            guard sessionToken == token else { return }
+            states[index] = .failed
+            errorMessage = TTSEngine.friendlyMessage(for: error)
+            if index == currentIndex { isBuffering = false }
+        }
+    }
+
+    private static func stripMarkup(_ text: String) -> (String, Double) {
+        var pause = 0.0
+        var result = text
+        if let regex = try? NSRegularExpression(
+            pattern: #"\[pause(?:\s+(\d+(?:\.\d+)?)\s*(ms|s)?)?\]"#,
+            options: [.caseInsensitive]
+        ) {
+            let range = NSRange(result.startIndex..., in: result)
+            for match in regex.matches(in: result, range: range) {
+                let value = Range(match.range(at: 1), in: result)
+                    .flatMap { Double(result[$0]) } ?? 1
+                let unit = Range(match.range(at: 2), in: result)
+                    .map { result[$0].lowercased() } ?? "s"
+                pause += min(10, max(0, unit == "ms" ? value / 1000 : value))
+            }
+            result = regex.stringByReplacingMatches(
+                in: result, range: range, withTemplate: " "
+            )
+        }
+        result = result.replacingOccurrences(of: "**", with: "")
+        return (result.trimmingCharacters(in: .whitespacesAndNewlines), pause)
+    }
+
+    /// Assembled WAV once every sentence is generated (for Save/Share).
+    func assembledWAV() -> Data? {
+        guard allGenerated else { return nil }
+        var all: [Float] = []
+        for i in sentences.indices {
+            guard let s = samples[i] else { return nil }
+            all += s
+        }
+        return VoiceAudioProcessor.encodeWAV(samples: all, sampleRate: Int(sampleRate))
+    }
+
+    // MARK: - Playback engine
+
+    private func ensureAudioEngine() {
+        guard audioEngine == nil else { return }
+        guard let format = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32, sampleRate: sampleRate,
+            channels: 1, interleaved: false
+        ) else { return }
+        let engine = AVAudioEngine()
+        let node = AVAudioPlayerNode()
+        let timePitch = AVAudioUnitTimePitch()
+        timePitch.rate = playbackRate
+        engine.attach(node)
+        engine.attach(timePitch)
+        engine.connect(node, to: timePitch, format: format)
+        engine.connect(timePitch, to: engine.mainMixerNode, format: format)
+        self.format = format
+        self.audioEngine = engine
+        self.playerNode = node
+        self.timePitchNode = timePitch
+    }
+
+    private func activateSession() {
+        ensureAudioEngine()
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .spokenAudio)
+        try? session.setActive(true)
+        if audioEngine?.isRunning != true {
+            try? audioEngine?.start()
+        }
+    }
+
+    private func playCurrentIfReady() {
+        guard wantsPlayback, !sentences.isEmpty else { return }
+        guard isReady(currentIndex), let sentenceSamples = samples[currentIndex] else {
+            isBuffering = true
+            isPlaying = false
+            priorityIndex = currentIndex
+            kickGeneration()
+            return
+        }
+        guard scheduledIndex != currentIndex else { return }
+        ensureAudioEngine()
+        guard let format, let playerNode else { return }
+        activateSession()
+        let frameCount = AVAudioFrameCount(sentenceSamples.count)
+        guard frameCount > 0,
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount),
+              let channel = buffer.floatChannelData?[0] else { return }
+        buffer.frameLength = frameCount
+        for i in 0..<sentenceSamples.count {
+            let s = sentenceSamples[i]
+            channel[i] = s.isFinite ? max(-1, min(1, s)) : 0
+        }
+        let token = sessionToken
+        let index = currentIndex
+        baseOffsetSeconds = 0
+        positionInSentence = 0
+        scheduledIndex = index
+        isBuffering = false
+        playerNode.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.sessionToken == token,
+                      self.scheduledIndex == index else { return }
+                self.scheduledIndex = nil
+                self.advanceAfterSentence(index)
+            }
+        }
+        playerNode.play()
+        isPlaying = true
+        startPositionTimer()
+        updateNowPlaying()
+        // Keep generating ahead while this sentence plays.
+        kickGeneration()
+    }
+
+    private func advanceAfterSentence(_ index: Int) {
+        guard index == currentIndex else { return }
+        if index + 1 < sentences.count {
+            currentIndex = index + 1
+            positionInSentence = 0
+            playCurrentIfReady()
+        } else {
+            isPlaying = false
+            isBuffering = false
+            isFinished = true
+            positionInSentence = duration(of: index)
+            positionTimer?.invalidate()
+            positionTimer = nil
+        }
+        updateNowPlaying()
+    }
+
+    private func startPositionTimer() {
+        positionTimer?.invalidate()
+        positionTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.updatePositionFromNode()
+            }
+        }
+    }
+
+    /// Position from the player node's rendered sample time — the actual
+    /// played position, so highlighting cannot drift from the audio.
+    private func updatePositionFromNode() {
+        guard isPlaying, scheduledIndex == currentIndex,
+              let playerNode,
+              let nodeTime = playerNode.lastRenderTime,
+              let playerTime = playerNode.playerTime(forNodeTime: nodeTime),
+              playerTime.sampleRate > 0 else { return }
+        let played = Double(playerTime.sampleTime) / playerTime.sampleRate
+        positionInSentence = min(duration(of: currentIndex), max(0, baseOffsetSeconds + played))
+    }
+
+    private func updateNowPlaying() {
+        guard !sentences.isEmpty else { return }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = [
+            MPMediaItemPropertyTitle: title,
+            MPMediaItemPropertyArtist: settings?.voice.name ?? "PocketVoice",
+            MPMediaItemPropertyPlaybackDuration: totalDuration,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: elapsedDuration,
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(playbackRate) : 0.0,
+            MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
+        ]
+    }
+}

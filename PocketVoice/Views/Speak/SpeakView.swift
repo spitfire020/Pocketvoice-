@@ -54,6 +54,7 @@ struct SpeakView: View {
     @AppStorage("dialogueVoiceKey") private var dialogueVoiceKey = ""
     @AppStorage("voicePolishPreset") private var voicePolishRaw = VoicePolishPreset.natural.rawValue
     @State private var isScanningDocument = false
+    @State private var showLiveReader = false
 
     private let maxCharacters = ArticleExtractor.maxCharacters
     private static let maxImportBytes = 2_000_000
@@ -342,6 +343,21 @@ struct SpeakView: View {
                     Spacer()
                     Button("Done") { isKeyboardFocused = false }
                 }
+            }
+            .fullScreenCover(isPresented: $showLiveReader) {
+                LiveReaderView(
+                    text: trimmedText,
+                    title: activeSourceTitle ?? "Generated speech",
+                    initialSettings: LiveReaderSettings(
+                        voice: appState.selectedVoice,
+                        secondVoice: resolvedDialogueVoice,
+                        controls: voiceControls,
+                        expressiveness: appState.engine.expressiveness,
+                        dialogue: dialogueMode
+                    ),
+                    onSave: { data in handleLiveReaderSave(data) }
+                )
+                .environment(appState)
             }
             .sheet(isPresented: $showControlsSheet) {
                 SpeakControlsSheet(
@@ -876,6 +892,18 @@ struct SpeakView: View {
     }
 
     private func startGeneration() {
+        // Live mode is the sentence-level reader player: tap-to-seek,
+        // highlighting from played position, settings apply to unplayed
+        // sentences. Non-live generation keeps the batch path (Save/Share).
+        if streamWhileGenerating {
+            isKeyboardFocused = false
+            generationTask?.cancel()
+            appState.liveStream.stop()
+            errorMessage = nil
+            retryAction = nil
+            showLiveReader = true
+            return
+        }
         generationTask?.cancel()
         appState.liveStream.stop()
         retryAction = nil
@@ -1140,6 +1168,32 @@ struct SpeakView: View {
                 retryAction = trimmedText.isEmpty ? nil : { startGeneration() }
                 TTSEngine.logError(message)
             }
+        }
+    }
+
+    private func handleLiveReaderSave(_ data: Data) {
+        do {
+            let url = try makeShareableTempURL(
+                title: activeSourceTitle,
+                text: trimmedText,
+                voiceName: appState.selectedVoice.name
+            )
+            try data.write(to: url, options: .atomic)
+            clearGeneratedResult()
+            generatedURL = url
+            appState.activeSpeakURL = url
+            generatedText = trimmedText
+            generatedVoiceName = appState.selectedVoice.name
+            generatedVoiceID = appState.selectedVoice.isCloned ? appState.selectedVoice.id : nil
+            generatedVoicePresetID = appState.selectedVoice.presetID
+            generatedVoiceIsCloned = appState.selectedVoice.isCloned
+            generatedSourceURL = activeSourceURLString
+            generatedSourceTitle = activeSourceTitle
+            generatedSourceDomain = activeSourceDomain
+            savedToLibrary = false
+            savedClipID = nil
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 
