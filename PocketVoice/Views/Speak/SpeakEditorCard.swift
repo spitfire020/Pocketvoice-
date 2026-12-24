@@ -54,6 +54,8 @@ struct SpeakEditorCard: View {
     var starterPrompts: [SpeakStarterPrompt]
     var onPaste: () -> Void
     var onOpenFileImporter: () -> Void
+    var onOpenFeedImport: () -> Void
+    var onOpenSubtitleImporter: () -> Void
     var onOpenScanner: () -> Void
     var onShowURLField: () -> Void
     var onToggleURLField: () -> Void
@@ -86,6 +88,12 @@ struct SpeakEditorCard: View {
                         Button(action: onShowURLField) {
                             Label("Extract from URL", systemImage: "link")
                         }
+                        Button(action: onOpenFeedImport) {
+                            Label("Feed / Podcast (RSS, Apple Podcasts)", systemImage: "antenna.radiowaves.left.and.right")
+                        }
+                        Button(action: onOpenSubtitleImporter) {
+                            Label("Subtitles (.srt, .vtt)", systemImage: "captions.bubble")
+                        }
                     } label: {
                         Label(isImportingDocument ? "Importing…" : "Import", systemImage: "plus.circle.fill")
                             .font(.caption.weight(.semibold))
@@ -95,7 +103,7 @@ struct SpeakEditorCard: View {
                             .contentShape(Rectangle())
                     }
                     .disabled(isImportingDocument)
-                    .accessibilityLabel("Import text from clipboard, file, scan, or URL")
+                    .accessibilityLabel("Import text from clipboard, file, scan, URL, podcast feed, or subtitles")
 
                     if !text.isEmpty {
                         Button(action: onClear) {
