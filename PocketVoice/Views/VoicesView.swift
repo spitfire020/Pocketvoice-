@@ -2,6 +2,15 @@ import SwiftUI
 
 struct VoicesView: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.colorScheme) private var colorScheme
+
+    enum Segment: String, CaseIterable {
+        case voices = "Voices"
+        case phrases = "Phrases"
+    }
+
+    @State private var segment: Segment = .voices
+    @State private var searchText = ""
     @State private var previewingKey: String?
     @State private var previewTask: Task<Void, Never>?
     @State private var errorMessage: String?
@@ -9,70 +18,121 @@ struct VoicesView: View {
 
     private let previewSentence = "Hello! This is how I sound reading your text aloud."
 
+    private var filteredCloned: [VoiceProfile] {
+        filterVoices(appState.voiceStore.clonedVoices)
+    }
+
+    private var filteredFavourites: [VoiceProfile] {
+        filterVoices(appState.voiceStore.favouriteVoices)
+    }
+
+    private var filteredPresets: [VoiceProfile] {
+        filterVoices(PresetVoices.all)
+    }
+
+    private func filterVoices(_ voices: [VoiceProfile]) -> [VoiceProfile] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return voices }
+        return voices.filter { $0.name.localizedCaseInsensitiveContains(q) }
+    }
+
     var body: some View {
+        let accent = Theme.adaptiveAccent(for: colorScheme)
         NavigationStack {
             ZStack {
                 AppBackground()
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 18) {
+                    LazyVStack(alignment: .leading, spacing: 14) {
+                        Picker("Section", selection: $segment) {
+                            ForEach(Segment.allCases, id: \.self) { option in
+                                Text(option.rawValue).tag(option)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .sensoryFeedback(.selection, trigger: segment)
+                        .accessibilityLabel("Switch between voices and phrase board")
+
                         if let errorMessage {
                             ErrorBanner(message: errorMessage)
                         }
 
-                        if !appState.voiceStore.favouriteVoices.isEmpty {
-                            SectionTitle(
-                                title: "Favourites",
-                                subtitle: "Your starred voices, ready to use."
-                            )
-                            ForEach(appState.voiceStore.favouriteVoices) { voice in
-                                voiceCard(voice)
-                            }
-                        }
-
-                        SectionTitle(
-                            title: "My cloned voices",
-                            subtitle: appState.voiceStore.clonedVoices.isEmpty
-                                ? "Clone your voice in the Clone tab."
-                                : "Stored only on this phone."
-                        )
-                        if appState.voiceStore.clonedVoices.isEmpty {
-                            Card {
-                                VStack(spacing: 12) {
-                                    EmptyStateView(
-                                        systemImage: "person.wave.2.fill",
-                                        title: "No cloned voices yet",
-                                        message: "Record 5–10 seconds in the Clone tab and your voice will appear here."
-                                    )
-                                    Button("Clone a voice") {
-                                        appState.selectedTab = .clone
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .tint(Theme.accent)
-                                    .padding(.bottom, 12)
+                        if segment == .phrases {
+                            PhraseBoardView()
+                                .transition(.opacity)
+                        } else {
+                            if !filteredFavourites.isEmpty {
+                                SectionTitle(
+                                    title: "Favourites",
+                                    subtitle: "Your starred voices, ready to use."
+                                )
+                                .padding(.top, 4)
+                                ForEach(filteredFavourites) { voice in
+                                    voiceCard(voice, accent: accent)
                                 }
                             }
-                        } else {
-                            ForEach(appState.voiceStore.clonedVoices) { voice in
-                                voiceCard(voice)
+
+                            SectionTitle(
+                                title: "My cloned voices",
+                                subtitle: appState.voiceStore.clonedVoices.isEmpty
+                                    ? "Clone your voice in the Clone tab."
+                                    : "Stored privately on this phone."
+                            )
+                            .padding(.top, 4)
+
+                            if appState.voiceStore.clonedVoices.isEmpty && searchText.isEmpty {
+                                Card(style: .subtle) {
+                                    VStack(spacing: 12) {
+                                        EmptyStateView(
+                                            systemImage: "person.wave.2.fill",
+                                            title: "No cloned voices yet",
+                                            message: "Record 5–10 seconds in the Clone tab to create a private voice on-device."
+                                        )
+                                        PrimaryButton(
+                                            title: "Clone a voice",
+                                            systemImage: "mic.fill"
+                                        ) {
+                                            appState.selectedTab = .clone
+                                        }
+                                        .frame(maxWidth: 220)
+                                        .padding(.bottom, 8)
+                                    }
+                                }
+                            } else if filteredCloned.isEmpty && !searchText.isEmpty {
+                                Text("No cloned voices match “\(searchText)”.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                ForEach(filteredCloned) { voice in
+                                    voiceCard(voice, accent: accent)
+                                }
+                            }
+
+                            SectionTitle(
+                                title: "Preset voices",
+                                subtitle: "\(PresetVoices.all.count) English voices included with Pocket TTS."
+                            )
+                            .padding(.top, 6)
+
+                            if filteredPresets.isEmpty {
+                                Text("No preset voices match “\(searchText)”.")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.vertical, 8)
+                            } else {
+                                ForEach(filteredPresets) { voice in
+                                    voiceCard(voice, accent: accent)
+                                }
                             }
                         }
-
-                        PhraseBoardView()
-
-                        SectionTitle(
-                            title: "Preset voices",
-                            subtitle: "English voices included with Pocket TTS."
-                        )
-                        ForEach(PresetVoices.all) { voice in
-                            voiceCard(voice)
-                        }
                     }
-                    .padding(.horizontal, 20)
-                    .padding(.top, 16)
-                    .padding(.bottom, 24)
+                    .padding(.horizontal, 18)
+                    .padding(.top, 8)
+                    .padding(.bottom, 28)
+                    .animation(.easeInOut(duration: 0.2), value: segment)
                 }
             }
-            .navigationTitle("Voices")
+            .navigationTitle(segment == .voices ? "Voices" : "Phrases")
+            .searchable(text: $searchText, prompt: "Search voices")
             .scrollDismissesKeyboard(.interactively)
             .onDisappear {
                 previewTask?.cancel()
@@ -136,92 +196,112 @@ struct VoicesView: View {
         return dir.appendingPathComponent("\(key).wav")
     }
 
-    private func voiceCard(_ voice: VoiceProfile) -> some View {
+    private func voiceCard(_ voice: VoiceProfile, accent: Color) -> some View {
         let selected = appState.isSelected(voice)
         let key = previewKey(for: voice)
         let isPlayingThis = appState.player.isPlaying && appState.player.playingKey == key
         let isLoadingThis = previewingKey == key
-        return Card {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 12) {
-                    VoiceAvatar(name: voice.name, isCloned: voice.isCloned)
-                    VStack(alignment: .leading, spacing: 2) {
+        let isFav = appState.voiceStore.isFavourite(voice)
+
+        return Card(style: selected ? .hero : .standard, padding: 12) {
+            HStack(spacing: 12) {
+                VoiceAvatar(name: voice.name, size: 44, isCloned: voice.isCloned)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
                         Text(voice.name)
-                            .font(.system(.headline, design: .rounded))
-                            .lineLimit(2)
-                        Text(voice.isCloned ? "Cloned · on-device" : "Preset · English")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .font(.system(.headline, design: .rounded).weight(.semibold))
+                            .lineLimit(1)
+                        if selected {
+                            StatusPill(title: "Active", systemImage: "checkmark", tint: .green)
+                        }
                     }
-                    Spacer()
-                    Button {
-                        appState.voiceStore.toggleFavourite(voice)
-                    } label: {
-                        Image(systemName: appState.voiceStore.isFavourite(voice)
-                              ? "star.fill" : "star")
-                            .font(.title3)
-                            .foregroundStyle(appState.voiceStore.isFavourite(voice)
-                                             ? Color.yellow : Color.secondary)
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel(appState.voiceStore.isFavourite(voice)
-                        ? "Remove \(voice.name) from favourites"
-                        : "Add \(voice.name) to favourites")
+                    Text(voice.isCloned ? "Cloned · on-device" : "Preset · English")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
 
-                HStack(spacing: 10) {
-                    Button {
-                        startPreview(voice, key: key)
-                    } label: {
-                        HStack(spacing: 6) {
-                            if isLoadingThis {
-                                ProgressView().controlSize(.small)
-                                Text("Loading…")
-                            } else {
-                                Image(systemName: isPlayingThis ? "stop.circle.fill" : "play.circle.fill")
-                                Text(isPlayingThis ? "Stop" : "Preview")
-                            }
+                Spacer(minLength: 4)
+
+                Button {
+                    startPreview(voice, key: key)
+                } label: {
+                    ZStack {
+                        Circle()
+                            .fill(accent.opacity(colorScheme == .dark ? 0.18 : 0.11))
+                            .frame(width: 38, height: 38)
+                        if isLoadingThis {
+                            ProgressView().controlSize(.small).tint(accent)
+                        } else {
+                            Image(systemName: isPlayingThis ? "stop.fill" : "play.fill")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(accent)
                         }
-                        .font(.subheadline.weight(.medium))
-                        .frame(minHeight: 44)
+                    }
+                    .frame(minWidth: 40, minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isLoadingThis ? "Cancel preview for \(voice.name)" : (isPlayingThis ? "Stop preview for \(voice.name)" : "Preview \(voice.name)"))
+
+                Button {
+                    appState.voiceStore.toggleFavourite(voice)
+                } label: {
+                    Image(systemName: isFav ? "star.fill" : "star")
+                        .font(.body)
+                        .foregroundStyle(isFav ? Color.yellow : Color.secondary)
+                        .frame(width: 32, height: 44)
                         .contentShape(Rectangle())
-                    }
-                    .foregroundStyle(Theme.accent)
-                    .accessibilityLabel(isLoadingThis ? "Cancel preview for \(voice.name)" : (isPlayingThis ? "Stop preview for \(voice.name)" : "Preview \(voice.name)"))
+                }
+                .buttonStyle(.plain)
+                .sensoryFeedback(.selection, trigger: isFav)
+                .accessibilityLabel(isFav ? "Remove \(voice.name) from favourites" : "Add \(voice.name) to favourites")
 
-                    Spacer()
-
-                    if selected {
-                        Label("Active", systemImage: "checkmark.circle.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.green)
-                    } else {
-                        Button("Use") {
-                            appState.select(voice)
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(Theme.accent)
-                        .accessibilityLabel("Use \(voice.name) as the active voice")
+                if !selected {
+                    Button("Use") {
+                        appState.select(voice)
                     }
-
-                    if voice.isCloned {
-                        Button(role: .destructive) {
-                            voiceToDelete = voice
-                        } label: {
-                            Image(systemName: "trash")
-                                .frame(minWidth: 44, minHeight: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .accessibilityLabel("Delete \(voice.name)")
-                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .tint(accent)
+                    .accessibilityLabel("Use \(voice.name) as the active voice")
                 }
             }
         }
         .overlay(
             RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
-                .stroke(selected ? Theme.accent.opacity(0.6) : Color.clear, lineWidth: 1.5)
+                .strokeBorder(selected ? accent.opacity(0.65) : Color.clear, lineWidth: 1.5)
         )
+        .contentShape(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+        .onTapGesture {
+            if !selected {
+                appState.select(voice)
+            }
+        }
+        .contextMenu {
+            Button {
+                appState.select(voice)
+            } label: {
+                Label("Use voice", systemImage: "checkmark.circle")
+            }
+            Button {
+                startPreview(voice, key: key)
+            } label: {
+                Label(isPlayingThis ? "Stop preview" : "Preview voice", systemImage: isPlayingThis ? "stop.circle" : "play.circle")
+            }
+            Button {
+                appState.voiceStore.toggleFavourite(voice)
+            } label: {
+                Label(isFav ? "Unfavourite" : "Favourite", systemImage: isFav ? "star.slash" : "star")
+            }
+            if voice.isCloned {
+                Button(role: .destructive) {
+                    voiceToDelete = voice
+                } label: {
+                    Label("Delete voice", systemImage: "trash")
+                }
+            }
+        }
     }
 
     private func startPreview(_ voice: VoiceProfile, key: String) {

@@ -50,72 +50,196 @@ final class PhraseStore {
 
 struct PhraseBoardView: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
     @State private var store = PhraseStore()
+    @State private var selectedCategory: String? = nil
+    @State private var showAddSheet = false
     @State private var newText = ""
     @State private var newCategory = "Everyday"
     @State private var speakingID: UUID?
     @State private var speakTask: Task<Void, Never>?
     @State private var errorMessage: String?
-    @FocusState private var isFieldFocused: Bool
+
+    private var visiblePhrases: [SavedPhrase] {
+        guard let selectedCategory else { return store.phrases }
+        return store.phrases.filter { $0.category == selectedCategory }
+    }
+
+    private var gridColumns: [GridItem] {
+        if horizontalSizeClass == .regular {
+            return [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
+        }
+        return [GridItem(.flexible())]
+    }
 
     var body: some View {
-        Card {
-            VStack(alignment: .leading, spacing: 14) {
-                SectionTitle(title: "Phrase board",
-                             subtitle: "Tap a phrase to speak it in \(appState.selectedVoice.name).")
-                ForEach(store.categories, id: \.self) { category in
-                    Text(category).font(.caption.weight(.bold)).foregroundStyle(.secondary)
-                    ForEach(store.phrases.filter { $0.category == category }) { phrase in
-                        let key = "phrase-\(phrase.id.uuidString)"
-                        let isPlayingThis = appState.player.playingKey == key && appState.player.isPlaying
-                        HStack {
-                            Button { speak(phrase) } label: {
-                                HStack {
-                                    if speakingID == phrase.id {
-                                        ProgressView().controlSize(.small)
-                                    } else {
-                                        Image(systemName: isPlayingThis ? "stop.circle.fill" : "play.circle.fill")
-                                    }
-                                    Text(phrase.text).multilineTextAlignment(.leading)
-                                    Spacer()
-                                }
-                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        let accent = Theme.adaptiveAccent(for: colorScheme)
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                VoiceAvatar(name: appState.selectedVoice.name, size: 32, isCloned: appState.selectedVoice.isCloned)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Quick phrases")
+                        .font(.system(.headline, design: .rounded).weight(.bold))
+                    Text("Speaking as \(appState.selectedVoice.name)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button {
+                    showAddSheet = true
+                } label: {
+                    Label("Add", systemImage: "plus")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .tint(accent)
+            }
+
+            if !store.categories.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        QuickActionChip(title: "All", isActive: selectedCategory == nil) {
+                            selectedCategory = nil
+                        }
+                        ForEach(store.categories, id: \.self) { category in
+                            QuickActionChip(title: category, isActive: selectedCategory == category) {
+                                selectedCategory = (selectedCategory == category) ? nil : category
                             }
-                            .buttonStyle(.bordered).tint(Theme.accent)
-                            .accessibilityLabel(speakingID == phrase.id ? "Generating \(phrase.text)" : (isPlayingThis ? "Stop \(phrase.text)" : "Speak \(phrase.text)"))
-                            Button(role: .destructive) { deletePhrase(phrase) } label: {
-                                Image(systemName: "trash")
-                                    .frame(minWidth: 44, minHeight: 44)
-                                    .contentShape(Rectangle())
-                            }
-                            .accessibilityLabel("Delete \(phrase.text)")
                         }
                     }
                 }
-                TextField("New phrase", text: $newText)
-                    .focused($isFieldFocused)
-                    .padding(10)
-                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
-                HStack {
-                    TextField("Category", text: $newCategory)
-                        .focused($isFieldFocused)
-                        .padding(10)
-                        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
-                    Button("Add") {
-                        store.add(text: newText, category: newCategory)
-                        newText = ""
-                        isFieldFocused = false
-                    }
-                    .buttonStyle(.borderedProminent).tint(Theme.accent)
-                    .disabled(newText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-                if let errorMessage { ErrorBanner(message: errorMessage) }
             }
+
+            if visiblePhrases.isEmpty {
+                Card(style: .subtle) {
+                    EmptyStateView(
+                        systemImage: "text.bubble",
+                        title: "No phrases here",
+                        message: "Tap Add to save phrases you can speak with a single tap offline."
+                    )
+                }
+            } else {
+                LazyVGrid(columns: gridColumns, spacing: 10) {
+                    ForEach(visiblePhrases) { phrase in
+                        phraseTile(phrase, accent: accent)
+                    }
+                }
+            }
+
+            if let errorMessage {
+                ErrorBanner(message: errorMessage)
+            }
+        }
+        .sensoryFeedback(.selection, trigger: speakingID)
+        .sheet(isPresented: $showAddSheet) {
+            addPhraseSheet(accent: accent)
+                .presentationDetents([.fraction(0.42), .medium])
+                .presentationDragIndicator(.visible)
         }
         .onDisappear {
             speakTask?.cancel()
             speakTask = nil
             speakingID = nil
+        }
+    }
+
+    private func phraseTile(_ phrase: SavedPhrase, accent: Color) -> some View {
+        let key = "phrase-\(phrase.id.uuidString)"
+        let isPlayingThis = appState.player.playingKey == key && appState.player.isPlaying
+        let isLoading = speakingID == phrase.id
+
+        return Card(style: isPlayingThis ? .hero : .standard, padding: 14) {
+            HStack(spacing: 12) {
+                Button {
+                    speak(phrase)
+                } label: {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            Circle()
+                                .fill(isPlayingThis ? accent : accent.opacity(colorScheme == .dark ? 0.18 : 0.11))
+                                .frame(width: 40, height: 40)
+                            if isLoading {
+                                ProgressView().controlSize(.small).tint(isPlayingThis ? .white : accent)
+                            } else {
+                                Image(systemName: isPlayingThis ? "stop.fill" : "play.fill")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(isPlayingThis ? Theme.palette.primaryButtonForeground(for: colorScheme) : accent)
+                            }
+                        }
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(phrase.text)
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(.primary)
+                                .multilineTextAlignment(.leading)
+                            Text(phrase.category)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 4)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isLoading ? "Generating \(phrase.text)" : (isPlayingThis ? "Stop \(phrase.text)" : "Speak \(phrase.text)"))
+
+                Button(role: .destructive) {
+                    deletePhrase(phrase)
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 36, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Delete \(phrase.text)")
+            }
+        }
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                .strokeBorder(isPlayingThis ? accent.opacity(0.6) : .clear, lineWidth: 1.5)
+        )
+    }
+
+    private func addPhraseSheet(accent: Color) -> some View {
+        NavigationStack {
+            ZStack {
+                AppBackground()
+                VStack(alignment: .leading, spacing: 14) {
+                    TextField("Phrase to speak", text: $newText, axis: .vertical)
+                        .lineLimit(2...4)
+                        .padding(12)
+                        .background(Theme.palette.surface(for: .standard, scheme: colorScheme), in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
+                    TextField("Category (e.g. Greetings, Work)", text: $newCategory)
+                        .padding(12)
+                        .background(Theme.palette.surface(for: .standard, scheme: colorScheme), in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
+                    PrimaryButton(
+                        title: "Save phrase",
+                        systemImage: "plus.circle.fill",
+                        isEnabled: !newText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ) {
+                        store.add(text: newText, category: newCategory)
+                        if !newCategory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            selectedCategory = nil
+                        }
+                        newText = ""
+                        showAddSheet = false
+                    }
+                    Spacer()
+                }
+                .padding(20)
+            }
+            .navigationTitle("New phrase")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Cancel") { showAddSheet = false }
+                }
+            }
         }
     }
 
