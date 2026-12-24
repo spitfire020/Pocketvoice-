@@ -57,6 +57,7 @@ struct SpeakView: View {
     @AppStorage("dialogueVoiceKey") private var dialogueVoiceKey = ""
     @AppStorage("voicePolishPreset") private var voicePolishRaw = VoicePolishPreset.natural.rawValue
     @State private var isScanningDocument = false
+    @State private var isScanProcessing = false
     @State private var showLiveReader = false
 
     private let maxCharacters = ArticleExtractor.maxCharacters
@@ -387,28 +388,34 @@ struct SpeakView: View {
                 handleTextImport(result)
             }
             .sheet(isPresented: $isScanningDocument) {
+                // The sheet stays open while OCR runs so
+                // DocumentScanView can show page progress and a
+                // cancel button; it is dismissed when OCR finishes.
                 DocumentScanView(
                     onScanStart: {
-                        isScanningDocument = false
+                        isScanProcessing = true
                         isImportingDocument = true
                     },
-                    onText: { scanned in
+                    onImported: { imported in
                         isScanningDocument = false
+                        isScanProcessing = false
                         isImportingDocument = false
-                        applyImportedText(scanned)
+                        applyImportedText(imported)
                     },
                     onCancel: {
                         isScanningDocument = false
+                        isScanProcessing = false
                         isImportingDocument = false
                     },
                     onError: { message in
                         isScanningDocument = false
+                        isScanProcessing = false
                         isImportingDocument = false
                         retryAction = nil
                         errorMessage = message
                     }
                 )
-                .ignoresSafeArea()
+                .interactiveDismissDisabled(isScanProcessing)
             }
             .onAppear {
                 // A share/deep-link payload wins over the saved draft.
@@ -778,7 +785,10 @@ struct SpeakView: View {
                     errorMessage = "Couldn't decode that file as text."
                     return
                 }
-                applyImportedText(content)
+                applyImportedText(ImportedText(
+                    title: ImportedText.title(fromFileURL: picked),
+                    text: content
+                ))
             } catch {
                 errorMessage = "Couldn't read that file as text: \(error.localizedDescription)"
             }
@@ -790,19 +800,25 @@ struct SpeakView: View {
     }
 
     private func applyImportedText(_ imported: String) {
+        applyImportedText(ImportedText(text: imported))
+    }
+
+    private func applyImportedText(_ imported: ImportedText) {
         cancelExtraction()
         clearGeneratedResult()
         undoDraft = nil
         undoClearTask?.cancel()
-        let wasTruncated = imported.count > maxCharacters
+        let capped = imported.capped(at: maxCharacters)
         withAnimation {
-            text = String(imported.prefix(maxCharacters))
+            text = capped.text
             extractedSource = nil
-            importedTitle = nil
-            importedSourceURL = nil
+            importedTitle = capped.title
+            importedSourceURL = capped.sourceURL?.absoluteString
             errorMessage = nil
             retryAction = nil
-            noticeMessage = wasTruncated ? "Imported text was shortened to \(maxCharacters.formatted()) characters." : nil
+            noticeMessage = capped.warnings.isEmpty
+                ? nil
+                : capped.warnings.joined(separator: " ")
         }
     }
 
@@ -822,11 +838,11 @@ struct SpeakView: View {
             }
             do {
                 let ext = picked.pathExtension.lowercased()
-                let imported: String
+                let imported: ImportedText
                 if ext == "docx" || ext == "pdf" {
-                    imported = try await AdvancedImporter.extractText(from: picked)
+                    imported = try await AdvancedImporter.extractImportedText(from: picked)
                 } else {
-                    imported = try await DocumentImporter.extractText(from: picked)
+                    imported = try await DocumentImporter.extractImportedText(from: picked)
                 }
                 try Task.checkCancellation()
                 guard activeImportID == importID else { return }

@@ -1,17 +1,20 @@
 import Compression
 import Foundation
-import ImageIO
 import PDFKit
 import UIKit
-import Vision
 
 /// DOCX, scanned-PDF and camera-scan text import.
 ///
-/// Complements the basic txt/md (and PR #5 PDF/EPUB/OCR) importers:
-/// - DOCX: minimal ZIP reader + `word/document.xml` paragraph extraction.
-/// - Scanned PDF: pages without a text layer are rendered and OCR'd
-///   with Vision; pages with text use the embedded text.
+/// Complements the basic txt/md importers:
+/// - DOCX: minimal ZIP reader + `word/document.xml` extraction that
+///   understands AlternateContent, footnotes, tables, and lists.
+/// - PDF: embedded text per page, with rendered-page OCR merged in
+///   for scanned and mixed pages (see `extractPDFImportedText`).
 /// - Camera scans (VisionKit) are OCR'd page by page in DocumentScanView.
+///
+/// All entry points return `ImportedText` so truncation, skipped
+/// pages, and OCR problems are reported instead of silent; the
+/// `extractText` variants are compatibility wrappers.
 enum AdvancedImporter {
     enum ImportError: LocalizedError {
         case unsupported
@@ -31,73 +34,342 @@ enum AdvancedImporter {
     }
 
     static let maxDocumentBytes = 25_000_000
+    static let maxPDFPages = 200
+    /// Embedded text shorter than this is treated as a scanned page
+    /// (or a page whose text layer is only a header/footer) and the
+    /// rendered page is OCR'd instead.
+    static let scannedPageTextThreshold = 40
+    /// Pages with a modest text layer may still be mixed (a scanned
+    /// figure or sidebar next to real text), so they are OCR'd too
+    /// and the OCR is merged by word overlap. Pages with more
+    /// embedded text than this are trusted as born-digital.
+    static let mixedPageTextThreshold = 600
 
-    /// Extracts text from a DOCX or PDF file URL (security-scoped access
-    /// is the caller's responsibility).
-    static func extractText(from url: URL) async throws -> String {
-        let ext = url.pathExtension.lowercased()
-        switch ext {
+    /// Extracts text from a DOCX or PDF file URL (security-scoped
+    /// access is the caller's responsibility).
+    static func extractImportedText(from url: URL) async throws -> ImportedText {
+        switch url.pathExtension.lowercased() {
         case "docx":
-            return try extractDOCX(from: url)
+            return try extractDOCXImportedText(from: url)
         case "pdf":
-            return try await extractPDF(from: url)
+            return try await extractPDFImportedText(from: url)
         default:
             throw ImportError.unsupported
         }
     }
 
+    static func extractText(from url: URL) async throws -> String {
+        try await extractImportedText(from: url).text
+    }
+
     // MARK: - DOCX
 
-    static func extractDOCX(from url: URL) throws -> String {
+    static func extractDOCXImportedText(from url: URL) throws -> ImportedText {
         let data = try readCapped(url)
-        guard let xmlData = ZipReader.entry(named: "word/document.xml", in: data, maxOutputBytes: maxDocumentBytes),
+        return try docxImportedText(from: data, title: ImportedText.title(fromFileURL: url))
+    }
+
+    static func extractDOCX(from url: URL) throws -> String {
+        try extractDOCXImportedText(from: url).text
+    }
+
+    /// DOCX extraction from raw container bytes. Split from the URL
+    /// entry point so tests can build fixtures in code.
+    static func docxImportedText(from data: Data, title: String?) throws -> ImportedText {
+        guard let xmlData = ZipReader.entry(
+                named: "word/document.xml",
+                in: data,
+                maxOutputBytes: maxDocumentBytes
+              ),
               let xml = String(data: xmlData, encoding: .utf8)
         else {
             throw ImportError.unreadable("not a valid .docx file")
         }
-        let text = String(docxText(fromXML: xml).prefix(ArticleExtractor.maxCharacters))
-        guard !text.isEmpty else { throw ImportError.noTextFound }
-        return text
-    }
-
-    /// Paragraphs (`w:p`) become lines; runs (`w:t`) concatenate, tabs and
-    /// breaks become spaces/newlines.
-    static func docxText(fromXML xml: String) -> String {
-        let runRegex = try? NSRegularExpression(pattern: #"<w:t(?:\s[^>]*)?(?<!/)>([\s\S]*?)</w:t>"#)
-        let tabRegex = try? NSRegularExpression(pattern: #"<w:tab\b[^>]*/?>"#, options: [.caseInsensitive])
-        let breakRegex = try? NSRegularExpression(pattern: #"<w:(?:br|cr)\b[^>]*/?>"#, options: [.caseInsensitive])
-        var paragraphs: [String] = []
-        for chunk in xml.components(separatedBy: "</w:p>") {
-            var normalized = chunk
-            if let tabRegex {
-                normalized = tabRegex.stringByReplacingMatches(
-                    in: normalized,
-                    range: NSRange(normalized.startIndex..., in: normalized),
-                    withTemplate: "<w:t> </w:t>"
+        var warnings: [String] = []
+        var text = docxText(fromXML: xml)
+        if let footnotesData = ZipReader.entry(
+                named: "word/footnotes.xml",
+                in: data,
+                maxOutputBytes: maxDocumentBytes
+           ),
+           let footnotesXML = String(data: footnotesData, encoding: .utf8) {
+            let footnotes = docxFootnotes(fromXML: footnotesXML)
+            if !footnotes.isEmpty {
+                let section = footnotes.enumerated()
+                    .map { "\($0.offset + 1). \($0.element)" }
+                    .joined(separator: "\n")
+                text = text.isEmpty ? section : text + "\n\nFootnotes:\n" + section
+                warnings.append(
+                    "Included \(footnotes.count) footnote\(footnotes.count == 1 ? "" : "s") at the end of the imported text."
                 )
-            }
-            if let breakRegex {
-                normalized = breakRegex.stringByReplacingMatches(
-                    in: normalized,
-                    range: NSRange(normalized.startIndex..., in: normalized),
-                    withTemplate: "<w:t>\n</w:t>"
-                )
-            }
-            var paragraph = ""
-            if let runRegex {
-                let nsRange = NSRange(normalized.startIndex..., in: normalized)
-                for match in runRegex.matches(in: normalized, range: nsRange) {
-                    if let contentRange = Range(match.range(at: 1), in: normalized) {
-                        paragraph += decodeEntities(String(normalized[contentRange]))
-                    }
-                }
-            }
-            let trimmed = paragraph.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                paragraphs.append(trimmed)
             }
         }
-        return paragraphs.joined(separator: "\n\n")
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw ImportError.noTextFound }
+        return ImportedText(title: title, text: trimmed, warnings: warnings)
+            .capped(at: ArticleExtractor.maxCharacters)
+    }
+
+    /// Paragraphs become blocks separated by a blank line; list items
+    /// and table rows keep single line breaks (bullets for lists,
+    /// tabs between table cells) so their structure survives into
+    /// the spoken text.
+    static func docxText(fromXML xml: String) -> String {
+        joinBlocks(docxBlocks(fromXML: xml))
+    }
+
+    /// Footnote bodies in document order, skipping the separator /
+    /// continuation entries Word writes into `word/footnotes.xml`.
+    static func docxFootnotes(fromXML xml: String) -> [String] {
+        let cleaned = strippingAlternateContentFallback(xml)
+        guard let regex = try? NSRegularExpression(
+            pattern: #"<w:footnote\b([^>]*)>([\s\S]*?)</w:footnote>"#
+        ) else { return [] }
+        let skippedTypes: Set<String> = [
+            "separator", "continuationSeparator", "continuationNotice",
+        ]
+        var footnotes: [String] = []
+        let nsRange = NSRange(cleaned.startIndex..., in: cleaned)
+        for match in regex.matches(in: cleaned, range: nsRange) {
+            guard let attrsRange = Range(match.range(at: 1), in: cleaned),
+                  let bodyRange = Range(match.range(at: 2), in: cleaned)
+            else { continue }
+            let attrs = String(cleaned[attrsRange])
+            if let type = attributeValue(named: "w:type", in: attrs),
+               skippedTypes.contains(type) {
+                continue
+            }
+            let body = joinBlocks(docxBlocks(fromXML: String(cleaned[bodyRange])))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !body.isEmpty {
+                footnotes.append(body.replacingOccurrences(of: "\n\n", with: "\n"))
+            }
+        }
+        return footnotes
+    }
+
+    /// When a document carries `mc:AlternateContent`, the
+    /// `mc:Fallback` branch duplicates the `mc:Choice` content for
+    /// older readers; keeping both doubles the text. The fallback is
+    /// only stripped when a Choice is present — otherwise it may be
+    /// the only copy of the content.
+    static func strippingAlternateContentFallback(_ xml: String) -> String {
+        guard xml.contains("<mc:Choice") else { return xml }
+        return xml.replacingOccurrences(
+            of: #"<mc:Fallback\b[^>]*>[\s\S]*?</mc:Fallback>"#,
+            with: "",
+            options: .regularExpression
+        )
+    }
+
+    private enum DOCXBlockKind {
+        case paragraph
+        case listItem
+        case tableRow
+    }
+
+    private struct DOCXBlock {
+        var kind: DOCXBlockKind
+        var text: String
+    }
+
+    private struct DOCXTableContext {
+        var rows: [String] = []
+        var currentRowCells: [String]?
+        var currentCellParagraphs: [String]?
+    }
+
+    /// Small token scanner over WordprocessingML. A regex over
+    /// `</w:p>` chunks (the previous approach) cannot represent
+    /// tables or lists, so tags are walked in document order with
+    /// explicit paragraph / table state.
+    private static func docxBlocks(fromXML xml: String) -> [DOCXBlock] {
+        let cleaned = strippingAlternateContentFallback(xml)
+        guard let tagRegex = try? NSRegularExpression(pattern: #"<[^>]+>"#) else {
+            return []
+        }
+        var blocks: [DOCXBlock] = []
+        var tables: [DOCXTableContext] = []
+
+        var inParagraph = false
+        var inParagraphProperties = false
+        var paragraphIsListItem = false
+        var paragraphListLevel = 0
+        var paragraphText = ""
+        var inTextRun = false
+
+        func finishParagraph() {
+            let text = paragraphText.trimmingCharacters(in: .whitespacesAndNewlines)
+            paragraphText = ""
+            let wasListItem = paragraphIsListItem
+            let level = paragraphListLevel
+            paragraphIsListItem = false
+            paragraphListLevel = 0
+            guard !text.isEmpty else { return }
+            if !tables.isEmpty, tables[tables.count - 1].currentCellParagraphs != nil {
+                tables[tables.count - 1].currentCellParagraphs =
+                    (tables[tables.count - 1].currentCellParagraphs ?? []) + [text]
+            } else if wasListItem {
+                let indent = String(repeating: "  ", count: min(level, 4))
+                blocks.append(DOCXBlock(kind: .listItem, text: "\(indent)• \(text)"))
+            } else {
+                blocks.append(DOCXBlock(kind: .paragraph, text: text))
+            }
+        }
+
+        func finishTable() {
+            guard let table = tables.popLast() else { return }
+            let rows = table.rows.filter {
+                !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+            guard !rows.isEmpty else { return }
+            if !tables.isEmpty, tables[tables.count - 1].currentCellParagraphs != nil {
+                // Nested table: flatten its rows into the outer cell.
+                tables[tables.count - 1].currentCellParagraphs =
+                    (tables[tables.count - 1].currentCellParagraphs ?? [])
+                    + [rows.joined(separator: "\n")]
+            } else {
+                for row in rows {
+                    blocks.append(DOCXBlock(kind: .tableRow, text: row))
+                }
+            }
+        }
+
+        let ns = cleaned as NSString
+        var cursor = 0
+        let tagMatches = tagRegex.matches(
+            in: cleaned,
+            range: NSRange(location: 0, length: ns.length)
+        )
+        for match in tagMatches {
+            if inTextRun, match.range.location > cursor {
+                let raw = ns.substring(
+                    with: NSRange(location: cursor, length: match.range.location - cursor)
+                )
+                paragraphText += decodeEntities(raw)
+            }
+            cursor = match.range.location + match.range.length
+            let tag = ns.substring(with: match.range)
+            let isClosing = tag.hasPrefix("</")
+            let isSelfClosing = tag.hasSuffix("/>")
+            let name = tagName(tag)
+
+            switch name {
+            case "w:tbl":
+                if isClosing {
+                    finishTable()
+                } else if !isSelfClosing {
+                    tables.append(DOCXTableContext())
+                }
+            case "w:tr":
+                guard !tables.isEmpty else { break }
+                if isClosing {
+                    if let cells = tables[tables.count - 1].currentRowCells {
+                        var trimmedCells = cells
+                        while let last = trimmedCells.last,
+                              last.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            trimmedCells.removeLast()
+                        }
+                        if !trimmedCells.isEmpty {
+                            tables[tables.count - 1].rows
+                                .append(trimmedCells.joined(separator: "\t"))
+                        }
+                    }
+                    tables[tables.count - 1].currentRowCells = nil
+                } else if !isSelfClosing {
+                    tables[tables.count - 1].currentRowCells = []
+                }
+            case "w:tc":
+                guard !tables.isEmpty else { break }
+                if isClosing {
+                    if let paragraphs = tables[tables.count - 1].currentCellParagraphs {
+                        let cell = paragraphs.joined(separator: " ")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        if tables[tables.count - 1].currentRowCells == nil {
+                            tables[tables.count - 1].currentRowCells = []
+                        }
+                        tables[tables.count - 1].currentRowCells =
+                            (tables[tables.count - 1].currentRowCells ?? []) + [cell]
+                    }
+                    tables[tables.count - 1].currentCellParagraphs = nil
+                } else if !isSelfClosing {
+                    tables[tables.count - 1].currentCellParagraphs = []
+                }
+            case "w:p":
+                if isClosing {
+                    if inParagraph { finishParagraph() }
+                    inParagraph = false
+                    inParagraphProperties = false
+                } else if isSelfClosing {
+                    // Empty paragraph: nothing to emit.
+                } else {
+                    inParagraph = true
+                    paragraphIsListItem = false
+                    paragraphListLevel = 0
+                    paragraphText = ""
+                }
+            case "w:pPr":
+                inParagraphProperties = !isClosing && !isSelfClosing
+            case "w:numPr":
+                if inParagraphProperties, !isClosing {
+                    paragraphIsListItem = true
+                }
+            case "w:ilvl":
+                if inParagraphProperties, !isClosing,
+                   let value = attributeValue(named: "w:val", in: tag),
+                   let level = Int(value) {
+                    paragraphListLevel = max(0, level)
+                }
+            case "w:t":
+                inTextRun = !isClosing && !isSelfClosing
+            case "w:tab":
+                if inParagraph { paragraphText += " " }
+            case "w:br", "w:cr":
+                if inParagraph { paragraphText += "\n" }
+            default:
+                break
+            }
+        }
+        if inParagraph { finishParagraph() }
+        while !tables.isEmpty { finishTable() }
+        return blocks
+    }
+
+    private static func joinBlocks(_ blocks: [DOCXBlock]) -> String {
+        var result = ""
+        var previousKind: DOCXBlockKind?
+        for block in blocks {
+            if result.isEmpty {
+                result = block.text
+            } else {
+                let tight = (previousKind == .listItem && block.kind == .listItem)
+                    || (previousKind == .tableRow && block.kind == .tableRow)
+                result += (tight ? "\n" : "\n\n") + block.text
+            }
+            previousKind = block.kind
+        }
+        return result
+    }
+
+    private static func tagName(_ tag: String) -> String {
+        var name = tag.dropFirst()
+        if name.hasPrefix("/") { name = name.dropFirst() }
+        if name.hasPrefix("?") || name.hasPrefix("!") { return "" }
+        let end = name.firstIndex(where: { $0 == " " || $0 == ">" || $0 == "/" || $0 == "\t" })
+            ?? name.endIndex
+        return String(name[..<end])
+    }
+
+    private static func attributeValue(named name: String, in tag: String) -> String? {
+        let pattern = "\(NSRegularExpression.escapedPattern(for: name))\\s*=\\s*\"([^\"]*)\""
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(
+                in: tag,
+                range: NSRange(tag.startIndex..., in: tag)
+              ),
+              let range = Range(match.range(at: 1), in: tag)
+        else { return nil }
+        return String(tag[range])
     }
 
     private static func decodeEntities(_ text: String) -> String {
@@ -130,66 +402,170 @@ enum AdvancedImporter {
         return result
     }
 
-    // MARK: - PDF (text layer + scanned-page OCR)
+    // MARK: - PDF (text layer + scanned/mixed-page OCR)
 
-    static func extractPDF(from url: URL) async throws -> String {
+    static func extractPDFImportedText(from url: URL) async throws -> ImportedText {
         guard let document = PDFDocument(url: url) else {
             throw ImportError.unreadable("not a valid PDF")
         }
-        let maxPages = 200
+        var warnings: [String] = []
+        if document.pageCount > maxPDFPages {
+            warnings.append(
+                "Only the first \(maxPDFPages) of \(document.pageCount) pages were imported."
+            )
+        }
         var pages: [String] = []
         var total = 0
-        var lastOCRError: Error?
-        for index in 0..<min(document.pageCount, maxPages) {
+        var skippedPages: [Int] = []
+        var failedPages: [Int] = []
+        var lowConfidencePages = 0
+        var droppedOCRLines = 0
+        var stoppedAtCharacterLimit = false
+        let pageLimit = min(document.pageCount, maxPDFPages)
+        for index in 0..<pageLimit {
             try Task.checkCancellation()
-            guard let page = document.page(at: index) else { continue }
+            let pageNumber = index + 1
+            guard let page = document.page(at: index) else {
+                skippedPages.append(pageNumber)
+                continue
+            }
             let embedded = (page.string ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            if embedded.count >= 40 {
-                pages.append(embedded)
-                total += embedded.count
-            } else if let image = render(page: page) {
-                do {
-                    let recognised = try await ocrText(in: image)
-                    if !recognised.isEmpty {
-                        pages.append(recognised)
-                        total += recognised.count
-                    } else if !embedded.isEmpty {
-                        pages.append(embedded)
-                        total += embedded.count
+            var pageText = embedded
+            if embedded.count < mixedPageTextThreshold {
+                // Scanned page, or a mixed page whose text layer may
+                // miss scanned figures/sidebars: OCR the rendered
+                // page and merge by word overlap so text already in
+                // the layer is not duplicated.
+                if let image = render(page: page) {
+                    do {
+                        let ocr = try await OCRService.recognizeText(in: image)
+                        if ocr.lowConfidenceLineCount > 0 { lowConfidencePages += 1 }
+                        droppedOCRLines += ocr.droppedLineCount
+                        pageText = mergedPDFPageText(embedded: embedded, ocr: ocr.text)
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        failedPages.append(pageNumber)
                     }
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch {
-                    lastOCRError = error
-                    if !embedded.isEmpty {
-                        pages.append(embedded)
-                        total += embedded.count
-                    }
+                } else if embedded.count < scannedPageTextThreshold {
+                    failedPages.append(pageNumber)
                 }
-            } else if !embedded.isEmpty {
-                pages.append(embedded)
-                total += embedded.count
             }
-            if total >= ArticleExtractor.maxCharacters { break }
-        }
-        let text = String(pages.joined(separator: "\n\n").prefix(ArticleExtractor.maxCharacters))
-        if text.isEmpty {
-            if let lastOCRError {
-                throw ImportError.unreadable(lastOCRError.localizedDescription)
+            let trimmed = pageText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                if !failedPages.contains(pageNumber) {
+                    skippedPages.append(pageNumber)
+                }
+                continue
             }
-            throw ImportError.noTextFound
+            pages.append(trimmed)
+            total += trimmed.count
+            if total >= ArticleExtractor.maxCharacters {
+                stoppedAtCharacterLimit = index + 1 < pageLimit
+                break
+            }
         }
-        return text
+        if !skippedPages.isEmpty {
+            warnings.append(
+                "Page\(skippedPages.count == 1 ? "" : "s") \(pageList(skippedPages)) had no readable text and \(skippedPages.count == 1 ? "was" : "were") skipped."
+            )
+        }
+        if !failedPages.isEmpty {
+            warnings.append(
+                "Text recognition failed on page\(failedPages.count == 1 ? "" : "s") \(pageList(failedPages)); any embedded text from \(failedPages.count == 1 ? "that page" : "those pages") was still imported."
+            )
+        }
+        if lowConfidencePages > 0 {
+            warnings.append(
+                "OCR text on \(lowConfidencePages) page\(lowConfidencePages == 1 ? "" : "s") had low confidence — please review it."
+            )
+        }
+        if droppedOCRLines > 0 {
+            warnings.append(
+                "Dropped \(droppedOCRLines) very low-confidence OCR line\(droppedOCRLines == 1 ? "" : "s")."
+            )
+        }
+        if stoppedAtCharacterLimit {
+            warnings.append(
+                "Import stopped at the \(ArticleExtractor.maxCharacters.formatted())-character limit; the remaining pages were not imported."
+            )
+        }
+        let text = pages.joined(separator: "\n\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { throw ImportError.noTextFound }
+        return ImportedText(
+            title: ImportedText.title(fromFileURL: url),
+            text: text,
+            warnings: warnings
+        ).capped(at: ArticleExtractor.maxCharacters)
     }
 
+    static func extractPDF(from url: URL) async throws -> String {
+        try await extractPDFImportedText(from: url).text
+    }
+
+    /// Merges OCR output into a page's embedded text. OCR lines whose
+    /// words are already (mostly) present in the embedded layer are
+    /// duplicates of it and are dropped; genuinely new lines — text
+    /// that only exists in the scanned image — are appended.
+    static func mergedPDFPageText(embedded: String, ocr: String) -> String {
+        let embeddedTrimmed = embedded.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ocrTrimmed = ocr.trimmingCharacters(in: .whitespacesAndNewlines)
+        if embeddedTrimmed.isEmpty { return ocrTrimmed }
+        if ocrTrimmed.isEmpty { return embeddedTrimmed }
+        let embeddedWords = Set(normalisedWords(embeddedTrimmed))
+        let embeddedNormalised = normalisedWords(embeddedTrimmed).joined(separator: " ")
+        var additions: [String] = []
+        for line in ocrTrimmed.components(separatedBy: .newlines) {
+            let trimmedLine = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedLine.isEmpty else { continue }
+            let words = normalisedWords(trimmedLine)
+            guard !words.isEmpty else { continue }
+            if words.count < 3 {
+                if embeddedNormalised.contains(words.joined(separator: " ")) {
+                    continue
+                }
+            } else {
+                let overlap = words.filter { embeddedWords.contains($0) }.count
+                if Double(overlap) / Double(words.count) >= 0.7 {
+                    continue
+                }
+            }
+            additions.append(trimmedLine)
+        }
+        guard !additions.isEmpty else { return embeddedTrimmed }
+        return embeddedTrimmed + "\n" + additions.joined(separator: "\n")
+    }
+
+    private static func normalisedWords(_ text: String) -> [String] {
+        text.lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+    }
+
+    private static func pageList(_ pages: [Int]) -> String {
+        if pages.count <= 6 {
+            return pages.map(String.init).joined(separator: ", ")
+        }
+        return pages.prefix(6).map(String.init).joined(separator: ", ")
+            + " and \(pages.count - 6) more"
+    }
+
+    /// Renders a page at ~300 dpi (PDF points are 1/72 inch), with
+    /// the long edge capped so oversized pages stay within a sane
+    /// memory budget for OCR.
     private static func render(page: PDFPage) -> UIImage? {
         let bounds = page.bounds(for: .cropBox)
         let maxDimension = max(bounds.width, bounds.height)
         guard bounds.width > 0, bounds.height > 0, maxDimension.isFinite else { return nil }
-        let maxPixelEdge: CGFloat = 2400
-        let scale = min(2.0, maxPixelEdge / maxDimension)
-        let size = CGSize(width: max(1, (bounds.width * scale).rounded()), height: max(1, (bounds.height * scale).rounded()))
+        let targetScale: CGFloat = 300.0 / 72.0
+        let maxPixelEdge: CGFloat = 3508
+        let scale = min(targetScale, maxPixelEdge / maxDimension)
+        let size = CGSize(
+            width: max(1, (bounds.width * scale).rounded()),
+            height: max(1, (bounds.height * scale).rounded())
+        )
         let renderer = UIGraphicsImageRenderer(size: size)
         return renderer.image { context in
             UIColor.white.setFill()
@@ -201,27 +577,10 @@ enum AdvancedImporter {
         }
     }
 
-    // MARK: - OCR
+    // MARK: - OCR (compatibility)
 
     static func ocrText(in image: UIImage) async throws -> String {
-        guard let cgImage = image.cgImage else { throw ImportError.noTextFound }
-        let orientation = CGImagePropertyOrientation(image.imageOrientation)
-        return try await withCheckedThrowingContinuation { continuation in
-            let request = VNRecognizeTextRequest()
-            request.recognitionLevel = .accurate
-            request.usesLanguageCorrection = true
-            let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation)
-            DispatchQueue.global(qos: .userInitiated).async {
-                do {
-                    try handler.perform([request])
-                    let lines = (request.results ?? [])
-                        .compactMap { $0.topCandidates(1).first?.string }
-                    continuation.resume(returning: lines.joined(separator: "\n"))
-                } catch {
-                    continuation.resume(throwing: error)
-                }
-            }
-        }
+        try await OCRService.recognizeText(in: image).text
     }
 
     private static func readCapped(_ url: URL) throws -> Data {
@@ -239,22 +598,6 @@ enum AdvancedImporter {
             data.append(chunk)
         }
         return data
-    }
-}
-
-private extension CGImagePropertyOrientation {
-    init(_ orientation: UIImage.Orientation) {
-        switch orientation {
-        case .up: self = .up
-        case .down: self = .down
-        case .left: self = .left
-        case .right: self = .right
-        case .upMirrored: self = .upMirrored
-        case .downMirrored: self = .downMirrored
-        case .leftMirrored: self = .leftMirrored
-        case .rightMirrored: self = .rightMirrored
-        @unknown default: self = .up
-        }
     }
 }
 

@@ -1,13 +1,16 @@
 import Compression
 import Foundation
-import ImageIO
-import PDFKit
 import UIKit
 import UniformTypeIdentifiers
-import Vision
 
-/// On-device text extraction for imported documents: PDF (PDFKit),
-/// images (Vision OCR), and EPUB (minimal ZIP reader + XHTML stripping).
+/// On-device text extraction for imported documents: PDF (delegated
+/// to `AdvancedImporter` for text-layer + OCR handling), images
+/// (Vision OCR via `OCRService`), and EPUB (minimal ZIP reader +
+/// XHTML stripping).
+///
+/// Returns `ImportedText` so skipped chapters, budget limits, and
+/// OCR confidence are reported instead of silent; `extractText` is a
+/// compatibility wrapper.
 enum DocumentImporter {
     enum ImportError: LocalizedError {
         case unsupported
@@ -37,25 +40,33 @@ enum DocumentImporter {
             .contains(url.pathExtension.lowercased())
     }
 
-    static func extractText(from url: URL) async throws -> String {
+    static func extractImportedText(from url: URL) async throws -> ImportedText {
         if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize),
            size > maxBytes {
             throw ImportError.tooLarge
         }
-        let text: String
+        let imported: ImportedText
         switch url.pathExtension.lowercased() {
         case "pdf":
-            text = try extractPDF(url)
+            // One PDF path for the whole app: embedded text plus
+            // OCR for scanned/mixed pages, with page warnings.
+            imported = try await AdvancedImporter.extractPDFImportedText(from: url)
         case "epub":
-            text = try extractEPUB(url)
+            imported = try extractEPUB(url)
         case "png", "jpg", "jpeg", "heic", "heif", "webp", "tiff":
-            text = try await extractImageOCR(url)
+            imported = try await extractImageOCR(url)
         default:
             throw ImportError.unsupported
         }
-        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = imported.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { throw ImportError.noTextFound }
-        return String(cleaned.prefix(maxCharacters))
+        var result = imported
+        result.text = cleaned
+        return result.capped(at: maxCharacters)
+    }
+
+    static func extractText(from url: URL) async throws -> String {
+        try await extractImportedText(from: url).text
     }
 
     private static func readCapped(_ url: URL) throws -> Data {
@@ -75,60 +86,37 @@ enum DocumentImporter {
         return data
     }
 
-    // MARK: - PDF
-
-    private static func extractPDF(_ url: URL) throws -> String {
-        guard let document = PDFDocument(url: url) else {
-            throw ImportError.unreadable("not a valid PDF")
-        }
-        var pages: [String] = []
-        var total = 0
-        for index in 0..<document.pageCount {
-            try Task.checkCancellation()
-            guard let pageText = document.page(at: index)?.string,
-                  !pageText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            else { continue }
-            pages.append(pageText)
-            total += pageText.count
-            if total >= maxCharacters { break }
-        }
-        return pages.joined(separator: "\n\n")
-    }
-
     // MARK: - OCR
 
-    private static func extractImageOCR(_ url: URL) async throws -> String {
+    private static func extractImageOCR(_ url: URL) async throws -> ImportedText {
         let data = try readCapped(url)
-        guard let image = UIImage(data: data), let cgImage = image.cgImage else {
+        guard let image = UIImage(data: data) else {
             throw ImportError.unreadable("not a valid image")
         }
-        let orientation = CGImagePropertyOrientation(image.imageOrientation)
-        return try await withCheckedThrowingContinuation { continuation in
-            let request = VNRecognizeTextRequest()
-            request.recognitionLevel = .accurate
-            request.usesLanguageCorrection = true
-            let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation)
-            DispatchQueue.global(qos: .userInitiated).async {
-                do {
-                    try handler.perform([request])
-                    let lines = (request.results ?? [])
-                        .compactMap { $0.topCandidates(1).first?.string }
-                    continuation.resume(returning: lines.joined(separator: "\n"))
-                } catch {
-                    continuation.resume(throwing: ImportError.unreadable(error.localizedDescription))
-                }
-            }
+        let ocr: OCRProcessingResult
+        do {
+            ocr = try await OCRService.recognizeText(in: image)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw ImportError.unreadable(error.localizedDescription)
         }
+        return ImportedText(
+            title: ImportedText.title(fromFileURL: url),
+            text: ocr.text,
+            warnings: ocr.warnings
+        )
     }
 
     // MARK: - EPUB
 
-    private static func extractEPUB(_ url: URL) throws -> String {
+    private static func extractEPUB(_ url: URL) throws -> ImportedText {
         let data = try readCapped(url)
         let entries = try EPUBZipReader.entries(in: data)
         let skipNames: Set<String> = ["nav", "cover", "toc", "titlepage"]
         // Spine order is approximated by sorted chapter filenames, which
         // matches most EPUB generators; skip nav/cover/front-matter files.
+        var skippedFrontMatter = 0
         let chapters = entries
             .filter { entry in
                 let name = entry.name.lowercased()
@@ -136,29 +124,94 @@ enum DocumentImporter {
                 else { return false }
                 let base = (name as NSString).lastPathComponent
                 let stem = (base as NSString).deletingPathExtension
-                return !skipNames.contains(stem)
+                if skipNames.contains(stem) {
+                    skippedFrontMatter += 1
+                    return false
+                }
+                return true
             }
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         guard !chapters.isEmpty else { throw ImportError.noTextFound }
+        var warnings: [String] = []
+        if skippedFrontMatter > 0 {
+            warnings.append(
+                "Skipped \(skippedFrontMatter) cover/navigation file\(skippedFrontMatter == 1 ? "" : "s") in the EPUB."
+            )
+        }
         var parts: [String] = []
         var total = 0
         var totalDecompressed = 0
+        var failedChapters: [String] = []
+        var emptyChapters = 0
+        var stoppedForBudget = false
+        var stoppedAtCharacterLimit = false
         let maxDecompressed = maxBytes * 2
-        for chapter in chapters {
+        for (index, chapter) in chapters.enumerated() {
+            try Task.checkCancellation()
             let remainingBudget = maxDecompressed - totalDecompressed
-            guard remainingBudget > 0 else { break }
-            let chapterData = try EPUBZipReader.extract(chapter, from: data, maxOutputBytes: remainingBudget)
+            guard remainingBudget > 0 else {
+                stoppedForBudget = true
+                break
+            }
+            let chapterData: Data
+            do {
+                chapterData = try EPUBZipReader.extract(
+                    chapter,
+                    from: data,
+                    maxOutputBytes: remainingBudget
+                )
+            } catch {
+                // One corrupt chapter shouldn't lose the whole book.
+                failedChapters.append((chapter.name as NSString).lastPathComponent)
+                continue
+            }
             totalDecompressed += chapterData.count
             guard let html = String(data: chapterData, encoding: .utf8)
-                ?? String(data: chapterData, encoding: .isoLatin1) else { continue }
+                ?? String(data: chapterData, encoding: .isoLatin1) else {
+                failedChapters.append((chapter.name as NSString).lastPathComponent)
+                continue
+            }
             let text = stripHTML(html)
-            if !text.isEmpty {
+            if text.isEmpty {
+                emptyChapters += 1
+            } else {
                 parts.append(text)
                 total += text.count
-                if total >= maxCharacters { break }
+                if total >= maxCharacters {
+                    stoppedAtCharacterLimit = index + 1 < chapters.count
+                    break
+                }
             }
         }
-        return parts.joined(separator: "\n\n")
+        if !failedChapters.isEmpty {
+            let shown = failedChapters.prefix(3).joined(separator: ", ")
+            let extra = failedChapters.count > 3
+                ? " and \(failedChapters.count - 3) more"
+                : ""
+            warnings.append(
+                "Skipped \(failedChapters.count) unreadable EPUB chapter\(failedChapters.count == 1 ? "" : "s") (\(shown)\(extra))."
+            )
+        }
+        if emptyChapters > 0 {
+            warnings.append(
+                "Skipped \(emptyChapters) empty EPUB chapter\(emptyChapters == 1 ? "" : "s")."
+            )
+        }
+        if stoppedForBudget {
+            warnings.append(
+                "EPUB import stopped early at the decompression budget; the remaining chapters were not imported."
+            )
+        }
+        if stoppedAtCharacterLimit {
+            warnings.append(
+                "Import stopped at the \(maxCharacters.formatted())-character limit; the remaining chapters were not imported."
+            )
+        }
+        return ImportedText(
+            title: ImportedText.title(fromFileURL: url),
+            text: parts.joined(separator: "\n\n"),
+            warnings: warnings
+        )
     }
 
     private static func stripHTML(_ html: String) -> String {
@@ -226,21 +279,6 @@ enum DocumentImporter {
     }
 }
 
-private extension CGImagePropertyOrientation {
-    init(_ orientation: UIImage.Orientation) {
-        switch orientation {
-        case .up: self = .up
-        case .down: self = .down
-        case .left: self = .left
-        case .right: self = .right
-        case .upMirrored: self = .upMirrored
-        case .downMirrored: self = .downMirrored
-        case .leftMirrored: self = .leftMirrored
-        case .rightMirrored: self = .rightMirrored
-        @unknown default: self = .up
-        }
-    }
-}
 
 /// Minimal read-only ZIP parser (stored + deflate entries), enough for EPUB.
 private enum EPUBZipReader {
