@@ -1,4 +1,7 @@
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Text-first live reader: ~86% of the screen is the text, controls float
 /// in a bottom dock. Tap any sentence to play from there; the current
@@ -10,6 +13,11 @@ struct LiveReaderView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @ScaledMetric(relativeTo: .body) private var bodySize: CGFloat = 20
+    @AppStorage("readerHintSeen") private var hintSeen = false
+    @State private var showHint = false
 
     let text: String
     let title: String
@@ -43,19 +51,25 @@ struct LiveReaderView: View {
                 VStack(spacing: 0) {
                     header
                     // Text gets 82-88% of the height; dock floats over the rest.
-                    sentenceList
-                        .frame(height: geo.size.height * 0.86)
+                    if reader.sentences.isEmpty { emptyState.frame(height: geo.size.height * 0.86) } else { sentenceList.frame(height: geo.size.height * 0.86) }
                     Spacer(minLength: 0)
                 }
-                dock
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 10)
+                VStack(spacing: 8) {
+                    if showHint && !hintSeen { hintPill }
+                    if !followPlayback { followPill }
+                    dock
+                }
+                .padding(.horizontal, 14)
+                .padding(.bottom, 10)
+                .animation(reduceMotion ? nil : .spring(duration: 0.35), value: followPlayback)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: showHint)
             }
         }
         .onAppear {
             appState.player.stop()
             appState.liveStream.stop()
             reader.start(text: text, title: title, settings: settings, engine: appState.engine)
+            if !hintSeen { showHint = true; DispatchQueue.main.asyncAfter(deadline: .now() + 4) { showHint = false; hintSeen = true } }
         }
         .onDisappear { reader.stop() }
         .sheet(isPresented: $showSettings) {
@@ -71,7 +85,7 @@ struct LiveReaderView: View {
                 Text(title)
                     .font(.headline)
                     .lineLimit(1)
-                Text(statusLine)
+                HStack(spacing: 5) { if reader.isBuffering { ProgressView().controlSize(.mini) }; Text(statusLine) }
                     .font(.caption)
                     .foregroundStyle(Theme.secondaryText(for: colorScheme))
             }
@@ -137,7 +151,7 @@ struct LiveReaderView: View {
         let isPlayed = sentence.id < reader.currentIndex || reader.isFinished
         let state = reader.states[sentence.id]
         return Button {
-            reader.seek(toSentence: sentence.id)
+            haptic(); hintSeen = true; showHint = false; reader.seek(toSentence: sentence.id)
         } label: {
             HStack(alignment: .top, spacing: 8) {
                 if state == .generating {
@@ -147,8 +161,9 @@ struct LiveReaderView: View {
                         .foregroundStyle(.orange).padding(.top, 3)
                 }
                 Text(attributed(sentence, isCurrent: isCurrent))
-                    .font(.system(size: 20, design: .serif))
-                    .lineSpacing(6)
+                    .font(.system(size: bodySize, design: .serif))
+                    .lineSpacing(bodySize * 0.32)
+                    .tracking(0.2)
                     .multilineTextAlignment(.leading)
                     .foregroundStyle(
                         isCurrent ? Color.primary
@@ -159,15 +174,22 @@ struct LiveReaderView: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
                     .background(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(isCurrent ? accent.opacity(0.16) : Color.clear)
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(isCurrent ? accent.opacity(0.15) : Color.clear)
                     )
+                    .overlay(alignment: .leading) {
+                        Capsule().fill(isCurrent ? accent : Color.clear)
+                            .frame(width: 3).padding(.vertical, 6)
+                    }
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: isCurrent)
             }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Sentence \(sentence.id + 1). \(sentence.text)")
-        .accessibilityHint("Play from here")
+        .accessibilityHint("Double tap to play from here")
+        .accessibilityValue(isCurrent ? "Now playing" : isPlayed ? "Played" : "Not played yet")
+        .accessibilityAddTraits(isCurrent ? [.isButton, .isSelected] : .isButton)
     }
 
     /// Word-level karaoke inside the current sentence, driven by the
@@ -194,12 +216,42 @@ struct LiveReaderView: View {
                     // approximated by word search; sentence background carries
                     // the primary cue if a word repeats.
                     result[range].backgroundColor = accent.opacity(0.45)
-                    result[range].font = .system(size: 20, design: .serif).weight(.semibold)
+                    result[range].font = .system(size: bodySize, design: .serif).weight(.semibold)
                 }
                 break
             }
         }
         return result
+    }
+
+
+    private var hintPill: some View {
+        Label("Tap any sentence to play from there", systemImage: "hand.tap.fill")
+            .font(.subheadline.weight(.medium))
+            .padding(.horizontal, 14).padding(.vertical, 9)
+            .background(.regularMaterial, in: Capsule())
+            .shadow(radius: 8, y: 3)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+            .onTapGesture { hintSeen = true; showHint = false }
+    }
+    private var followPill: some View {
+        Button { haptic(); followPlayback = true } label: {
+            Label("Return to playing sentence", systemImage: "arrow.down.to.line")
+                .font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 14).padding(.vertical, 9)
+                .background(accent, in: Capsule()).foregroundStyle(.white)
+                .shadow(radius: 8, y: 3)
+        }
+        .transition(.move(edge: .bottom).combined(with: .opacity))
+    }
+    private var emptyState: some View {
+        ContentUnavailableView("Nothing to read", systemImage: "text.book.closed",
+            description: Text(reader.isBuffering ? "Preparing your text…" : "Add some text and tap Generate."))
+    }
+    private func haptic() {
+        #if canImport(UIKit)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        #endif
     }
 
     // MARK: - Floating dock
@@ -208,12 +260,12 @@ struct LiveReaderView: View {
         VStack(spacing: 8) {
             scrubber
             HStack(spacing: 18) {
-                Button { reader.previous() } label: {
+                Button { haptic(); reader.previous() } label: {
                     Image(systemName: "backward.end.fill").font(.title3)
                 }
                 .accessibilityLabel("Previous sentence")
 
-                Button { reader.togglePlayPause() } label: {
+                Button { haptic(); reader.togglePlayPause() } label: {
                     ZStack {
                         Circle().fill(Theme.gradient(for: colorScheme))
                             .frame(width: 58, height: 58)
@@ -228,7 +280,7 @@ struct LiveReaderView: View {
                 }
                 .accessibilityLabel(reader.isPlaying ? "Pause" : "Play")
 
-                Button { reader.next() } label: {
+                Button { haptic(); reader.next() } label: {
                     Image(systemName: "forward.end.fill").font(.title3)
                 }
                 .accessibilityLabel("Next sentence")
@@ -267,8 +319,9 @@ struct LiveReaderView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .shadow(color: .black.opacity(0.18), radius: 18, y: 6)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 26, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+        .shadow(color: .black.opacity(0.16), radius: 20, y: 8)
     }
 
     /// Three zones: played (accent), generated-but-unplayed (accent 35%),
@@ -297,7 +350,8 @@ struct LiveReaderView: View {
                         .frame(width: 16, height: 16)
                         .offset(x: max(0, min(width - 16, width * (previewFraction ?? played) - 8)))
                 }
-                .frame(height: 8)
+                .frame(height: scrubPreviewIndex == nil ? 6 : 10)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: scrubPreviewIndex == nil)
                 .contentShape(Rectangle().inset(by: -12))
                 .gesture(
                     DragGesture(minimumDistance: 0)
@@ -319,6 +373,7 @@ struct LiveReaderView: View {
                 Spacer()
                 if let preview = scrubPreviewIndex {
                     Text("Sentence \(preview + 1)")
+                        .lineLimit(1)
                         .foregroundStyle(accent)
                 } else if !reader.allGenerated {
                     Text("\(reader.generatedCount)/\(reader.sentences.count) generated")
