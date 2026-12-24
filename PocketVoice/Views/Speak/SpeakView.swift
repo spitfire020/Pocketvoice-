@@ -56,6 +56,10 @@ struct SpeakView: View {
     @AppStorage("dialogueMode") private var dialogueMode = false
     @AppStorage("dialogueVoiceKey") private var dialogueVoiceKey = ""
     @AppStorage("voicePolishPreset") private var voicePolishRaw = VoicePolishPreset.natural.rawValue
+    @State private var showFeedImport = false
+    @State private var feedImportInitialURL: String?
+    @State private var subtitleImportOnly = false
+    @State private var showYouTubeHelp = false
     @State private var isScanningDocument = false
     @State private var isScanProcessing = false
     @State private var showLiveReader = false
@@ -176,7 +180,18 @@ struct SpeakView: View {
                                 maxCharacters: maxCharacters,
                                 starterPrompts: starterPrompts,
                                 onPaste: { pasteFromClipboard() },
-                                onOpenFileImporter: { isImportingText = true },
+                                onOpenFileImporter: {
+                                    subtitleImportOnly = false
+                                    isImportingText = true
+                                },
+                                onOpenFeedImport: {
+                                    feedImportInitialURL = nil
+                                    showFeedImport = true
+                                },
+                                onOpenSubtitleImporter: {
+                                    subtitleImportOnly = true
+                                    isImportingText = true
+                                },
                                 onOpenScanner: { isScanningDocument = true },
                                 onShowURLField: { withAnimation { showURLField = true } },
                                 onToggleURLField: { withAnimation { showURLField.toggle() } },
@@ -380,12 +395,45 @@ struct SpeakView: View {
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
             }
+            // One fileImporter, two modes: a second fileImporter
+            // modifier on the same view can shadow the first.
             .fileImporter(
                 isPresented: $isImportingText,
-                allowedContentTypes: [.plainText, .text, .pdf, .image, DocumentImporter.epubType, UTType(filenameExtension: "docx") ?? .data],
+                allowedContentTypes: subtitleImportOnly
+                    ? [
+                        UTType(filenameExtension: "srt") ?? .plainText,
+                        UTType(filenameExtension: "vtt") ?? .plainText,
+                        .plainText,
+                    ]
+                    : [
+                        .plainText, .text, .pdf, .image, DocumentImporter.epubType,
+                        UTType(filenameExtension: "docx") ?? .data,
+                        UTType(filenameExtension: "srt") ?? .plainText,
+                        UTType(filenameExtension: "vtt") ?? .plainText,
+                    ],
                 allowsMultipleSelection: false
             ) { result in
                 handleTextImport(result)
+            }
+            .sheet(isPresented: $showFeedImport) {
+                FeedImportSheet(initialURL: feedImportInitialURL) { imported in
+                    applyImportedText(imported)
+                }
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+            }
+            .alert("YouTube link", isPresented: $showYouTubeHelp) {
+                Button("Paste transcript") { pasteFromClipboard() }
+                Button("Import .srt / .vtt file") {
+                    subtitleImportOnly = true
+                    isImportingText = true
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("YouTube doesn't offer video transcripts to other apps, so PocketVoice "
+                    + "can't fetch this one directly. Copy the transcript text (on YouTube: "
+                    + "… → Open transcript) and paste it here, or import a subtitle "
+                    + "(.srt/.vtt) file you already have.")
             }
             .sheet(isPresented: $isScanningDocument) {
                 // The sheet stays open while OCR runs so
@@ -752,7 +800,17 @@ struct SpeakView: View {
         noticeMessage = nil
         undoDraft = nil
         undoClearTask?.cancel()
-        if ArticleExtractor.looksLikeSingleURL(pasted) {
+        if SubtitleParser.looksLikeSubtitles(pasted) {
+            // Pasted SRT/VTT/timestamped transcript: strip cues,
+            // timestamps and rolling duplicates instead of reading them.
+            let parsed = SubtitleParser.parse(pasted)
+            if parsed.text.isEmpty {
+                retryAction = nil
+                errorMessage = "No readable text was found in those subtitles."
+            } else {
+                applyImportedText(ImportedText(text: parsed.text, warnings: parsed.warnings))
+            }
+        } else if ArticleExtractor.looksLikeSingleURL(pasted) {
             urlText = pasted
             showURLField = true
             startExtraction(from: pasted)
@@ -815,6 +873,22 @@ struct SpeakView: View {
                 }
                 guard let content = decoded else {
                     errorMessage = "Couldn't decode that file as text."
+                    return
+                }
+                let subtitleFormat: SubtitleFormat? = ext == "srt" ? .srt
+                    : ext == "vtt" ? .vtt
+                    : SubtitleParser.detectFormat(in: content)
+                if let subtitleFormat {
+                    let parsed = SubtitleParser.parse(content, format: subtitleFormat)
+                    guard !parsed.text.isEmpty else {
+                        errorMessage = "No readable text was found in that subtitle file."
+                        return
+                    }
+                    applyImportedText(ImportedText(
+                        title: ImportedText.title(fromFileURL: picked),
+                        text: parsed.text,
+                        warnings: parsed.warnings
+                    ))
                     return
                 }
                 applyImportedText(ImportedText(
@@ -897,6 +971,34 @@ struct SpeakView: View {
     }
 
     private func startExtraction(from raw: String) {
+        // Route by link type first: feeds and Apple Podcasts go to the
+        // episode picker; YouTube/Spotify get honest explanations
+        // instead of a doomed article extraction.
+        switch FeedImporter.classify(raw) {
+        case .youtube:
+            cancelExtraction()
+            errorMessage = nil
+            retryAction = nil
+            showYouTubeHelp = true
+            return
+        case .spotify:
+            cancelExtraction()
+            retryAction = nil
+            errorMessage = "Spotify doesn't publish podcast RSS feeds or transcripts for other apps, "
+                + "so PocketVoice can't read that link. Paste the podcast's RSS feed URL or its "
+                + "Apple Podcasts link (Import → Feed / Podcast), or paste the episode text."
+            return
+        case .feed, .applePodcasts:
+            cancelExtraction()
+            errorMessage = nil
+            retryAction = nil
+            feedImportInitialURL = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            showURLField = false
+            showFeedImport = true
+            return
+        case .article, .invalid:
+            break
+        }
         cancelExtraction()
         appState.liveStream.stop()
         errorMessage = nil
@@ -936,6 +1038,20 @@ struct SpeakView: View {
                 return
             } catch {
                 guard !Task.isCancelled, activeExtractID == extractID else { return }
+                // Not HTML often means the link is really a feed whose
+                // URL gave no hint (opaque podcast-host URLs). Try it as
+                // a feed before reporting the extraction failure.
+                if let extractionError = error as? ArticleExtractionError,
+                   case .notHTML = extractionError,
+                   let url = ArticleExtractor.validatedURL(from: raw),
+                   let feed = try? await FeedImporter().loadFeed(from: url) {
+                    guard !Task.isCancelled, activeExtractID == extractID else { return }
+                    noticeMessage = "\(feed.title) is a podcast/RSS feed — pick an episode to import."
+                    feedImportInitialURL = url.absoluteString
+                    showURLField = false
+                    showFeedImport = true
+                    return
+                }
                 if let extractionError = error as? ArticleExtractionError {
                     // Paywall/access errors already carry the Safari
                     // Share / paste remedy; retrying the same fetch
