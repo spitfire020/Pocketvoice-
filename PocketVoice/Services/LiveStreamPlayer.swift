@@ -15,12 +15,26 @@ final class LiveStreamPlayer {
     private(set) var nowPlayingSubtitle: String?
     private(set) var elapsedSeconds: TimeInterval = 0
     private(set) var estimatedDuration: TimeInterval = 0
+    var playbackRate: Float = 1.0 {
+        didSet {
+            let clamped = playbackRate.isFinite ? min(2.0, max(0.5, playbackRate)) : 1.0
+            if clamped != playbackRate {
+                playbackRate = clamped
+                return
+            }
+            timePitchNode?.rate = clamped
+            if isActive {
+                updateNowPlayingInfo()
+            }
+        }
+    }
     var errorMessage: String?
 
     @ObservationIgnored private let sampleRate: Double = 24_000
     @ObservationIgnored private let prebufferFrames = 3 // ~240 ms at 80 ms/frame
     @ObservationIgnored private var engine: AVAudioEngine?
     @ObservationIgnored private var playerNode: AVAudioPlayerNode?
+    @ObservationIgnored private var timePitchNode: AVAudioUnitTimePitch?
     @ObservationIgnored private var format: AVAudioFormat?
     @ObservationIgnored private var sessionToken = 0
     @ObservationIgnored private var inFlightBuffers = 0
@@ -64,17 +78,22 @@ final class LiveStreamPlayer {
 
         let localEngine = AVAudioEngine()
         let localNode = AVAudioPlayerNode()
+        let localTimePitch = AVAudioUnitTimePitch()
+        localTimePitch.rate = playbackRate
         do {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .spokenAudio)
             try session.setActive(true)
 
             localEngine.attach(localNode)
-            localEngine.connect(localNode, to: localEngine.mainMixerNode, format: format)
+            localEngine.attach(localTimePitch)
+            localEngine.connect(localNode, to: localTimePitch, format: format)
+            localEngine.connect(localTimePitch, to: localEngine.mainMixerNode, format: format)
             try localEngine.start()
 
             self.engine = localEngine
             self.playerNode = localNode
+            self.timePitchNode = localTimePitch
             self.format = format
             self.sessionToken += 1
             self.inFlightBuffers = 0
@@ -189,7 +208,8 @@ final class LiveStreamPlayer {
         }
         let token = sessionToken
         tailWatchdog?.cancel()
-        let remainingSeconds = max(3.0, Double(inFlightBuffers) * 0.09 + 3.0)
+        let rate = Double(max(0.5, playbackRate))
+        let remainingSeconds = max(3.0, (Double(inFlightBuffers) * 0.09) / rate + 3.0)
         tailWatchdog = Task { [weak self] in
             var waited: Double = 0
             while waited < remainingSeconds {
@@ -237,6 +257,7 @@ final class LiveStreamPlayer {
         playerNode?.stop()
         engine?.stop()
         playerNode = nil
+        timePitchNode = nil
         engine = nil
         format = nil
 
@@ -254,7 +275,7 @@ final class LiveStreamPlayer {
         progressTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.isActive, !self.isPaused, self.hasStartedNode else { return }
-                self.elapsedSeconds += 0.25
+                self.elapsedSeconds += 0.25 * Double(self.playbackRate)
                 if self.estimatedDuration > 0 && self.elapsedSeconds > self.estimatedDuration {
                     self.estimatedDuration = self.elapsedSeconds
                 }
@@ -281,7 +302,7 @@ final class LiveStreamPlayer {
             MPMediaItemPropertyArtist: nowPlayingSubtitle ?? "PocketVoice · Live",
             MPMediaItemPropertyPlaybackDuration: max(estimatedDuration, elapsedSeconds),
             MPNowPlayingInfoPropertyElapsedPlaybackTime: elapsedSeconds,
-            MPNowPlayingInfoPropertyPlaybackRate: isPaused ? 0.0 : 1.0,
+            MPNowPlayingInfoPropertyPlaybackRate: isPaused ? 0.0 : Double(playbackRate),
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
         ]
     }

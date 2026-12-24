@@ -1,160 +1,53 @@
 {
   "sourceLanguage": "en",
   "strings": {
-    "Speak": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Speak"
-          }
-        }
-      }
-    },
-    "Clone": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Clone"
-          }
-        }
-      }
-    },
-    "Voices": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Voices"
-          }
-        }
-      }
-    },
-    "Library": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Library"
-          }
-        }
-      }
-    },
-    "About": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "About"
-          }
-        }
-      }
-    },
-    "What should I say?": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "What should I say?"
-          }
-        }
-      }
-    },
-    "Generate speech": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Generate speech"
-          }
-        }
-      }
-    },
-    "Now playing": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Now playing"
-          }
-        }
-      }
-    },
-    "Read Text": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Read Text"
-          }
-        }
-      }
-    },
-    "Read Web Page": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Read Web Page"
-          }
-        }
-      }
-    },
-    "Something went wrong": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Something went wrong"
-          }
-        }
-      }
-    },
-    "OK": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "OK"
-          }
-        }
-      }
-    },
-    "Get started": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Get started"
-          }
-        }
-      }
-    },
-    "Continue while it downloads": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Continue while it downloads"
-          }
-        }
-      }
-    }
+    "Speak": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Speak" } } } },
+    "Clone": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Clone" } } } },
+    "Voices": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Voices" } } } },
+    "Library": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Library" } } } },
+    "Settings": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Settings" } } } },
+    "About": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "About" } } } },
+    "What should I say?": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "What should I say?" } } } },
+    "Generate speech": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Generate speech" } } } },
+    "Generate": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Generate" } } } },
+    "Controls": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Controls" } } } },
+    "Transcript": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Transcript" } } } },
+    "Now Playing": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Now Playing" } } } },
+    "Now playing": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Now playing" } } } },
+    "Done": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Done" } } } },
+    "Play": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Play" } } } },
+    "Pause": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Pause" } } } },
+    "Resume": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Resume" } } } },
+    "Stop": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Stop" } } } },
+    "Save": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Save" } } } },
+    "Saved": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Saved" } } } },
+    "Save & Mark": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Save & Mark" } } } },
+    "Bookmark": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Bookmark" } } } },
+    "Share": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Share" } } } },
+    "Sleep": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Sleep" } } } },
+    "AirPlay": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "AirPlay" } } } },
+    "Player": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Player" } } } },
+    "All": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "All" } } } },
+    "Offline": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Offline" } } } },
+    "Favourites": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Favourites" } } } },
+    "Play all": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Play all" } } } },
+    "Play next": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Play next" } } } },
+    "Add to queue": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Add to queue" } } } },
+    "Queue all": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Queue all" } } } },
+    "Following": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Following" } } } },
+    "Jump to current": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Jump to current" } } } },
+    "Skip back 15 seconds": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Skip back 15 seconds" } } } },
+    "Skip forward 15 seconds": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Skip forward 15 seconds" } } } },
+    "Compatibility mode": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Compatibility mode" } } } },
+    "Model ready to wake": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Model ready to wake" } } } },
+    "Voice & Audio": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Voice & Audio" } } } },
+    "Read Text": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Read Text" } } } },
+    "Read Web Page": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Read Web Page" } } } },
+    "Something went wrong": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Something went wrong" } } } },
+    "OK": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "OK" } } } },
+    "Cancel": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Cancel" } } } },
+    "Get started": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Get started" } } } },
+    "Continue while it downloads": { "extractionState": "manual", "localizations": { "en": { "stringUnit": { "state": "translated", "value": "Continue while it downloads" } } } }
   },
   "version": "1.0"
 }
