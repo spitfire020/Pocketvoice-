@@ -524,6 +524,10 @@ final class AudioPlayer: NSObject {
         queue.removeAll { $0.key == key }
     }
 
+    func clearQueue() {
+        queue.removeAll()
+    }
+
     func playNextInQueue() {
         guard !queue.isEmpty else {
             stop()

@@ -83,9 +83,23 @@ struct LibraryView: View {
                                 tint: accent
                             )
                             Spacer()
+                            if downloadedVisibleClips.count > 1 {
+                                Button {
+                                    playAll(downloadedVisibleClips)
+                                } label: {
+                                    Label("Play all", systemImage: "play.fill")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(accent)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(accent.opacity(colorScheme == .dark ? 0.16 : 0.10), in: Capsule())
+                                }
+                                .buttonStyle(PressableButtonStyle())
+                                .accessibilityLabel("Play all \(downloadedVisibleClips.count) offline clips")
+                            }
                             Text("\(visibleClips.count) \(visibleClips.count == 1 ? "clip" : "clips")")
                                 .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(Theme.secondaryText(for: colorScheme))
                         }
                         .padding(.top, 2)
 
@@ -188,15 +202,29 @@ struct LibraryView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
+                        if !downloadedVisibleClips.isEmpty {
+                            Section("Queue") {
+                                Button {
+                                    playAll(downloadedVisibleClips)
+                                } label: {
+                                    Label("Play all (\(downloadedVisibleClips.count))", systemImage: "play.circle")
+                                }
+                                Button {
+                                    queueAll(downloadedVisibleClips)
+                                } label: {
+                                    Label("Queue all (\(downloadedVisibleClips.count))", systemImage: "text.badge.plus")
+                                }
+                            }
+                        }
                         Picker("Sort by", selection: $sortOrder) {
                             ForEach(SortOrder.allCases, id: \.self) { option in
                                 Text(option.rawValue).tag(option)
                             }
                         }
                     } label: {
-                        Image(systemName: "arrow.up.arrow.down.circle")
+                        Image(systemName: "ellipsis.circle")
                     }
-                    .accessibilityLabel("Sort clips")
+                    .accessibilityLabel("Queue and sort clips")
                 }
             }
             .alert("Rename clip", isPresented: Binding(
@@ -265,17 +293,63 @@ struct LibraryView: View {
         }
     }
 
-    private func enqueuePlayNext(_ clip: LibraryClip) {
-        let url = appState.libraryStore.url(for: clip)
-        appState.player.playNext(.init(
-            url: url,
+    private var downloadedVisibleClips: [LibraryClip] {
+        visibleClips.filter(\.isDownloaded)
+    }
+
+    private func queueItem(for clip: LibraryClip) -> AudioPlayer.QueueItem {
+        AudioPlayer.QueueItem(
+            url: appState.libraryStore.url(for: clip),
             key: clip.id.uuidString,
             title: clip.displayTitle,
             subtitle: clip.voiceName,
             text: clip.text,
             preferredRate: clip.preferredRate,
             paragraphTimings: clip.paragraphTimings
-        ))
+        )
+    }
+
+    private func enqueuePlayNext(_ clip: LibraryClip) {
+        appState.player.playNext(queueItem(for: clip))
+    }
+
+    private func playAll(_ clips: [LibraryClip]) {
+        guard let first = clips.first else { return }
+        let items = clips.map(queueItem(for:))
+        appState.player.clearQueue()
+        appState.player.play(
+            url: items[0].url,
+            key: items[0].key,
+            title: items[0].title,
+            subtitle: items[0].subtitle,
+            startAt: first.lastPosition,
+            text: items[0].text,
+            preferredRate: items[0].preferredRate,
+            paragraphTimings: items[0].paragraphTimings
+        )
+        for item in items.dropFirst() {
+            appState.player.enqueue(item)
+        }
+        noticeMessage = clips.count == 1
+            ? "Playing 1 clip."
+            : "Playing \(clips.count) clips in order."
+    }
+
+    private func queueAll(_ clips: [LibraryClip]) {
+        guard !clips.isEmpty else { return }
+        let existingKeys = Set(appState.player.queue.map(\.key) + (appState.player.playingKey.map { [$0] } ?? []))
+        var added = 0
+        for clip in clips where !existingKeys.contains(clip.id.uuidString) {
+            appState.player.enqueue(queueItem(for: clip))
+            added += 1
+        }
+        if added == 0 {
+            noticeMessage = "All visible clips are already queued."
+        } else {
+            noticeMessage = added == 1
+                ? "Added 1 clip to the queue."
+                : "Added \(added) clips to the queue."
+        }
     }
 
     private func clipRow(_ clip: LibraryClip, accent: Color) -> some View {
@@ -367,13 +441,13 @@ struct LibraryView: View {
                             }
                             Text(clipMeta(clip))
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(Theme.secondaryText(for: colorScheme))
                                 .lineLimit(1)
                             HStack(spacing: 6) {
                                 if clip.isDownloaded {
                                     StatusPill(title: isM4A ? "M4A" : "Offline", systemImage: "arrow.down.circle.fill", tint: Theme.success(for: colorScheme))
                                 } else {
-                                    StatusPill(title: "Not downloaded", systemImage: "icloud.slash", tint: .secondary)
+                                    StatusPill(title: "Not downloaded", systemImage: "icloud.slash", tint: Theme.secondaryText(for: colorScheme))
                                 }
                                 if clip.lastPosition > 1 && clip.isDownloaded {
                                     Text("Resume \(PocketFormatters.time(clip.lastPosition))")
@@ -383,7 +457,7 @@ struct LibraryView: View {
                                 if let size = appState.libraryStore.fileSize(of: clip) {
                                     Text(PocketFormatters.bytes(size))
                                         .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(.tertiary)
+                                        .foregroundStyle(Theme.secondaryText(for: colorScheme))
                                 }
                             }
                             .padding(.top, 2)
@@ -398,7 +472,7 @@ struct LibraryView: View {
                     } label: {
                         Image(systemName: "ellipsis")
                             .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Theme.secondaryText(for: colorScheme))
                             .frame(width: 34, height: 44)
                             .contentShape(Rectangle())
                     }
@@ -407,9 +481,18 @@ struct LibraryView: View {
                 }
 
                 if clip.isDownloaded, clip.lastPosition > 1, let duration = clip.durationSeconds, duration > 0 {
-                    ProgressView(value: min(clip.lastPosition, duration), total: duration)
-                        .tint(accent)
-                        .accessibilityLabel("Playback progress \(Int((min(clip.lastPosition, duration) / duration * 100).rounded())) percent")
+                    let fraction = min(max(clip.lastPosition / duration, 0), 1)
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(Color.secondary.opacity(0.18))
+                            Capsule()
+                                .fill(Theme.gradient(for: colorScheme))
+                                .frame(width: max(0, geo.size.width * fraction))
+                        }
+                    }
+                    .frame(height: 2.5)
+                    .accessibilityLabel("Playback progress \(Int((fraction * 100).rounded())) percent")
                 }
             }
         }

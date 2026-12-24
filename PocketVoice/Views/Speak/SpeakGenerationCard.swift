@@ -65,6 +65,7 @@ struct SpeakGenerationCard: View {
 
                     HStack(spacing: 10) {
                         if appState.liveStream.isActive {
+                            liveSpeedMenu(accent: accent)
                             Button {
                                 if appState.liveStream.isPaused {
                                     appState.liveStream.resume()
@@ -105,13 +106,15 @@ struct SpeakGenerationCard: View {
         } else if appState.liveStream.isActive {
             Card(style: .hero) {
                 VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 12) {
+                    HStack(spacing: 10) {
                         WaveformView(isActive: !appState.liveStream.isPaused, barCount: 8, maxHeight: 24)
                             .frame(width: 45, height: 24)
                             .clipped()
                         Text(appState.liveStream.isPaused ? "Live playback paused" : "Finishing live playback…")
                             .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
                         Spacer()
+                        liveSpeedMenu(accent: accent)
                         Button {
                             if appState.liveStream.isPaused {
                                 appState.liveStream.resume()
@@ -142,6 +145,31 @@ struct SpeakGenerationCard: View {
                 }
             }
         }
+    }
+
+    private func liveSpeedMenu(accent: Color) -> some View {
+        let rates: [Float] = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
+        return Menu {
+            ForEach(rates, id: \.self) { rate in
+                Button {
+                    appState.liveStream.playbackRate = rate
+                } label: {
+                    if abs(appState.liveStream.playbackRate - rate) < 0.01 {
+                        Label(PocketFormatters.speed(rate), systemImage: "checkmark")
+                    } else {
+                        Text(PocketFormatters.speed(rate))
+                    }
+                }
+            }
+        } label: {
+            Text(PocketFormatters.speed(appState.liveStream.playbackRate))
+                .font(.caption.weight(.bold).monospacedDigit())
+                .foregroundStyle(accent)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(accent.opacity(colorScheme == .dark ? 0.16 : 0.10), in: Capsule())
+        }
+        .accessibilityLabel("Live playback speed \(PocketFormatters.speed(appState.liveStream.playbackRate))")
     }
 }
 
