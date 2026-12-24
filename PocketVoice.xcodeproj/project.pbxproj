@@ -35,6 +35,7 @@
 		DD40001330A749A8FD887953 /* SpeechTextNormalizerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD40001430A749A8FD887954 /* SpeechTextNormalizerTests.swift */; };
 		DD40001530A749A8FD887955 /* FormattersAndModelsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD40001630A749A8FD887956 /* FormattersAndModelsTests.swift */; };
 		DD40001730A749A8FD887957 /* AudioProcessingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD40001830A749A8FD887958 /* AudioProcessingTests.swift */; };
+		C1A0000330A749A8FD8879C3 /* ImporterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1A0000430A749A8FD8879C4 /* ImporterTests.swift */; };
 		B6817D4C5191E0900AE33814 /* CloneView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 776542092AF75B4030212856 /* CloneView.swift */; };
 		89F304E69E793B680FC288DB /* VoicesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1282F844F2A999F49D8CE24F /* VoicesView.swift */; };
 		CC10000530A749A8FD887964 /* VoicePickerGrid.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC10000630A749A8FD887965 /* VoicePickerGrid.swift */; };
@@ -47,6 +48,7 @@
 		69148F953E50072483E3DE46 /* PocketVoiceShare.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = 075D64541CA856F7EF509BB3 /* PocketVoiceShare.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		4393DF0C69F5C8ECD6BEEC75 /* VoiceControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = EC9095E77B09E277FC2032C5 /* VoiceControls.swift */; };
 		5482840ABEBDFEF33080459C /* AdvancedImporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 38B50BBB5C9D1AD11F228A05 /* AdvancedImporter.swift */; };
+		C1A0000130A749A8FD8879C1 /* ImportSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1A0000230A749A8FD8879C2 /* ImportSupport.swift */; };
 		F15D641CE0D294AA470A9C24 /* DocumentScanView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EBDB21B957B9871A0AB7AAC7 /* DocumentScanView.swift */; };
 		88A21021B3BEEC8BE38B51A8 /* NowPlayingAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F825C23058C7D63B1F814AB /* NowPlayingAttributes.swift */; };
 		76FBFD00F27BA49BA2C197B2 /* NowPlayingActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8145B8D821A597116EB467B /* NowPlayingActivity.swift */; };
@@ -136,6 +138,7 @@
 		DD40001430A749A8FD887954 /* SpeechTextNormalizerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeechTextNormalizerTests.swift; sourceTree = "<group>"; };
 		DD40001630A749A8FD887956 /* FormattersAndModelsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FormattersAndModelsTests.swift; sourceTree = "<group>"; };
 		DD40001830A749A8FD887958 /* AudioProcessingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioProcessingTests.swift; sourceTree = "<group>"; };
+		C1A0000430A749A8FD8879C4 /* ImporterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImporterTests.swift; sourceTree = "<group>"; };
 		DD40000330A749A8FD887950 /* PocketVoiceTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = PocketVoiceTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		776542092AF75B4030212856 /* CloneView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloneView.swift; sourceTree = "<group>"; };
 		1282F844F2A999F49D8CE24F /* VoicesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoicesView.swift; sourceTree = "<group>"; };
@@ -154,6 +157,7 @@
 		F5BF48AA40CAD7891EB709FC /* PocketVoice.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = PocketVoice.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		EC9095E77B09E277FC2032C5 /* VoiceControls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceControls.swift; sourceTree = "<group>"; };
 		38B50BBB5C9D1AD11F228A05 /* AdvancedImporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AdvancedImporter.swift; sourceTree = "<group>"; };
+		C1A0000230A749A8FD8879C2 /* ImportSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImportSupport.swift; sourceTree = "<group>"; };
 		EBDB21B957B9871A0AB7AAC7 /* DocumentScanView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DocumentScanView.swift; sourceTree = "<group>"; };
 		7F825C23058C7D63B1F814AB /* NowPlayingAttributes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NowPlayingAttributes.swift; sourceTree = "<group>"; };
 		F8145B8D821A597116EB467B /* NowPlayingActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NowPlayingActivity.swift; sourceTree = "<group>"; };
@@ -236,6 +240,7 @@
 				1E7113D06C9BC87252E6F8D5 /* ArticleExtractor.swift */,
 				602F602C4EF05A021BCE1584 /* WAVStitcher.swift */,
 				38B50BBB5C9D1AD11F228A05 /* AdvancedImporter.swift */,
+				C1A0000230A749A8FD8879C2 /* ImportSupport.swift */,
 				EC9095E77B09E277FC2032C5 /* VoiceControls.swift */,
 				F3925E58B1305234EE6AE906 /* CloneSafety.swift */,
 				7F825C23058C7D63B1F814AB /* NowPlayingAttributes.swift */,
@@ -332,6 +337,7 @@
 				DD40001430A749A8FD887954 /* SpeechTextNormalizerTests.swift */,
 				DD40001630A749A8FD887956 /* FormattersAndModelsTests.swift */,
 				DD40001830A749A8FD887958 /* AudioProcessingTests.swift */,
+				C1A0000430A749A8FD8879C4 /* ImporterTests.swift */,
 			);
 			path = PocketVoiceTests;
 			sourceTree = "<group>";
@@ -531,6 +537,7 @@
 				BB20000330A749A8FD887913 /* TranscriptHighlightView.swift in Sources */,
 				F15D641CE0D294AA470A9C24 /* DocumentScanView.swift in Sources */,
 				5482840ABEBDFEF33080459C /* AdvancedImporter.swift in Sources */,
+				C1A0000130A749A8FD8879C1 /* ImportSupport.swift in Sources */,
 				4393DF0C69F5C8ECD6BEEC75 /* VoiceControls.swift in Sources */,
 				B6817D4C5191E0900AE33814 /* CloneView.swift in Sources */,
 				2A063FB7DCB7566136CFAB1C /* PhraseBoardView.swift in Sources */,
@@ -576,6 +583,7 @@
 				DD40001330A749A8FD887953 /* SpeechTextNormalizerTests.swift in Sources */,
 				DD40001530A749A8FD887955 /* FormattersAndModelsTests.swift in Sources */,
 				DD40001730A749A8FD887957 /* AudioProcessingTests.swift in Sources */,
+				C1A0000330A749A8FD8879C3 /* ImporterTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
