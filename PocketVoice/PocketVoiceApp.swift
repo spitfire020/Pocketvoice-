@@ -44,6 +44,7 @@ final class AppState {
     /// Lets PlayerView trigger saving the currently generated Speak preview and receive the new LibraryClip.
     @ObservationIgnored var onSaveActiveSpeak: (@MainActor () async -> LibraryClip?)?
     @ObservationIgnored private var togglePlaybackObserver: NSObjectProtocol?
+    @ObservationIgnored private var isCheckingClipboardShare = false
 
     var protectedTempURLs: Set<URL> {
         var urls: Set<URL> = engine.activeTempURLs
@@ -160,40 +161,83 @@ final class AppState {
 
     /// Clipboard handoff fallback for free-signing installs where the App
     /// Group is not provisioned. The Share Extension copies a marked
-    /// payload; we import it once (changeCount-guarded so ordinary
-    /// activations don't trigger paste prompts).
+    /// payload; we import it once.
+    ///
+    /// Gating, so ordinary activations never raise the iOS paste prompt:
+    /// the changeCount guard skips unchanged clipboards, then we check
+    /// for the PocketVoice pasteboard type and run pattern detection (`detectPatterns`)
+    /// (probable web URL) — neither reads clipboard content. Only a
+    /// recognised PocketVoice share payload is ever read; unrelated
+    /// copies (including copied URLs) are left unread and unprompted.
+    /// Expired payloads are dropped. See `ClipboardSharePayload`.
     func consumeClipboardShare() {
         let pasteboard = UIPasteboard.general
         let defaults = UserDefaults.standard
         let lastSeen = defaults.integer(forKey: "lastClipboardChangeCount")
-        guard pasteboard.changeCount != lastSeen, pasteboard.hasStrings else { return }
-        defaults.set(pasteboard.changeCount, forKey: "lastClipboardChangeCount")
-        guard let raw = pasteboard.string,
-              raw.hasPrefix("PocketVoiceShare:v1") else { return }
-        var title: String?
-        var sourceURL: String?
-        var body = raw
-        if let separator = raw.range(of: "\n---\n") {
-            let header = String(raw[..<separator.lowerBound])
-            body = String(raw[separator.upperBound...])
-            for line in header.split(separator: "\n") {
-                if line.hasPrefix("Title: ") { title = String(line.dropFirst(7)) }
-                if line.hasPrefix("URL: ") { sourceURL = String(line.dropFirst(5)) }
+        let changeCount = pasteboard.changeCount
+        guard changeCount != lastSeen, !isCheckingClipboardShare else { return }
+        let hasSharePayloadType = pasteboard.contains(
+            pasteboardTypes: [ClipboardSharePayload.pasteboardType]
+        )
+        isCheckingClipboardShare = true
+        Task { @MainActor [self] in
+            var handedOffToRecheck = false
+            defer { if !handedOffToRecheck { isCheckingClipboardShare = false } }
+            // Pattern detection inspects without reading content and
+            // without prompting; it distinguishes a copied link from
+            // other unrelated copies, neither of which we read.
+            // `detectPatterns(for:completionHandler:)` is the
+            // DetectionPattern API; the async `detectedPatterns(for:)`
+            // takes DetectedValues keypaths instead.
+            let detectedProbableWebURL: Bool = await withCheckedContinuation { continuation in
+                pasteboard.detectPatterns(for: [.probableWebURL]) { result in
+                    let matched = (try? result.get()) ?? []
+                    continuation.resume(returning: matched.contains(.probableWebURL))
+                }
             }
+            // The clipboard may have changed while detecting; if so,
+            // re-evaluate the new content instead of acting on stale
+            // signals or marking the new copy as seen.
+            guard pasteboard.changeCount == changeCount else {
+                handedOffToRecheck = true
+                isCheckingClipboardShare = false
+                consumeClipboardShare()
+                return
+            }
+            let decision = ClipboardGate.decision(
+                changeCount: changeCount,
+                lastSeenChangeCount: lastSeen,
+                hasSharePayloadType: hasSharePayloadType,
+                detectedProbableWebURL: detectedProbableWebURL
+            )
+            guard decision == .readSharePayload else {
+                defaults.set(changeCount, forKey: "lastClipboardChangeCount")
+                return
+            }
+            defaults.set(changeCount, forKey: "lastClipboardChangeCount")
+            let raw = pasteboard.data(forPasteboardType: ClipboardSharePayload.pasteboardType)
+                .flatMap { String(data: $0, encoding: .utf8) }
+                ?? pasteboard.string
+            guard let raw,
+                  case .valid(let payload) = ClipboardSharePayload.parse(raw) else {
+                // Expired or malformed share: drop it silently; the
+                // user can share again from Safari.
+                return
+            }
+            let trimmed = payload.body.trimmingCharacters(in: .whitespacesAndNewlines)
+            if payload.isURLBody {
+                pendingExtractURL = trimmed
+                pendingSpeakText = nil
+                pendingSpeakTitle = nil
+                pendingSpeakSourceURL = nil
+            } else {
+                pendingSpeakText = trimmed
+                pendingSpeakTitle = payload.title
+                pendingSpeakSourceURL = payload.sourceURL
+                pendingExtractURL = nil
+            }
+            selectedTab = .speak
         }
-        let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://"),
-           !trimmed.contains(" "), !trimmed.contains("\n") {
-            pendingExtractURL = trimmed
-            pendingSpeakText = nil
-        } else {
-            pendingSpeakText = trimmed
-            pendingSpeakTitle = title
-            pendingSpeakSourceURL = sourceURL
-            pendingExtractURL = nil
-        }
-        selectedTab = .speak
     }
 
     func handleIncomingURL(_ url: URL) {

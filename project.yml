@@ -73,6 +73,7 @@ targets:
         excludes:
           - Info.plist
           - PocketVoiceShare.entitlements
+      - path: PocketVoice/Services/ClipboardShare.swift
       - path: PocketVoice/PrivacyInfo.xcprivacy
     settings:
       base:

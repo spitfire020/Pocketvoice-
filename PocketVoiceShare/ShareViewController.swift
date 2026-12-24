@@ -69,7 +69,18 @@ final class ShareViewController: UIViewController {
     }
 
     @objc private func copyFallback() {
-        if let fallbackCopyValue { UIPasteboard.general.string = fallbackCopyValue }
+        if let fallbackCopyValue {
+            if fallbackCopyValue.hasPrefix(ClipboardSharePayload.marker) {
+                // Re-copy as a fresh, expiring, local-only share payload
+                // so the app's gated clipboard check recognises it.
+                ClipboardSharePayload.writeEncodedToPasteboard(
+                    fallbackCopyValue,
+                    expiresAt: Date().addingTimeInterval(ClipboardSharePayload.timeToLive)
+                )
+            } else {
+                UIPasteboard.general.string = fallbackCopyValue
+            }
+        }
         statusLabel.text = "Copied! Open PocketVoice to listen."
     }
 
@@ -459,10 +470,11 @@ final class ShareViewController: UIViewController {
                 defaults.set(title, forKey: Self.pendingTitleKey)
                 defaults.set(sourceURL, forKey: Self.pendingSourceURLKey)
                 defaults.removeObject(forKey: Self.pendingURLKey)
-                if defaults.bool(forKey: Self.autoCopyKey) {
-                    UIPasteboard.general.string = storedText
-                    didAutoCopy = true
-                }
+                // The clipboard payload below is the reliable handoff
+                // (the App Group may not be provisioned under free
+                // signing); the auto-copy preference is honoured as
+                // its plain-text representation instead of a separate
+                // copy the payload would overwrite.
             } else if let urlString {
                 defaults.set(urlString, forKey: Self.pendingURLKey)
                 defaults.removeObject(forKey: Self.pendingTextKey)
@@ -473,19 +485,34 @@ final class ShareViewController: UIViewController {
         }
         // Clipboard-first handoff: free sideload signing does not provision
         // the App Group, so the pasteboard is the reliable channel. The
-        // marker lets the app recognise (and only import) PocketVoice shares.
+        // payload is written under a PocketVoice pasteboard type (plus
+        // the PocketVoiceShare:v1 marker as plain text), local-only and
+        // expiring, so the app can recognise it without reading — and
+        // prompting on — unrelated clipboard content.
+        var payloadString: String?
         if let storedText {
-            var payload = "PocketVoiceShare:v1\n"
-            if let title, !title.isEmpty { payload += "Title: \(title)\n" }
-            if let sourceURL, !sourceURL.isEmpty { payload += "URL: \(sourceURL)\n" }
-            payload += "---\n" + storedText
-            UIPasteboard.general.string = payload
+            let payload = ClipboardSharePayload(
+                title: title, sourceURL: sourceURL, body: storedText, expiresAt: nil
+            )
+            let autoCopyPlainText = AppGroupResolver.defaults?
+                .bool(forKey: Self.autoCopyKey) == true
+            ClipboardSharePayload.writeToPasteboard(
+                payload,
+                plainTextOverride: autoCopyPlainText ? storedText : nil
+            )
+            payloadString = payload.encodedString()
             didAutoCopy = true
         } else if let urlString {
-            UIPasteboard.general.string = "PocketVoiceShare:v1\n---\n" + urlString
+            let payload = ClipboardSharePayload(
+                title: nil, sourceURL: nil, body: urlString, expiresAt: nil
+            )
+            ClipboardSharePayload.writeToPasteboard(payload)
+            payloadString = payload.encodedString()
             didAutoCopy = true
         }
-        fallbackCopyValue = storedText ?? urlString
+        // Manual re-copy must restore the payload, not plain text, or
+        // it would overwrite the handoff the app is waiting for.
+        fallbackCopyValue = payloadString ?? storedText ?? urlString
         if didAutoCopy {
             copyButton.setTitle("Copied to clipboard", for: .normal)
         } else {

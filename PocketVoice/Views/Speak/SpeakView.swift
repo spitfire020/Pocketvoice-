@@ -709,8 +709,40 @@ struct SpeakView: View {
 
     private func pasteFromClipboard() {
         guard !isExtracting else { return }
-        guard let pasted = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !pasted.isEmpty else {
+        // Explicit user tap, so reading is expected; still avoid the
+        // paste prompt entirely when there is no text to paste.
+        guard UIPasteboard.general.hasStrings,
+              let rawPasted = UIPasteboard.general.string else {
+            retryAction = nil
+            errorMessage = "Clipboard is empty — copy some text or a link first."
+            return
+        }
+        // A manually pasted PocketVoice share payload imports as a
+        // share (title/source kept, expiry enforced), not as raw text.
+        switch ClipboardSharePayload.parse(rawPasted) {
+        case .valid(let payload):
+            if payload.isURLBody {
+                let url = payload.body.trimmingCharacters(in: .whitespacesAndNewlines)
+                urlText = url
+                showURLField = true
+                startExtraction(from: url)
+            } else {
+                applyImportedText(ImportedText(
+                    title: payload.title,
+                    text: payload.body,
+                    sourceURL: payload.sourceURL.flatMap { URL(string: $0) }
+                ))
+            }
+            return
+        case .expired:
+            retryAction = nil
+            errorMessage = "That shared text has expired — share it again from Safari, or paste the text directly."
+            return
+        case .empty, .notSharePayload:
+            break
+        }
+        let pasted = rawPasted.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !pasted.isEmpty else {
             retryAction = nil
             errorMessage = "Clipboard is empty — copy some text or a link first."
             return
@@ -886,21 +918,39 @@ struct SpeakView: View {
                 try Task.checkCancellation()
                 guard activeExtractID == extractID else { return }
                 clearGeneratedResult()
+                let imported = article.importedText
                 withAnimation {
-                    text = article.text
+                    text = imported.text
                     extractedSource = article
                     importedTitle = nil
                     importedSourceURL = nil
                     showURLField = false
+                    // Truncation / partial-paywall / low-content
+                    // warnings surface in the notice banner, like
+                    // document imports.
+                    noticeMessage = imported.warnings.isEmpty
+                        ? nil
+                        : imported.warnings.joined(separator: " ")
                 }
             } catch is CancellationError {
                 return
             } catch {
                 guard !Task.isCancelled, activeExtractID == extractID else { return }
-                let message = TTSEngine.friendlyMessage(for: error)
-                errorMessage = message
-                retryAction = { startExtraction(from: raw) }
-                TTSEngine.logError(message)
+                if let extractionError = error as? ArticleExtractionError {
+                    // Paywall/access errors already carry the Safari
+                    // Share / paste remedy; retrying the same fetch
+                    // would just hit the same wall, so offer no retry.
+                    errorMessage = extractionError.errorDescription
+                    retryAction = extractionError.isPaywallRelated
+                        ? nil
+                        : { startExtraction(from: raw) }
+                    TTSEngine.logError(extractionError.errorDescription ?? "Extraction failed")
+                } else {
+                    let message = TTSEngine.friendlyMessage(for: error)
+                    errorMessage = message
+                    retryAction = { startExtraction(from: raw) }
+                    TTSEngine.logError(message)
+                }
             }
         }
     }

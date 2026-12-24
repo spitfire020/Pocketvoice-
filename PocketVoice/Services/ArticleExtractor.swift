@@ -19,7 +19,37 @@ struct ExtractedArticle {
     var title: String?
     var text: String
     var sourceURL: URL
+    /// Non-fatal problems the UI must surface (truncation, suspected
+    /// partial/paywalled content, very little text found).
+    var warnings: [String] = []
     var domain: String { sourceURL.host ?? sourceURL.absoluteString }
+
+    /// The shared importer result type, so URL extraction surfaces
+    /// warnings exactly like document/scan imports do.
+    var importedText: ImportedText {
+        ImportedText(title: title, text: text, sourceURL: sourceURL, warnings: warnings)
+    }
+}
+
+/// Signals that a page is paywalled / registration-walled, detected from
+/// the raw HTML (including JSON-LD in `<script>` tags) before any
+/// stripping. Detection only ever routes the user to Safari Share or
+/// manual paste — PocketVoice never tries to circumvent a paywall.
+enum PaywallSignal: Hashable {
+    /// Schema.org `isAccessibleForFree: false` in JSON-LD.
+    case jsonLDNotFree
+    /// Visible copy such as "Subscribe to continue reading".
+    case markerPhrase
+    /// A paywall/meter/regwall container by class or id.
+    case container
+}
+
+enum PaywallDecision: Equatable {
+    case none
+    /// Some text was extracted, but it is probably only a preview.
+    case partialWarning
+    /// Only a preview (or nothing) is visible: refuse and explain.
+    case blocked
 }
 
 enum ArticleExtractionError: LocalizedError {
@@ -30,6 +60,19 @@ enum ArticleExtractionError: LocalizedError {
     case notHTML
     case tooLarge
     case tooLittleText
+    /// The page is paywalled and only a preview is visible.
+    case paywall
+    /// HTTP 401/402/403: sign-in required, payment required, or the
+    /// site blocked the request (paywall or bot protection).
+    case accessBlocked(Int)
+
+    /// True when the right next step is Safari Share / paste, not retry.
+    var isPaywallRelated: Bool {
+        switch self {
+        case .paywall, .accessBlocked: return true
+        default: return false
+        }
+    }
 
     var errorDescription: String? {
         switch self {
@@ -40,7 +83,18 @@ enum ArticleExtractionError: LocalizedError {
         case .notHTML: return "That link isn't a web page PocketVoice can read."
         case .tooLarge: return "That page is too large to extract."
         case .tooLittleText:
-            return "Couldn't find readable article text on that page. It may need JavaScript or a subscription — try pasting the text instead."
+            return "Couldn't find readable article text on that page. It may need JavaScript — try opening it in Safari and using Share → Read with PocketVoice, or paste the text instead."
+        case .paywall:
+            return "This article appears to be behind a paywall, so PocketVoice could only see a preview. "
+                + "Open it in Safari, sign in if you have a subscription, then use Share → Read with PocketVoice — "
+                + "or paste the article text here. PocketVoice doesn't bypass paywalls."
+        case .accessBlocked(let code):
+            let reason = code == 401
+                ? "requires sign-in"
+                : (code == 402 ? "requires payment" : "blocked PocketVoice's request — it may be paywalled or bot-protected")
+            return "That site \(reason) (HTTP \(code)). "
+                + "Open it in Safari, sign in if needed, then use Share → Read with PocketVoice — "
+                + "or paste the article text here."
         }
     }
 }
@@ -141,7 +195,7 @@ enum ArticleExtractor {
             let (bytes, urlResponse) = try await session.bytes(for: request)
             response = urlResponse
             if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                throw ArticleExtractionError.httpStatus(http.statusCode)
+                throw Self.error(forHTTPStatus: http.statusCode)
             }
             if let mime = response.mimeType?.lowercased(),
                mime != "text/html", mime != "application/xhtml+xml" {
@@ -239,12 +293,44 @@ enum ArticleExtractor {
         if blocks.joined(separator: "\n\n").count < minimumTextCharacters {
             blocks = fallbackLines(from: scope, title: title)
         }
-        let text = String(blocks.joined(separator: "\n\n").prefix(maxCharacters))
+        let joined = blocks.joined(separator: "\n\n")
+        let text = String(joined.prefix(maxCharacters))
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard text.count >= minimumTextCharacters else {
-            throw ArticleExtractionError.tooLittleText
+
+        // Paywall assessment runs on the original HTML: JSON-LD lives in
+        // <script> tags that extraction strips, and the paywall copy is
+        // itself boilerplate that gets removed from the article text.
+        let signals = paywallSignals(in: html)
+        let decision = paywallDecision(signals: signals, extractedCharacterCount: text.count)
+        if decision == .blocked {
+            throw ArticleExtractionError.paywall
         }
-        return ExtractedArticle(title: title, text: text, sourceURL: sourceURL)
+        guard text.count >= minimumTextCharacters else {
+            // Little/no text plus any paywall signal is a paywall, not a
+            // generic extraction failure — say so, with the Safari route.
+            throw signals.isEmpty
+                ? ArticleExtractionError.tooLittleText
+                : ArticleExtractionError.paywall
+        }
+
+        var warnings: [String] = []
+        if decision == .partialWarning {
+            warnings.append(
+                "This page appears to be paywalled, so this may only be part of the article. "
+                + "For the full text, open it in Safari and use Share → Read with PocketVoice, or paste the text."
+            )
+        }
+        if joined.count > maxCharacters {
+            warnings.append(
+                "Article text was shortened to \(maxCharacters.formatted()) characters."
+            )
+        }
+        if text.count < 600 {
+            warnings.append(
+                "Only a short amount of text was found on that page, so it may be incomplete."
+            )
+        }
+        return ExtractedArticle(title: title, text: text, sourceURL: sourceURL, warnings: warnings)
     }
 
     /// Strip in-scope chrome: headers (title/byline/share bars) and
@@ -389,6 +475,72 @@ enum ArticleExtractor {
             return true
         }
         return false
+    }
+
+    // MARK: - Paywall detection (pure, unit-testable)
+
+    /// Maps an HTTP status to the error the UI should show. 401/402/403
+    /// are access/paywall problems with a Safari-Share remedy, distinct
+    /// from generic fetch failures (404, 500, ...).
+    static func error(forHTTPStatus code: Int) -> ArticleExtractionError {
+        switch code {
+        case 401, 402, 403: return .accessBlocked(code)
+        default: return .httpStatus(code)
+        }
+    }
+
+    static func paywallSignals(in html: String) -> Set<PaywallSignal> {
+        var signals: Set<PaywallSignal> = []
+        let lower = html.lowercased()
+        // Schema.org JSON-LD: "isAccessibleForFree": false (bool or string).
+        if lower.range(
+            of: #""isaccessibleforfree"\s*:\s*(false|"false"|'false')"#,
+            options: .regularExpression) != nil {
+            signals.insert(.jsonLDNotFree)
+        }
+        let phrases = [
+            "subscribe to continue reading", "subscribe to read this",
+            "subscribe to continue", "this article is for subscribers",
+            "this content is for subscribers", "for subscribers only",
+            "already a subscriber", "sign in to continue reading",
+            "log in to continue reading", "create a free account to continue",
+            "you've reached your limit", "you have reached your article limit",
+            "remaining free articles", "subscribe for unlimited access",
+            "to continue reading, subscribe", "continue reading with a subscription",
+        ]
+        if phrases.contains(where: { lower.contains($0) }) {
+            signals.insert(.markerPhrase)
+        }
+        if lower.range(
+            of: #"(?:class|id)\s*=\s*["'][^"']*(paywall|metered-content|subscriber-only|subscription-wall|regwall|article-meter)[^"']*["']"#,
+            options: .regularExpression) != nil {
+            signals.insert(.container)
+        }
+        return signals
+    }
+
+    /// Decides, from the signals and how much text was actually
+    /// extracted, whether to refuse, warn about a partial preview, or
+    /// stay quiet. A long extraction with a stray subscribe banner in
+    /// the footer is not treated as paywalled.
+    static func paywallDecision(
+        signals: Set<PaywallSignal>,
+        extractedCharacterCount: Int
+    ) -> PaywallDecision {
+        if signals.contains(.jsonLDNotFree) {
+            // The publisher declares the article is not free. A short
+            // extraction is just the preview; a long one may still be
+            // partial, so warn rather than refuse.
+            return extractedCharacterCount < 1_500 ? .blocked : .partialWarning
+        }
+        if signals.contains(.markerPhrase) {
+            if extractedCharacterCount < 800 { return .blocked }
+            return extractedCharacterCount < 4_000 ? .partialWarning : .none
+        }
+        if signals.contains(.container) {
+            return extractedCharacterCount < 1_200 ? .partialWarning : .none
+        }
+        return .none
     }
 
     // MARK: - HTML helpers
@@ -549,6 +701,15 @@ extension ArticleExtractor {
             throw ArticleExtractionError.invalidURL
         }
         return try await extract(from: url)
+    }
+
+    /// `ImportedText` form of URL extraction, warnings included.
+    static func extractImportedText(from raw: String) async throws -> ImportedText {
+        try await extract(from: raw).importedText
+    }
+
+    static func extractImportedText(from url: URL) async throws -> ImportedText {
+        try await extract(from: url).importedText
     }
 
     static func validatedURL(from raw: String) -> URL? {

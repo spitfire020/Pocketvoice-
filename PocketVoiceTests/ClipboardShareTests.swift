@@ -1,0 +1,171 @@
+import XCTest
+@testable import PocketVoice
+
+/// Pure tests for the clipboard share payload and activation gate.
+/// No pasteboard access: parsing, expiry, and the read/no-read
+/// decision are all value logic.
+final class ClipboardShareTests: XCTestCase {
+    private let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+    func testEncodeParseRoundTrip() {
+        let payload = ClipboardSharePayload(
+            title: "Harbour Plan",
+            sourceURL: "https://example.com/story",
+            body: "The full article text lives here.",
+            expiresAt: nil
+        )
+        let encoded = payload.encodedString(now: now)
+        XCTAssertTrue(encoded.hasPrefix("PocketVoiceShare:v1\n"))
+        guard case .valid(let parsed) = ClipboardSharePayload.parse(encoded, now: now) else {
+            return XCTFail("expected valid payload")
+        }
+        XCTAssertEqual(parsed.title, "Harbour Plan")
+        XCTAssertEqual(parsed.sourceURL, "https://example.com/story")
+        XCTAssertEqual(parsed.body, "The full article text lives here.")
+        XCTAssertEqual(
+            parsed.expiresAt,
+            now.addingTimeInterval(ClipboardSharePayload.timeToLive)
+        )
+        XCTAssertFalse(parsed.isURLBody)
+    }
+
+    func testURLBodyPayload() {
+        let payload = ClipboardSharePayload(
+            title: nil, sourceURL: nil,
+            body: "https://example.com/story", expiresAt: nil
+        )
+        let encoded = payload.encodedString(now: now)
+        guard case .valid(let parsed) = ClipboardSharePayload.parse(encoded, now: now) else {
+            return XCTFail("expected valid payload")
+        }
+        XCTAssertTrue(parsed.isURLBody)
+        XCTAssertNil(parsed.title)
+    }
+
+    func testLegacyPayloadWithoutExpiryStillParses() {
+        // Format written by builds before expiry headers existed.
+        let legacy = "PocketVoiceShare:v1\nTitle: Old Share\nURL: https://example.com/a\n---\nLegacy body text."
+        guard case .valid(let parsed) = ClipboardSharePayload.parse(
+            legacy, now: now.addingTimeInterval(86_400 * 365)
+        ) else {
+            return XCTFail("legacy payload should not expire")
+        }
+        XCTAssertEqual(parsed.title, "Old Share")
+        XCTAssertEqual(parsed.body, "Legacy body text.")
+        XCTAssertNil(parsed.expiresAt)
+    }
+
+    func testExpiredPayloadIsRejected() {
+        let payload = ClipboardSharePayload(
+            title: nil, sourceURL: nil, body: "Stale text",
+            expiresAt: now.addingTimeInterval(60)
+        )
+        let encoded = payload.encodedString(now: now)
+        guard case .valid = ClipboardSharePayload.parse(
+            encoded, now: now.addingTimeInterval(59)
+        ) else {
+            return XCTFail("payload should be valid before expiry")
+        }
+        XCTAssertEqual(
+            ClipboardSharePayload.parse(encoded, now: now.addingTimeInterval(60)),
+            .expired,
+            "expiry instant itself is expired"
+        )
+        XCTAssertEqual(
+            ClipboardSharePayload.parse(encoded, now: now.addingTimeInterval(3_600)),
+            .expired
+        )
+    }
+
+    func testNonPayloadAndEmptyBody() {
+        XCTAssertEqual(
+            ClipboardSharePayload.parse("Just some copied text", now: now),
+            .notSharePayload
+        )
+        XCTAssertEqual(
+            ClipboardSharePayload.parse("https://example.com/story", now: now),
+            .notSharePayload,
+            "a bare copied URL is not a share payload and must not be read on activation"
+        )
+        XCTAssertEqual(
+            ClipboardSharePayload.parse("PocketVoiceShare:v1\n---\n   ", now: now),
+            .empty
+        )
+    }
+
+    func testHeaderValuesAreSanitised() {
+        let payload = ClipboardSharePayload(
+            title: "Line one\nExpires: 1",
+            sourceURL: "https://example.com/a\n---\ninjected",
+            body: "Real body",
+            expiresAt: nil
+        )
+        let encoded = payload.encodedString(now: now)
+        guard case .valid(let parsed) = ClipboardSharePayload.parse(encoded, now: now) else {
+            return XCTFail("expected valid payload")
+        }
+        XCTAssertEqual(parsed.body, "Real body")
+        XCTAssertEqual(
+            parsed.expiresAt,
+            now.addingTimeInterval(ClipboardSharePayload.timeToLive),
+            "a newline in the title must not forge an Expires header"
+        )
+    }
+
+    func testBodyWithSeparatorLineSurvives() {
+        let body = "First part.\n---\nSecond part after a rule."
+        let payload = ClipboardSharePayload(
+            title: "T", sourceURL: nil, body: body, expiresAt: nil
+        )
+        guard case .valid(let parsed) = ClipboardSharePayload.parse(
+            payload.encodedString(now: now), now: now
+        ) else {
+            return XCTFail("expected valid payload")
+        }
+        XCTAssertEqual(parsed.body, body)
+    }
+
+    // MARK: - Activation gate
+
+    func testGateIgnoresUnchangedClipboard() {
+        XCTAssertEqual(
+            ClipboardGate.decision(
+                changeCount: 7, lastSeenChangeCount: 7,
+                hasSharePayloadType: true, detectedProbableWebURL: false),
+            .ignoreUnchanged
+        )
+    }
+
+    func testGateNeverReadsUnrelatedCopies() {
+        // Copied text: no share type, no URL pattern -> do not read.
+        XCTAssertEqual(
+            ClipboardGate.decision(
+                changeCount: 8, lastSeenChangeCount: 7,
+                hasSharePayloadType: false, detectedProbableWebURL: false),
+            .ignoreNotSharePayload(detectedProbableWebURL: false)
+        )
+        // Copied URL: pattern detected, but still not read or
+        // auto-imported on activation (no paste prompt).
+        XCTAssertEqual(
+            ClipboardGate.decision(
+                changeCount: 8, lastSeenChangeCount: 7,
+                hasSharePayloadType: false, detectedProbableWebURL: true),
+            .ignoreNotSharePayload(detectedProbableWebURL: true)
+        )
+    }
+
+    func testGateReadsOnlySharePayload() {
+        XCTAssertEqual(
+            ClipboardGate.decision(
+                changeCount: 8, lastSeenChangeCount: 7,
+                hasSharePayloadType: true, detectedProbableWebURL: false),
+            .readSharePayload
+        )
+        XCTAssertEqual(
+            ClipboardGate.decision(
+                changeCount: 8, lastSeenChangeCount: 7,
+                hasSharePayloadType: true, detectedProbableWebURL: true),
+            .readSharePayload
+        )
+    }
+}
