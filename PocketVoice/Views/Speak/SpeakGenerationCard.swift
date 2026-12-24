@@ -1,0 +1,215 @@
+import SwiftUI
+
+struct SpeakGenerationCard: View {
+    @Environment(AppState.self) private var appState
+    @Environment(\.colorScheme) private var colorScheme
+
+    var isGenerating: Bool
+    var chunkProgress: (done: Int, total: Int)?
+    var generationProgress: TTSEngine.GenerationProgress?
+    var activeGenerationText: String
+    var liveSentenceProgress: Double?
+    var onCancelGeneration: () -> Void
+
+    var body: some View {
+        let accent = Theme.adaptiveAccent(for: colorScheme)
+        if isGenerating {
+            Card(style: .hero) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        if let p = generationProgress, p.chunkTotal > 1 {
+                            Text("Part \(min(p.chunkDone + 1, p.chunkTotal)) of \(p.chunkTotal)")
+                                .font(.subheadline.weight(.semibold))
+                        } else if let chunkProgress, chunkProgress.total > 1 {
+                            Text("Part \(min(chunkProgress.done + 1, chunkProgress.total)) of \(chunkProgress.total)")
+                                .font(.subheadline.weight(.semibold))
+                        } else if appState.liveStream.isActive {
+                            Text(appState.liveStream.isPaused ? "Live playback paused" : "Streaming live")
+                                .font(.subheadline.weight(.semibold))
+                        } else {
+                            Text("Generating speech…")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        if appState.liveStream.isActive && !appState.liveStream.isPaused {
+                            StatusPill(title: "Live", systemImage: "dot.radiowaves.left.and.right", tint: accent)
+                        }
+                        Spacer()
+                        Text("\(Int(((generationProgress?.fraction ?? 0) * 100).rounded()))%")
+                            .font(.subheadline.weight(.bold).monospacedDigit())
+                            .foregroundStyle(accent)
+                    }
+
+                    ProgressView(value: min(1, max(0, generationProgress?.fraction ?? 0)), total: 1)
+                        .tint(accent)
+
+                    HStack {
+                        if let p = generationProgress {
+                            if p.fraction >= 0.96 {
+                                Text("Finishing up…")
+                            } else if let eta = p.etaSeconds {
+                                Text(PocketFormatters.eta(eta))
+                            } else {
+                                Text("Estimating time…")
+                            }
+                            Spacer()
+                            let speedSuffix = p.speedRTFx.map { " · \(String(format: "%.1f×", $0))" } ?? ""
+                            Text("\(PocketFormatters.elapsed(p.elapsedSeconds)) elapsed\(speedSuffix)")
+                                .monospacedDigit()
+                        } else {
+                            Text("Estimating time…")
+                            Spacer()
+                        }
+                    }
+                    .font(.caption)
+                    .foregroundStyle(Theme.secondaryText(for: colorScheme))
+
+                    HStack(spacing: 10) {
+                        if appState.liveStream.isActive {
+                            Button {
+                                if appState.liveStream.isPaused {
+                                    appState.liveStream.resume()
+                                } else {
+                                    appState.liveStream.pause()
+                                }
+                            } label: {
+                                Label(
+                                    appState.liveStream.isPaused ? "Resume" : "Pause",
+                                    systemImage: appState.liveStream.isPaused ? "play.fill" : "pause.fill"
+                                )
+                                .foregroundStyle(Theme.palette.primaryButtonForeground(for: colorScheme))
+                                .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(accent)
+                        }
+                        Button(role: .destructive) {
+                            appState.liveStream.stop()
+                            onCancelGeneration()
+                        } label: {
+                            Label(appState.liveStream.isActive ? "Stop" : "Cancel generation", systemImage: "stop.fill")
+                                .frame(maxWidth: appState.liveStream.isActive ? .infinity : nil)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+
+                    if appState.liveStream.isActive && !activeGenerationText.isEmpty {
+                        TranscriptHighlightView(
+                            text: activeGenerationText,
+                            progress: liveSentenceProgress,
+                            compact: true,
+                            hintText: "Live preview — full controls appear when complete."
+                        )
+                    }
+                }
+            }
+        } else if appState.liveStream.isActive {
+            Card(style: .hero) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 12) {
+                        WaveformView(isActive: !appState.liveStream.isPaused, barCount: 8, maxHeight: 24)
+                            .frame(width: 45, height: 24)
+                            .clipped()
+                        Text(appState.liveStream.isPaused ? "Live playback paused" : "Finishing live playback…")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Button {
+                            if appState.liveStream.isPaused {
+                                appState.liveStream.resume()
+                            } else {
+                                appState.liveStream.pause()
+                            }
+                        } label: {
+                            Image(systemName: appState.liveStream.isPaused ? "play.fill" : "pause.fill")
+                                .foregroundStyle(Theme.palette.primaryButtonForeground(for: colorScheme))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(accent)
+                        .accessibilityLabel(appState.liveStream.isPaused ? "Resume live playback" : "Pause live playback")
+                        Button("Stop") {
+                            appState.liveStream.stop()
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(accent)
+                    }
+                    if !activeGenerationText.isEmpty {
+                        TranscriptHighlightView(
+                            text: activeGenerationText,
+                            progress: liveSentenceProgress,
+                            compact: true,
+                            hintText: "Live preview — full controls appear when complete."
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct SpeakStickyGenerateBar: View {
+    @Environment(AppState.self) private var appState
+    @Environment(\.colorScheme) private var colorScheme
+
+    var isVisible: Bool
+    var isGenerating: Bool
+    var generationProgress: TTSEngine.GenerationProgress?
+    var streamWhileGenerating: Bool
+    var usesVoiceControls: Bool
+    var compactEstimate: String
+    var shortEstimate: String
+    var canGenerate: Bool
+    var onCancel: () -> Void
+    var onGenerate: () -> Void
+
+    var body: some View {
+        let accent = Theme.adaptiveAccent(for: colorScheme)
+        if isVisible {
+            VStack(spacing: 0) {
+                Divider().opacity(0.4)
+                HStack(spacing: 12) {
+                    VoiceAvatar(name: appState.selectedVoice.name, size: 32, isCloned: appState.selectedVoice.isCloned)
+                    VStack(alignment: .leading, spacing: 1) {
+                        if isGenerating, let p = generationProgress {
+                            Text("\(Int((p.fraction * 100).rounded()))% complete")
+                                .font(.subheadline.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(accent)
+                            Text(p.etaSeconds.map { PocketFormatters.eta($0) } ?? "Estimating time…")
+                                .font(.caption)
+                                .foregroundStyle(Theme.secondaryText(for: colorScheme))
+                                .lineLimit(1)
+                        } else {
+                            Text(appState.selectedVoice.name)
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
+                            Text(streamWhileGenerating && !usesVoiceControls ? "Live · \(compactEstimate)" : shortEstimate)
+                                .font(.caption)
+                                .foregroundStyle(Theme.secondaryText(for: colorScheme))
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer()
+                    if isGenerating {
+                        Button("Cancel", role: .destructive) {
+                            appState.liveStream.stop()
+                            onCancel()
+                        }
+                        .buttonStyle(.bordered)
+                    } else {
+                        PrimaryButton(
+                            title: "Generate",
+                            systemImage: streamWhileGenerating && !usesVoiceControls ? "play.fill" : "waveform",
+                            isLoading: isGenerating,
+                            isEnabled: canGenerate,
+                            action: onGenerate
+                        )
+                        .frame(maxWidth: 168)
+                        .accessibilityLabel("Generate speech")
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+            }
+            .background(.ultraThinMaterial)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+}

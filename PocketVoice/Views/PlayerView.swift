@@ -231,8 +231,8 @@ struct PlayerView: View {
         }
     }
 
-    private func addQuickBookmark(_ clip: LibraryClip) {
-        let pos = appState.player.currentTime
+    private func addQuickBookmark(_ clip: LibraryClip, position: Double? = nil) {
+        let pos = position ?? appState.player.currentTime
         appState.libraryStore.addBookmark(clip, position: pos, label: "Bookmark")
         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
             bookmarkNotice = "Saved bookmark at \(PocketFormatters.time(pos))"
@@ -536,11 +536,12 @@ struct PlayerView: View {
                 if let clip = currentClip {
                     addQuickBookmark(clip)
                 } else if canSaveAndMark, !isSavingForBookmark, let saveAction = appState.onSaveActiveSpeak {
+                    let capturedTime = appState.player.currentTime
                     isSavingForBookmark = true
                     Task { @MainActor in
                         defer { isSavingForBookmark = false }
                         if let saved = await saveAction() {
-                            addQuickBookmark(saved)
+                            addQuickBookmark(saved, position: capturedTime)
                         }
                     }
                 }
