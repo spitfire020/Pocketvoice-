@@ -113,11 +113,10 @@ struct PocketVoiceLiveActivity: Widget {
             .activityBackgroundTint(.black.opacity(0.88))
             .activitySystemActionForegroundColor(.white)
         } dynamicIsland: { context in
-            let accent = WidgetPalette.accentColor(for: .dark)
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
                     Image(systemName: "waveform")
-                        .foregroundStyle(accent)
+                        .foregroundStyle(WidgetPalette.accentColor(for: .dark))
                 }
                 DynamicIslandExpandedRegion(.center) {
                     Text(context.state.title)
@@ -127,19 +126,19 @@ struct PocketVoiceLiveActivity: Widget {
                 DynamicIslandExpandedRegion(.trailing) {
                     Button(intent: TogglePlaybackIntent()) {
                         Image(systemName: context.state.isPlaying ? "pause.fill" : "play.fill")
-                            .foregroundStyle(accent)
+                            .foregroundStyle(WidgetPalette.accentColor(for: .dark))
                     }
                     .buttonStyle(.plain)
                 }
             } compactLeading: {
                 Image(systemName: "waveform")
-                    .foregroundStyle(accent)
+                    .foregroundStyle(WidgetPalette.accentColor(for: .dark))
             } compactTrailing: {
                 Image(systemName: context.state.isPlaying ? "pause.fill" : "play.fill")
-                    .foregroundStyle(accent)
+                    .foregroundStyle(WidgetPalette.accentColor(for: .dark))
             } minimal: {
                 Image(systemName: "waveform")
-                    .foregroundStyle(accent)
+                    .foregroundStyle(WidgetPalette.accentColor(for: .dark))
             }
             .widgetURL(URL(string: "pocketvoice://speak"))
         }
