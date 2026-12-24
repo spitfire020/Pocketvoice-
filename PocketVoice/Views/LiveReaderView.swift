@@ -879,13 +879,27 @@ struct LiveReaderView: View {
                     .font(.subheadline)
                     .foregroundStyle(accent)
                 }
-                Section("Voice") {
-                    ForEach(PresetVoices.all) { voice in
-                        voiceRow(voice)
-                    }
-                    ForEach(appState.voiceStore.clonedVoices) { voice in
-                        voiceRow(voice)
-                    }
+                Section {
+                    VoicePickerGrid(
+                        selected: settings.voice,
+                        onSelect: { voice in
+                            // Applies from the next unplayed sentence; the
+                            // current sentence keeps playing uninterrupted.
+                            settings.voice = voice
+                            appState.select(voice)
+                            reader.applySettings(settings)
+                        },
+                        onAddCustom: {
+                            showSettings = false
+                            dismiss()
+                            appState.selectedTab = .clone
+                        },
+                        onPreviewStart: {
+                            if reader.isPlaying { reader.pause() }
+                        }
+                    )
+                    .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+                    .listRowBackground(Color.clear)
                 }
                 Section("Delivery") {
                     Picker("Expressiveness", selection: Binding(
@@ -1319,27 +1333,6 @@ struct LiveReaderView: View {
                     }
                 }
                 .listStyle(.plain)
-            }
-        }
-    }
-
-    private func voiceRow(_ voice: VoiceProfile) -> some View {
-        Button {
-            settings.voice = voice
-            appState.select(voice)
-            reader.applySettings(settings)
-        } label: {
-            HStack {
-                Text(voice.name)
-                    .foregroundStyle(Color.primary)
-                if voice.isCloned {
-                    Text("Cloned").font(.caption).foregroundStyle(.secondary)
-                }
-                Spacer()
-                if settings.voice.presetID == voice.presetID,
-                   settings.voice.id == voice.id || (voice.presetID != nil && settings.voice.presetID == voice.presetID) {
-                    Image(systemName: "checkmark").foregroundStyle(accent)
-                }
             }
         }
     }

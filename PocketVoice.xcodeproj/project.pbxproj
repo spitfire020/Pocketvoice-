@@ -37,6 +37,7 @@
 		DD40001730A749A8FD887957 /* AudioProcessingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD40001830A749A8FD887958 /* AudioProcessingTests.swift */; };
 		B6817D4C5191E0900AE33814 /* CloneView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 776542092AF75B4030212856 /* CloneView.swift */; };
 		89F304E69E793B680FC288DB /* VoicesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1282F844F2A999F49D8CE24F /* VoicesView.swift */; };
+		CC10000530A749A8FD887964 /* VoicePickerGrid.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC10000630A749A8FD887965 /* VoicePickerGrid.swift */; };
 		AA2460F6BFA3BB134EFBADC0 /* LibraryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EC4FE78CF3BA4820EB58B582 /* LibraryView.swift */; };
 		D7CF671E0515E22660B704B8 /* AboutView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 43E964B4B05E14E2D0DD1C90 /* AboutView.swift */; };
 		D6357E6D44167A160EE3BB49 /* PlayerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4B999AD3E6E86E514C447F71 /* PlayerView.swift */; };
@@ -138,6 +139,7 @@
 		DD40000330A749A8FD887950 /* PocketVoiceTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = PocketVoiceTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		776542092AF75B4030212856 /* CloneView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloneView.swift; sourceTree = "<group>"; };
 		1282F844F2A999F49D8CE24F /* VoicesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoicesView.swift; sourceTree = "<group>"; };
+		CC10000630A749A8FD887965 /* VoicePickerGrid.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoicePickerGrid.swift; sourceTree = "<group>"; };
 		EC4FE78CF3BA4820EB58B582 /* LibraryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryView.swift; sourceTree = "<group>"; };
 		43E964B4B05E14E2D0DD1C90 /* AboutView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AboutView.swift; sourceTree = "<group>"; };
 		4B999AD3E6E86E514C447F71 /* PlayerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerView.swift; sourceTree = "<group>"; };
@@ -256,6 +258,7 @@
 				EE50000B30A749A8FD88790B /* Speak */,
 				776542092AF75B4030212856 /* CloneView.swift */,
 				1282F844F2A999F49D8CE24F /* VoicesView.swift */,
+				CC10000630A749A8FD887965 /* VoicePickerGrid.swift */,
 				EC4FE78CF3BA4820EB58B582 /* LibraryView.swift */,
 				43E964B4B05E14E2D0DD1C90 /* AboutView.swift */,
 				4B999AD3E6E86E514C447F71 /* PlayerView.swift */,
@@ -533,6 +536,7 @@
 				2A063FB7DCB7566136CFAB1C /* PhraseBoardView.swift in Sources */,
 				D288C92D1786980986A04D4A /* CloneSafety.swift in Sources */,
 				89F304E69E793B680FC288DB /* VoicesView.swift in Sources */,
+				CC10000530A749A8FD887964 /* VoicePickerGrid.swift in Sources */,
 				AA2460F6BFA3BB134EFBADC0 /* LibraryView.swift in Sources */,
 				D7CF671E0515E22660B704B8 /* AboutView.swift in Sources */,
 				D6357E6D44167A160EE3BB49 /* PlayerView.swift in Sources */,
