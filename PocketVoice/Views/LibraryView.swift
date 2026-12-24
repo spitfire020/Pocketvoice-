@@ -273,7 +273,8 @@ struct LibraryView: View {
             title: clip.displayTitle,
             subtitle: clip.voiceName,
             text: clip.text,
-            preferredRate: clip.preferredRate
+            preferredRate: clip.preferredRate,
+            paragraphTimings: clip.paragraphTimings
         ))
     }
 
@@ -300,7 +301,8 @@ struct LibraryView: View {
                                 subtitle: clip.voiceName,
                                 startAt: clip.lastPosition,
                                 text: clip.text,
-                                preferredRate: clip.preferredRate
+                                preferredRate: clip.preferredRate,
+                                paragraphTimings: clip.paragraphTimings
                             )
                             Task { await fillDurationIfNeeded(clip) }
                         } else {
@@ -343,7 +345,8 @@ struct LibraryView: View {
                                 subtitle: clip.voiceName,
                                 startAt: clip.lastPosition,
                                 text: clip.text,
-                                preferredRate: clip.preferredRate
+                                preferredRate: clip.preferredRate,
+                                paragraphTimings: clip.paragraphTimings
                             )
                             Task { await fillDurationIfNeeded(clip) }
                         }
@@ -438,7 +441,8 @@ struct LibraryView: View {
                     title: clip.displayTitle,
                     subtitle: clip.voiceName,
                     text: clip.text,
-                    preferredRate: clip.preferredRate
+                    preferredRate: clip.preferredRate,
+                    paragraphTimings: clip.paragraphTimings
                 ))
             } label: {
                 Label("Add to queue", systemImage: "list.bullet")

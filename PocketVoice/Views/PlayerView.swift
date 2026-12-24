@@ -18,6 +18,7 @@ struct PlayerView: View {
     @State private var showTranscript = false
     @State private var bookmarkNotice: String?
     @State private var bookmarkNoticeTask: Task<Void, Never>?
+    @State private var isSavingForBookmark = false
     @State private var showBookmarks = false
     @State private var showChapters = false
     @State private var showDocSearch = false
@@ -91,6 +92,7 @@ struct PlayerView: View {
                                 TranscriptHighlightView(
                                     text: transcript,
                                     progress: transcriptProgress,
+                                    paragraphTimings: appState.player.activeParagraphTimings,
                                     compact: false,
                                     maxHeight: 370,
                                     showsFontControls: true,
@@ -110,7 +112,8 @@ struct PlayerView: View {
                                 if let transcript = activeTranscript {
                                     LiveCaptionTicker(
                                         text: transcript,
-                                        progress: transcriptProgress
+                                        progress: transcriptProgress,
+                                        paragraphTimings: appState.player.activeParagraphTimings
                                     ) {
                                         selectedDetent = .large
                                         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
@@ -528,23 +531,49 @@ struct PlayerView: View {
             }
             .accessibilityLabel("Sleep timer \(sleepLabel)")
 
+            let canSaveAndMark = currentClip == nil && appState.player.playingKey == "speak-preview" && appState.onSaveActiveSpeak != nil
             Button {
                 if let clip = currentClip {
                     addQuickBookmark(clip)
+                } else if canSaveAndMark, !isSavingForBookmark, let saveAction = appState.onSaveActiveSpeak {
+                    isSavingForBookmark = true
+                    Task { @MainActor in
+                        defer { isSavingForBookmark = false }
+                        if let saved = await saveAction() {
+                            addQuickBookmark(saved)
+                        }
+                    }
                 }
             } label: {
-                dockTileLabel(
-                    title: "Bookmark",
-                    systemImage: currentClip != nil && !(currentClip?.bookmarks.isEmpty ?? true) ? "bookmark.fill" : "bookmark",
-                    isActive: false,
-                    accent: accent,
-                    shape: tileShape
-                )
-                .opacity(currentClip == nil ? 0.45 : 1)
+                if isSavingForBookmark {
+                    VStack(spacing: 4) {
+                        ProgressView().controlSize(.small)
+                        Text("Saving")
+                            .font(.caption2.weight(.semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(accent)
+                    .frame(maxWidth: .infinity, minHeight: 54)
+                    .background(Theme.palette.surface(for: .standard, scheme: colorScheme), in: tileShape)
+                    .overlay(tileShape.strokeBorder(Theme.hairlineBorder(for: .standard, scheme: colorScheme), lineWidth: 0.7))
+                } else {
+                    dockTileLabel(
+                        title: canSaveAndMark ? "Save & Mark" : "Bookmark",
+                        systemImage: currentClip != nil && !(currentClip?.bookmarks.isEmpty ?? true) ? "bookmark.fill" : "bookmark",
+                        isActive: false,
+                        accent: accent,
+                        shape: tileShape
+                    )
+                    .opacity(currentClip == nil && !canSaveAndMark ? 0.45 : 1)
+                }
             }
-            .disabled(currentClip == nil)
+            .disabled((currentClip == nil && !canSaveAndMark) || isSavingForBookmark)
             .sensoryFeedback(.success, trigger: currentClip?.bookmarks.count ?? 0)
-            .accessibilityLabel(currentClip == nil ? "Bookmark (save clip to Library first)" : "Add bookmark at \(PocketFormatters.time(appState.player.currentTime))")
+            .accessibilityLabel(
+                currentClip != nil
+                    ? "Add bookmark at \(PocketFormatters.time(appState.player.currentTime))"
+                    : (canSaveAndMark ? "Save clip to Library and bookmark at \(PocketFormatters.time(appState.player.currentTime))" : "Bookmark (save clip to Library first)")
+            )
 
             VStack(spacing: 3) {
                 AirPlayButton(accentColor: UIColor(accent))

@@ -73,6 +73,13 @@ struct ClipBookmark: Identifiable, Codable, Equatable {
     var createdAt: Date = Date()
 }
 
+/// Measured normalized audio bounds (`0...1`) for one paragraph emitted by `PocketTtsSession`.
+struct ParagraphTiming: Codable, Equatable, Sendable {
+    var paragraphIndex: Int
+    var startFraction: Double
+    var endFraction: Double
+}
+
 /// One generated clip saved in the library.
 struct LibraryClip: Identifiable, Codable, Equatable {
     var id: UUID
@@ -101,6 +108,8 @@ struct LibraryClip: Identifiable, Codable, Equatable {
     /// Per-document playback speed memory (nil = use current speed).
     var preferredRate: Float?
     var bookmarks: [ClipBookmark] = []
+    /// Measured per-paragraph bounds when synthesized via multi-paragraph session.
+    var paragraphTimings: [ParagraphTiming]? = nil
 
     init(
         id: UUID,
@@ -117,7 +126,8 @@ struct LibraryClip: Identifiable, Codable, Equatable {
         isDownloaded: Bool = true,
         durationSeconds: Double? = nil,
         lastPosition: Double = 0,
-        preferredRate: Float? = nil
+        preferredRate: Float? = nil,
+        paragraphTimings: [ParagraphTiming]? = nil
     ) {
         self.id = id
         self.text = text
@@ -134,6 +144,7 @@ struct LibraryClip: Identifiable, Codable, Equatable {
         self.durationSeconds = durationSeconds
         self.lastPosition = lastPosition
         self.preferredRate = preferredRate
+        self.paragraphTimings = paragraphTimings
     }
 
     init(from decoder: Decoder) throws {
@@ -154,6 +165,7 @@ struct LibraryClip: Identifiable, Codable, Equatable {
         lastPosition = try container.decodeIfPresent(Double.self, forKey: .lastPosition) ?? 0
         preferredRate = try container.decodeIfPresent(Float.self, forKey: .preferredRate)
         bookmarks = try container.decodeIfPresent([ClipBookmark].self, forKey: .bookmarks) ?? []
+        paragraphTimings = try container.decodeIfPresent([ParagraphTiming].self, forKey: .paragraphTimings)
     }
 
     var displayTitle: String {

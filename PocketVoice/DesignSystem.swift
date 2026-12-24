@@ -185,14 +185,27 @@ enum SurfaceStyle {
 final class ThemeManager {
     static let shared = ThemeManager()
     private static let defaultsKey = "studioPalette"
+    private static let appGroupID = "group.com.vignesh.pocketvoice"
 
     var palette: StudioPalette {
-        didSet { UserDefaults.standard.set(palette.rawValue, forKey: Self.defaultsKey) }
+        didSet {
+            UserDefaults.standard.set(palette.rawValue, forKey: Self.defaultsKey)
+            Self.syncToAppGroup(palette.rawValue)
+        }
     }
 
     private init() {
         let saved = UserDefaults.standard.string(forKey: Self.defaultsKey)
-        palette = saved.flatMap(StudioPalette.init(rawValue:)) ?? .iris
+        let resolved = saved.flatMap(StudioPalette.init(rawValue:)) ?? .iris
+        palette = resolved
+        Self.syncToAppGroup(resolved.rawValue)
+    }
+
+    private static func syncToAppGroup(_ rawValue: String) {
+        if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) != nil,
+           let group = UserDefaults(suiteName: appGroupID) {
+            group.set(rawValue, forKey: defaultsKey)
+        }
     }
 }
 
@@ -213,6 +226,16 @@ enum Theme {
         scheme == .dark
             ? Color(red: 0.28, green: 0.88, blue: 0.52)
             : Color(red: 0.04, green: 0.48, blue: 0.22)
+    }
+
+    /// Secondary body copy tuned for strict WCAG AA (>= 4.6:1) on light cards.
+    static func secondaryText(for scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.secondary : Color(red: 0.35, green: 0.35, blue: 0.38)
+    }
+
+    /// Subtle helper / hint micro-copy that still clears WCAG AA (>= 4.5:1) in light mode.
+    static func hintText(for scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.secondary : Color(red: 0.40, green: 0.40, blue: 0.43)
     }
 
     static var gradient: LinearGradient {

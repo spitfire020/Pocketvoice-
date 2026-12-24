@@ -72,7 +72,9 @@ struct SpeakView: View {
     @State private var generatedSourceURL: String?
     @State private var generatedSourceTitle: String?
     @State private var generatedSourceDomain: String?
+    @State private var generatedParagraphTimings: [ParagraphTiming]?
     @State private var savedToLibrary = false
+    @State private var savedClipID: UUID?
     @State private var errorMessage: String?
     @State private var retryAction: (() -> Void)?
     @State private var noticeMessage: String?
@@ -149,8 +151,19 @@ struct SpeakView: View {
             ?? PresetVoices.all[1]
     }
 
+    private var activeSpeakPlayerKey: String {
+        savedClipID?.uuidString ?? "speak-preview"
+    }
+
     private var isSpeakPreviewLoaded: Bool {
-        appState.player.playingKey == "speak-preview" && appState.player.currentURL == generatedURL
+        guard let generatedURL else { return false }
+        if appState.player.playingKey == "speak-preview" && appState.player.currentURL == generatedURL {
+            return true
+        }
+        if let savedClipID, appState.player.playingKey == savedClipID.uuidString {
+            return true
+        }
+        return false
     }
 
     private var isSpeakPreviewPlaying: Bool {
@@ -233,6 +246,14 @@ struct SpeakView: View {
                             withAnimation { proxy.scrollTo("generatedResult", anchor: .bottom) }
                         }
                     }
+                    .onChange(of: isSpeakPreviewLoaded) { _, loaded in
+                        if loaded {
+                            Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 120_000_000)
+                                withAnimation { proxy.scrollTo("generatedResult", anchor: .bottom) }
+                            }
+                        }
+                    }
                 }
             }
             .safeAreaInset(edge: .bottom) { stickyGenerateBar }
@@ -297,6 +318,10 @@ struct SpeakView: View {
             }
             .onAppear {
                 consumePendingDeepLink()
+                appState.onSaveActiveSpeak = {
+                    guard let url = generatedURL else { return nil }
+                    return await saveToLibraryAsync(url: url)
+                }
                 if appState.engine.modelState == .notPrepared {
                     Task { await appState.engine.prepare() }
                 }
@@ -861,7 +886,7 @@ struct SpeakView: View {
                             .lineLimit(1)
                         Text([generatedVoiceName, generatedSourceDomain].compactMap { $0 }.joined(separator: " · "))
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Theme.secondaryText(for: colorScheme))
                             .lineLimit(1)
                     }
                     Spacer()
@@ -873,6 +898,7 @@ struct SpeakView: View {
                 TranscriptHighlightView(
                     text: generatedText,
                     progress: sentenceProgress,
+                    paragraphTimings: generatedParagraphTimings,
                     compact: true,
                     onTapSentence: { fraction in
                         playGenerated(url: url, fromFraction: fraction)
@@ -906,7 +932,7 @@ struct SpeakView: View {
                             Text("-" + PocketFormatters.time(max(0, appState.player.duration - (resultScrubPosition ?? appState.player.currentTime))))
                         }
                         .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Theme.secondaryText(for: colorScheme))
                     }
                 }
 
@@ -941,11 +967,12 @@ struct SpeakView: View {
                         systemImage: isSpeakPreviewPlaying ? "pause.fill" : "play.fill"
                     ) {
                         appState.player.toggle(
-                            url: url,
-                            key: "speak-preview",
+                            url: savedClipID.flatMap { id in appState.libraryStore.clips.first(where: { $0.id == id }).map(appState.libraryStore.url(for:)) } ?? url,
+                            key: activeSpeakPlayerKey,
                             title: generatedSourceTitle ?? "Generated speech · \(generatedVoiceName)",
                             subtitle: generatedVoiceName,
-                            text: generatedText
+                            text: generatedText,
+                            paragraphTimings: generatedParagraphTimings
                         )
                     }
 
@@ -1001,11 +1028,12 @@ struct SpeakView: View {
                     Button {
                         if !isSpeakPreviewLoaded {
                             appState.player.play(
-                                url: url,
-                                key: "speak-preview",
+                                url: savedClipID.flatMap { id in appState.libraryStore.clips.first(where: { $0.id == id }).map(appState.libraryStore.url(for:)) } ?? url,
+                                key: activeSpeakPlayerKey,
                                 title: generatedSourceTitle ?? "Generated speech · \(generatedVoiceName)",
                                 subtitle: generatedVoiceName,
-                                text: generatedText
+                                text: generatedText,
+                                paragraphTimings: generatedParagraphTimings
                             )
                         }
                         appState.presentPlayer = true
@@ -1490,15 +1518,19 @@ struct SpeakView: View {
                 appState.player.resume()
             }
         } else {
+            let resolvedURL = savedClipID.flatMap { id in
+                appState.libraryStore.clips.first(where: { $0.id == id }).map(appState.libraryStore.url(for:))
+            } ?? url
             let effectiveSpeed = usesVoiceControls ? max(0.5, voiceSpeed) : 1.0
             let estimatedDuration = max(1, Double(generatedText.count) / (14.0 * effectiveSpeed))
             appState.player.play(
-                url: url,
-                key: "speak-preview",
+                url: resolvedURL,
+                key: activeSpeakPlayerKey,
                 title: title,
                 subtitle: generatedVoiceName,
                 startAt: fraction * estimatedDuration,
-                text: generatedText
+                text: generatedText,
+                paragraphTimings: generatedParagraphTimings
             )
         }
     }
@@ -1519,7 +1551,7 @@ struct SpeakView: View {
         if stopLiveStream && appState.liveStream.isActive {
             appState.liveStream.stop()
         }
-        if appState.player.playingKey == "speak-preview" {
+        if appState.player.playingKey == "speak-preview" || (savedClipID != nil && appState.player.playingKey == savedClipID?.uuidString) {
             appState.player.stop()
         }
         if let generatedURL {
@@ -1540,7 +1572,9 @@ struct SpeakView: View {
         generatedSourceURL = nil
         generatedSourceTitle = nil
         generatedSourceDomain = nil
+        generatedParagraphTimings = nil
         savedToLibrary = false
+        savedClipID = nil
         resultScrubPosition = nil
         resultScrubActive = false
     }
@@ -1640,6 +1674,7 @@ struct SpeakView: View {
         let initialEstimate = max(1.0, Double(inputText.count) / 14.0)
 
         var didStartStream = false
+        var measuredParagraphTimings: [ParagraphTiming]?
         do {
             let synthesis: (url: URL, fromCache: Bool)
             if usesVoiceControls {
@@ -1685,7 +1720,10 @@ struct SpeakView: View {
                     onFrame: wantsStream ? { samples in
                         guard activeGenerationID == runID, didStartStream else { return }
                         appState.liveStream.enqueue(samples: samples)
-                    } : nil
+                    } : nil,
+                    onParagraphTimings: { timings in
+                        measuredParagraphTimings = timings
+                    }
                 )
             }
             var moved = false
@@ -1746,6 +1784,7 @@ struct SpeakView: View {
             generatedSourceURL = sourceURLString
             generatedSourceTitle = sourceTitle
             generatedSourceDomain = sourceDomain
+            generatedParagraphTimings = measuredParagraphTimings
         } catch is CancellationError {
             if activeGenerationID == runID {
                 appState.liveStream.stop()
@@ -1765,42 +1804,63 @@ struct SpeakView: View {
     }
 
     private func saveToLibrary(url: URL) {
-        guard !savedToLibrary && !isSavingToLibrary else { return }
+        Task { @MainActor in
+            _ = await saveToLibraryAsync(url: url)
+        }
+    }
+
+    private func saveToLibraryAsync(url: URL) async -> LibraryClip? {
+        if let savedClipID,
+           let existing = appState.libraryStore.clips.first(where: { $0.id == savedClipID }) {
+            return existing
+        }
+        guard !savedToLibrary && !isSavingToLibrary else { return nil }
         isSavingToLibrary = true
+        defer { isSavingToLibrary = false }
         let textSnapshot = generatedText
         let voiceNameSnapshot = generatedVoiceName
         let voiceIDSnapshot = generatedVoiceID
         let voicePresetIDSnapshot = generatedVoicePresetID
         let sourceURLSnapshot = generatedSourceURL
         let sourceTitleSnapshot = generatedSourceTitle
-        Task { @MainActor in
-            defer { isSavingToLibrary = false }
-            do {
-                let clip = try await appState.libraryStore.addAsync(
-                    wavFileURL: url,
-                    text: textSnapshot,
-                    voiceName: voiceNameSnapshot,
-                    voiceID: voiceIDSnapshot,
-                    voicePresetID: voicePresetIDSnapshot,
-                    sourceURL: sourceURLSnapshot,
-                    sourceTitle: sourceTitleSnapshot,
-                    preferredRate: nil
+        let timingsSnapshot = generatedParagraphTimings
+        do {
+            let clip = try await appState.libraryStore.addAsync(
+                wavFileURL: url,
+                text: textSnapshot,
+                voiceName: voiceNameSnapshot,
+                voiceID: voiceIDSnapshot,
+                voicePresetID: voicePresetIDSnapshot,
+                sourceURL: sourceURLSnapshot,
+                sourceTitle: sourceTitleSnapshot,
+                preferredRate: nil,
+                paragraphTimings: timingsSnapshot
+            )
+            savedToLibrary = true
+            savedClipID = clip.id
+            if appState.player.playingKey == "speak-preview" && appState.player.currentURL == url {
+                let savedURL = appState.libraryStore.url(for: clip)
+                appState.player.handoffKey(
+                    to: clip.id.uuidString,
+                    url: savedURL,
+                    paragraphTimings: clip.paragraphTimings
                 )
-                savedToLibrary = true
-                if LibraryAudioFormat.preferred == .m4a {
-                    do {
-                        try await appState.convertClipToM4A(clip)
-                    } catch {
-                        let message = "Saved as WAV, but M4A conversion failed: \(error.localizedDescription)"
-                        retryAction = nil
-                        errorMessage = message
-                        TTSEngine.logError(message)
-                    }
-                }
-            } catch {
-                retryAction = nil
-                errorMessage = "Could not save to library: \(error.localizedDescription)"
             }
+            if LibraryAudioFormat.preferred == .m4a && appState.player.playingKey != clip.id.uuidString {
+                do {
+                    try await appState.convertClipToM4A(clip)
+                } catch {
+                    let message = "Saved as WAV, but M4A conversion failed: \(error.localizedDescription)"
+                    retryAction = nil
+                    errorMessage = message
+                    TTSEngine.logError(message)
+                }
+            }
+            return clip
+        } catch {
+            retryAction = nil
+            errorMessage = "Could not save to library: \(error.localizedDescription)"
+            return nil
         }
     }
 }

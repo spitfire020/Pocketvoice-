@@ -129,6 +129,7 @@ final class TTSEngine {
     private static let compatDefaultsKey = "useCompatibilityComputeUnits"
 
     var isReady: Bool { modelState == .ready }
+    var isCachedOnDisk: Bool { Self.isModelCached(for: precision) }
 
     init() {
         let saved = UserDefaults.standard.string(forKey: Self.precisionDefaultsKey)
@@ -415,6 +416,23 @@ final class TTSEngine {
         return dir.appendingPathComponent("\(hex).wav")
     }
 
+    nonisolated private static func timingsCacheURL(for wavCacheURL: URL) -> URL {
+        wavCacheURL.deletingPathExtension().appendingPathExtension("timings.json")
+    }
+
+    nonisolated private static func loadTimings(from url: URL) -> [ParagraphTiming]? {
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode([ParagraphTiming].self, from: data),
+              !decoded.isEmpty else { return nil }
+        return decoded
+    }
+
+    nonisolated private static func saveTimings(_ timings: [ParagraphTiming], to url: URL) {
+        guard !timings.isEmpty,
+              let data = try? JSONEncoder().encode(timings) else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+
     nonisolated private static func fileSize(at url: URL) -> Int64 {
         Int64((try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
     }
@@ -518,7 +536,8 @@ final class TTSEngine {
         onDetailedProgress: ((GenerationProgress) -> Void)? = nil,
         normalizeText: Bool = true,
         onStreamStart: (() -> Bool)? = nil,
-        onFrame: (([Float]) -> Void)? = nil
+        onFrame: (([Float]) -> Void)? = nil,
+        onParagraphTimings: (([ParagraphTiming]) -> Void)? = nil
     ) async throws -> (url: URL, fromCache: Bool) {
         let trimmed = prepareSpokenText(text, normalize: normalizeText)
         guard !trimmed.isEmpty else { throw EngineError.emptyText }
@@ -535,6 +554,9 @@ final class TTSEngine {
         )
         if FileManager.default.fileExists(atPath: initialCacheURL.path) {
             if Self.fileSize(at: initialCacheURL) > 44 {
+                if let cachedTimings = Self.loadTimings(from: Self.timingsCacheURL(for: initialCacheURL)) {
+                    onParagraphTimings?(cachedTimings)
+                }
                 progress(1, 1)
                 onDetailedProgress?(GenerationProgress(
                     fraction: 1, chunkDone: 1, chunkTotal: 1,
@@ -544,6 +566,7 @@ final class TTSEngine {
                 return (initialCacheURL, true)
             } else {
                 try? FileManager.default.removeItem(at: initialCacheURL)
+                try? FileManager.default.removeItem(at: Self.timingsCacheURL(for: initialCacheURL))
             }
         }
         let manager = try await requireManager()
@@ -559,6 +582,9 @@ final class TTSEngine {
         )
         if FileManager.default.fileExists(atPath: cacheURL.path) {
             if Self.fileSize(at: cacheURL) > 44 {
+                if let cachedTimings = Self.loadTimings(from: Self.timingsCacheURL(for: cacheURL)) {
+                    onParagraphTimings?(cachedTimings)
+                }
                 progress(1, 1)
                 onDetailedProgress?(GenerationProgress(
                     fraction: 1, chunkDone: 1, chunkTotal: 1,
@@ -568,6 +594,7 @@ final class TTSEngine {
                 return (cacheURL, true)
             } else {
                 try? FileManager.default.removeItem(at: cacheURL)
+                try? FileManager.default.removeItem(at: Self.timingsCacheURL(for: cacheURL))
             }
         }
 
@@ -666,6 +693,8 @@ final class TTSEngine {
         var lastChunkIndex = -1
         var lastChunkCount = max(1, paragraphs.count)
         var lastUtteranceIndex: Int?
+        var paragraphSampleBounds: [(index: Int, startSample: Int, endSample: Int)] = []
+        var currentUtteranceStartSample = 0
         let streamEnabled = onStreamStart?() ?? (onFrame != nil)
         let paragraphPauseFrames = 4 // ~320 ms at 1920 samples/frame (24 kHz)
         let silenceFrame = [Float](repeating: 0, count: PocketTtsConstants.samplesPerFrame)
@@ -692,6 +721,11 @@ final class TTSEngine {
                    let previous = lastUtteranceIndex,
                    utterance != previous,
                    sampleCount > 0 {
+                    paragraphSampleBounds.append((
+                        index: previous,
+                        startSample: currentUtteranceStartSample,
+                        endSample: sampleCount
+                    ))
                     for _ in 0..<paragraphPauseFrames {
                         try silenceFrame.withUnsafeBufferPointer { buffer in
                             try rawHandle.write(contentsOf: Data(buffer: buffer))
@@ -701,6 +735,7 @@ final class TTSEngine {
                             onFrame?(silenceFrame)
                         }
                     }
+                    currentUtteranceStartSample = sampleCount
                 }
                 lastUtteranceIndex = frame.utteranceIndex
 
@@ -770,6 +805,29 @@ final class TTSEngine {
         guard sampleCount > 0 else {
             throw EngineError.emptyAudio
         }
+
+        var recordedTimings: [ParagraphTiming] = []
+        if useSession, let lastUtterance = lastUtteranceIndex {
+            paragraphSampleBounds.append((
+                index: lastUtterance,
+                startSample: currentUtteranceStartSample,
+                endSample: sampleCount
+            ))
+            let totalSamples = Double(max(1, sampleCount))
+            recordedTimings = paragraphSampleBounds.enumerated().map { idx, bound in
+                ParagraphTiming(
+                    paragraphIndex: bound.index,
+                    startFraction: min(1, max(0, Double(bound.startSample) / totalSamples)),
+                    endFraction: idx == paragraphSampleBounds.count - 1
+                        ? 1.0
+                        : min(1, max(0, Double(bound.endSample) / totalSamples))
+                )
+            }
+            if !recordedTimings.isEmpty {
+                onParagraphTimings?(recordedTimings)
+            }
+        }
+
         let totalElapsed = max(0.05, Date().timeIntervalSince(startedAt))
         let totalAudio = Double(sampleCount) / Double(sampleRate)
         Self.recordCalibration(charCount: trimmed.count, audioSeconds: totalAudio, elapsedSeconds: totalElapsed, precision: activePrecision)
@@ -783,6 +841,7 @@ final class TTSEngine {
         try rawHandle.close()
         let finalPeak = peak
         let finalSampleCount = sampleCount
+        let timingsToCache = recordedTimings
         let wavURL = try await Task.detached(priority: .userInitiated) {
             let outURL = try Self.wavFile(
                 fromRawFloatFile: rawURL,
@@ -799,6 +858,9 @@ final class TTSEngine {
                         _ = try? FileManager.default.replaceItemAt(cacheURL, withItemAt: stagingURL)
                     } else {
                         try? FileManager.default.moveItem(at: stagingURL, to: cacheURL)
+                    }
+                    if !timingsToCache.isEmpty {
+                        Self.saveTimings(timingsToCache, to: Self.timingsCacheURL(for: cacheURL))
                     }
                     Self.pruneSynthesisCacheIfNeeded()
                 } else {
