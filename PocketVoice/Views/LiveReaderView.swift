@@ -372,7 +372,7 @@ struct LiveReaderView: View {
                 Text(PocketFormatters.time(reader.elapsedDuration))
                 Spacer()
                 if let preview = scrubPreviewIndex {
-                    Text("Sentence \(preview + 1) · \(reader.sentences.indices.contains(preview) ? String(reader.sentences[preview].text.prefix(42)) : \"\")")
+                    Text("Sentence \(preview + 1)")
                         .lineLimit(1)
                         .foregroundStyle(accent)
                 } else if !reader.allGenerated {
