@@ -16,6 +16,13 @@ struct SpeakView: View {
     @State private var generationTask: Task<Void, Never>?
     @State private var activeGenerationID: UUID?
     @State private var chunkProgress: (done: Int, total: Int)?
+    @State private var generationProgress: TTSEngine.GenerationProgress?
+    @State private var activeGenerationText = ""
+    @State private var importedTitle: String?
+    @State private var importedSourceURL: String?
+    @State private var isSavingToLibrary = false
+    @State private var resultScrubPosition: Double?
+    @State private var resultScrubActive = false
     @State private var generatedURL: URL?
     @State private var generatedText = ""
     @State private var generatedVoiceName = ""
@@ -39,10 +46,30 @@ struct SpeakView: View {
     @AppStorage("voicePitch") private var voicePitch = 0.0
     @AppStorage("dialogueMode") private var dialogueMode = false
     @AppStorage("dialogueVoiceKey") private var dialogueVoiceKey = ""
+    @AppStorage("voicePolishPreset") private var voicePolishRaw = VoicePolishPreset.natural.rawValue
     @State private var isScanningDocument = false
 
     private let maxCharacters = ArticleExtractor.maxCharacters
     private static let maxImportBytes = 2_000_000
+
+    private var activeSourceTitle: String? {
+        extractedSource?.title ?? importedTitle
+    }
+
+    private var activeSourceURLString: String? {
+        extractedSource?.sourceURL.absoluteString ?? importedSourceURL
+    }
+
+    private var activeSourceDomain: String? {
+        if let domain = extractedSource?.domain {
+            return domain
+        }
+        guard let importedSourceURL,
+              let host = URL(string: importedSourceURL)?.host else {
+            return nil
+        }
+        return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+    }
 
     private func voiceKey(for voice: VoiceProfile) -> String {
         voice.presetID ?? voice.id.uuidString
@@ -86,41 +113,126 @@ struct SpeakView: View {
                         .accessibilityLabel("Play audio live while generating")
 
                         if isGenerating {
-                            VStack(alignment: .leading, spacing: 8) {
-                                if let chunkProgress, chunkProgress.total > 1 {
-                                    ProgressView(
-                                        value: Double(chunkProgress.done),
-                                        total: Double(chunkProgress.total)
-                                    )
-                                    .tint(Theme.accent)
-                                    Text("Generating part \(min(chunkProgress.done + 1, chunkProgress.total)) of \(chunkProgress.total)…")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                } else if appState.liveStream.isActive {
-                                    Text("Streaming audio live…")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                            Card {
+                                VStack(alignment: .leading, spacing: 10) {
+                                    HStack(spacing: 8) {
+                                        if let p = generationProgress, p.chunkTotal > 1 {
+                                            Text("Generating part \(min(p.chunkDone + 1, p.chunkTotal)) of \(p.chunkTotal)…")
+                                                .font(.subheadline.weight(.semibold))
+                                        } else if let chunkProgress, chunkProgress.total > 1 {
+                                            Text("Generating part \(min(chunkProgress.done + 1, chunkProgress.total)) of \(chunkProgress.total)…")
+                                                .font(.subheadline.weight(.semibold))
+                                        } else if appState.liveStream.isActive {
+                                            Text(appState.liveStream.isPaused ? "Live playback paused" : "Streaming audio live…")
+                                                .font(.subheadline.weight(.semibold))
+                                        } else {
+                                            Text("Generating speech…")
+                                                .font(.subheadline.weight(.semibold))
+                                        }
+                                        Spacer()
+                                        Text("\(Int(((generationProgress?.fraction ?? 0) * 100).rounded()))%")
+                                            .font(.caption.weight(.semibold).monospacedDigit())
+                                            .foregroundStyle(Theme.accent)
+                                    }
+
+                                    ProgressView(value: min(1, max(0, generationProgress?.fraction ?? 0)), total: 1)
+                                        .tint(Theme.accent)
+
+                                    HStack {
+                                        if let p = generationProgress {
+                                            if p.fraction >= 0.96 {
+                                                Text("Finishing up…")
+                                            } else if let eta = p.etaSeconds {
+                                                Text(formatETA(eta))
+                                            } else {
+                                                Text("Estimating time…")
+                                            }
+                                            Spacer()
+                                            let speedSuffix = p.speedRTFx.map { " · \(String(format: "%.1f×", $0)) speed" } ?? ""
+                                            Text("\(formatElapsed(p.elapsedSeconds)) elapsed\(speedSuffix)")
+                                                .monospacedDigit()
+                                        } else {
+                                            Text("Estimating time…")
+                                            Spacer()
+                                        }
+                                    }
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+
+                                    HStack(spacing: 10) {
+                                        if appState.liveStream.isActive {
+                                            Button {
+                                                if appState.liveStream.isPaused {
+                                                    appState.liveStream.resume()
+                                                } else {
+                                                    appState.liveStream.pause()
+                                                }
+                                            } label: {
+                                                Label(
+                                                    appState.liveStream.isPaused ? "Resume" : "Pause",
+                                                    systemImage: appState.liveStream.isPaused ? "play.fill" : "pause.fill"
+                                                )
+                                                .frame(maxWidth: .infinity)
+                                            }
+                                            .buttonStyle(.borderedProminent)
+                                            .tint(Theme.accent)
+                                        }
+                                        Button(role: .destructive) {
+                                            appState.liveStream.stop()
+                                            generationTask?.cancel()
+                                        } label: {
+                                            Label(appState.liveStream.isActive ? "Stop" : "Cancel generation", systemImage: "stop.fill")
+                                                .frame(maxWidth: appState.liveStream.isActive ? .infinity : nil)
+                                        }
+                                        .buttonStyle(.bordered)
+                                    }
+
+                                    if appState.liveStream.isActive && !activeGenerationText.isEmpty {
+                                        TranscriptHighlightView(
+                                            text: activeGenerationText,
+                                            progress: liveSentenceProgress,
+                                            compact: true,
+                                            hintText: "Live preview — full controls appear when complete."
+                                        )
+                                    }
                                 }
-                                Button("Cancel generation", role: .destructive) {
-                                    appState.liveStream.stop()
-                                    generationTask?.cancel()
-                                }
-                                .font(.caption.weight(.semibold))
                             }
                             .transition(.opacity)
                         } else if appState.liveStream.isActive {
                             Card {
-                                HStack(spacing: 12) {
-                                    WaveformView(isActive: true, barCount: 12)
-                                        .frame(width: 48)
-                                    Text("Finishing live playback…")
-                                        .font(.subheadline.weight(.medium))
-                                    Spacer()
-                                    Button("Stop") {
-                                        appState.liveStream.stop()
+                                VStack(alignment: .leading, spacing: 10) {
+                                    HStack(spacing: 12) {
+                                        WaveformView(isActive: !appState.liveStream.isPaused, barCount: 12)
+                                            .frame(width: 48)
+                                        Text(appState.liveStream.isPaused ? "Live playback paused" : "Finishing live playback…")
+                                            .font(.subheadline.weight(.medium))
+                                        Spacer()
+                                        Button {
+                                            if appState.liveStream.isPaused {
+                                                appState.liveStream.resume()
+                                            } else {
+                                                appState.liveStream.pause()
+                                            }
+                                        } label: {
+                                            Image(systemName: appState.liveStream.isPaused ? "play.fill" : "pause.fill")
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .tint(Theme.accent)
+                                        .accessibilityLabel(appState.liveStream.isPaused ? "Resume live playback" : "Pause live playback")
+                                        Button("Stop") {
+                                            appState.liveStream.stop()
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .tint(Theme.accent)
                                     }
-                                    .buttonStyle(.bordered)
-                                    .tint(Theme.accent)
+                                    if !activeGenerationText.isEmpty {
+                                        TranscriptHighlightView(
+                                            text: activeGenerationText,
+                                            progress: liveSentenceProgress,
+                                            compact: true,
+                                            hintText: "Live preview — full controls appear when complete."
+                                        )
+                                    }
                                 }
                             }
                             .transition(.opacity)
@@ -294,6 +406,8 @@ struct SpeakView: View {
             withAnimation {
                 text = String(pasted.prefix(maxCharacters))
                 extractedSource = nil
+                importedTitle = nil
+                importedSourceURL = nil
                 noticeMessage = wasTruncated ? "Pasted text was shortened to \(maxCharacters.formatted()) characters." : nil
             }
         }
@@ -387,6 +501,8 @@ struct SpeakView: View {
         withAnimation {
             text = String(imported.prefix(maxCharacters))
             extractedSource = nil
+            importedTitle = nil
+            importedSourceURL = nil
             errorMessage = nil
             retryAction = nil
             noticeMessage = wasTruncated ? "Imported text was shortened to \(maxCharacters.formatted()) characters." : nil
@@ -440,6 +556,42 @@ struct SpeakView: View {
         Card {
             VStack(alignment: .leading, spacing: 12) {
                 SectionTitle(title: "Voice controls")
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Expressiveness")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Picker(
+                        "Expressiveness",
+                        selection: Binding(
+                            get: { appState.engine.expressiveness },
+                            set: { appState.engine.expressiveness = $0 }
+                        )
+                    ) {
+                        ForEach(TTSEngine.Expressiveness.allCases) { option in
+                            Text(option.title).tag(option)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .accessibilityLabel("Voice expressiveness")
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Voice polish (on save)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Picker(
+                        "Voice polish",
+                        selection: Binding(
+                            get: { VoicePolishPreset(rawValue: voicePolishRaw) ?? .natural },
+                            set: { voicePolishRaw = $0.rawValue }
+                        )
+                    ) {
+                        ForEach(VoicePolishPreset.allCases) { option in
+                            Text(option.title).tag(option)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .accessibilityLabel("Studio voice polish preset")
+                }
                 HStack {
                     Text("Speed").font(.subheadline)
                     Slider(value: $voiceSpeed, in: 0.5...2, step: 0.05)
@@ -714,6 +866,8 @@ struct SpeakView: View {
                 withAnimation {
                     text = article.text
                     extractedSource = article
+                    importedTitle = nil
+                    importedSourceURL = nil
                 }
             } catch is CancellationError {
                 return
@@ -779,6 +933,9 @@ struct SpeakView: View {
                                 text = ""
                                 urlText = ""
                                 extractedSource = nil
+                                importedTitle = nil
+                                importedSourceURL = nil
+                                activeGenerationText = ""
                                 errorMessage = nil
                                 retryAction = nil
                                 noticeMessage = nil
@@ -787,6 +944,15 @@ struct SpeakView: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(Theme.accent)
                     }
+                }
+                if extractedSource == nil, (importedTitle != nil || activeSourceDomain != nil) {
+                    Label(
+                        [importedTitle ?? "Shared page", activeSourceDomain].compactMap { $0 }.joined(separator: " · "),
+                        systemImage: "safari"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
                 }
                 ZStack(alignment: .topLeading) {
                     if text.isEmpty {
@@ -817,20 +983,65 @@ struct SpeakView: View {
     }
 
     /// Playback progress (0...1) of the generated clip, for sentence highlighting.
+    private var isSpeakPreviewLoaded: Bool {
+        appState.player.playingKey == "speak-preview" && appState.player.currentURL == generatedURL
+    }
+
+    private var isSpeakPreviewPlaying: Bool {
+        isSpeakPreviewLoaded && appState.player.isPlaying
+    }
+
     private var sentenceProgress: Double? {
-        guard appState.player.playingKey == "speak-preview",
+        guard isSpeakPreviewLoaded,
               appState.player.duration.isFinite,
               appState.player.currentTime.isFinite,
               appState.player.duration > 0 else { return nil }
         return min(1, max(0, appState.player.currentTime / appState.player.duration))
     }
 
+    private var liveSentenceProgress: Double? {
+        guard appState.liveStream.isActive else { return nil }
+        let estimated = max(appState.liveStream.estimatedDuration, generationProgress?.estimatedTotalAudioSeconds ?? 0)
+        guard estimated.isFinite, estimated > 0 else { return nil }
+        return min(1, max(0, appState.liveStream.elapsedSeconds / estimated))
+    }
+
+    private let previewSpeeds: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 3.5, 4.0]
+
+    private func formatTime(_ seconds: TimeInterval) -> String {
+        guard seconds.isFinite && seconds > 0 else { return "0:00" }
+        let total = Int(seconds.rounded(.down))
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
+
+    private func formatETA(_ seconds: Double) -> String {
+        guard seconds.isFinite else { return "Estimating time…" }
+        if seconds < 1 { return "Almost done" }
+        let rounded = Int(seconds.rounded())
+        if rounded < 60 { return "About \(rounded)s left" }
+        let mins = rounded / 60
+        let secs = rounded % 60
+        return secs == 0 ? "About \(mins)m left" : "About \(mins)m \(secs)s left"
+    }
+
+    private func formatElapsed(_ seconds: Double) -> String {
+        guard seconds.isFinite, seconds >= 0 else { return "0s" }
+        let rounded = Int(seconds.rounded(.down))
+        if rounded < 60 { return "\(rounded)s" }
+        return "\(rounded / 60)m \(String(format: "%02d", rounded % 60))s"
+    }
+
+    private func rateLabel(_ rate: Float) -> String {
+        rate.truncatingRemainder(dividingBy: 1) == 0
+            ? String(format: "%.0f×", rate)
+            : String(format: "%.2g×", rate)
+    }
+
     /// Starts (or seeks) generated-clip playback at a sentence's position.
-    /// Sentence timing is estimated by character proportion of the text.
+    /// Sentence timing is weighted by character count, punctuation, and pauses.
     private func playGenerated(url: URL, fromFraction fraction: Double) {
         let title = generatedSourceTitle ?? "Generated speech · \(generatedVoiceName)"
-        if appState.player.playingKey == "speak-preview",
-           appState.player.currentURL == url,
+        if isSpeakPreviewLoaded,
            appState.player.duration > 0 {
             appState.player.seek(to: fraction * appState.player.duration)
             if !appState.player.isPlaying {
@@ -859,65 +1070,174 @@ struct SpeakView: View {
                 HStack(spacing: 12) {
                     VoiceAvatar(name: generatedVoiceName, size: 40, isCloned: generatedVoiceIsCloned)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Generated with \(generatedVoiceName)")
+                        Text(generatedSourceTitle ?? "Generated with \(generatedVoiceName)")
                             .font(.system(.headline, design: .rounded))
-                        if let generatedSourceDomain {
-                            Text(generatedSourceDomain)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
+                            .lineLimit(1)
+                        Text([generatedVoiceName, generatedSourceDomain].compactMap { $0 }.joined(separator: " · "))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
                     Spacer()
                     WaveformView(
-                        isActive: appState.player.isPlaying && appState.player.playingKey == "speak-preview",
+                        isActive: isSpeakPreviewPlaying,
                         barCount: 14
                     )
                     .frame(width: 64)
                 }
-                SentenceHighlightView(
+
+                TranscriptHighlightView(
                     text: generatedText,
                     progress: sentenceProgress,
+                    compact: true,
                     onTapSentence: { fraction in
                         playGenerated(url: url, fromFraction: fraction)
                     }
                 )
 
-                HStack(spacing: 10) {
+                if isSpeakPreviewLoaded && appState.player.duration > 0 {
+                    VStack(spacing: 4) {
+                        Slider(
+                            value: Binding(
+                                get: { resultScrubPosition ?? appState.player.currentTime },
+                                set: { resultScrubPosition = $0 }
+                            ),
+                            in: 0...max(appState.player.duration, 1)
+                        ) { editing in
+                            if editing {
+                                resultScrubActive = true
+                            } else {
+                                if resultScrubActive, let pos = resultScrubPosition, isSpeakPreviewLoaded {
+                                    appState.player.seek(to: pos)
+                                }
+                                resultScrubActive = false
+                                resultScrubPosition = nil
+                            }
+                        }
+                        .tint(Theme.accent)
+                        .accessibilityLabel("Playback position")
+                        HStack {
+                            Text(formatTime(resultScrubPosition ?? appState.player.currentTime))
+                            Spacer()
+                            Text("-" + formatTime(max(0, appState.player.duration - (resultScrubPosition ?? appState.player.currentTime))))
+                        }
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Button {
+                        appState.player.skip(by: -15)
+                    } label: {
+                        Image(systemName: "gobackward.15")
+                            .font(.title3)
+                            .frame(width: 40, height: 40)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(Theme.accent)
+                    .disabled(!isSpeakPreviewLoaded)
+                    .accessibilityLabel("Skip back 15 seconds")
+
                     Button {
                         appState.player.toggle(
                             url: url,
                             key: "speak-preview",
                             title: generatedSourceTitle ?? "Generated speech · \(generatedVoiceName)",
+                            subtitle: generatedVoiceName,
                             text: generatedText
                         )
                     } label: {
                         Label(
-                            appState.player.isPlaying && appState.player.playingKey == "speak-preview"
-                                ? "Pause" : "Play",
-                            systemImage: appState.player.isPlaying && appState.player.playingKey == "speak-preview"
-                                ? "pause.fill" : "play.fill"
+                            isSpeakPreviewPlaying ? "Pause" : "Play",
+                            systemImage: isSpeakPreviewPlaying ? "pause.fill" : "play.fill"
                         )
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
+                        .padding(.vertical, 8)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(Theme.accent)
 
                     Button {
-                        saveToLibrary(url: url)
+                        appState.player.skip(by: 15)
                     } label: {
-                        Label(savedToLibrary ? "Saved offline" : "Save offline", systemImage: savedToLibrary ? "checkmark.circle.fill" : "arrow.down.circle.fill")
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
+                        Image(systemName: "goforward.15")
+                            .font(.title3)
+                            .frame(width: 40, height: 40)
                     }
                     .buttonStyle(.bordered)
                     .tint(Theme.accent)
-                    .disabled(savedToLibrary)
+                    .disabled(!isSpeakPreviewLoaded)
+                    .accessibilityLabel("Skip forward 15 seconds")
+
+                    Menu {
+                        ForEach(previewSpeeds, id: \.self) { speed in
+                            Button {
+                                appState.player.playbackRate = speed
+                            } label: {
+                                if abs(appState.player.playbackRate - speed) < 0.01 {
+                                    Label(rateLabel(speed), systemImage: "checkmark")
+                                } else {
+                                    Text(rateLabel(speed))
+                                }
+                            }
+                        }
+                    } label: {
+                        Text(rateLabel(appState.player.playbackRate))
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .frame(width: 44, height: 40)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(Theme.accent)
+                    .accessibilityLabel("Playback speed \(rateLabel(appState.player.playbackRate))")
+
+                    Button {
+                        if !isSpeakPreviewLoaded {
+                            appState.player.play(
+                                url: url,
+                                key: "speak-preview",
+                                title: generatedSourceTitle ?? "Generated speech · \(generatedVoiceName)",
+                                subtitle: generatedVoiceName,
+                                text: generatedText
+                            )
+                        }
+                        appState.presentPlayer = true
+                    } label: {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(width: 40, height: 40)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(Theme.accent)
+                    .accessibilityLabel("Open full player")
+                }
+
+                HStack(spacing: 10) {
+                    Button {
+                        saveToLibrary(url: url)
+                    } label: {
+                        if isSavingToLibrary {
+                            HStack(spacing: 6) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("Saving…")
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                        } else {
+                            Label(savedToLibrary ? "Saved offline" : "Save offline", systemImage: savedToLibrary ? "checkmark.circle.fill" : "arrow.down.circle.fill")
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(Theme.accent)
+                    .disabled(savedToLibrary || isSavingToLibrary)
 
                     ShareLink(item: url) {
                         Label("Share", systemImage: "square.and.arrow.up")
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
+                            .padding(.vertical, 8)
                     }
                     .buttonStyle(.bordered)
                     .tint(Theme.accent)
@@ -967,6 +1287,8 @@ struct SpeakView: View {
         generatedSourceTitle = nil
         generatedSourceDomain = nil
         savedToLibrary = false
+        resultScrubPosition = nil
+        resultScrubActive = false
     }
 
     private func makeShareableTempURL(title: String?, text: String, voiceName: String) throws -> URL {
@@ -992,6 +1314,10 @@ struct SpeakView: View {
     private func consumePendingDeepLink() {
         if let pendingURL = appState.pendingExtractURL {
             appState.pendingExtractURL = nil
+            appState.pendingSpeakTitle = nil
+            appState.pendingSpeakSourceURL = nil
+            importedTitle = nil
+            importedSourceURL = nil
             generationTask?.cancel()
             appState.liveStream.stop()
             urlText = pendingURL
@@ -1000,7 +1326,11 @@ struct SpeakView: View {
             return
         }
         if let pendingText = appState.pendingSpeakText {
+            let pendingTitle = appState.pendingSpeakTitle
+            let pendingSourceURL = appState.pendingSpeakSourceURL
             appState.pendingSpeakText = nil
+            appState.pendingSpeakTitle = nil
+            appState.pendingSpeakSourceURL = nil
             generationTask?.cancel()
             cancelExtraction()
             importTask?.cancel()
@@ -1017,6 +1347,8 @@ struct SpeakView: View {
             withAnimation {
                 text = capped
                 extractedSource = nil
+                importedTitle = pendingTitle
+                importedSourceURL = pendingSourceURL
                 noticeMessage = wasTruncated ? "Shared text was shortened to \(maxCharacters.formatted()) characters." : nil
             }
         }
@@ -1027,23 +1359,29 @@ struct SpeakView: View {
         retryAction = nil
         savedToLibrary = false
         isGenerating = true
-        BackgroundGeneration.shared.begin(title: extractedSource?.title ?? "Generated speech")
+        generationProgress = nil
         chunkProgress = nil
+        let inputText = trimmedText
+        activeGenerationText = inputText
+        let voice = appState.selectedVoice
+        let secondVoice = resolvedDialogueVoice
+        let sourceTitle = activeSourceTitle
+        let sourceURLString = activeSourceURLString
+        let sourceDomain = activeSourceDomain
+        BackgroundGeneration.shared.begin(title: sourceTitle ?? "Generated speech")
         defer {
             if activeGenerationID == runID {
                 isGenerating = false
                 chunkProgress = nil
+                generationProgress = nil
                 generationTask = nil
                 activeGenerationID = nil
             }
         }
 
-        let inputText = trimmedText
-        let voice = appState.selectedVoice
-        let secondVoice = resolvedDialogueVoice
-        let sourceSnapshot = extractedSource
-        let streamTitle = sourceSnapshot?.title ?? "Generated speech · \(voice.name)"
+        let streamTitle = sourceTitle ?? "Generated speech · \(voice.name)"
         let wantsStream = streamWhileGenerating && !usesVoiceControls
+        let initialEstimate = max(1.0, Double(inputText.count) / 14.0)
 
         var didStartStream = false
         do {
@@ -1057,6 +1395,10 @@ struct SpeakView: View {
                     progress: { done, total in
                         guard activeGenerationID == runID else { return }
                         chunkProgress = (done, total)
+                    },
+                    onDetailedProgress: { progress in
+                        guard activeGenerationID == runID else { return }
+                        generationProgress = progress
                     }
                 )
             } else {
@@ -1067,10 +1409,21 @@ struct SpeakView: View {
                         guard activeGenerationID == runID else { return }
                         chunkProgress = (done, total)
                     },
+                    onDetailedProgress: { progress in
+                        guard activeGenerationID == runID else { return }
+                        generationProgress = progress
+                        if didStartStream {
+                            appState.liveStream.updateEstimatedDuration(progress.estimatedTotalAudioSeconds)
+                        }
+                    },
                     onStreamStart: wantsStream ? {
                         guard activeGenerationID == runID else { return false }
                         appState.player.stop()
-                        didStartStream = appState.liveStream.start(title: streamTitle, subtitle: voice.name)
+                        didStartStream = appState.liveStream.start(
+                            title: streamTitle,
+                            subtitle: voice.name,
+                            estimatedDuration: initialEstimate
+                        )
                         return didStartStream
                     } : nil,
                     onFrame: wantsStream ? { samples in
@@ -1089,27 +1442,35 @@ struct SpeakView: View {
                 throw CancellationError()
             }
             let url = try makeShareableTempURL(
-                title: sourceSnapshot?.title,
+                title: sourceTitle,
                 text: inputText,
                 voiceName: voice.name
             )
-            // File copy/move only — never load large WAVs into RAM.
+            // File copy/move and optional disclosure watermarking run off the main actor.
             do {
-                try? FileManager.default.removeItem(at: url)
-                if synthesis.fromCache {
-                    try FileManager.default.copyItem(at: synthesis.url, to: url)
-                } else {
-                    try FileManager.default.moveItem(at: synthesis.url, to: url)
-                    moved = true
-                }
-                if voice.isCloned,
-                   let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize),
-                   size <= 25_000_000,
-                   let raw = try? Data(contentsOf: url) {
-                    let disclosed = CloneSafety.addingDisclosure(to: raw, voiceName: voice.name)
-                    if disclosed != raw {
-                        try disclosed.write(to: url, options: .atomic)
+                let fromCache = synthesis.fromCache
+                let sourceFile = synthesis.url
+                let isCloned = voice.isCloned
+                let voiceName = voice.name
+                try await Task.detached(priority: .userInitiated) {
+                    try? FileManager.default.removeItem(at: url)
+                    if fromCache {
+                        try FileManager.default.copyItem(at: sourceFile, to: url)
+                    } else {
+                        try FileManager.default.moveItem(at: sourceFile, to: url)
                     }
+                    if isCloned,
+                       let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize),
+                       size <= 25_000_000,
+                       let raw = try? Data(contentsOf: url) {
+                        let disclosed = CloneSafety.addingDisclosure(to: raw, voiceName: voiceName)
+                        if disclosed != raw {
+                            try disclosed.write(to: url, options: .atomic)
+                        }
+                    }
+                }.value
+                if !fromCache {
+                    moved = true
                 }
             } catch {
                 try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
@@ -1128,9 +1489,9 @@ struct SpeakView: View {
             generatedVoiceID = voice.isCloned ? voice.id : nil
             generatedVoicePresetID = voice.presetID
             generatedVoiceIsCloned = voice.isCloned
-            generatedSourceURL = sourceSnapshot?.sourceURL.absoluteString
-            generatedSourceTitle = sourceSnapshot?.title
-            generatedSourceDomain = sourceSnapshot?.domain
+            generatedSourceURL = sourceURLString
+            generatedSourceTitle = sourceTitle
+            generatedSourceDomain = sourceDomain
         } catch is CancellationError {
             if activeGenerationID == runID {
                 appState.liveStream.stop()
@@ -1150,20 +1511,29 @@ struct SpeakView: View {
     }
 
     private func saveToLibrary(url: URL) {
-        do {
-            let clip = try appState.libraryStore.add(
-                wavFileURL: url,
-                text: generatedText,
-                voiceName: generatedVoiceName,
-                voiceID: generatedVoiceID,
-                voicePresetID: generatedVoicePresetID,
-                sourceURL: generatedSourceURL,
-                sourceTitle: generatedSourceTitle,
-                preferredRate: nil
-            )
-            savedToLibrary = true
-            if LibraryAudioFormat.preferred == .m4a {
-                Task {
+        guard !savedToLibrary && !isSavingToLibrary else { return }
+        isSavingToLibrary = true
+        let textSnapshot = generatedText
+        let voiceNameSnapshot = generatedVoiceName
+        let voiceIDSnapshot = generatedVoiceID
+        let voicePresetIDSnapshot = generatedVoicePresetID
+        let sourceURLSnapshot = generatedSourceURL
+        let sourceTitleSnapshot = generatedSourceTitle
+        Task { @MainActor in
+            defer { isSavingToLibrary = false }
+            do {
+                let clip = try await appState.libraryStore.addAsync(
+                    wavFileURL: url,
+                    text: textSnapshot,
+                    voiceName: voiceNameSnapshot,
+                    voiceID: voiceIDSnapshot,
+                    voicePresetID: voicePresetIDSnapshot,
+                    sourceURL: sourceURLSnapshot,
+                    sourceTitle: sourceTitleSnapshot,
+                    preferredRate: nil
+                )
+                savedToLibrary = true
+                if LibraryAudioFormat.preferred == .m4a {
                     do {
                         try await appState.convertClipToM4A(clip)
                     } catch {
@@ -1173,103 +1543,11 @@ struct SpeakView: View {
                         TTSEngine.logError(message)
                     }
                 }
+            } catch {
+                retryAction = nil
+                errorMessage = "Could not save to library: \(error.localizedDescription)"
             }
-        } catch {
-            retryAction = nil
-            errorMessage = "Could not save to library: \(error.localizedDescription)"
         }
     }
 }
 
-/// Generated text split into sentences. The sentence currently being spoken
-/// (estimated by character proportion of playback progress) is highlighted;
-/// tapping any sentence starts playback from that sentence.
-private struct SentenceHighlightView: View {
-    let text: String
-    /// Playback progress 0...1, nil when the clip is not loaded/playing.
-    let progress: Double?
-    /// Called with the tapped sentence's start position as a 0...1 fraction.
-    let onTapSentence: (Double) -> Void
-
-    private struct Sentence: Identifiable {
-        let id: Int
-        let text: String
-        /// Start/end as fractions of the whole text (by character count).
-        let start: Double
-        let end: Double
-    }
-
-    private var sentences: [Sentence] {
-        let total = max(1, text.count)
-        var result: [Sentence] = []
-        var current = ""
-        var startOffset = 0
-        var offset = 0
-        let terminators: Set<Character> = [".", "!", "?", "\n"]
-        for character in text {
-            current.append(character)
-            offset += 1
-            if terminators.contains(character) {
-                let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    result.append(Sentence(
-                        id: result.count,
-                        text: trimmed,
-                        start: Double(startOffset) / Double(total),
-                        end: Double(offset) / Double(total)
-                    ))
-                }
-                current = ""
-                startOffset = offset
-            }
-        }
-        let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty {
-            result.append(Sentence(
-                id: result.count,
-                text: trimmed,
-                start: Double(startOffset) / Double(total),
-                end: 1
-            ))
-        }
-        return result.isEmpty
-            ? [Sentence(id: 0, text: text, start: 0, end: 1)]
-            : result
-    }
-
-    var body: some View {
-        let sentenceList = sentences
-        let lastID = sentenceList.last?.id
-        VStack(alignment: .leading, spacing: 6) {
-            ForEach(sentenceList) { sentence in
-                let isLast = sentence.id == lastID
-                let isCurrent = progress.map { value in
-                    value.isFinite && value >= sentence.start && (isLast || sentence.end >= 1 ? value <= 1 : value < sentence.end)
-                } ?? false
-                Button {
-                    onTapSentence(sentence.start)
-                } label: {
-                    Text(sentence.text)
-                        .font(.subheadline)
-                        .foregroundStyle(isCurrent ? Theme.accent : Color.secondary)
-                        .fontWeight(isCurrent ? .semibold : .regular)
-                        .multilineTextAlignment(.leading)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(
-                            isCurrent ? Theme.accent.opacity(0.12) : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        )
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Play from: \(sentence.text)")
-                .accessibilityAddTraits(isCurrent ? [.isSelected] : [])
-            }
-            Text("Tap a sentence to play from there.")
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
-        }
-        .animation(.easeInOut(duration: 0.2), value: progress)
-    }
-}

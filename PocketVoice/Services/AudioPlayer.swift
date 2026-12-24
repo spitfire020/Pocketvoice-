@@ -61,9 +61,11 @@ final class AudioPlayer: NSObject {
         }
     }
     private(set) var sleepTimerEndsAt: Date?
-    /// Estimated sentence start times (proportional to sentence length),
+    /// Estimated sentence start times (weighted by sentence length and punctuation),
     /// set when the clip text is known; enables prev/next-sentence seek.
     private(set) var sentenceStartTimes: [TimeInterval] = []
+    /// Active transcript text for the currently loaded item (used by PlayerView).
+    private(set) var activeText: String?
     var errorMessage: String?
 
     var currentURL: URL? { currentItem?.url }
@@ -73,6 +75,8 @@ final class AudioPlayer: NSObject {
     @ObservationIgnored var onPositionUpdate: ((String, TimeInterval, Bool) -> Void)?
     /// Called immediately before activating playback so live streaming stops cleanly.
     @ObservationIgnored var onWillStartPlayback: (() -> Void)?
+    /// Called on remote play/toggle commands when no AVAudioPlayer is loaded; returns true if handled.
+    @ObservationIgnored var onRemotePlayFallback: (() -> Bool)?
     /// Called on remote pause/toggle commands when no AVAudioPlayer is loaded; returns true if handled.
     @ObservationIgnored var onRemotePauseFallback: (() -> Bool)?
 
@@ -188,7 +192,8 @@ final class AudioPlayer: NSObject {
             nowPlayingTitle = item.title
             nowPlayingSubtitle = item.subtitle
             duration = player.duration
-            sentenceStartTimes = Self.sentenceStarts(text: pendingText, duration: player.duration)
+            activeText = pendingText
+            sentenceStartTimes = SentenceTiming.startTimes(text: pendingText, duration: player.duration)
             currentTime = player.currentTime
             lastReportedSecond = -1
             updateSleepFade()
@@ -248,7 +253,8 @@ final class AudioPlayer: NSObject {
             currentItem = item; isPlaying = autoPlay; playingKey = item.key
             nowPlayingTitle = item.title; nowPlayingSubtitle = item.subtitle
             duration = totalDuration
-            sentenceStartTimes = Self.sentenceStarts(text: pendingText, duration: totalDuration)
+            activeText = pendingText
+            sentenceStartTimes = SentenceTiming.startTimes(text: pendingText, duration: totalDuration)
             currentTime = engineOffset; lastReportedSecond = -1
             errorMessage = nil
             updateSleepFade()
@@ -271,6 +277,7 @@ final class AudioPlayer: NSObject {
         player?.stop(); player = nil
         currentItem = nil
         pendingText = nil
+        activeText = nil
         isPlaying = false
         playingKey = nil
         nowPlayingTitle = nil
@@ -350,6 +357,7 @@ final class AudioPlayer: NSObject {
         stopEngine()
         currentItem = nil
         pendingText = nil
+        activeText = nil
         isPlaying = false
         playingKey = nil
         nowPlayingTitle = nil
@@ -419,19 +427,7 @@ final class AudioPlayer: NSObject {
     }
 
     static func sentenceStarts(text: String?, duration: TimeInterval) -> [TimeInterval] {
-        guard let text, duration > 0 else { return [] }
-        let sentences = text.split(whereSeparator: { ".!?\n".contains($0) })
-            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        guard !sentences.isEmpty else { return [] }
-        guard sentences.count > 1 else { return [0] }
-        let total = Double(sentences.reduce(0) { $0 + $1.count + 1 })
-        var starts: [TimeInterval] = []
-        var elapsed = 0.0
-        for sentence in sentences {
-            starts.append(duration * elapsed / total)
-            elapsed += Double(sentence.count + 1)
-        }
-        return starts
+        SentenceTiming.startTimes(text: text, duration: duration)
     }
 
     // MARK: - Queue
@@ -624,7 +620,14 @@ final class AudioPlayer: NSObject {
     private func configureRemoteCommands() {
         let center = MPRemoteCommandCenter.shared()
         remoteTargets.append((center.playCommand, center.playCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.resume() }
+            Task { @MainActor in
+                guard let self else { return }
+                if self.player != nil || self.engine != nil {
+                    self.resume()
+                } else {
+                    _ = self.onRemotePlayFallback?()
+                }
+            }
             return .success
         }))
         remoteTargets.append((center.pauseCommand, center.pauseCommand.addTarget { [weak self] _ in
@@ -643,8 +646,10 @@ final class AudioPlayer: NSObject {
                 guard let self else { return }
                 if self.isPlaying {
                     self.pause()
-                } else if self.onRemotePauseFallback?() != true {
+                } else if self.player != nil || self.engine != nil {
                     self.resume()
+                } else if self.onRemotePauseFallback?() != true {
+                    _ = self.onRemotePlayFallback?()
                 }
             }
             return .success

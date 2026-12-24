@@ -12,6 +12,7 @@ struct PlayerView: View {
     @ScaledMetric(relativeTo: .title) private var artworkSize: CGFloat = 190
     @State private var scrubPosition: Double?
     @State private var scrubClipKey: String?
+    @State private var showTranscript = false
     @State private var docSearch = ""
     @State private var cachedClipID: UUID?
     @State private var cachedChapters: [ChapterMarker] = []
@@ -21,13 +22,57 @@ struct PlayerView: View {
 
     private let speeds: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 3.5, 4.0]
 
+    private var activeTranscript: String? {
+        if let active = appState.player.activeText, !active.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return active
+        }
+        if let clipText = currentClip?.text, !clipText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return clipText
+        }
+        return nil
+    }
+
+    private var transcriptProgress: Double? {
+        guard appState.player.duration.isFinite,
+              appState.player.currentTime.isFinite,
+              appState.player.duration > 0 else { return nil }
+        return min(1, max(0, appState.player.currentTime / appState.player.duration))
+    }
+
     var body: some View {
         NavigationStack {
             ZStack {
                 AppBackground()
                 ScrollView {
-                    VStack(spacing: 22) {
-                        artwork
+                    VStack(spacing: 20) {
+                        if activeTranscript != nil {
+                            Picker("Player view", selection: $showTranscript) {
+                                Text("Controls").tag(false)
+                                Text("Transcript").tag(true)
+                            }
+                            .pickerStyle(.segmented)
+                            .accessibilityLabel("Switch between controls and live transcript")
+                        }
+
+                        if showTranscript, let transcript = activeTranscript {
+                            Card {
+                                TranscriptHighlightView(
+                                    text: transcript,
+                                    progress: transcriptProgress,
+                                    compact: false,
+                                    maxHeight: 340,
+                                    onTapSentence: { fraction in
+                                        let target = fraction * appState.player.duration
+                                        appState.player.seek(to: target)
+                                        if !appState.player.isPlaying {
+                                            appState.player.resume()
+                                        }
+                                    }
+                                )
+                            }
+                        } else {
+                            artwork
+                        }
                         titles
                         scrubber
                         transportControls
@@ -48,6 +93,14 @@ struct PlayerView: View {
             .navigationTitle("Now Playing")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                if let url = appState.player.currentURL {
+                    ToolbarItem(placement: .topBarLeading) {
+                        ShareLink(item: url) {
+                            Image(systemName: "square.and.arrow.up")
+                        }
+                        .accessibilityLabel("Share audio")
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") { dismiss() }
                 }

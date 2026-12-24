@@ -56,6 +56,42 @@ final class TTSEngine {
         }
     }
 
+    enum Expressiveness: String, CaseIterable, Identifiable {
+        case steady
+        case natural
+        case expressive
+        case lively
+
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .steady: return "Steady"
+            case .natural: return "Natural"
+            case .expressive: return "Expressive"
+            case .lively: return "Lively"
+            }
+        }
+        var temperature: Float {
+            switch self {
+            case .steady: return 0.2
+            case .natural: return 0.3
+            case .expressive: return 0.5
+            case .lively: return 0.65
+            }
+        }
+    }
+
+    struct GenerationProgress: Equatable, Sendable {
+        var fraction: Double
+        var chunkDone: Int
+        var chunkTotal: Int
+        var generatedAudioSeconds: Double
+        var estimatedTotalAudioSeconds: Double
+        var elapsedSeconds: Double
+        var etaSeconds: Double?
+        var speedRTFx: Double?
+    }
+
     enum ModelState: Equatable {
         case notPrepared
         case preparing
@@ -70,6 +106,10 @@ final class TTSEngine {
     private(set) var downloadProgress: Double?
     private(set) var downloadPhaseText: String = "Preparing download…"
     private(set) var precision: ModelPrecision
+    var expressiveness: Expressiveness {
+        didSet { UserDefaults.standard.set(expressiveness.rawValue, forKey: Self.expressivenessDefaultsKey) }
+    }
+    private(set) var useCompatibilityComputeUnits: Bool
 
     @ObservationIgnored private var manager: PocketTtsManager?
     @ObservationIgnored private var prepareTask: Task<Void, Never>?
@@ -84,12 +124,17 @@ final class TTSEngine {
     private static let maxCacheBytes: Int64 = 500_000_000
 
     private static let precisionDefaultsKey = "modelPrecision"
+    private static let expressivenessDefaultsKey = "voiceExpressiveness"
+    private static let compatDefaultsKey = "useCompatibilityComputeUnits"
 
     var isReady: Bool { modelState == .ready }
 
     init() {
         let saved = UserDefaults.standard.string(forKey: Self.precisionDefaultsKey)
         precision = saved.flatMap(ModelPrecision.init(rawValue:)) ?? .compact
+        let savedExp = UserDefaults.standard.string(forKey: Self.expressivenessDefaultsKey)
+        expressiveness = savedExp.flatMap(Expressiveness.init(rawValue:)) ?? .natural
+        useCompatibilityComputeUnits = UserDefaults.standard.bool(forKey: Self.compatDefaultsKey)
         if UserDefaults.standard.bool(forKey: "ttsLoadAttemptPending") {
             precision = .compact
             UserDefaults.standard.set(ModelPrecision.compact.rawValue, forKey: Self.precisionDefaultsKey)
@@ -117,6 +162,40 @@ final class TTSEngine {
 
     func unregisterActiveTempURL(_ url: URL) {
         activeTempURLs.remove(url.standardizedFileURL)
+    }
+
+    func cancelPrepare() {
+        switchGeneration += 1
+        warmUpTask?.cancel()
+        warmUpTask = nil
+        prepareTask?.cancel()
+        prepareTask = nil
+        downloadProgress = nil
+        downloadPhaseText = ""
+        if modelState != .ready {
+            modelState = .notPrepared
+        }
+    }
+
+    /// Toggles ANE-free compute units (CPU/GPU for FlowLM/decoder, CPU for Mimi).
+    func setCompatibilityComputeUnits(_ enabled: Bool) async {
+        guard enabled != useCompatibilityComputeUnits else { return }
+        switchGeneration += 1
+        let generation = switchGeneration
+        useCompatibilityComputeUnits = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.compatDefaultsKey)
+        warmUpTask?.cancel()
+        warmUpTask = nil
+        if let prepareTask {
+            prepareTask.cancel()
+            await prepareTask.value
+        }
+        guard generation == switchGeneration else { return }
+        manager = nil
+        downloadProgress = nil
+        downloadPhaseText = "Preparing download…"
+        modelState = .notPrepared
+        await prepare()
     }
 
     /// Switches between fp16 and int8 FlowLM weights and reloads the model.
@@ -157,6 +236,7 @@ final class TTSEngine {
             return
         }
         let selectedPrecision = precision
+        let useCompat = useCompatibilityComputeUnits
         modelState = .preparing
         downloadProgress = nil
         downloadPhaseText = "Checking model files…"
@@ -173,7 +253,9 @@ final class TTSEngine {
                 }
                 let manager = PocketTtsManager(
                     language: .english,
-                    precision: selectedPrecision.fluidPrecision
+                    precision: selectedPrecision.fluidPrecision,
+                    placement: .gpu,
+                    computeUnits: useCompat ? .avoidNeuralEngine : .default
                 )
                 // Download first so progress can be shown; initialize() then loads from cache.
                 // Retry transient network failures with backoff (2s, 4s).
@@ -278,12 +360,12 @@ final class TTSEngine {
         }
     }
 
-    static var synthesisCacheDirectory: URL {
+    nonisolated static var synthesisCacheDirectory: URL {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("SynthesisCache", isDirectory: true)
     }
 
-    static func synthesisCacheBytes() -> Int64 {
+    nonisolated static func synthesisCacheBytes() -> Int64 {
         let dir = synthesisCacheDirectory
         guard let items = try? FileManager.default.contentsOfDirectory(
             at: dir, includingPropertiesForKeys: [.fileSizeKey]
@@ -293,11 +375,11 @@ final class TTSEngine {
         }
     }
 
-    static func clearSynthesisCache() {
+    nonisolated static func clearSynthesisCache() {
         try? FileManager.default.removeItem(at: synthesisCacheDirectory)
     }
 
-    private static func pruneSynthesisCacheIfNeeded() {
+    nonisolated private static func pruneSynthesisCacheIfNeeded() {
         let dir = synthesisCacheDirectory
         guard let items = try? FileManager.default.contentsOfDirectory(
             at: dir, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey]
@@ -316,17 +398,50 @@ final class TTSEngine {
         }
     }
 
-    private static func synthesisCacheURL(text: String, voice: VoiceProfile, precision: ModelPrecision) -> URL {
+    private static func synthesisCacheURL(
+        text: String,
+        voice: VoiceProfile,
+        precision: ModelPrecision,
+        expressiveness: Expressiveness,
+        normalized: Bool
+    ) -> URL {
         let voiceKey = voice.presetID ?? voice.id.uuidString
-        let digest = SHA256.hash(data: Data("\(precision.rawValue)|\(voiceKey)|\(text)".utf8))
+        let digest = SHA256.hash(data: Data("\(precision.rawValue)|\(expressiveness.rawValue)|\(normalized ? "n1" : "n0")|\(voiceKey)|\(text)".utf8))
         let hex = digest.map { String(format: "%02x", $0) }.joined()
         let dir = synthesisCacheDirectory
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent("\(hex).wav")
     }
 
-    private static func fileSize(at url: URL) -> Int64 {
+    nonisolated private static func fileSize(at url: URL) -> Int64 {
         Int64((try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+    }
+
+    private static func estimatedCharsPerSecond() -> Double {
+        let stored = UserDefaults.standard.double(forKey: "etaCharsPerSecond")
+        return (stored.isFinite && stored >= 6 && stored <= 30) ? stored : 14.0
+    }
+
+    private static func estimatedRTFx(for precision: ModelPrecision) -> Double {
+        let stored = UserDefaults.standard.double(forKey: "etaRTFx_\(precision.rawValue)")
+        if stored.isFinite && stored >= 0.2 && stored <= 20 {
+            return stored
+        }
+        return precision == .compact ? 1.5 : 1.0
+    }
+
+    private static func recordCalibration(charCount: Int, audioSeconds: Double, elapsedSeconds: Double, precision: ModelPrecision) {
+        guard charCount >= 40, audioSeconds >= 2.0, elapsedSeconds >= 0.5 else { return }
+        let observedCPS = Double(charCount) / audioSeconds
+        if observedCPS.isFinite && observedCPS >= 6 && observedCPS <= 30 {
+            let prev = estimatedCharsPerSecond()
+            UserDefaults.standard.set(prev * 0.7 + observedCPS * 0.3, forKey: "etaCharsPerSecond")
+        }
+        let observedRTFx = audioSeconds / elapsedSeconds
+        if observedRTFx.isFinite && observedRTFx >= 0.2 && observedRTFx <= 20 {
+            let prev = estimatedRTFx(for: precision)
+            UserDefaults.standard.set(prev * 0.7 + observedRTFx * 0.3, forKey: "etaRTFx_\(precision.rawValue)")
+        }
     }
 
     private func requireManager() async throws -> PocketTtsManager {
@@ -341,7 +456,7 @@ final class TTSEngine {
         return manager
     }
 
-    private func loadClonedVoiceData(for voice: VoiceProfile, using manager: PocketTtsManager) throws -> PocketTtsVoiceData {
+    nonisolated private static func loadClonedVoiceData(for voice: VoiceProfile, using manager: PocketTtsManager) throws -> PocketTtsVoiceData {
         guard let filename = voice.voiceDataFilename else {
             throw EngineError.missingVoiceData
         }
@@ -352,14 +467,23 @@ final class TTSEngine {
         return try manager.loadClonedVoice(from: url)
     }
 
-    /// Synthesizes short speech (e.g. voice previews) and returns WAV data (24 kHz mono).
-    func synthesize(text: String, voice: VoiceProfile) async throws -> Data {
-        let rawTrimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmed = (pronunciationTransform?(rawTrimmed) ?? rawTrimmed)
+    private func prepareSpokenText(_ raw: String, normalize: Bool) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let base = normalize ? SpeechTextNormalizer.normalize(trimmed) : trimmed
+        return (pronunciationTransform?(base) ?? base)
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Synthesizes short speech (e.g. voice previews) and returns WAV data (24 kHz mono).
+    func synthesize(text: String, voice: VoiceProfile, normalizeText: Bool = true) async throws -> Data {
+        let trimmed = prepareSpokenText(text, normalize: normalizeText)
         guard !trimmed.isEmpty else { throw EngineError.emptyText }
+        warmUpTask?.cancel()
+        warmUpTask = nil
         let manager = try await requireManager()
         try Task.checkCancellation()
+        let temperature = expressiveness.temperature
         activeOperations += 1
         idleUnloadTask?.cancel()
         defer {
@@ -372,32 +496,49 @@ final class TTSEngine {
         switch voice.kind {
         case .preset:
             let presetID = voice.presetID ?? PresetVoices.defaultVoice.presetID ?? "alba"
-            return try await manager.synthesize(text: trimmed, voice: presetID)
+            return try await manager.synthesize(text: trimmed, voice: presetID, temperature: temperature)
         case .cloned:
-            let voiceData = try loadClonedVoiceData(for: voice, using: manager)
-            return try await manager.synthesize(text: trimmed, voiceData: voiceData)
+            let voiceData = try await Task.detached(priority: .userInitiated) {
+                try Self.loadClonedVoiceData(for: voice, using: manager)
+            }.value
+            return try await manager.synthesize(text: trimmed, voiceData: voiceData, temperature: temperature)
         }
     }
 
-    /// Synthesizes short or long text in a single streaming pass so Mimi decoder
-    /// state stays continuous, loudness is normalized once across the whole clip
-    /// (avoiding per-chunk volume jumps), cloned voice data is loaded once, and
-    /// task cancellation stops generation promptly.
+    /// Synthesizes short or long text using a persistent PocketTTS session
+    /// (keeping voice KV cache warm and Mimi decoder state continuous across
+    /// paragraphs), adds natural paragraph pauses and smooth onset/offset fades,
+    /// reports calibrated ETA progress, and moves WAV conversion off MainActor.
     func synthesizeLong(
         text: String,
         voice: VoiceProfile,
         progress: @escaping (Int, Int) -> Void,
+        onDetailedProgress: ((GenerationProgress) -> Void)? = nil,
+        normalizeText: Bool = true,
         onStreamStart: (() -> Bool)? = nil,
         onFrame: (([Float]) -> Void)? = nil
     ) async throws -> (url: URL, fromCache: Bool) {
-        let rawTrimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmed = (pronunciationTransform?(rawTrimmed) ?? rawTrimmed)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = prepareSpokenText(text, normalize: normalizeText)
         guard !trimmed.isEmpty else { throw EngineError.emptyText }
-        let initialCacheURL = Self.synthesisCacheURL(text: trimmed, voice: voice, precision: precision)
+        warmUpTask?.cancel()
+        warmUpTask = nil
+        let requestedPrecision = precision
+        let requestedExpressiveness = expressiveness
+        let initialCacheURL = Self.synthesisCacheURL(
+            text: trimmed,
+            voice: voice,
+            precision: requestedPrecision,
+            expressiveness: requestedExpressiveness,
+            normalized: normalizeText
+        )
         if FileManager.default.fileExists(atPath: initialCacheURL.path) {
             if Self.fileSize(at: initialCacheURL) > 44 {
                 progress(1, 1)
+                onDetailedProgress?(GenerationProgress(
+                    fraction: 1, chunkDone: 1, chunkTotal: 1,
+                    generatedAudioSeconds: 0, estimatedTotalAudioSeconds: 0,
+                    elapsedSeconds: 0, etaSeconds: 0, speedRTFx: nil
+                ))
                 return (initialCacheURL, true)
             } else {
                 try? FileManager.default.removeItem(at: initialCacheURL)
@@ -406,10 +547,22 @@ final class TTSEngine {
         let manager = try await requireManager()
         try Task.checkCancellation()
         let activePrecision = precision
-        let cacheURL = Self.synthesisCacheURL(text: trimmed, voice: voice, precision: activePrecision)
+        let activeExpressiveness = expressiveness
+        let cacheURL = Self.synthesisCacheURL(
+            text: trimmed,
+            voice: voice,
+            precision: activePrecision,
+            expressiveness: activeExpressiveness,
+            normalized: normalizeText
+        )
         if FileManager.default.fileExists(atPath: cacheURL.path) {
             if Self.fileSize(at: cacheURL) > 44 {
                 progress(1, 1)
+                onDetailedProgress?(GenerationProgress(
+                    fraction: 1, chunkDone: 1, chunkTotal: 1,
+                    generatedAudioSeconds: 0, estimatedTotalAudioSeconds: 0,
+                    elapsedSeconds: 0, etaSeconds: 0, speedRTFx: nil
+                ))
                 return (cacheURL, true)
             } else {
                 try? FileManager.default.removeItem(at: cacheURL)
@@ -425,16 +578,13 @@ final class TTSEngine {
             }
         }
 
-        let stream: AsyncThrowingStream<PocketTtsSynthesizer.AudioFrame, Error>
-        switch voice.kind {
-        case .preset:
-            let presetID = voice.presetID ?? PresetVoices.defaultVoice.presetID ?? "alba"
-            stream = try await manager.synthesizeStreaming(text: trimmed, voice: presetID)
-        case .cloned:
-            let voiceData = try loadClonedVoiceData(for: voice, using: manager)
-            stream = try await manager.synthesizeStreaming(text: trimmed, voiceData: voiceData)
-        }
-        try Task.checkCancellation()
+        let paragraphs = SpeechTextNormalizer.paragraphs(from: trimmed)
+        let useSession = paragraphs.count > 1
+        let temperature = activeExpressiveness.temperature
+        let sampleRate = PocketTtsConstants.audioSampleRate
+        let baseCPS = Self.estimatedCharsPerSecond()
+        let priorRTFx = Self.estimatedRTFx(for: activePrecision)
+        let estimatedTotalAudio = max(1.0, Double(trimmed.count) / baseCPS + Double(max(0, paragraphs.count - 1)) * 0.32)
 
         let rawURL = FileManager.default.temporaryDirectory.appendingPathComponent("long-\(UUID().uuidString).f32")
         FileManager.default.createFile(atPath: rawURL.path, contents: nil)
@@ -445,61 +595,218 @@ final class TTSEngine {
             try? FileManager.default.removeItem(at: rawURL)
             unregisterActiveTempURL(rawURL)
         }
+
+        let sessionRef: PocketTtsSession?
+        let stream: AsyncThrowingStream<PocketTtsSynthesizer.AudioFrame, Error>
+        switch voice.kind {
+        case .preset:
+            let presetID = voice.presetID ?? PresetVoices.defaultVoice.presetID ?? "alba"
+            if useSession {
+                let session = try await manager.makeSession(voice: presetID, temperature: temperature)
+                for paragraph in paragraphs { session.enqueue(paragraph) }
+                session.finish()
+                sessionRef = session
+                stream = session.frames
+            } else {
+                sessionRef = nil
+                stream = try await manager.synthesizeStreaming(
+                    text: trimmed,
+                    voice: presetID,
+                    temperature: temperature,
+                    maxTokensPerChunk: PocketTtsConstants.preferredTokensPerChunk
+                )
+            }
+        case .cloned:
+            let voiceData = try await Task.detached(priority: .userInitiated) {
+                try Self.loadClonedVoiceData(for: voice, using: manager)
+            }.value
+            try Task.checkCancellation()
+            if useSession {
+                let session = try await manager.makeSession(voiceData: voiceData, temperature: temperature)
+                for paragraph in paragraphs { session.enqueue(paragraph) }
+                session.finish()
+                sessionRef = session
+                stream = session.frames
+            } else {
+                sessionRef = nil
+                stream = try await manager.synthesizeStreaming(
+                    text: trimmed,
+                    voiceData: voiceData,
+                    temperature: temperature,
+                    maxTokensPerChunk: PocketTtsConstants.preferredTokensPerChunk
+                )
+            }
+        }
+        try Task.checkCancellation()
+
+        let watchdogBox = StallClock()
+        let watchdogTask = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard !Task.isCancelled else { return }
+                let (idle, sawFrame) = watchdogBox.snapshot()
+                let limit: Double = sawFrame ? 30.0 : 45.0
+                if idle >= limit {
+                    watchdogBox.markTripped()
+                    if let sessionRef {
+                        await sessionRef.cancel()
+                    }
+                    return
+                }
+            }
+        }
+        defer { watchdogTask.cancel() }
+
+        let startedAt = Date()
+        var lastProgressEmit = Date.distantPast
         var peak: Float = 0
         var sampleCount = 0
         var lastChunkIndex = -1
-        var lastChunkCount = 1
+        var lastChunkCount = max(1, paragraphs.count)
+        var lastUtteranceIndex: Int?
         let streamEnabled = onStreamStart?() ?? (onFrame != nil)
-        progress(0, 1)
+        let paragraphPauseFrames = 4 // ~320 ms at 1920 samples/frame (24 kHz)
+        let silenceFrame = [Float](repeating: 0, count: PocketTtsConstants.samplesPerFrame)
+        progress(0, lastChunkCount)
+        onDetailedProgress?(GenerationProgress(
+            fraction: 0, chunkDone: 0, chunkTotal: lastChunkCount,
+            generatedAudioSeconds: 0, estimatedTotalAudioSeconds: estimatedTotalAudio,
+            elapsedSeconds: 0, etaSeconds: estimatedTotalAudio / priorRTFx, speedRTFx: nil
+        ))
 
-        for try await frame in stream {
-            try Task.checkCancellation()
-            for sample in frame.samples where sample.isFinite {
-                let mag = abs(sample)
-                if mag > peak { peak = mag }
+        do {
+            for try await frame in stream {
+                if Task.isCancelled {
+                    if let sessionRef { await sessionRef.cancel() }
+                    throw CancellationError()
+                }
+                if watchdogBox.wasTripped {
+                    throw EngineError.generationFailed("Generation stopped responding. Retry or enable Compatibility mode in Settings.")
+                }
+                watchdogBox.recordFrame()
+
+                if useSession,
+                   let utterance = frame.utteranceIndex,
+                   let previous = lastUtteranceIndex,
+                   utterance != previous,
+                   sampleCount > 0 {
+                    for _ in 0..<paragraphPauseFrames {
+                        try silenceFrame.withUnsafeBufferPointer { buffer in
+                            try rawHandle.write(contentsOf: Data(buffer: buffer))
+                        }
+                        sampleCount += silenceFrame.count
+                        if streamEnabled {
+                            onFrame?(silenceFrame)
+                        }
+                    }
+                }
+                lastUtteranceIndex = frame.utteranceIndex
+
+                for sample in frame.samples where sample.isFinite {
+                    let mag = abs(sample)
+                    if mag > peak { peak = mag }
+                }
+                sampleCount += frame.samples.count
+                try frame.samples.withUnsafeBufferPointer { buffer in
+                    try rawHandle.write(contentsOf: Data(buffer: buffer))
+                }
+                if streamEnabled {
+                    onFrame?(frame.samples)
+                }
+
+                let now = Date()
+                let elapsed = max(0.01, now.timeIntervalSince(startedAt))
+                let generatedAudio = Double(sampleCount) / Double(sampleRate)
+                let reportedDone: Int
+                let reportedTotal: Int
+                if useSession, let utterance = frame.utteranceIndex {
+                    reportedDone = utterance
+                    reportedTotal = max(1, paragraphs.count)
+                } else {
+                    reportedDone = frame.chunkIndex
+                    reportedTotal = max(1, frame.chunkCount)
+                }
+                let chunkChanged = reportedDone != lastChunkIndex || reportedTotal != lastChunkCount
+                if chunkChanged {
+                    lastChunkIndex = reportedDone
+                    lastChunkCount = reportedTotal
+                    progress(reportedDone, reportedTotal)
+                }
+                if chunkChanged || now.timeIntervalSince(lastProgressEmit) >= 0.25 {
+                    lastProgressEmit = now
+                    let audioFraction = generatedAudio / max(estimatedTotalAudio, generatedAudio + 0.5)
+                    let rtfx = elapsed >= 0.6 ? (generatedAudio / elapsed) : priorRTFx
+                    let effectiveRTFx = max(0.2, elapsed >= 1.5 ? (generatedAudio / elapsed) : (rtfx * 0.5 + priorRTFx * 0.5))
+                    let remainingAudio = max(0, estimatedTotalAudio - generatedAudio)
+                    let eta: Double? = elapsed >= 1.2 ? (remainingAudio / effectiveRTFx) : nil
+                    onDetailedProgress?(GenerationProgress(
+                        fraction: min(0.97, max(0.0, audioFraction)),
+                        chunkDone: reportedDone,
+                        chunkTotal: reportedTotal,
+                        generatedAudioSeconds: generatedAudio,
+                        estimatedTotalAudioSeconds: max(estimatedTotalAudio, generatedAudio),
+                        elapsedSeconds: elapsed,
+                        etaSeconds: eta,
+                        speedRTFx: elapsed >= 1.0 ? (generatedAudio / elapsed) : nil
+                    ))
+                }
             }
-            sampleCount += frame.samples.count
-            try frame.samples.withUnsafeBufferPointer { buffer in
-                try rawHandle.write(contentsOf: Data(buffer: buffer))
+        } catch is CancellationError {
+            if let sessionRef { await sessionRef.cancel() }
+            throw CancellationError()
+        } catch {
+            if let sessionRef { await sessionRef.cancel() }
+            if watchdogBox.wasTripped {
+                throw EngineError.generationFailed("Generation stopped responding. Retry or enable Compatibility mode in Settings.")
             }
-            if streamEnabled {
-                onFrame?(frame.samples)
-            }
-            if frame.chunkIndex != lastChunkIndex || frame.chunkCount != lastChunkCount {
-                lastChunkIndex = frame.chunkIndex
-                lastChunkCount = max(1, frame.chunkCount)
-                progress(frame.chunkIndex, lastChunkCount)
-            }
+            throw error
         }
 
+        if watchdogBox.wasTripped {
+            throw EngineError.generationFailed("Generation stopped responding. Retry or enable Compatibility mode in Settings.")
+        }
         guard sampleCount > 0 else {
             throw EngineError.emptyAudio
         }
+        let totalElapsed = max(0.05, Date().timeIntervalSince(startedAt))
+        let totalAudio = Double(sampleCount) / Double(sampleRate)
+        Self.recordCalibration(charCount: trimmed.count, audioSeconds: totalAudio, elapsedSeconds: totalElapsed, precision: activePrecision)
         progress(lastChunkCount, lastChunkCount)
+        onDetailedProgress?(GenerationProgress(
+            fraction: 1.0, chunkDone: lastChunkCount, chunkTotal: lastChunkCount,
+            generatedAudioSeconds: totalAudio, estimatedTotalAudioSeconds: totalAudio,
+            elapsedSeconds: totalElapsed, etaSeconds: 0, speedRTFx: totalAudio / totalElapsed
+        ))
+
         try rawHandle.close()
-        let wavURL = try Self.wavFile(
-            fromRawFloatFile: rawURL,
-            sampleCount: sampleCount,
-            peak: peak,
-            sampleRate: PocketTtsConstants.audioSampleRate
-        )
-        // Populate content-hash cache atomically (no RAM load), best-effort.
-        let stagingURL = cacheURL.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).tmp")
-        do {
-            try FileManager.default.copyItem(at: wavURL, to: stagingURL)
-            if Self.fileSize(at: stagingURL) > 44 {
-                if FileManager.default.fileExists(atPath: cacheURL.path) {
-                    _ = try? FileManager.default.replaceItemAt(cacheURL, withItemAt: stagingURL)
+        let finalPeak = peak
+        let finalSampleCount = sampleCount
+        let wavURL = try await Task.detached(priority: .userInitiated) {
+            let outURL = try Self.wavFile(
+                fromRawFloatFile: rawURL,
+                sampleCount: finalSampleCount,
+                peak: finalPeak,
+                sampleRate: sampleRate
+            )
+            // Populate content-hash cache atomically (no RAM load), best-effort.
+            let stagingURL = cacheURL.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).tmp")
+            do {
+                try FileManager.default.copyItem(at: outURL, to: stagingURL)
+                if Self.fileSize(at: stagingURL) > 44 {
+                    if FileManager.default.fileExists(atPath: cacheURL.path) {
+                        _ = try? FileManager.default.replaceItemAt(cacheURL, withItemAt: stagingURL)
+                    } else {
+                        try? FileManager.default.moveItem(at: stagingURL, to: cacheURL)
+                    }
+                    Self.pruneSynthesisCacheIfNeeded()
                 } else {
-                    try? FileManager.default.moveItem(at: stagingURL, to: cacheURL)
+                    try? FileManager.default.removeItem(at: stagingURL)
                 }
-                Self.pruneSynthesisCacheIfNeeded()
-            } else {
+            } catch {
                 try? FileManager.default.removeItem(at: stagingURL)
             }
-        } catch {
-            try? FileManager.default.removeItem(at: stagingURL)
-        }
+            return outURL
+        }.value
         return (wavURL, false)
     }
 
@@ -513,7 +820,7 @@ final class TTSEngine {
         if nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileWriteOutOfSpaceError {
             return "Not enough free storage. Free up space or switch to Compact (int8) in Settings, then try again."
         }
-        return "\(error.localizedDescription) Please try again; if it keeps happening, switch to Compact (int8) or check Wi-Fi and free storage."
+        return "\(error.localizedDescription) Please try again; if it keeps happening, switch to Compact (int8) or enable Compatibility mode in Settings."
     }
 
     static func freeStorageBytes() -> Int64? {
@@ -529,7 +836,7 @@ final class TTSEngine {
         UserDefaults.standard.set(Array(log.suffix(20)), forKey: "recentErrors")
     }
 
-    static func wavFile(
+    nonisolated static func wavFile(
         fromRawFloatFile rawURL: URL,
         sampleCount: Int,
         peak: Float,
@@ -580,6 +887,9 @@ final class TTSEngine {
         append32(dataSize)
         try writer.write(contentsOf: header)
         let gain: Float = (peak.isFinite && peak > 0.99) ? 0.99 / peak : 1
+        // Gentle 12 ms raised-cosine fade-in / fade-out prevents boundary clicks.
+        let fadeSamples = min(sampleCount / 4, max(0, sampleRate * 12 / 1000))
+        var writtenSamples = 0
         var remainder = Data()
         while let chunk = try reader.read(upToCount: 262_144), !chunk.isEmpty {
             let combined: Data
@@ -601,13 +911,25 @@ final class TTSEngine {
             combined.withUnsafeBytes { rawBytes in
                 for i in 0..<floatCount {
                     let bits = rawBytes.loadUnaligned(fromByteOffset: i * 4, as: UInt32.self)
-                    let sample = Float(bitPattern: bits)
+                    var sample = Float(bitPattern: bits)
+                    let globalIndex = writtenSamples + i
+                    if fadeSamples > 0 {
+                        if globalIndex < fadeSamples {
+                            let phase = Double(globalIndex) / Double(fadeSamples)
+                            sample *= Float(0.5 - 0.5 * cos(Double.pi * phase))
+                        } else if globalIndex >= sampleCount - fadeSamples {
+                            let remaining = sampleCount - 1 - globalIndex
+                            let phase = Double(max(0, remaining)) / Double(fadeSamples)
+                            sample *= Float(0.5 - 0.5 * cos(Double.pi * phase))
+                        }
+                    }
                     let scaled = sample.isFinite ? max(-1, min(1, sample * gain)) : 0
                     let value = UInt16(bitPattern: Int16(scaled * 32_767))
                     pcm[i * 2] = UInt8(value & 0xFF)
                     pcm[i * 2 + 1] = UInt8(value >> 8)
                 }
             }
+            writtenSamples += floatCount
             try writer.write(contentsOf: Data(pcm))
         }
         try writer.close()
@@ -618,6 +940,8 @@ final class TTSEngine {
     /// Clones a voice from a reference recording (first 10 s used by the encoder)
     /// and saves the resulting voice data to `voiceDataURL` for reuse across launches.
     func cloneVoice(referenceURL: URL, savingTo voiceDataURL: URL) async throws {
+        warmUpTask?.cancel()
+        warmUpTask = nil
         let manager = try await requireManager()
         try Task.checkCancellation()
         activeOperations += 1
@@ -629,7 +953,9 @@ final class TTSEngine {
             }
         }
         let voiceData = try await manager.cloneVoice(from: referenceURL)
-        try manager.saveClonedVoice(voiceData, to: voiceDataURL)
+        try await Task.detached(priority: .userInitiated) {
+            try manager.saveClonedVoice(voiceData, to: voiceDataURL)
+        }.value
     }
 
     enum EngineError: LocalizedError {
@@ -735,5 +1061,40 @@ private final class DownloadProgressThrottle: @unchecked Sendable {
         lastLabel = label
         lastTime = now
         return Update(fraction: clamped, label: label)
+    }
+}
+
+private final class StallClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lastEventTime: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+    private var sawFrame = false
+    private var tripped = false
+
+    func recordFrame() {
+        lock.lock()
+        lastEventTime = CFAbsoluteTimeGetCurrent()
+        sawFrame = true
+        lock.unlock()
+    }
+
+    func snapshot() -> (idleSeconds: Double, sawFrame: Bool) {
+        lock.lock()
+        let idle = CFAbsoluteTimeGetCurrent() - lastEventTime
+        let frame = sawFrame
+        lock.unlock()
+        return (idle, frame)
+    }
+
+    func markTripped() {
+        lock.lock()
+        tripped = true
+        lock.unlock()
+    }
+
+    var wasTripped: Bool {
+        lock.lock()
+        let value = tripped
+        lock.unlock()
+        return value
     }
 }

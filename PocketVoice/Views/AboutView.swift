@@ -3,6 +3,8 @@ import SwiftUI
 struct AboutView: View {
     @Environment(AppState.self) private var appState
     @AppStorage("libraryAudioFormat") private var libraryAudioFormatRaw = LibraryAudioFormat.wav.rawValue
+    @AppStorage("voicePolishPreset") private var voicePolishRaw = VoicePolishPreset.natural.rawValue
+    @State private var autoCopySharedText = false
     @State private var cacheCleared = false
     @State private var voicesBytes: Int64 = 0
     @State private var tempBytes: Int64 = 0
@@ -14,6 +16,9 @@ struct AboutView: View {
     @State private var previewError: String?
     @FocusState private var isDictFocused: Bool
 
+    private static let appGroupID = "group.com.vignesh.pocketvoice"
+    private static let autoCopyKey = "autoCopySharedText"
+
     var body: some View {
         NavigationStack {
             ZStack {
@@ -21,7 +26,9 @@ struct AboutView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
                         appCard
-                        ModelStatusView(); diagnosticsCard
+                        ModelStatusView()
+                        safariShareCard
+                        diagnosticsCard
                         pronunciationCard
                         storageCard
                         privacyCard
@@ -41,6 +48,7 @@ struct AboutView: View {
                 }
             }
             .onAppear {
+                autoCopySharedText = Self.readAutoCopyPreference()
                 Task { await refreshStorage() }
             }
             .onDisappear {
@@ -50,6 +58,51 @@ struct AboutView: View {
             }
             .onChange(of: appState.voiceStore.clonedVoices.count) { _, _ in
                 Task { await refreshStorage() }
+            }
+        }
+    }
+
+    private static func readAutoCopyPreference() -> Bool {
+        if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) != nil,
+           let group = UserDefaults(suiteName: appGroupID) {
+            return group.bool(forKey: autoCopyKey)
+        }
+        return false
+    }
+
+    private static func writeAutoCopyPreference(_ enabled: Bool) {
+        if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) != nil,
+           let group = UserDefaults(suiteName: appGroupID) {
+            group.set(enabled, forKey: autoCopyKey)
+        }
+    }
+
+    private static func clearVoicePreviewsCache() {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        try? FileManager.default.removeItem(at: caches.appendingPathComponent("VoicePreviews", isDirectory: true))
+    }
+
+    private var safariShareCard: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 10) {
+                SectionTitle(
+                    title: "Safari Share & Shortcuts",
+                    subtitle: "Share from Safari copies the rendered page text and title (even on logged-in pages)."
+                )
+                Toggle(isOn: Binding(
+                    get: { autoCopySharedText },
+                    set: { newValue in
+                        autoCopySharedText = newValue
+                        Self.writeAutoCopyPreference(newValue)
+                    }
+                )) {
+                    Text("Also copy shared webpage text to clipboard")
+                        .font(.subheadline)
+                }
+                .tint(Theme.accent)
+                Text("On iOS 18+, Apple prevents Share Extensions from force-opening their app. PocketVoice posts a tappable notification instead (when allowed). For instant 1-tap launch from Safari's Share Sheet, create an Apple Shortcut: Get Details of Safari Web Page (Body) → PocketVoice: Read Text.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
     }
@@ -115,6 +168,7 @@ struct AboutView: View {
                     .focused($isDictFocused)
                 Button("Add pronunciation") {
                     appState.pronunciationStore.add(word: newWord, spoken: newSpoken)
+                    Self.clearVoicePreviewsCache()
                     newWord = ""
                     newSpoken = ""
                     isDictFocused = false
@@ -136,6 +190,7 @@ struct AboutView: View {
             appState.player.stop(persistPosition: false)
         }
         appState.pronunciationStore.delete(entry)
+        Self.clearVoicePreviewsCache()
     }
 
     private func preview(_ entry: PronunciationEntry) {
@@ -177,7 +232,7 @@ struct AboutView: View {
         Card {
             VStack(alignment: .leading, spacing: 12) {
                 SectionTitle(
-                    title: "Storage & offline",
+                    title: "Storage, audio & model",
                     subtitle: "Once the model is downloaded, the whole app works offline."
                 )
                 storageRow(
@@ -194,6 +249,7 @@ struct AboutView: View {
                         selection: Binding(
                             get: { appState.engine.precision },
                             set: { newValue in
+                                Self.clearVoicePreviewsCache()
                                 Task { await appState.engine.setPrecision(newValue) }
                             }
                         )
@@ -205,10 +261,72 @@ struct AboutView: View {
                     .pickerStyle(.segmented)
                     .disabled(appState.engine.modelState == .loading || appState.engine.modelState == .preparing)
                     .accessibilityLabel("Model precision")
-                    Text("Compact (int8) saves ~217 MB on disk with minimal quality loss. Changing this reloads the model.")
+                    Text("Compact (int8) saves ~217 MB and uses less RAM. Full (fp16) preserves maximum prosody fidelity on newer iPhones.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                Toggle(isOn: Binding(
+                    get: { appState.engine.useCompatibilityComputeUnits },
+                    set: { enabled in
+                        Task { await appState.engine.setCompatibilityComputeUnits(enabled) }
+                    }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Compatibility mode (skip Neural Engine)")
+                            .font(.subheadline)
+                        Text("Enable if generation stalls or fails to load on your device.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .tint(Theme.accent)
+                .disabled(appState.engine.modelState == .loading || appState.engine.modelState == .preparing)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Voice expressiveness")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Picker(
+                        "Voice expressiveness",
+                        selection: Binding(
+                            get: { appState.engine.expressiveness },
+                            set: { newValue in
+                                appState.engine.expressiveness = newValue
+                                Self.clearVoicePreviewsCache()
+                            }
+                        )
+                    ) {
+                        ForEach(TTSEngine.Expressiveness.allCases) { option in
+                            Text(option.title).tag(option)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    Text("Natural (0.3) matches Kyutai's recommended setting. Expressive and Lively add more inflection.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Studio voice polish (on save)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Picker(
+                        "Studio voice polish",
+                        selection: Binding(
+                            get: { VoicePolishPreset(rawValue: voicePolishRaw) ?? .natural },
+                            set: { voicePolishRaw = $0.rawValue }
+                        )
+                    ) {
+                        ForEach(VoicePolishPreset.allCases) { option in
+                            Text(option.title).tag(option)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    Text("Natural adds gentle rumble filtering and loudness leveling; Warm adds subtle vocal fullness.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Library audio format")
                         .font(.caption.weight(.semibold)).foregroundStyle(.secondary)

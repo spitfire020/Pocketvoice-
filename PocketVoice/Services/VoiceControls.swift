@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 
 /// Generation-time voice controls and speech markup.
@@ -259,9 +260,14 @@ enum VoiceAudioProcessor {
         return data
     }
 
-    /// Applies pitch then speed. Emphasis is folded in by the caller via
-    /// adjusted controls.
-    static func apply(_ controls: VoiceControls, to samples: [Float]) -> [Float] {
+    /// Applies pitch-preserving speed and formant-friendly pitch shifting via
+    /// AVAudioEngine offline rendering + AVAudioUnitTimePitch, falling back to
+    /// pure-Swift OLA/resampling if offline setup fails.
+    static func apply(_ controls: VoiceControls, to samples: [Float], sampleRate: Int = 24_000) -> [Float] {
+        guard !controls.isDefault, !samples.isEmpty else { return samples }
+        if sampleRate > 0, let rendered = renderTimePitch(samples: samples, sampleRate: sampleRate, controls: controls) {
+            return rendered
+        }
         var result = samples
         if controls.pitchSemitones != 0 {
             result = pitchShift(result, semitones: controls.pitchSemitones)
@@ -270,6 +276,95 @@ enum VoiceAudioProcessor {
             result = resample(result, factor: controls.speed)
         }
         return result
+    }
+
+    static func applyBoundaryFades(_ samples: inout [Float], sampleRate: Int, milliseconds: Int = 12) {
+        let fade = min(samples.count / 4, max(0, sampleRate * milliseconds / 1000))
+        guard fade > 0 else { return }
+        for i in 0..<fade {
+            let g = Float(0.5 - 0.5 * cos(Double.pi * Double(i) / Double(fade)))
+            samples[i] *= g
+            samples[samples.count - 1 - i] *= g
+        }
+    }
+
+    private static func renderTimePitch(samples: [Float], sampleRate: Int, controls: VoiceControls) -> [Float]? {
+        let rate = max(0.5, min(2.0, Float(controls.speed)))
+        let pitchCents = max(-600, min(600, Float(controls.pitchSemitones * 100.0)))
+        guard let format = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: Double(sampleRate),
+            channels: 1,
+            interleaved: false
+        ) else { return nil }
+        let inputCount = AVAudioFrameCount(samples.count)
+        guard inputCount > 0,
+              let inputBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: inputCount),
+              let inputChannel = inputBuffer.floatChannelData?[0] else { return nil }
+        inputBuffer.frameLength = inputCount
+        for i in 0..<samples.count {
+            let s = samples[i]
+            inputChannel[i] = s.isFinite ? s : 0
+        }
+
+        let engine = AVAudioEngine()
+        let player = AVAudioPlayerNode()
+        let timePitch = AVAudioUnitTimePitch()
+        timePitch.rate = rate
+        timePitch.pitch = pitchCents
+        timePitch.overlap = 8.0
+
+        engine.attach(player)
+        engine.attach(timePitch)
+        engine.connect(player, to: timePitch, format: format)
+        engine.connect(timePitch, to: engine.mainMixerNode, format: format)
+
+        let maxBlock: AVAudioFrameCount = 4096
+        do {
+            try engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: maxBlock)
+            try engine.start()
+        } catch {
+            return nil
+        }
+        defer {
+            player.stop()
+            engine.stop()
+        }
+
+        player.scheduleBuffer(inputBuffer, at: nil, options: .interrupts, completionHandler: nil)
+        player.play()
+
+        let expectedOutput = max(1, Int((Double(samples.count) / Double(rate)).rounded()))
+        guard let renderBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: maxBlock) else {
+            return nil
+        }
+        var output: [Float] = []
+        output.reserveCapacity(expectedOutput)
+        var renderedFrames = 0
+        let maxTotalFrames = expectedOutput + sampleRate // allow slight filter tail safety bound
+
+        while renderedFrames < expectedOutput && renderedFrames < maxTotalFrames {
+            let remaining = AVAudioFrameCount(min(Int(maxBlock), expectedOutput - renderedFrames))
+            do {
+                let status = try engine.renderOffline(remaining, to: renderBuffer)
+                if status == .error { return nil }
+                if status == .success || status == .insufficientDataFromInputNode {
+                    let count = Int(renderBuffer.frameLength)
+                    if count == 0 { break }
+                    if let ch = renderBuffer.floatChannelData?[0] {
+                        for i in 0..<count {
+                            output.append(ch[i])
+                        }
+                    }
+                    renderedFrames += count
+                } else {
+                    break
+                }
+            } catch {
+                return nil
+            }
+        }
+        return output.isEmpty ? nil : output
     }
 
     /// factor > 1 = shorter/faster (and higher pitched).
@@ -289,8 +384,7 @@ enum VoiceAudioProcessor {
     }
 
     /// Pitch shift keeping duration: resample by the pitch ratio, then
-    /// overlap-add time-stretch back. Simple WSOLA-free OLA; fine for the
-    /// ±6 semitone range offered in the UI.
+    /// overlap-add time-stretch back. Fallback when offline AVAudioEngine fails.
     static func pitchShift(_ samples: [Float], semitones: Double) -> [Float] {
         let ratio = pow(2.0, semitones / 12.0)
         guard ratio != 1, samples.count > 2048 else {
@@ -346,14 +440,15 @@ enum VoiceAudioProcessor {
 
 extension TTSEngine {
     /// Synthesises markup/dialogue segments with two voices and voice
-    /// controls, streaming processed Float32 samples to disk so long
-    /// articles don't blow memory.
+    /// controls, running decoding, AVAudioUnitTimePitch rendering, and
+    /// disk appends off MainActor while reporting live ETA progress.
     func synthesizeControlled(
         text: String,
         voices: [VoiceProfile],
         controls: VoiceControls,
         dialogue: Bool,
-        progress: @escaping (Int, Int) -> Void
+        progress: @escaping (Int, Int) -> Void,
+        onDetailedProgress: ((GenerationProgress) -> Void)? = nil
     ) async throws -> (url: URL, fromCache: Bool) {
         let segments = SpeechMarkup.parse(text, dialogue: dialogue)
         let speechCount = segments.filter {
@@ -377,23 +472,38 @@ extension TTSEngine {
 
         var targetSampleRate: Int?
         var pendingPauseSeconds: [Double] = []
+        var lastVoiceIndex: Int?
+        var justPaused = false
         var sampleCount = 0
         var peak: Float = 0
         var done = 0
+        let startedAt = Date()
+        let totalChars = max(1, segments.reduce(0) { sum, seg in
+            if case .speech(let t, _, _) = seg { return sum + t.count }
+            return sum
+        })
+        let estTotalAudio = max(1.0, Double(totalChars) / (14.0 * max(0.5, controls.speed)))
         progress(0, speechCount)
+        onDetailedProgress?(GenerationProgress(
+            fraction: 0, chunkDone: 0, chunkTotal: speechCount,
+            generatedAudioSeconds: 0, estimatedTotalAudioSeconds: estTotalAudio,
+            elapsedSeconds: 0, etaSeconds: nil, speedRTFx: nil
+        ))
 
-        func writeSilence(seconds: Double, sampleRate: Int) throws {
+        func writeSilence(seconds: Double, sampleRate: Int) async throws {
             let count = max(0, Int(seconds * Double(sampleRate)))
             guard count > 0 else { return }
-            let zeros = [Float](repeating: 0, count: min(count, 24_000))
-            var remaining = count
-            while remaining > 0 {
-                let batch = min(remaining, zeros.count)
-                try zeros.withUnsafeBufferPointer { buf in
-                    try rawHandle.write(contentsOf: Data(buffer: UnsafeBufferPointer(start: buf.baseAddress, count: batch)))
+            try await Task.detached(priority: .userInitiated) {
+                let zeros = [Float](repeating: 0, count: min(count, 24_000))
+                var remaining = count
+                while remaining > 0 {
+                    let batch = min(remaining, zeros.count)
+                    try zeros.withUnsafeBufferPointer { buf in
+                        try rawHandle.write(contentsOf: Data(buffer: UnsafeBufferPointer(start: buf.baseAddress, count: batch)))
+                    }
+                    remaining -= batch
                 }
-                remaining -= batch
-            }
+            }.value
             sampleCount += count
         }
 
@@ -401,12 +511,20 @@ extension TTSEngine {
             try Task.checkCancellation()
             switch segment {
             case .pause(let seconds):
+                justPaused = true
                 if let rate = targetSampleRate {
-                    try writeSilence(seconds: seconds, sampleRate: rate)
+                    try await writeSilence(seconds: seconds, sampleRate: rate)
                 } else {
                     pendingPauseSeconds.append(seconds)
                 }
             case .speech(let segmentText, let voiceIndex, let emphasised):
+                if dialogue, let previous = lastVoiceIndex, previous != voiceIndex, !justPaused, let rate = targetSampleRate {
+                    // Natural ~450 ms conversational breath gap between speaker turns.
+                    try await writeSilence(seconds: 0.45, sampleRate: rate)
+                }
+                lastVoiceIndex = voiceIndex
+                justPaused = false
+
                 let voice = voices[min(voiceIndex, voices.count - 1)]
                 let synthesis = try await synthesizeLong(
                     text: segmentText,
@@ -415,69 +533,98 @@ extension TTSEngine {
                         if speechCount == 1 {
                             progress(current, total)
                         }
-                    }
+                    },
+                    onDetailedProgress: speechCount == 1 ? onDetailedProgress : nil
                 )
                 defer {
                     if !synthesis.fromCache {
                         try? FileManager.default.removeItem(at: synthesis.url)
                     }
                 }
-                let wav = try Data(contentsOf: synthesis.url)
-                guard let decoded = VoiceAudioProcessor.decodeWAV(wav) else {
-                    throw EngineError.generationFailed("Could not decode generated audio.")
-                }
-                let rate: Int
-                if let locked = targetSampleRate {
-                    rate = locked
-                } else {
-                    rate = decoded.sampleRate
-                    targetSampleRate = rate
+                let lockedRate = targetSampleRate
+                let segmentResult = try await Task.detached(priority: .userInitiated) { () -> (rate: Int, decodedRate: Int, samples: [Float], peak: Float) in
+                    let wav = try Data(contentsOf: synthesis.url)
+                    guard let decoded = VoiceAudioProcessor.decodeWAV(wav) else {
+                        throw EngineError.generationFailed("Could not decode generated audio.")
+                    }
+                    let rate = lockedRate ?? decoded.sampleRate
+                    var segmentSamples = decoded.samples
+                    if decoded.sampleRate != rate && rate > 0 {
+                        segmentSamples = VoiceAudioProcessor.resample(
+                            segmentSamples,
+                            factor: Double(decoded.sampleRate) / Double(rate)
+                        )
+                    }
+                    var segmentControls = controls
+                    var gain: Float = 1
+                    if emphasised {
+                        // Subtle, natural emphasis lift instead of jarring shift.
+                        segmentControls.speed = max(0.5, controls.speed * 0.95)
+                        segmentControls.pitchSemitones = min(6, controls.pitchSemitones + 0.8)
+                        gain = 1.15
+                    }
+                    var processed = VoiceAudioProcessor.apply(segmentControls, to: segmentSamples, sampleRate: rate)
+                    if gain != 1 {
+                        for i in processed.indices { processed[i] *= gain }
+                    }
+                    VoiceAudioProcessor.applyBoundaryFades(&processed, sampleRate: rate, milliseconds: 12)
+                    var localPeak: Float = 0
+                    for sample in processed where sample.isFinite {
+                        let mag = abs(sample)
+                        if mag > localPeak { localPeak = mag }
+                    }
+                    return (rate, decoded.sampleRate, processed, localPeak)
+                }.value
+
+                if targetSampleRate == nil {
+                    targetSampleRate = segmentResult.rate
                     for pauseSec in pendingPauseSeconds {
-                        try writeSilence(seconds: pauseSec, sampleRate: rate)
+                        try await writeSilence(seconds: pauseSec, sampleRate: segmentResult.rate)
                     }
                     pendingPauseSeconds.removeAll()
                 }
-                var segmentSamples = decoded.samples
-                if decoded.sampleRate != rate && rate > 0 {
-                    segmentSamples = VoiceAudioProcessor.resample(
-                        segmentSamples,
-                        factor: Double(decoded.sampleRate) / Double(rate)
-                    )
-                }
-                var segmentControls = controls
-                var gain: Float = 1
-                if emphasised {
-                    segmentControls.speed = max(0.5, controls.speed * 0.92)
-                    segmentControls.pitchSemitones = min(6, controls.pitchSemitones + 2)
-                    gain = 1.1
-                }
-                var processed = VoiceAudioProcessor.apply(segmentControls, to: segmentSamples)
-                if gain != 1 {
-                    for i in processed.indices { processed[i] *= gain }
-                }
-                for sample in processed where sample.isFinite {
-                    let mag = abs(sample)
-                    if mag > peak { peak = mag }
-                }
-                try processed.withUnsafeBufferPointer { buf in
-                    try rawHandle.write(contentsOf: Data(buffer: buf))
-                }
+                if segmentResult.peak > peak { peak = segmentResult.peak }
+                let processed = segmentResult.samples
+                try await Task.detached(priority: .userInitiated) {
+                    try processed.withUnsafeBufferPointer { buf in
+                        try rawHandle.write(contentsOf: Data(buffer: buf))
+                    }
+                }.value
                 sampleCount += processed.count
                 done += 1
                 progress(done, speechCount)
+
+                let elapsed = max(0.05, Date().timeIntervalSince(startedAt))
+                let generatedAudio = Double(sampleCount) / Double(max(1, segmentResult.rate))
+                let frac = Double(done) / Double(max(1, speechCount))
+                let eta: Double? = done < speechCount ? max(0, elapsed * (Double(speechCount - done) / Double(done))) : 0
+                onDetailedProgress?(GenerationProgress(
+                    fraction: min(done == speechCount ? 1.0 : 0.97, frac),
+                    chunkDone: done,
+                    chunkTotal: speechCount,
+                    generatedAudioSeconds: generatedAudio,
+                    estimatedTotalAudioSeconds: max(estTotalAudio, generatedAudio),
+                    elapsedSeconds: elapsed,
+                    etaSeconds: eta,
+                    speedRTFx: elapsed >= 1.0 ? (generatedAudio / elapsed) : nil
+                ))
             }
         }
         guard sampleCount > 0, let sampleRate = targetSampleRate else {
             throw EngineError.emptyAudio
         }
         try rawHandle.close()
-        let outURL = try Self.wavFile(
-            fromRawFloatFile: rawURL,
-            sampleCount: sampleCount,
-            peak: peak,
-            sampleRate: sampleRate,
-            prefix: "controlled"
-        )
+        let finalPeak = peak
+        let finalSampleCount = sampleCount
+        let outURL = try await Task.detached(priority: .userInitiated) {
+            try Self.wavFile(
+                fromRawFloatFile: rawURL,
+                sampleCount: finalSampleCount,
+                peak: finalPeak,
+                sampleRate: sampleRate,
+                prefix: "controlled"
+            )
+        }.value
         return (outURL, false)
     }
 }

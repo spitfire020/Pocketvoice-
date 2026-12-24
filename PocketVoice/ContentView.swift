@@ -3,13 +3,15 @@ import SwiftUI
 struct ContentView: View {
     @Environment(AppState.self) private var appState
     @AppStorage("hasSeenOnboarding") private var hasSeenOnboarding = false
-    @State private var showPlayer = false
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     var body: some View {
         tabContainer
             .tint(Theme.accent)
-            .sheet(isPresented: $showPlayer) {
+            .sheet(isPresented: Binding(
+                get: { appState.presentPlayer },
+                set: { appState.presentPlayer = $0 }
+            )) {
                 PlayerView()
                     .environment(appState)
             }
@@ -81,11 +83,15 @@ struct ContentView: View {
                 }
                 .frame(maxWidth: 860)
                 .frame(maxWidth: .infinity)
-                .nowPlayingBarInset(showPlayer: $showPlayer)
+                .nowPlayingBarInset()
             }
         } else {
             phoneTabs
         }
+    }
+
+    private var hasActiveAudio: Bool {
+        appState.player.playingKey != nil || appState.liveStream.isActive
     }
 
     @ViewBuilder
@@ -116,142 +122,240 @@ struct ContentView: View {
                     .tabItem { Label("Settings", systemImage: "gearshape.fill") }
                     .tag(AppTab.about)
             }
-            .tabViewBottomAccessory(isEnabled: appState.player.playingKey != nil) {
-                NowPlayingBar(useGlassChrome: true, onOpen: { showPlayer = true })
+            .tabViewBottomAccessory(isEnabled: hasActiveAudio) {
+                CompactAccessoryBar(onOpen: openNowPlaying)
             }
         } else {
             TabView(selection: selection) {
                 SpeakView()
-                    .nowPlayingBarInset(showPlayer: $showPlayer)
+                    .nowPlayingBarInset()
                     .tabItem { Label("Speak", systemImage: "text.bubble.fill") }
                     .tag(AppTab.speak)
 
                 CloneView()
-                    .nowPlayingBarInset(showPlayer: $showPlayer)
+                    .nowPlayingBarInset()
                     .tabItem { Label("Clone", systemImage: "person.wave.2.fill") }
                     .tag(AppTab.clone)
 
                 VoicesView()
-                    .nowPlayingBarInset(showPlayer: $showPlayer)
+                    .nowPlayingBarInset()
                     .tabItem { Label("Voices", systemImage: "person.2.wave.2.fill") }
                     .tag(AppTab.voices)
 
                 LibraryView()
-                    .nowPlayingBarInset(showPlayer: $showPlayer)
+                    .nowPlayingBarInset()
                     .tabItem { Label("Library", systemImage: "folder.fill") }
                     .tag(AppTab.library)
 
                 AboutView()
-                    .nowPlayingBarInset(showPlayer: $showPlayer)
+                    .nowPlayingBarInset()
                     .tabItem { Label("Settings", systemImage: "gearshape.fill") }
                     .tag(AppTab.about)
             }
         }
     }
+
+    private func openNowPlaying() {
+        if appState.player.playingKey != nil {
+            appState.presentPlayer = true
+        } else if appState.liveStream.isActive {
+            appState.selectedTab = .speak
+        }
+    }
+}
+
+@available(iOS 26.1, *)
+private struct CompactAccessoryBar: View {
+    @Environment(\.tabViewBottomAccessoryPlacement) private var placement
+    var onOpen: () -> Void
+
+    var body: some View {
+        NowPlayingBar(
+            useGlassChrome: true,
+            isInlinePlacement: placement == .inline,
+            onOpen: onOpen
+        )
+    }
 }
 
 private struct NowPlayingBarInset: ViewModifier {
     @Environment(AppState.self) private var appState
-    @Binding var showPlayer: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var hasActiveAudio: Bool {
+        appState.player.playingKey != nil || appState.liveStream.isActive
+    }
 
     func body(content: Content) -> some View {
         content
             .safeAreaInset(edge: .bottom) {
-                if appState.player.playingKey != nil {
-                    NowPlayingBar(onOpen: { showPlayer = true })
-                        .padding(.horizontal, 12)
-                        .padding(.bottom, 8)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                if hasActiveAudio {
+                    NowPlayingBar(onOpen: {
+                        if appState.player.playingKey != nil {
+                            appState.presentPlayer = true
+                        } else if appState.liveStream.isActive {
+                            appState.selectedTab = .speak
+                        }
+                    })
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 8)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
-            .animation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.85), value: appState.player.playingKey != nil)
+            .animation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.85), value: hasActiveAudio)
     }
 }
 
 private extension View {
-    func nowPlayingBarInset(showPlayer: Binding<Bool>) -> some View {
-        modifier(NowPlayingBarInset(showPlayer: showPlayer))
+    func nowPlayingBarInset() -> some View {
+        modifier(NowPlayingBarInset())
     }
 }
 
-/// Mini now-playing bar shown above the tab bar whenever a clip is loaded.
+/// Mini now-playing bar shown above the tab bar for both file playback and live streaming.
 struct NowPlayingBar: View {
     @Environment(AppState.self) private var appState
     var useGlassChrome = false
+    var isInlinePlacement = false
     var onOpen: () -> Void
 
+    private var isLive: Bool {
+        appState.player.playingKey == nil && appState.liveStream.isActive
+    }
+
+    private var activeIsPlaying: Bool {
+        isLive ? !appState.liveStream.isPaused : appState.player.isPlaying
+    }
+
+    private var activeTitle: String {
+        if isLive {
+            return appState.liveStream.nowPlayingTitle ?? "Streaming live…"
+        }
+        return appState.player.nowPlayingTitle ?? "Playing"
+    }
+
     private var safeDuration: Double {
-        let d = appState.player.duration
+        let d = isLive ? appState.liveStream.estimatedDuration : appState.player.duration
         return (d.isFinite && d > 0) ? d : 0
     }
 
     private var safeTime: Double {
-        let t = appState.player.currentTime
+        let t = isLive ? appState.liveStream.elapsedSeconds : appState.player.currentTime
         guard t.isFinite, t > 0 else { return 0 }
         return safeDuration > 0 ? min(t, safeDuration) : t
     }
 
     var body: some View {
         VStack(spacing: useGlassChrome ? 3 : 6) {
-        HStack(spacing: 10) {
-            Button(action: onOpen) {
-                HStack(spacing: 12) {
-                    WaveformView(isActive: appState.player.isPlaying, barCount: 12)
-                        .frame(width: 48)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(appState.player.nowPlayingTitle ?? "Playing")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                        if appState.player.playbackRate != 1 {
-                            Text(String(format: "%.2g×", appState.player.playbackRate))
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.secondary)
+            HStack(spacing: isInlinePlacement ? 6 : 8) {
+                Button(action: onOpen) {
+                    HStack(spacing: 10) {
+                        if !isInlinePlacement {
+                            WaveformView(isActive: activeIsPlaying, barCount: 10)
+                                .frame(width: 36)
                         }
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(activeTitle)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            if !isInlinePlacement {
+                                Text(subtitleText)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        Spacer(minLength: 4)
                     }
-                    Spacer()
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Now playing: \(appState.player.nowPlayingTitle ?? "Audio")")
-            .accessibilityHint("Opens full player")
-
-            Button {
-                if appState.player.isPlaying {
-                    appState.player.pause()
-                } else {
-                    appState.player.resume()
-                }
-            } label: {
-                Image(systemName: appState.player.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                    .font(.title2)
-                    .foregroundStyle(Theme.accent)
-                    .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
-            }
-            .accessibilityLabel(appState.player.isPlaying ? "Pause playback" : "Resume playback")
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Now playing: \(activeTitle)")
+                .accessibilityHint(isLive ? "Shows live speech generation" : "Opens full player")
 
-            Button {
-                appState.player.stop()
-            } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.title3)
-                    .foregroundStyle(.secondary)
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Rectangle())
+                if !isLive && !isInlinePlacement {
+                    Button {
+                        appState.player.skip(by: -15)
+                    } label: {
+                        Image(systemName: "gobackward.15")
+                            .font(.body)
+                            .foregroundStyle(.primary)
+                            .frame(minWidth: 36, minHeight: 40)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Skip back 15 seconds")
+                }
+
+                Button {
+                    if isLive {
+                        if appState.liveStream.isPaused {
+                            appState.liveStream.resume()
+                        } else {
+                            appState.liveStream.pause()
+                        }
+                    } else if appState.player.isPlaying {
+                        appState.player.pause()
+                    } else {
+                        appState.player.resume()
+                    }
+                } label: {
+                    Image(systemName: activeIsPlaying ? "pause.circle.fill" : "play.circle.fill")
+                        .font(.title2)
+                        .foregroundStyle(Theme.accent)
+                        .frame(minWidth: 40, minHeight: 40)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel(activeIsPlaying ? "Pause playback" : "Resume playback")
+
+                if !isLive && !isInlinePlacement {
+                    Button {
+                        appState.player.skip(by: 15)
+                    } label: {
+                        Image(systemName: "goforward.15")
+                            .font(.body)
+                            .foregroundStyle(.primary)
+                            .frame(minWidth: 36, minHeight: 40)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Skip forward 15 seconds")
+                }
+
+                Button {
+                    if isLive {
+                        appState.liveStream.stop()
+                    } else {
+                        appState.player.stop()
+                    }
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+                        .frame(minWidth: 36, minHeight: 40)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel(isLive ? "Stop live playback" : "Close player")
             }
-            .accessibilityLabel("Close player")
+            if !isInlinePlacement {
+                ProgressView(value: safeDuration > 0 ? min(max(safeTime / safeDuration, 0), 1) : 0)
+                    .tint(Theme.accent)
+                    .accessibilityLabel("Playback progress")
+                    .accessibilityValue("\(Int(safeTime)) of \(Int(safeDuration)) seconds")
+            }
         }
-        ProgressView(value: safeDuration > 0 ? min(max(safeTime / safeDuration, 0), 1) : 0)
-            .tint(Theme.accent)
-            .accessibilityLabel("Playback progress")
-            .accessibilityValue("\(Int(safeTime)) of \(Int(safeDuration)) seconds")
-        }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, isInlinePlacement ? 10 : 12)
         .padding(.vertical, useGlassChrome ? 2 : 8)
         .modifier(NowPlayingBackground(useGlassChrome: useGlassChrome))
+    }
+
+    private var subtitleText: String {
+        if isLive {
+            return appState.liveStream.isPaused ? "Live · Paused" : "Live stream"
+        }
+        if appState.player.playbackRate != 1 {
+            return String(format: "%.2g× · Tap for player", appState.player.playbackRate)
+        }
+        return "Tap for player & transcript"
     }
 }
 
@@ -458,13 +562,22 @@ struct OnboardingView: View {
                     Text("One-time download over Wi-Fi is recommended (\(appState.engine.precision.shortTitle)). You can keep exploring while it finishes; generation unlocks when it's ready.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
+                    Button("Cancel download", role: .destructive) {
+                        appState.engine.cancelPrepare()
+                    }
+                    .font(.caption.weight(.semibold))
                 case .loading:
                     HStack(spacing: 12) {
                         ProgressView()
                         Text("Loading on-device model…")
                             .font(.headline)
+                        Spacer()
+                        Button("Cancel", role: .destructive) {
+                            appState.engine.cancelPrepare()
+                        }
+                        .font(.caption.weight(.semibold))
                     }
-                    Text("Download complete. Compiling and loading CoreML models takes a few seconds on first launch.")
+                    Text("Download complete. Compiling and loading CoreML models can take up to a minute on first launch.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 case .failed(let message):
@@ -539,6 +652,10 @@ struct ModelStatusView: View {
                                 .monospacedDigit()
                                 .foregroundStyle(Theme.accent)
                         }
+                        Button("Cancel", role: .destructive) {
+                            appState.engine.cancelPrepare()
+                        }
+                        .font(.caption.weight(.semibold))
                     }
                     if let progress = appState.engine.downloadProgress {
                         ProgressView(value: progress)
@@ -560,11 +677,15 @@ struct ModelStatusView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Loading on-device model…")
                             .font(.subheadline.weight(.semibold))
-                        Text("Download finished — warming up CoreML models.")
+                        Text("Warming up CoreML models — can take up to a minute on first launch.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
+                    Button("Cancel", role: .destructive) {
+                        appState.engine.cancelPrepare()
+                    }
+                    .font(.caption.weight(.semibold))
                 }
             }
             .accessibilityElement(children: .combine)

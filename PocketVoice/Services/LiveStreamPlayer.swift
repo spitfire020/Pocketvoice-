@@ -10,7 +10,11 @@ import Observation
 @MainActor
 final class LiveStreamPlayer {
     private(set) var isActive = false
+    private(set) var isPaused = false
     private(set) var nowPlayingTitle: String?
+    private(set) var nowPlayingSubtitle: String?
+    private(set) var elapsedSeconds: TimeInterval = 0
+    private(set) var estimatedDuration: TimeInterval = 0
     var errorMessage: String?
 
     @ObservationIgnored private let sampleRate: Double = 24_000
@@ -23,6 +27,8 @@ final class LiveStreamPlayer {
     @ObservationIgnored private var scheduledCount = 0
     @ObservationIgnored private var hasStartedNode = false
     @ObservationIgnored private var didFinishScheduling = false
+    @ObservationIgnored private var progressTimer: Timer?
+    @ObservationIgnored private var tailWatchdog: Task<Void, Never>?
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
 
     init() {
@@ -30,6 +36,8 @@ final class LiveStreamPlayer {
     }
 
     deinit {
+        progressTimer?.invalidate()
+        tailWatchdog?.cancel()
         playerNode?.stop()
         engine?.stop()
         for observer in observers {
@@ -40,7 +48,7 @@ final class LiveStreamPlayer {
     /// Prepares the audio session and `AVAudioEngine` for a new stream.
     /// Returns `false` if audio output could not start (synthesis can still continue).
     @discardableResult
-    func start(title: String, subtitle: String? = nil) -> Bool {
+    func start(title: String, subtitle: String? = nil, estimatedDuration: TimeInterval = 0) -> Bool {
         stop(deactivateSession: false)
         errorMessage = nil
 
@@ -74,9 +82,14 @@ final class LiveStreamPlayer {
             self.hasStartedNode = false
             self.didFinishScheduling = false
             self.isActive = true
+            self.isPaused = false
+            self.elapsedSeconds = 0
+            self.estimatedDuration = estimatedDuration.isFinite ? max(0, estimatedDuration) : 0
             self.nowPlayingTitle = title
+            self.nowPlayingSubtitle = subtitle
 
-            updateNowPlayingInfo(title: title, subtitle: subtitle)
+            startProgressTimer()
+            updateNowPlayingInfo()
             return true
         } catch {
             localNode.stop()
@@ -85,6 +98,40 @@ final class LiveStreamPlayer {
             stop(deactivateSession: true)
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             return false
+        }
+    }
+
+    func updateEstimatedDuration(_ seconds: TimeInterval) {
+        guard isActive, seconds.isFinite, seconds >= 0 else { return }
+        estimatedDuration = max(estimatedDuration, seconds)
+    }
+
+    func pause() {
+        guard isActive, !isPaused else { return }
+        isPaused = true
+        playerNode?.pause()
+        stopProgressTimer()
+        updateNowPlayingInfo()
+    }
+
+    func resume() {
+        guard isActive, isPaused else { return }
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .spokenAudio)
+            try session.setActive(true)
+            if engine?.isRunning != true {
+                try engine?.start()
+            }
+            isPaused = false
+            if hasStartedNode || didFinishScheduling {
+                hasStartedNode = true
+                playerNode?.play()
+            }
+            startProgressTimer()
+            updateNowPlayingInfo()
+        } catch {
+            errorMessage = "Could not resume live playback: \(error.localizedDescription)"
         }
     }
 
@@ -121,13 +168,14 @@ final class LiveStreamPlayer {
             }
         }
 
-        if !hasStartedNode && scheduledCount >= prebufferFrames {
+        if !isPaused && !hasStartedNode && scheduledCount >= prebufferFrames {
             hasStartedNode = true
             playerNode.play()
         }
     }
 
     /// Signals that no more frames will arrive; lets the buffered tail finish playing.
+    /// Includes a watchdog timeout so route/engine glitches never leave UI stuck.
     func finishScheduling() {
         guard isActive else { return }
         didFinishScheduling = true
@@ -135,9 +183,35 @@ final class LiveStreamPlayer {
             stop(deactivateSession: true)
             return
         }
-        if !hasStartedNode, let playerNode {
+        if !isPaused && !hasStartedNode, let playerNode {
             hasStartedNode = true
             playerNode.play()
+        }
+        let token = sessionToken
+        tailWatchdog?.cancel()
+        let remainingSeconds = max(3.0, Double(inFlightBuffers) * 0.09 + 3.0)
+        tailWatchdog = Task { [weak self] in
+            var waited: Double = 0
+            while waited < remainingSeconds {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard !Task.isCancelled else { return }
+                let stillPaused = await MainActor.run { [weak self] in
+                    guard let self, self.sessionToken == token, self.isActive else { return false }
+                    return self.isPaused
+                }
+                if !stillPaused {
+                    waited += 0.5
+                }
+                let active = await MainActor.run { [weak self] in
+                    guard let self else { return false }
+                    return self.sessionToken == token && self.isActive
+                }
+                if !active { return }
+            }
+            await MainActor.run { [weak self] in
+                guard let self, self.sessionToken == token, self.isActive else { return }
+                self.stop(deactivateSession: true)
+            }
         }
     }
 
@@ -150,7 +224,15 @@ final class LiveStreamPlayer {
         hasStartedNode = false
         didFinishScheduling = false
         isActive = false
+        isPaused = false
+        elapsedSeconds = 0
+        estimatedDuration = 0
         nowPlayingTitle = nil
+        nowPlayingSubtitle = nil
+
+        stopProgressTimer()
+        tailWatchdog?.cancel()
+        tailWatchdog = nil
 
         playerNode?.stop()
         engine?.stop()
@@ -160,17 +242,46 @@ final class LiveStreamPlayer {
 
         if wasActive {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            NowPlayingActivity.shared.update(title: nil, isPlaying: false, elapsed: 0, duration: 0, clipKey: nil)
         }
         if deactivateSession && wasActive {
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         }
     }
 
-    private func updateNowPlayingInfo(title: String, subtitle: String?) {
+    private func startProgressTimer() {
+        stopProgressTimer()
+        progressTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isActive, !self.isPaused, self.hasStartedNode else { return }
+                self.elapsedSeconds += 0.25
+                if self.estimatedDuration > 0 && self.elapsedSeconds > self.estimatedDuration {
+                    self.estimatedDuration = self.elapsedSeconds
+                }
+            }
+        }
+    }
+
+    private func stopProgressTimer() {
+        progressTimer?.invalidate()
+        progressTimer = nil
+    }
+
+    private func updateNowPlayingInfo() {
+        let title = nowPlayingTitle ?? "PocketVoice"
+        NowPlayingActivity.shared.update(
+            title: title,
+            isPlaying: !isPaused,
+            elapsed: elapsedSeconds,
+            duration: max(estimatedDuration, elapsedSeconds),
+            clipKey: "live-stream"
+        )
         MPNowPlayingInfoCenter.default().nowPlayingInfo = [
             MPMediaItemPropertyTitle: title,
-            MPMediaItemPropertyArtist: subtitle ?? "PocketVoice · Live",
-            MPNowPlayingInfoPropertyPlaybackRate: 1.0,
+            MPMediaItemPropertyArtist: nowPlayingSubtitle ?? "PocketVoice · Live",
+            MPMediaItemPropertyPlaybackDuration: max(estimatedDuration, elapsedSeconds),
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: elapsedSeconds,
+            MPNowPlayingInfoPropertyPlaybackRate: isPaused ? 0.0 : 1.0,
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
         ]
     }
@@ -201,7 +312,7 @@ final class LiveStreamPlayer {
                 guard let self, self.isActive, let rawReason,
                       let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason) else { return }
                 if reason == .oldDeviceUnavailable {
-                    self.stop(deactivateSession: true)
+                    self.pause()
                 }
             }
         }
