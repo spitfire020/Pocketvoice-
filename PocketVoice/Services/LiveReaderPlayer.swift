@@ -54,6 +54,13 @@ final class LiveReaderPlayer {
     private(set) var isFinished = false
     private(set) var title = "PocketVoice"
     var errorMessage: String?
+    /// Sleep timer: wall-clock end (nil = off). Volume fades over the
+    /// last `ReaderSleepFade.fadeDuration` seconds, then playback pauses.
+    private(set) var sleepTimerEndsAt: Date?
+    /// Sleep at a sentence boundary instead of a time: pause when
+    /// playback would advance to (or past) this sentence index.
+    private(set) var sleepStopAtSentence: Int?
+    var isSleepTimerActive: Bool { sleepTimerEndsAt != nil || sleepStopAtSentence != nil }
 
     /// Playback rate applies immediately (time-pitch node), unlike
     /// generation settings which apply from the next unplayed sentence.
@@ -105,7 +112,12 @@ final class LiveReaderPlayer {
     @ObservationIgnored private var scheduledIndex: Int?
     @ObservationIgnored private var baseOffsetSeconds: Double = 0
     @ObservationIgnored private var positionTimer: Timer?
+    @ObservationIgnored private var sleepTimer: Timer?
     @ObservationIgnored private var wantsPlayback = false
+    /// Per-sentence generation token, bumped by selective invalidation
+    /// (pronunciation edits) so stale in-flight audio is discarded only
+    /// for the sentences that actually contain the changed word.
+    @ObservationIgnored private var sentenceGenerationTokens: [Int: Int] = [:]
 
     // MARK: - Derived progress (three-zone scrubber)
 
@@ -214,6 +226,8 @@ final class LiveReaderPlayer {
         }
         cacheDirectory = nil
         sentenceVersions.removeAll()
+        sentenceGenerationTokens.removeAll()
+        clearSleepTimer(restoreVolume: false)
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
     }
 
@@ -264,6 +278,7 @@ final class LiveReaderPlayer {
         isFinished = false
         isPlaying = false
         if autoplay { wantsPlayback = true }
+        if !wantsPlayback { isBuffering = false }
         priorityIndex = index
         kickGeneration()
         playCurrentIfReady()
@@ -272,6 +287,132 @@ final class LiveReaderPlayer {
 
     func next() { seek(toSentence: min(sentences.count - 1, currentIndex + 1)) }
     func previous() { seek(toSentence: max(0, currentIndex - 1)) }
+
+    /// Jump (search match, bookmark, chapter) without changing whether
+    /// playback is running: a paused reader stays paused at the target,
+    /// a playing/buffering reader keeps playing from there.
+    func seekPreservingPlayState(toSentence index: Int) {
+        seek(toSentence: index, autoplay: wantsPlayback)
+    }
+
+    /// Skip by seconds, landing on the sentence that contains the target
+    /// time (sentence granularity is the reader's seek unit).
+    func skip(bySeconds seconds: Double) {
+        guard !sentences.isEmpty, totalDuration > 0 else { return }
+        let target = min(totalDuration, max(0, elapsedDuration + seconds))
+        seekPreservingPlayState(toSentence: sentenceIndex(forFraction: target / totalDuration))
+    }
+
+    // MARK: - Sleep timer
+
+    /// Minutes-based sleep timer with a volume fade. `nil` cancels and
+    /// restores full volume immediately.
+    func setSleepTimer(minutes: Int?) {
+        clearSleepTimer(restoreVolume: true)
+        guard let minutes, minutes > 0 else { return }
+        let ends = Date().addingTimeInterval(TimeInterval(minutes * 60))
+        sleepTimerEndsAt = ends
+        sleepTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.sleepTimerEndsAt == ends else { return }
+                self.updateSleepFade()
+                if Date() >= ends {
+                    self.pause()
+                    self.clearSleepTimer(restoreVolume: true)
+                }
+            }
+        }
+    }
+
+    /// Pause when playback reaches `index` (end of chapter / document).
+    func setSleepTimer(stopAtSentence index: Int) {
+        clearSleepTimer(restoreVolume: true)
+        guard sentences.indices.contains(index) || index == sentences.count else { return }
+        sleepStopAtSentence = index
+    }
+
+    func cancelSleepTimer() { clearSleepTimer(restoreVolume: true) }
+
+    private func clearSleepTimer(restoreVolume: Bool) {
+        sleepTimer?.invalidate()
+        sleepTimer = nil
+        sleepTimerEndsAt = nil
+        sleepStopAtSentence = nil
+        if restoreVolume {
+            audioEngine?.mainMixerNode.outputVolume = 1
+        }
+    }
+
+    private func updateSleepFade() {
+        let volume = ReaderSleepFade.volume(endsAt: sleepTimerEndsAt)
+        if let mixer = audioEngine?.mainMixerNode, mixer.outputVolume != volume {
+            mixer.outputVolume = volume
+        }
+    }
+
+    // MARK: - Remote commands (MPRemoteCommandCenter via AudioPlayer)
+
+    /// Handles a lock-screen / Control Centre / headset command routed
+    /// here by `AudioPlayer` (the single owner of the remote-command
+    /// targets). Returns true when the reader consumed the command.
+    func handleRemoteCommand(_ action: AudioPlayer.ReaderRemoteAction) -> Bool {
+        guard !sentences.isEmpty else { return false }
+        switch action {
+        case .play:
+            if isFinished { seek(toSentence: 0) } else { resume() }
+        case .pause:
+            pause()
+        case .togglePlayPause:
+            togglePlayPause()
+        case .nextTrack:
+            next()
+        case .previousTrack:
+            previous()
+        case .skipForward(let seconds):
+            skip(bySeconds: seconds)
+        case .skipBackward(let seconds):
+            skip(bySeconds: -seconds)
+        case .changePosition(let seconds):
+            guard totalDuration > 0 else { return false }
+            seekPreservingPlayState(
+                toSentence: sentenceIndex(forFraction: seconds / totalDuration))
+        case .changeRate(let rate):
+            playbackRate = rate
+        }
+        return true
+    }
+
+    // MARK: - Pronunciation selective invalidation
+
+    /// A pronunciation entry changed: regenerate only the unplayed
+    /// sentences that contain the changed word(s). Played/current audio
+    /// and unrelated buffered sentences are untouched. Returns the
+    /// invalidated sentence indices.
+    @discardableResult
+    func invalidateUnplayedSentences(containingWords words: [String]) -> [Int] {
+        let affected = ReaderPronunciation.unplayedIndices(
+            containingAnyOf: words,
+            sentences: sentences.map(\.text),
+            currentIndex: currentIndex
+        )
+        guard !affected.isEmpty else { return [] }
+        for index in affected {
+            sentenceGenerationTokens[index, default: 0] += 1
+            if isReady(index) || states[index] == .failed {
+                states[index] = .pending
+                if let file = sentenceFiles[index] {
+                    try? FileManager.default.removeItem(at: file)
+                }
+                sentenceFiles[index] = nil
+                sampleCounts[index] = nil
+                sentenceVersions[index] = nil
+            }
+            // A sentence generating right now keeps its .generating state;
+            // its token mismatch discards the stale result on completion.
+        }
+        kickGeneration()
+        return affected
+    }
 
     // MARK: - Settings (apply to unplayed sentences only)
 
@@ -371,6 +512,7 @@ final class LiveReaderPlayer {
         generatingIndex = index
         states[index] = .generating
         let versionAtStart = settingsVersion
+        let tokenAtStart = sentenceGenerationTokens[index, default: 0]
         let sentence = sentences[index]
         let voice = (settings.dialogue && index % 2 == 1) ? settings.secondVoice : settings.voice
         let (spokenText, pauseSeconds) = Self.stripMarkup(sentence.text)
@@ -391,6 +533,12 @@ final class LiveReaderPlayer {
             // Settings changed while generating an unplayed sentence: discard
             // stale audio; the loop will regenerate it with new settings.
             if versionAtStart != settingsVersion, index > currentIndex {
+                states[index] = .pending
+                return
+            }
+            // Pronunciation edit invalidated this sentence mid-generation.
+            if tokenAtStart != sentenceGenerationTokens[index, default: 0],
+               index > currentIndex {
                 states[index] = .pending
                 return
             }
@@ -569,6 +717,7 @@ final class LiveReaderPlayer {
 
     private func activateSession() {
         ensureAudioEngine()
+        updateSleepFade()
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .spokenAudio)
         try? session.setActive(true)
@@ -637,6 +786,25 @@ final class LiveReaderPlayer {
 
     private func advanceAfterSentence(_ index: Int) {
         guard index == currentIndex else { return }
+        if let stopAt = sleepStopAtSentence, index + 1 >= stopAt {
+            // End-of-chapter sleep timer: pause on the boundary instead
+            // of starting the next chapter.
+            sleepStopAtSentence = nil
+            if index + 1 < sentences.count {
+                currentIndex = index + 1
+                positionInSentence = 0
+            } else {
+                isFinished = true
+                positionInSentence = duration(of: index)
+            }
+            wantsPlayback = false
+            isPlaying = false
+            isBuffering = false
+            positionTimer?.invalidate()
+            positionTimer = nil
+            updateNowPlaying()
+            return
+        }
         if index + 1 < sentences.count {
             currentIndex = index + 1
             positionInSentence = 0

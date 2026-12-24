@@ -213,3 +213,137 @@ final class SprintAReliabilityTests: XCTestCase {
             0..<0)
     }
 }
+
+final class SprintBReaderTests: XCTestCase {
+    func testSearchMatchesCountOffsetsAndWrap() {
+        let sentences = [
+            "PocketVoice reads aloud.",
+            "Offline pocketvoice, always pocketvoice.",
+            "Nothing here.",
+        ]
+        let matches = ReaderSearch.matches(query: "pocketvoice", sentences: sentences)
+        XCTAssertEqual(matches.count, 3)
+        XCTAssertEqual(matches.map(\.sentenceIndex), [0, 1, 1])
+        XCTAssertEqual(matches[0].startOffset, 0)
+        XCTAssertEqual(matches[0].endOffset, 11)
+        XCTAssertTrue(ReaderSearch.matches(query: "  ", sentences: sentences).isEmpty)
+        XCTAssertTrue(ReaderSearch.matches(query: "absent", sentences: sentences).isEmpty)
+
+        XCTAssertEqual(ReaderSearch.steppedIndex(current: nil, count: 3, forward: true), 0)
+        XCTAssertEqual(ReaderSearch.steppedIndex(current: nil, count: 3, forward: false), 2)
+        XCTAssertEqual(ReaderSearch.steppedIndex(current: 2, count: 3, forward: true), 0)
+        XCTAssertEqual(ReaderSearch.steppedIndex(current: 0, count: 3, forward: false), 2)
+        XCTAssertNil(ReaderSearch.steppedIndex(current: nil, count: 0, forward: true))
+    }
+
+    func testChapterDetectionMapsToSentences() {
+        let text = """
+        # Introduction
+        Hello world. This is the start.
+
+        Chapter 2: Deeper Dive
+        We go deeper now. More detail follows.
+
+        THE LONG ROAD HOME
+        The final stretch begins.
+        """
+        let sentences = [
+            "Introduction", "Hello world.", "This is the start.",
+            "Chapter 2: Deeper Dive", "We go deeper now.", "More detail follows.",
+            "THE LONG ROAD HOME", "The final stretch begins.",
+        ]
+        let chapters = ReaderContents.chapters(text: text, sentences: sentences)
+        XCTAssertEqual(chapters.map(\.title),
+                       ["Introduction", "Chapter 2: Deeper Dive", "THE LONG ROAD HOME"])
+        XCTAssertEqual(chapters.map(\.sentenceIndex), [0, 3, 6])
+        XCTAssertEqual(ReaderContents.nextChapterStart(after: 1, chapters: chapters), 3)
+        XCTAssertEqual(ReaderContents.nextChapterStart(after: 3, chapters: chapters), 6)
+        XCTAssertNil(ReaderContents.nextChapterStart(after: 7, chapters: chapters))
+
+        // Body lines are not headings.
+        XCTAssertNil(ReaderContents.headingTitle(in: "This is an ordinary sentence."))
+        XCTAssertNil(ReaderContents.headingTitle(in: "She said chapter and verse about it."))
+        XCTAssertEqual(ReaderContents.headingTitle(in: "## Methods"), "Methods")
+        XCTAssertEqual(ReaderContents.headingTitle(in: "3. Arrival"), "3. Arrival")
+        XCTAssertNil(ReaderContents.headingTitle(in: "3. This numbered sentence ends here."))
+    }
+
+    func testAppearancePersistenceAndClamping() {
+        var appearance = ReaderAppearance()
+        appearance.fontSize = 99
+        appearance.lineSpacingFactor = 0.5
+        appearance.fontDesign = .sans
+        appearance.theme = .sepia
+        appearance.highlightMode = .sentence
+        appearance.dimPlayedSentences = false
+
+        let restored = ReaderAppearance(rawValue: appearance.rawValue)
+        XCTAssertEqual(restored?.fontSize, 30)
+        XCTAssertEqual(restored?.lineSpacingFactor, 1.1)
+        XCTAssertEqual(restored?.fontDesign, .sans)
+        XCTAssertEqual(restored?.theme, .sepia)
+        XCTAssertEqual(restored?.highlightMode, .sentence)
+        XCTAssertEqual(restored?.dimPlayedSentences, false)
+        XCTAssertNil(ReaderAppearance(rawValue: "not json"))
+        XCTAssertEqual(ReaderAppearance().lineSpacing(forRenderedSize: 20), 6.4, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testBookmarkStoreTogglePersistAndDocumentID() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ReaderBookmarkTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("reader-bookmarks.json")
+
+        let docA = ReaderBookmarkStore.documentID(title: "Doc", text: "One. Two. Three.")
+        let docB = ReaderBookmarkStore.documentID(title: "Doc", text: "One. Two. Changed.")
+        XCTAssertNotEqual(docA, docB)
+        XCTAssertEqual(docA, ReaderBookmarkStore.documentID(title: "Doc", text: "One. Two. Three."))
+
+        let store = ReaderBookmarkStore(fileURL: file)
+        XCTAssertTrue(store.toggle(documentID: docA, sentenceIndex: 2, snippet: "Three."))
+        XCTAssertTrue(store.toggle(documentID: docA, sentenceIndex: 0, snippet: "One."))
+        XCTAssertEqual(store.bookmarks(for: docA).map(\.sentenceIndex), [0, 2])
+        XCTAssertTrue(store.isBookmarked(documentID: docA, sentenceIndex: 2))
+        XCTAssertFalse(store.toggle(documentID: docA, sentenceIndex: 2, snippet: "Three."))
+
+        // A fresh store over the same file sees the persisted bookmark.
+        let reloaded = ReaderBookmarkStore(fileURL: file)
+        XCTAssertEqual(reloaded.bookmarks(for: docA).map(\.sentenceIndex), [0])
+        XCTAssertEqual(reloaded.bookmarks(for: docA).first?.snippet, "One.")
+        XCTAssertTrue(reloaded.bookmarks(for: docB).isEmpty)
+    }
+
+    func testPronunciationInvalidationIsSelectiveAndUnplayedOnly() {
+        let sentences = [
+            "Siobhan arrived early.",      // played (index 0)
+            "The reader is here now.",     // current (index 1)
+            "Siobhan smiled at the crowd.",// unplayed, contains word
+            "Siobhans are many.",          // unplayed, different word
+            "Then SIOBHAN left.",          // unplayed, case-insensitive
+        ]
+        let affected = ReaderPronunciation.unplayedIndices(
+            containingAnyOf: ["Siobhan"], sentences: sentences, currentIndex: 1)
+        XCTAssertEqual(affected, [2, 4])
+        XCTAssertTrue(ReaderPronunciation.unplayedIndices(
+            containingAnyOf: [], sentences: sentences, currentIndex: 1).isEmpty)
+        XCTAssertTrue(ReaderPronunciation.sentence("A well-known name.", containsWord: "well-known"))
+        XCTAssertFalse(ReaderPronunciation.sentence("Namesake.", containsWord: "name"))
+    }
+
+    func testSleepFadeVolume() {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        XCTAssertEqual(ReaderSleepFade.volume(endsAt: nil, now: now), 1)
+        XCTAssertEqual(
+            ReaderSleepFade.volume(endsAt: now.addingTimeInterval(600), now: now), 1)
+        XCTAssertEqual(
+            ReaderSleepFade.volume(endsAt: now.addingTimeInterval(30), now: now), 1)
+        XCTAssertEqual(
+            ReaderSleepFade.volume(endsAt: now.addingTimeInterval(15), now: now),
+            0.5, accuracy: 0.001)
+        XCTAssertEqual(ReaderSleepFade.volume(endsAt: now, now: now), 0)
+        XCTAssertEqual(
+            ReaderSleepFade.volume(endsAt: now.addingTimeInterval(-5), now: now), 0)
+    }
+}

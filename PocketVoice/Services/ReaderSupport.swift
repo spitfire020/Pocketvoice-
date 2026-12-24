@@ -1,0 +1,424 @@
+import Foundation
+import Observation
+import SwiftUI
+
+/// Sprint B reader support: appearance, search, contents/chapters,
+/// bookmarks, pronunciation invalidation and sleep-fade maths. The pure
+/// helpers here are unit-tested; the view/player own the live state.
+
+// MARK: - Appearance (persisted)
+
+struct ReaderAppearance: Codable, Equatable {
+    enum FontDesign: String, Codable, CaseIterable, Identifiable {
+        case serif, sans, rounded
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .serif: return "Serif"
+            case .sans: return "Sans"
+            case .rounded: return "Rounded"
+            }
+        }
+        var swiftUIDesign: Font.Design {
+            switch self {
+            case .serif: return .serif
+            case .sans: return .default
+            case .rounded: return .rounded
+            }
+        }
+    }
+
+    enum ReaderTheme: String, Codable, CaseIterable, Identifiable {
+        case system, light, dark, sepia
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .system: return "System"
+            case .light: return "Light"
+            case .dark: return "Dark"
+            case .sepia: return "Sepia"
+            }
+        }
+        /// Colour scheme to force, if any. Sepia is a light paper theme.
+        var forcedColorScheme: ColorScheme? {
+            switch self {
+            case .system: return nil
+            case .light, .sepia: return .light
+            case .dark: return .dark
+            }
+        }
+    }
+
+    enum HighlightMode: String, Codable, CaseIterable, Identifiable {
+        case word, sentence, off
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .word: return "Word"
+            case .sentence: return "Sentence"
+            case .off: return "Off"
+            }
+        }
+    }
+
+    /// Base point size before Dynamic Type scaling (16...30).
+    var fontSize: Double = 20
+    /// Line-height factor (1.1...2.0); 1.32 matches the pre-Sprint-B look.
+    var lineSpacingFactor: Double = 1.32
+    var fontDesign: FontDesign = .serif
+    var theme: ReaderTheme = .system
+    var highlightMode: HighlightMode = .word
+    var dimPlayedSentences: Bool = true
+
+    var clamped: ReaderAppearance {
+        var copy = self
+        copy.fontSize = fontSize.isFinite ? min(30, max(16, fontSize)) : 20
+        copy.lineSpacingFactor = lineSpacingFactor.isFinite
+            ? min(2.0, max(1.1, lineSpacingFactor)) : 1.32
+        return copy
+    }
+
+    /// SwiftUI `lineSpacing` (extra points between lines) for a rendered size.
+    func lineSpacing(forRenderedSize size: CGFloat) -> CGFloat {
+        size * CGFloat(max(0, clamped.lineSpacingFactor - 1))
+    }
+}
+
+/// Lets `@AppStorage` persist `ReaderAppearance` as JSON in UserDefaults.
+extension ReaderAppearance: RawRepresentable {
+    init?(rawValue: String) {
+        guard let data = rawValue.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode(ReaderAppearance.self, from: data)
+        else { return nil }
+        self = decoded.clamped
+    }
+
+    var rawValue: String {
+        guard let data = try? JSONEncoder().encode(clamped),
+              let string = String(data: data, encoding: .utf8)
+        else { return "{}" }
+        return string
+    }
+}
+
+// MARK: - Search in text
+
+struct ReaderSearchMatch: Identifiable, Equatable {
+    /// Global match ordinal (0-based) across the whole document.
+    let id: Int
+    let sentenceIndex: Int
+    /// Character offsets inside the sentence text.
+    let startOffset: Int
+    let endOffset: Int
+}
+
+enum ReaderSearch {
+    /// All case/diacritic-insensitive occurrences of `query`, in reading
+    /// order. A query shorter than one non-space character matches nothing.
+    static func matches(query: String, sentences: [String]) -> [ReaderSearchMatch] {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else { return [] }
+        var out: [ReaderSearchMatch] = []
+        for (sentenceIndex, sentence) in sentences.enumerated() {
+            var searchRange = sentence.startIndex..<sentence.endIndex
+            while let found = sentence.range(
+                of: needle,
+                options: [.caseInsensitive, .diacriticInsensitive],
+                range: searchRange
+            ) {
+                out.append(ReaderSearchMatch(
+                    id: out.count,
+                    sentenceIndex: sentenceIndex,
+                    startOffset: sentence.distance(from: sentence.startIndex, to: found.lowerBound),
+                    endOffset: sentence.distance(from: sentence.startIndex, to: found.upperBound)
+                ))
+                // Advance past this match; guard against zero-width matches.
+                let next = found.upperBound > found.lowerBound
+                    ? found.upperBound
+                    : sentence.index(after: found.lowerBound)
+                guard next < sentence.endIndex else { break }
+                searchRange = next..<sentence.endIndex
+            }
+        }
+        return out
+    }
+
+    /// Next/previous match ordinal with wrap-around. `current` may be nil
+    /// (nothing selected yet): next selects the first, previous the last.
+    static func steppedIndex(current: Int?, count: Int, forward: Bool) -> Int? {
+        guard count > 0 else { return nil }
+        guard let current, (0..<count).contains(current) else {
+            return forward ? 0 : count - 1
+        }
+        return forward ? (current + 1) % count : (current - 1 + count) % count
+    }
+}
+
+// MARK: - Contents / chapter & heading detection
+
+struct ReaderChapter: Identifiable, Equatable {
+    let id: Int
+    let title: String
+    /// Sentence index playback jumps to.
+    let sentenceIndex: Int
+}
+
+enum ReaderContents {
+    /// Detect chapters/headings in the raw text and map each to the
+    /// sentence that starts it. Recognises Markdown headings,
+    /// "Chapter/Part/Section/Book N…", numbered headings ("3. Arrival"),
+    /// and short ALL-CAPS lines. Heading text is matched against the
+    /// split sentences (normalised), falling back to the character
+    /// fraction of the heading in the document.
+    static func chapters(text: String, sentences: [String]) -> [ReaderChapter] {
+        guard !sentences.isEmpty else { return [] }
+        let normalizedSentences = sentences.map(normalize)
+        var chapters: [ReaderChapter] = []
+        var seenSentenceIndices = Set<Int>()
+        var charOffset = 0
+        let totalChars = max(1, text.count)
+
+        for rawLine in text.components(separatedBy: .newlines) {
+            defer { charOffset += rawLine.count + 1 }
+            guard let title = headingTitle(in: rawLine) else { continue }
+            let normalizedTitle = normalize(title)
+            guard !normalizedTitle.isEmpty else { continue }
+            let sentenceIndex: Int
+            if let exact = normalizedSentences.firstIndex(where: {
+                $0 == normalizedTitle || $0.hasPrefix(normalizedTitle + " ")
+                    || $0.hasPrefix(normalizedTitle + ".")
+                    || $0.hasPrefix(normalizedTitle + ":")
+            }) {
+                sentenceIndex = exact
+            } else if let containing = normalizedSentences.firstIndex(where: {
+                $0.contains(normalizedTitle)
+            }) {
+                sentenceIndex = containing
+            } else {
+                let fraction = Double(charOffset) / Double(totalChars)
+                sentenceIndex = min(
+                    sentences.count - 1,
+                    max(0, Int((fraction * Double(sentences.count)).rounded(.down)))
+                )
+            }
+            guard !seenSentenceIndices.contains(sentenceIndex) else { continue }
+            seenSentenceIndices.insert(sentenceIndex)
+            chapters.append(ReaderChapter(
+                id: chapters.count, title: title, sentenceIndex: sentenceIndex))
+        }
+        return chapters.sorted { $0.sentenceIndex < $1.sentenceIndex }
+            .enumerated()
+            .map { ReaderChapter(id: $0.offset, title: $0.element.title,
+                                 sentenceIndex: $0.element.sentenceIndex) }
+    }
+
+    /// The heading title for a line, or nil if the line is body text.
+    static func headingTitle(in rawLine: String) -> String? {
+        let line = rawLine.trimmingCharacters(in: .whitespaces)
+        guard line.count >= 2, line.count <= 90 else { return nil }
+
+        // Markdown: # … ######
+        if line.hasPrefix("#") {
+            let stripped = line.drop(while: { $0 == "#" })
+            guard stripped.first?.isWhitespace == true else { return nil }
+            let title = stripped.trimmingCharacters(in: .whitespaces)
+            return title.isEmpty ? nil : title
+        }
+
+        let lower = line.lowercased()
+        // Chapter 2, Part IV: …, Section 3 — …, Book One
+        for keyword in ["chapter", "part", "section", "book"] {
+            if lower == keyword || lower.hasPrefix(keyword + " ")
+                || lower.hasPrefix(keyword + ":") {
+                // Require something after the keyword ("Chapter" alone in
+                // body text is not a heading) unless the line is short.
+                if line.count > keyword.count + 1 || line.count <= 12 {
+                    return line
+                }
+            }
+        }
+        // Numbered heading: "3. Arrival" / "3) Arrival" — short, no
+        // sentence-ending punctuation, starts with a capital/quote.
+        if line.range(of: #"^\d{1,3}[.)]\s+\S"#, options: .regularExpression) != nil,
+           !line.hasSuffix("."), !line.hasSuffix("!"), !line.hasSuffix("?"),
+           line.split(separator: " ").count <= 8 {
+            return line
+        }
+        // Short ALL-CAPS line with at least two letters and no terminal
+        // sentence punctuation ("THE LONG ROAD HOME").
+        let letters = line.filter { $0.isLetter }
+        if letters.count >= 3, line.count <= 60,
+           letters.allSatisfy({ $0.isUppercase }),
+           !line.hasSuffix("."), !line.hasSuffix("!"), !line.hasSuffix("?"),
+           !line.hasSuffix(",") {
+            return line
+        }
+        return nil
+    }
+
+    /// Start of the chapter after `index`, for "sleep at end of chapter".
+    static func nextChapterStart(after index: Int, chapters: [ReaderChapter]) -> Int? {
+        chapters.map(\.sentenceIndex).first { $0 > index }
+    }
+
+    private static func normalize(_ string: String) -> String {
+        string.lowercased()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "#*_`> "))
+    }
+}
+
+// MARK: - Bookmarks (persisted per document)
+
+struct ReaderBookmark: Identifiable, Codable, Equatable {
+    var id: UUID = UUID()
+    var sentenceIndex: Int
+    /// Snippet captured at bookmark time so the list stays meaningful
+    /// even if the same title is reused for different text.
+    var snippet: String
+    var createdAt: Date = Date()
+}
+
+/// Bookmarks keyed by a stable document fingerprint (title + text), in
+/// Documents/reader-bookmarks.json. Same corrupt-file caution as the
+/// other stores: a failed load is never silently overwritten.
+@Observable
+@MainActor
+final class ReaderBookmarkStore {
+    private(set) var bookmarksByDocument: [String: [ReaderBookmark]] = [:]
+    var errorMessage: String?
+    @ObservationIgnored private var loadFailed = false
+    @ObservationIgnored private let fileURL: URL
+
+    init(fileURL: URL? = nil) {
+        self.fileURL = fileURL
+            ?? AppDirectories.documents.appendingPathComponent("reader-bookmarks.json")
+        load()
+    }
+
+    /// Stable, non-cryptographic fingerprint: FNV-1a over title + text.
+    /// Identical text re-opened later finds its bookmarks; edited text
+    /// (different hash) starts fresh instead of pointing at wrong lines.
+    nonisolated static func documentID(title: String, text: String) -> String {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in (title + "\u{1}" + text).utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 0x0000_0100_0000_01b3
+        }
+        return String(format: "%016llx", hash)
+    }
+
+    func bookmarks(for documentID: String) -> [ReaderBookmark] {
+        (bookmarksByDocument[documentID] ?? [])
+            .sorted { $0.sentenceIndex < $1.sentenceIndex }
+    }
+
+    func isBookmarked(documentID: String, sentenceIndex: Int) -> Bool {
+        bookmarksByDocument[documentID]?.contains { $0.sentenceIndex == sentenceIndex } ?? false
+    }
+
+    /// Adds or removes the bookmark at a sentence. Returns true if added.
+    @discardableResult
+    func toggle(documentID: String, sentenceIndex: Int, snippet: String) -> Bool {
+        var list = bookmarksByDocument[documentID] ?? []
+        if let existing = list.firstIndex(where: { $0.sentenceIndex == sentenceIndex }) {
+            list.remove(at: existing)
+            bookmarksByDocument[documentID] = list.isEmpty ? nil : list
+            save()
+            return false
+        }
+        list.append(ReaderBookmark(
+            sentenceIndex: sentenceIndex,
+            snippet: String(snippet.prefix(140))
+        ))
+        bookmarksByDocument[documentID] = list
+        save()
+        return true
+    }
+
+    func remove(documentID: String, bookmarkID: UUID) {
+        var list = bookmarksByDocument[documentID] ?? []
+        list.removeAll { $0.id == bookmarkID }
+        bookmarksByDocument[documentID] = list.isEmpty ? nil : list
+        save()
+    }
+
+    private func load() {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
+        do {
+            let data = try Data(contentsOf: fileURL)
+            bookmarksByDocument = try JSONDecoder()
+                .decode([String: [ReaderBookmark]].self, from: data)
+            loadFailed = false
+        } catch {
+            loadFailed = true
+            errorMessage = "Bookmarks could not be loaded: \(error.localizedDescription)"
+        }
+    }
+
+    private func save() {
+        if loadFailed {
+            // Never overwrite a file we could not read.
+            errorMessage = "Bookmarks could not be saved because the existing file is unreadable."
+            return
+        }
+        do {
+            try JSONEncoder().encode(bookmarksByDocument)
+                .write(to: fileURL, options: .atomic)
+        } catch {
+            errorMessage = "Bookmarks could not be saved: \(error.localizedDescription)"
+        }
+    }
+}
+
+// MARK: - Pronunciation selective invalidation
+
+enum ReaderPronunciation {
+    /// Word-boundary, case-insensitive containment, matching how
+    /// `PronunciationStore.apply` replaces whole words only.
+    static func sentence(_ sentence: String, containsWord word: String) -> Bool {
+        let needle = word.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else { return false }
+        let pattern = "(?i)(?<![\\p{L}\\p{N}])"
+            + NSRegularExpression.escapedPattern(for: needle)
+            + "(?![\\p{L}\\p{N}])"
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return false }
+        let range = NSRange(sentence.startIndex..., in: sentence)
+        return regex.firstMatch(in: sentence, range: range) != nil
+    }
+
+    /// Indices strictly after `currentIndex` (unplayed) whose text
+    /// contains any of `words`. The current/played sentences are never
+    /// invalidated, so a dictionary edit cannot cut off live audio.
+    static func unplayedIndices(
+        containingAnyOf words: [String],
+        sentences: [String],
+        currentIndex: Int
+    ) -> [Int] {
+        let needles = words
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !needles.isEmpty else { return [] }
+        return sentences.indices.filter { index in
+            index > currentIndex
+                && needles.contains { sentence(sentences[index], containsWord: $0) }
+        }
+    }
+}
+
+// MARK: - Sleep timer fade
+
+enum ReaderSleepFade {
+    /// Seconds over which volume fades to silence before pausing.
+    static let fadeDuration: TimeInterval = 30
+
+    /// Output volume (0...1) for a sleep timer ending at `endsAt`.
+    /// Full volume until the fade window, then linear to 0 at the end.
+    static func volume(endsAt: Date?, now: Date = Date()) -> Float {
+        guard let endsAt else { return 1 }
+        let remaining = endsAt.timeIntervalSince(now)
+        if remaining >= fadeDuration { return 1 }
+        if remaining <= 0 { return 0 }
+        return Float(remaining / fadeDuration)
+    }
+}
