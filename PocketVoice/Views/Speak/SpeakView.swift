@@ -1,0 +1,1206 @@
+import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
+
+struct SpeakView: View {
+    @Environment(AppState.self) private var appState
+    @Environment(\.colorScheme) private var colorScheme
+
+    @State private var text = ""
+    @State private var urlText = ""
+    @State private var showURLField = false
+    @State private var showControlsSheet = false
+    @State private var isExtracting = false
+    @State private var extractTask: Task<Void, Never>?
+    @State private var activeExtractID: UUID?
+    @State private var extractedSource: ExtractedArticle?
+    @State private var isGenerating = false
+    @State private var generationTask: Task<Void, Never>?
+    @State private var activeGenerationID: UUID?
+    @State private var chunkProgress: (done: Int, total: Int)?
+    @State private var generationProgress: TTSEngine.GenerationProgress?
+    @State private var activeGenerationText = ""
+    @State private var importedTitle: String?
+    @State private var importedSourceURL: String?
+    @State private var isSavingToLibrary = false
+    @State private var resultScrubPosition: Double?
+    @State private var resultScrubActive = false
+    @State private var generatedURL: URL?
+    @State private var generatedText = ""
+    @State private var generatedVoiceName = ""
+    @State private var generatedVoiceID: UUID?
+    @State private var generatedVoicePresetID: String?
+    @State private var generatedVoiceIsCloned = false
+    @State private var generatedSourceURL: String?
+    @State private var generatedSourceTitle: String?
+    @State private var generatedSourceDomain: String?
+    @State private var generatedParagraphTimings: [ParagraphTiming]?
+    @State private var savedToLibrary = false
+    @State private var savedClipID: UUID?
+    @State private var errorMessage: String?
+    @State private var retryAction: (() -> Void)?
+    @State private var noticeMessage: String?
+    @State private var undoDraft: SpeakDraftSnapshot?
+    @State private var undoClearTask: Task<Void, Never>?
+    @State private var isImportingText = false
+    @State private var isImportingDocument = false
+    @State private var importTask: Task<Void, Never>?
+    @State private var activeImportID: UUID?
+    @FocusState private var isKeyboardFocused: Bool
+    @AppStorage("streamWhileGenerating") private var streamWhileGenerating = true
+    @AppStorage("voiceSpeed") private var voiceSpeed = 1.0
+    @AppStorage("voicePitch") private var voicePitch = 0.0
+    @AppStorage("dialogueMode") private var dialogueMode = false
+    @AppStorage("dialogueVoiceKey") private var dialogueVoiceKey = ""
+    @AppStorage("voicePolishPreset") private var voicePolishRaw = VoicePolishPreset.natural.rawValue
+    @State private var isScanningDocument = false
+
+    private let maxCharacters = ArticleExtractor.maxCharacters
+    private static let maxImportBytes = 2_000_000
+    private let previewSpeeds: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 3.5, 4.0]
+    private let starterPrompts = SpeakStarterPrompt.defaults
+
+    private var activeSourceTitle: String? {
+        extractedSource?.title ?? importedTitle
+    }
+
+    private var activeSourceURLString: String? {
+        extractedSource?.sourceURL.absoluteString ?? importedSourceURL
+    }
+
+    private var activeSourceDomain: String? {
+        extractedSource?.domain ?? PocketFormatters.cleanDomain(from: importedSourceURL)
+    }
+
+    private var selectedPolish: VoicePolishPreset {
+        VoicePolishPreset(rawValue: voicePolishRaw) ?? .natural
+    }
+
+    private var trimmedText: String {
+        text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var voiceControls: VoiceControls {
+        VoiceControls(speed: voiceSpeed, pitchSemitones: voicePitch)
+    }
+
+    private var usesVoiceControls: Bool {
+        !voiceControls.isDefault || dialogueMode || SpeechMarkup.containsMarkup(trimmedText)
+    }
+
+    private var shouldShowStickyGenerateBar: Bool {
+        if isGenerating { return true }
+        guard !trimmedText.isEmpty else { return false }
+        // Step out of the way when the generated clip matches the editor so NowPlayingBar doesn't stack.
+        if generatedURL != nil && trimmedText == generatedText {
+            return false
+        }
+        return true
+    }
+
+    private func voiceKey(for voice: VoiceProfile) -> String {
+        voice.presetID ?? voice.id.uuidString
+    }
+
+    private var resolvedDialogueVoice: VoiceProfile {
+        if let preset = PresetVoices.all.first(where: { $0.presetID == dialogueVoiceKey }) {
+            return preset
+        }
+        if let uuid = UUID(uuidString: dialogueVoiceKey),
+           let cloned = appState.voiceStore.clonedVoices.first(where: { $0.id == uuid }) {
+            return cloned
+        }
+        return PresetVoices.all.first(where: { $0.presetID != appState.selectedVoice.presetID })
+            ?? PresetVoices.all[1]
+    }
+
+    private var activeSpeakPlayerKey: String {
+        savedClipID?.uuidString ?? "speak-preview"
+    }
+
+    private var isSpeakPreviewLoaded: Bool {
+        guard let generatedURL else { return false }
+        if appState.player.playingKey == "speak-preview" && appState.player.currentURL == generatedURL {
+            return true
+        }
+        if let savedClipID, appState.player.playingKey == savedClipID.uuidString {
+            return true
+        }
+        return false
+    }
+
+    private var isSpeakPreviewPlaying: Bool {
+        isSpeakPreviewLoaded && appState.player.isPlaying
+    }
+
+    private var sentenceProgress: Double? {
+        guard isSpeakPreviewLoaded,
+              appState.player.duration.isFinite,
+              appState.player.currentTime.isFinite,
+              appState.player.duration > 0 else { return nil }
+        return min(1, max(0, appState.player.currentTime / appState.player.duration))
+    }
+
+    private var liveSentenceProgress: Double? {
+        guard appState.liveStream.isActive else { return nil }
+        let estimated = max(appState.liveStream.estimatedDuration, generationProgress?.estimatedTotalAudioSeconds ?? 0)
+        guard estimated.isFinite, estimated > 0 else { return nil }
+        return min(1, max(0, appState.liveStream.elapsedSeconds / estimated))
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                AppBackground()
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 14) {
+                            ModelStatusView()
+                            topVoiceAndControlsRow
+
+                            SpeakEditorCard(
+                                text: $text,
+                                isKeyboardFocused: $isKeyboardFocused,
+                                wordCountSummary: wordCountSummary,
+                                activeSourceTitle: activeSourceTitle,
+                                activeSourceDomain: activeSourceDomain,
+                                hasExtractedSource: extractedSource != nil,
+                                isExtracting: isExtracting,
+                                isImportingDocument: isImportingDocument,
+                                isResultMatchingText: generatedURL != nil && trimmedText == generatedText,
+                                maxCharacters: maxCharacters,
+                                starterPrompts: starterPrompts,
+                                onPaste: { pasteFromClipboard() },
+                                onOpenFileImporter: { isImportingText = true },
+                                onOpenScanner: { isScanningDocument = true },
+                                onShowURLField: { withAnimation { showURLField = true } },
+                                onToggleURLField: { withAnimation { showURLField.toggle() } },
+                                onClear: { clearDraftWithUndo() },
+                                onApplyStarter: { applyStarterPrompt($0) }
+                            )
+
+                            controlsChipStrip
+
+                            if showURLField {
+                                SpeakURLCard(
+                                    urlText: $urlText,
+                                    isKeyboardFocused: $isKeyboardFocused,
+                                    isExtracting: isExtracting,
+                                    onClose: { withAnimation { showURLField = false } },
+                                    onExtract: { startExtraction(from: urlText) }
+                                )
+                                .transition(.opacity.combined(with: .move(edge: .top)))
+                            } else if ArticleExtractor.looksLikeSingleURL(text) && extractedSource == nil {
+                                SpeakExtractSuggestion(isExtracting: isExtracting) {
+                                    urlText = trimmedText
+                                    showURLField = true
+                                    startExtraction(from: trimmedText)
+                                }
+                            }
+
+                            if let undoDraft {
+                                SpeakUndoBanner(
+                                    onUndo: {
+                                        undoClearTask?.cancel()
+                                        withAnimation {
+                                            text = undoDraft.text
+                                            urlText = undoDraft.urlText
+                                            extractedSource = undoDraft.extractedSource
+                                            importedTitle = undoDraft.importedTitle
+                                            importedSourceURL = undoDraft.importedSourceURL
+                                            self.undoDraft = nil
+                                        }
+                                    },
+                                    onDismiss: {
+                                        undoClearTask?.cancel()
+                                        withAnimation { self.undoDraft = nil }
+                                    }
+                                )
+                                .transition(.opacity.combined(with: .move(edge: .top)))
+                            }
+
+                            if isGenerating || appState.liveStream.isActive {
+                                SpeakGenerationCard(
+                                    isGenerating: isGenerating,
+                                    chunkProgress: chunkProgress,
+                                    generationProgress: generationProgress,
+                                    activeGenerationText: activeGenerationText,
+                                    liveSentenceProgress: liveSentenceProgress,
+                                    onCancelGeneration: { generationTask?.cancel() }
+                                )
+                                .transition(.opacity)
+                            }
+
+                            if let generatedURL {
+                                SpeakResultCard(
+                                    url: generatedURL,
+                                    generatedText: generatedText,
+                                    generatedVoiceName: generatedVoiceName,
+                                    generatedVoiceIsCloned: generatedVoiceIsCloned,
+                                    generatedSourceTitle: generatedSourceTitle,
+                                    generatedSourceDomain: generatedSourceDomain,
+                                    generatedParagraphTimings: generatedParagraphTimings,
+                                    isSpeakPreviewLoaded: isSpeakPreviewLoaded,
+                                    isSpeakPreviewPlaying: isSpeakPreviewPlaying,
+                                    sentenceProgress: sentenceProgress,
+                                    savedToLibrary: savedToLibrary,
+                                    isSavingToLibrary: isSavingToLibrary,
+                                    previewSpeeds: previewSpeeds,
+                                    scrubPosition: $resultScrubPosition,
+                                    scrubActive: $resultScrubActive,
+                                    onTapSentence: { fraction in
+                                        playGenerated(url: generatedURL, fromFraction: fraction)
+                                    },
+                                    onTogglePlay: {
+                                        appState.player.toggle(
+                                            url: resolvedGeneratedURL(fallback: generatedURL),
+                                            key: activeSpeakPlayerKey,
+                                            title: generatedSourceTitle ?? "Generated speech · \(generatedVoiceName)",
+                                            subtitle: generatedVoiceName,
+                                            text: generatedText,
+                                            paragraphTimings: generatedParagraphTimings
+                                        )
+                                    },
+                                    onOpenPlayer: {
+                                        if !isSpeakPreviewLoaded {
+                                            appState.player.play(
+                                                url: resolvedGeneratedURL(fallback: generatedURL),
+                                                key: activeSpeakPlayerKey,
+                                                title: generatedSourceTitle ?? "Generated speech · \(generatedVoiceName)",
+                                                subtitle: generatedVoiceName,
+                                                text: generatedText,
+                                                paragraphTimings: generatedParagraphTimings
+                                            )
+                                        }
+                                        appState.presentPlayer = true
+                                    },
+                                    onSave: { saveToLibrary(url: generatedURL) }
+                                )
+                                .id("generatedResult")
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                            }
+
+                            if let noticeMessage {
+                                SpeakNoticeBanner(message: noticeMessage) {
+                                    self.noticeMessage = nil
+                                }
+                            }
+
+                            if let errorMessage {
+                                ErrorBanner(
+                                    message: errorMessage,
+                                    actionTitle: retryAction == nil ? nil : "Try again",
+                                    action: retryAction
+                                )
+                            }
+                        }
+                        .padding(.horizontal, 18)
+                        .padding(.top, 8)
+                        .padding(.bottom, (appState.player.playingKey != nil || appState.liveStream.isActive) ? 88 : 28)
+                        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: generatedURL)
+                        .animation(.easeInOut(duration: 0.22), value: isGenerating)
+                        .animation(.easeInOut(duration: 0.22), value: showURLField)
+                        .animation(.easeInOut(duration: 0.2), value: undoDraft != nil)
+                    }
+                    .onChange(of: generatedURL) { _, newValue in
+                        if newValue != nil {
+                            withAnimation { proxy.scrollTo("generatedResult", anchor: .bottom) }
+                        }
+                    }
+                    .onChange(of: isSpeakPreviewLoaded) { _, loaded in
+                        if loaded {
+                            Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 120_000_000)
+                                withAnimation { proxy.scrollTo("generatedResult", anchor: .bottom) }
+                            }
+                        }
+                    }
+                }
+            }
+            .safeAreaInset(edge: .bottom) {
+                SpeakStickyGenerateBar(
+                    isVisible: shouldShowStickyGenerateBar,
+                    isGenerating: isGenerating,
+                    generationProgress: generationProgress,
+                    streamWhileGenerating: streamWhileGenerating,
+                    usesVoiceControls: usesVoiceControls,
+                    compactEstimate: compactEstimate,
+                    shortEstimate: shortEstimate,
+                    canGenerate: !trimmedText.isEmpty && text.count <= maxCharacters,
+                    onCancel: { generationTask?.cancel() },
+                    onGenerate: {
+                        isKeyboardFocused = false
+                        startGeneration()
+                    }
+                )
+            }
+            .navigationTitle("Speak")
+            .navigationBarTitleDisplayMode(.large)
+            .scrollDismissesKeyboard(.interactively)
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") { isKeyboardFocused = false }
+                }
+            }
+            .sheet(isPresented: $showControlsSheet) {
+                SpeakControlsSheet(
+                    voiceSpeed: $voiceSpeed,
+                    voicePitch: $voicePitch,
+                    dialogueMode: $dialogueMode,
+                    dialogueVoiceKey: $dialogueVoiceKey,
+                    voicePolishRaw: $voicePolishRaw,
+                    streamWhileGenerating: $streamWhileGenerating,
+                    usesVoiceControls: usesVoiceControls,
+                    resolvedDialogueVoice: resolvedDialogueVoice,
+                    voiceKeyProvider: voiceKey(for:),
+                    onInsertMarkup: { snippet in appendSnippet(snippet) }
+                )
+                .environment(appState)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+            }
+            .fileImporter(
+                isPresented: $isImportingText,
+                allowedContentTypes: [.plainText, .text, .pdf, .image, DocumentImporter.epubType, UTType(filenameExtension: "docx") ?? .data],
+                allowsMultipleSelection: false
+            ) { result in
+                handleTextImport(result)
+            }
+            .sheet(isPresented: $isScanningDocument) {
+                DocumentScanView(
+                    onScanStart: {
+                        isScanningDocument = false
+                        isImportingDocument = true
+                    },
+                    onText: { scanned in
+                        isScanningDocument = false
+                        isImportingDocument = false
+                        applyImportedText(scanned)
+                    },
+                    onCancel: {
+                        isScanningDocument = false
+                        isImportingDocument = false
+                    },
+                    onError: { message in
+                        isScanningDocument = false
+                        isImportingDocument = false
+                        retryAction = nil
+                        errorMessage = message
+                    }
+                )
+                .ignoresSafeArea()
+            }
+            .onAppear {
+                consumePendingDeepLink()
+                appState.onSaveActiveSpeak = {
+                    guard let url = generatedURL else { return nil }
+                    return await saveToLibraryAsync(url: url)
+                }
+                if appState.engine.modelState == .notPrepared {
+                    Task { await appState.engine.prepare() }
+                }
+            }
+            .onDisappear {
+                undoClearTask?.cancel()
+            }
+            .onChange(of: appState.pendingExtractURL) { _, _ in
+                consumePendingDeepLink()
+            }
+            .onChange(of: appState.pendingSpeakText) { _, _ in
+                consumePendingDeepLink()
+            }
+            .onChange(of: text) { _, newValue in
+                if let source = extractedSource, newValue != source.text {
+                    extractedSource = nil
+                }
+            }
+            .sensoryFeedback(.success, trigger: savedToLibrary) { _, newValue in newValue }
+        }
+    }
+
+    // MARK: - Top Voice & Controls Row
+
+    private var topVoiceAndControlsRow: some View {
+        let shape = Capsule()
+        return HStack(spacing: 10) {
+            Menu {
+                Section("Preset voices") {
+                    ForEach(PresetVoices.all) { voice in
+                        Button {
+                            appState.select(voice)
+                        } label: {
+                            if appState.isSelected(voice) {
+                                Label(voice.name, systemImage: "checkmark")
+                            } else {
+                                Text(voice.name)
+                            }
+                        }
+                    }
+                }
+                if !appState.voiceStore.clonedVoices.isEmpty {
+                    Section("My cloned voices") {
+                        ForEach(appState.voiceStore.clonedVoices) { voice in
+                            Button {
+                                appState.select(voice)
+                            } label: {
+                                if appState.isSelected(voice) {
+                                    Label(voice.name, systemImage: "checkmark")
+                                } else {
+                                    Text(voice.name)
+                                }
+                            }
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    VoiceAvatar(
+                        name: appState.selectedVoice.name,
+                        size: 30,
+                        isCloned: appState.selectedVoice.isCloned
+                    )
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(appState.selectedVoice.name)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color.primary)
+                            .lineLimit(1)
+                        Text(appState.selectedVoice.isCloned ? "Cloned" : "Preset")
+                            .font(.caption2)
+                            .foregroundStyle(Theme.secondaryText(for: colorScheme))
+                    }
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Theme.secondaryText(for: colorScheme))
+                        .padding(.leading, 2)
+                }
+                .padding(.leading, 6)
+                .padding(.trailing, 12)
+                .padding(.vertical, 6)
+                .frame(minHeight: 44)
+                .background(Theme.palette.surface(for: .standard, scheme: colorScheme), in: shape)
+                .overlay(shape.strokeBorder(Theme.hairlineBorder(for: .standard, scheme: colorScheme), lineWidth: 0.75))
+            }
+            .tint(.primary)
+            .accessibilityLabel("Voice: \(appState.selectedVoice.name). Tap to change.")
+
+            Spacer(minLength: 4)
+
+            Button {
+                showControlsSheet = true
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.subheadline.weight(.semibold))
+                    Text("Controls")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .foregroundStyle(usesVoiceControls ? Theme.adaptiveAccent(for: colorScheme) : .primary)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .frame(minHeight: 44)
+                .background(
+                    usesVoiceControls
+                        ? Theme.adaptiveAccent(for: colorScheme).opacity(colorScheme == .dark ? 0.18 : 0.11)
+                        : Theme.palette.surface(for: .standard, scheme: colorScheme),
+                    in: shape
+                )
+                .overlay(
+                    shape.strokeBorder(
+                        usesVoiceControls
+                            ? Theme.adaptiveAccent(for: colorScheme).opacity(0.32)
+                            : Color.clear,
+                        lineWidth: 0.75
+                    )
+                )
+            }
+            .buttonStyle(PressableButtonStyle())
+            .accessibilityLabel("Open voice and audio controls")
+        }
+    }
+
+    // MARK: - Active Controls Chip Strip
+
+    private var controlsChipStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                QuickActionChip(
+                    title: appState.engine.expressiveness.title,
+                    systemImage: "waveform.path.ecg",
+                    isActive: appState.engine.expressiveness != .natural
+                ) {
+                    showControlsSheet = true
+                }
+                QuickActionChip(
+                    title: "Polish: \(selectedPolish.title)",
+                    systemImage: "wand.and.stars",
+                    isActive: selectedPolish != .off
+                ) {
+                    showControlsSheet = true
+                }
+                QuickActionChip(
+                    title: (!voiceControls.isDefault)
+                        ? "\(PocketFormatters.speed(Float(voiceSpeed))) · \(voicePitch == 0 ? "0 st" : String(format: "%+.0f st", voicePitch))"
+                        : "Speed & pitch",
+                    systemImage: "gauge.with.dots.needle.50percent",
+                    isActive: !voiceControls.isDefault
+                ) {
+                    showControlsSheet = true
+                }
+                if dialogueMode {
+                    QuickActionChip(
+                        title: "Dialogue: \(resolvedDialogueVoice.name)",
+                        systemImage: "person.2.wave.2.fill",
+                        isActive: true
+                    ) {
+                        showControlsSheet = true
+                    }
+                }
+                QuickActionChip(
+                    title: streamWhileGenerating && !usesVoiceControls ? "Live on" : "Live off",
+                    systemImage: streamWhileGenerating && !usesVoiceControls ? "dot.radiowaves.left.and.right" : "wave.3.left",
+                    isActive: streamWhileGenerating && !usesVoiceControls
+                ) {
+                    if usesVoiceControls {
+                        showControlsSheet = true
+                    } else {
+                        streamWhileGenerating.toggle()
+                    }
+                }
+                .sensoryFeedback(.selection, trigger: streamWhileGenerating)
+            }
+        }
+    }
+
+    // MARK: - Helpers & Actions
+
+    private func resolvedGeneratedURL(fallback: URL) -> URL {
+        savedClipID.flatMap { id in
+            appState.libraryStore.clips.first(where: { $0.id == id }).map(appState.libraryStore.url(for:))
+        } ?? fallback
+    }
+
+    private var compactEstimate: String {
+        let words = trimmedText.split(whereSeparator: { $0.isWhitespace }).count
+        guard words > 0 else { return "Ready" }
+        let minutes = Double(words) / 150.0
+        return minutes < 1 ? "<1 min" : "~\(Int(minutes.rounded())) min"
+    }
+
+    private var shortEstimate: String {
+        let words = trimmedText.split(whereSeparator: { $0.isWhitespace }).count
+        guard words > 0 else { return "Ready" }
+        let minutes = Double(words) / 150.0
+        return minutes < 1 ? "<1 min listen" : "~\(Int(minutes.rounded())) min listen"
+    }
+
+    private var wordCountSummary: String {
+        let words = trimmedText.split(whereSeparator: { $0.isWhitespace }).count
+        guard words > 0 else { return "Ready to speak" }
+        return "\(words.formatted()) \(words == 1 ? "word" : "words") · \(shortEstimate)"
+    }
+
+    private func appendSnippet(_ snippet: String) {
+        if text.isEmpty || text.hasSuffix(" ") || text.hasSuffix("\n") {
+            text += snippet
+        } else {
+            text += " " + snippet
+        }
+    }
+
+    private func applyStarterPrompt(_ prompt: SpeakStarterPrompt) {
+        cancelExtraction()
+        clearGeneratedResult()
+        undoDraft = nil
+        undoClearTask?.cancel()
+        withAnimation {
+            text = prompt.text
+            extractedSource = nil
+            importedTitle = nil
+            importedSourceURL = nil
+            if prompt.enableDialogue {
+                dialogueMode = true
+            }
+            errorMessage = nil
+            retryAction = nil
+            noticeMessage = nil
+        }
+    }
+
+    private func clearDraftWithUndo() {
+        let snapshot = SpeakDraftSnapshot(
+            text: text,
+            urlText: urlText,
+            extractedSource: extractedSource,
+            importedTitle: importedTitle,
+            importedSourceURL: importedSourceURL
+        )
+        generationTask?.cancel()
+        cancelExtraction()
+        importTask?.cancel()
+        importTask = nil
+        activeImportID = nil
+        isImportingDocument = false
+        clearGeneratedResult()
+        undoClearTask?.cancel()
+        withAnimation {
+            text = ""
+            urlText = ""
+            extractedSource = nil
+            importedTitle = nil
+            importedSourceURL = nil
+            activeGenerationText = ""
+            errorMessage = nil
+            retryAction = nil
+            noticeMessage = nil
+            undoDraft = snapshot.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : snapshot
+        }
+        undoClearTask = Task {
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                withAnimation { undoDraft = nil }
+            }
+        }
+    }
+
+    private func pasteFromClipboard() {
+        guard !isExtracting else { return }
+        guard let pasted = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !pasted.isEmpty else {
+            retryAction = nil
+            errorMessage = "Clipboard is empty — copy some text or a link first."
+            return
+        }
+        errorMessage = nil
+        retryAction = nil
+        noticeMessage = nil
+        undoDraft = nil
+        undoClearTask?.cancel()
+        if ArticleExtractor.looksLikeSingleURL(pasted) {
+            urlText = pasted
+            showURLField = true
+            startExtraction(from: pasted)
+        } else {
+            cancelExtraction()
+            clearGeneratedResult()
+            let wasTruncated = pasted.count > maxCharacters
+            withAnimation {
+                text = String(pasted.prefix(maxCharacters))
+                extractedSource = nil
+                importedTitle = nil
+                importedSourceURL = nil
+                noticeMessage = wasTruncated ? "Pasted text was shortened to \(maxCharacters.formatted()) characters." : nil
+            }
+        }
+    }
+
+    private func handleTextImport(_ result: Result<[URL], Error>) {
+        errorMessage = nil
+        retryAction = nil
+        noticeMessage = nil
+        switch result {
+        case .success(let urls):
+            guard let picked = urls.first else { return }
+            cancelExtraction()
+            let accessed = picked.startAccessingSecurityScopedResource()
+            let ext = picked.pathExtension.lowercased()
+            if ext == "docx" || ext == "pdf" || DocumentImporter.isDocument(picked) {
+                importDocument(picked, accessed: accessed)
+                return
+            }
+            defer { if accessed { picked.stopAccessingSecurityScopedResource() } }
+            if let fileType = UTType(filenameExtension: ext),
+               fileType.conforms(to: .image) || fileType.conforms(to: .audiovisualContent) || fileType.conforms(to: .archive) {
+                errorMessage = "That file type isn't supported for text import."
+                return
+            }
+            do {
+                if let size = (try? picked.resourceValues(forKeys: [.fileSizeKey]).fileSize),
+                   size > Self.maxImportBytes {
+                    errorMessage = "That file is too large to import (maximum 2 MB)."
+                    return
+                }
+                let handle = try FileHandle(forReadingFrom: picked)
+                defer { try? handle.close() }
+                let data = try handle.read(upToCount: Self.maxImportBytes + 1) ?? Data()
+                guard data.count <= Self.maxImportBytes else {
+                    errorMessage = "That file is too large to import (maximum 2 MB)."
+                    return
+                }
+                let decoded: String?
+                if data.count >= 2 && ((data[0] == 0xFF && data[1] == 0xFE) || (data[0] == 0xFE && data[1] == 0xFF)) {
+                    decoded = String(data: data, encoding: .utf16)
+                } else if let utf8 = String(data: data, encoding: .utf8) {
+                    decoded = utf8
+                } else if data.contains(0) {
+                    decoded = nil
+                } else {
+                    decoded = String(data: data, encoding: .isoLatin1)
+                }
+                guard let content = decoded else {
+                    errorMessage = "Couldn't decode that file as text."
+                    return
+                }
+                applyImportedText(content)
+            } catch {
+                errorMessage = "Couldn't read that file as text: \(error.localizedDescription)"
+            }
+        case .failure(let error):
+            if !(error is CancellationError) {
+                errorMessage = "Import failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func applyImportedText(_ imported: String) {
+        cancelExtraction()
+        clearGeneratedResult()
+        undoDraft = nil
+        undoClearTask?.cancel()
+        let wasTruncated = imported.count > maxCharacters
+        withAnimation {
+            text = String(imported.prefix(maxCharacters))
+            extractedSource = nil
+            importedTitle = nil
+            importedSourceURL = nil
+            errorMessage = nil
+            retryAction = nil
+            noticeMessage = wasTruncated ? "Imported text was shortened to \(maxCharacters.formatted()) characters." : nil
+        }
+    }
+
+    private func importDocument(_ picked: URL, accessed: Bool) {
+        importTask?.cancel()
+        let importID = UUID()
+        activeImportID = importID
+        isImportingDocument = true
+        importTask = Task { @MainActor in
+            defer {
+                if accessed { picked.stopAccessingSecurityScopedResource() }
+                if activeImportID == importID {
+                    isImportingDocument = false
+                    importTask = nil
+                    activeImportID = nil
+                }
+            }
+            do {
+                let ext = picked.pathExtension.lowercased()
+                let imported: String
+                if ext == "docx" || ext == "pdf" {
+                    imported = try await AdvancedImporter.extractText(from: picked)
+                } else {
+                    imported = try await DocumentImporter.extractText(from: picked)
+                }
+                try Task.checkCancellation()
+                guard activeImportID == importID else { return }
+                applyImportedText(imported)
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled, activeImportID == importID else { return }
+                retryAction = nil
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func cancelExtraction() {
+        extractTask?.cancel()
+        extractTask = nil
+        activeExtractID = nil
+        isExtracting = false
+    }
+
+    private func startExtraction(from raw: String) {
+        cancelExtraction()
+        appState.liveStream.stop()
+        errorMessage = nil
+        retryAction = nil
+        noticeMessage = nil
+        let extractID = UUID()
+        activeExtractID = extractID
+        isExtracting = true
+        extractTask = Task {
+            defer {
+                if activeExtractID == extractID {
+                    isExtracting = false
+                    extractTask = nil
+                    activeExtractID = nil
+                }
+            }
+            do {
+                let article = try await ArticleExtractor.extract(from: raw)
+                try Task.checkCancellation()
+                guard activeExtractID == extractID else { return }
+                clearGeneratedResult()
+                withAnimation {
+                    text = article.text
+                    extractedSource = article
+                    importedTitle = nil
+                    importedSourceURL = nil
+                    showURLField = false
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled, activeExtractID == extractID else { return }
+                let message = TTSEngine.friendlyMessage(for: error)
+                errorMessage = message
+                retryAction = { startExtraction(from: raw) }
+                TTSEngine.logError(message)
+            }
+        }
+    }
+
+    private func playGenerated(url: URL, fromFraction fraction: Double) {
+        let title = generatedSourceTitle ?? "Generated speech · \(generatedVoiceName)"
+        if isSpeakPreviewLoaded, appState.player.duration > 0 {
+            appState.player.seek(to: fraction * appState.player.duration)
+            if !appState.player.isPlaying {
+                appState.player.resume()
+            }
+        } else {
+            let effectiveSpeed = usesVoiceControls ? max(0.5, voiceSpeed) : 1.0
+            let estimatedDuration = max(1, Double(generatedText.count) / (14.0 * effectiveSpeed))
+            appState.player.play(
+                url: resolvedGeneratedURL(fallback: url),
+                key: activeSpeakPlayerKey,
+                title: title,
+                subtitle: generatedVoiceName,
+                startAt: fraction * estimatedDuration,
+                text: generatedText,
+                paragraphTimings: generatedParagraphTimings
+            )
+        }
+    }
+
+    private func startGeneration() {
+        generationTask?.cancel()
+        appState.liveStream.stop()
+        retryAction = nil
+        noticeMessage = nil
+        let runID = UUID()
+        activeGenerationID = runID
+        generationTask = Task {
+            await generate(runID: runID)
+        }
+    }
+
+    private func clearGeneratedResult(stopLiveStream: Bool = true) {
+        if stopLiveStream && appState.liveStream.isActive {
+            appState.liveStream.stop()
+        }
+        if appState.player.playingKey == "speak-preview" || (savedClipID != nil && appState.player.playingKey == savedClipID?.uuidString) {
+            appState.player.stop()
+        }
+        if let generatedURL {
+            let parent = generatedURL.deletingLastPathComponent()
+            if parent.lastPathComponent.hasPrefix("share-") {
+                try? FileManager.default.removeItem(at: parent)
+            } else {
+                try? FileManager.default.removeItem(at: generatedURL)
+            }
+        }
+        generatedURL = nil
+        appState.activeSpeakURL = nil
+        generatedText = ""
+        generatedVoiceName = ""
+        generatedVoiceID = nil
+        generatedVoicePresetID = nil
+        generatedVoiceIsCloned = false
+        generatedSourceURL = nil
+        generatedSourceTitle = nil
+        generatedSourceDomain = nil
+        generatedParagraphTimings = nil
+        savedToLibrary = false
+        savedClipID = nil
+        resultScrubPosition = nil
+        resultScrubActive = false
+    }
+
+    private func makeShareableTempURL(title: String?, text: String, voiceName: String) throws -> URL {
+        let rawTitle: String
+        if let title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            rawTitle = title
+        } else {
+            let words = text.split(whereSeparator: { $0.isWhitespace }).prefix(6).joined(separator: " ")
+            rawTitle = words.isEmpty ? "PocketVoice - \(voiceName)" : "\(words) - \(voiceName)"
+        }
+        let forbidden = CharacterSet(charactersIn: "/:\\?%*|\"<>")
+        let cleaned = rawTitle
+            .components(separatedBy: forbidden)
+            .joined(separator: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseName = cleaned.isEmpty ? "PocketVoice" : String(cleaned.prefix(64))
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("share-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("\(baseName).wav")
+    }
+
+    private func consumePendingDeepLink() {
+        if let pendingURL = appState.pendingExtractURL {
+            appState.pendingExtractURL = nil
+            appState.pendingSpeakTitle = nil
+            appState.pendingSpeakSourceURL = nil
+            importedTitle = nil
+            importedSourceURL = nil
+            generationTask?.cancel()
+            appState.liveStream.stop()
+            urlText = pendingURL
+            showURLField = true
+            startExtraction(from: pendingURL)
+            return
+        }
+        if let pendingText = appState.pendingSpeakText {
+            let pendingTitle = appState.pendingSpeakTitle
+            let pendingSourceURL = appState.pendingSpeakSourceURL
+            appState.pendingSpeakText = nil
+            appState.pendingSpeakTitle = nil
+            appState.pendingSpeakSourceURL = nil
+            generationTask?.cancel()
+            cancelExtraction()
+            importTask?.cancel()
+            importTask = nil
+            activeImportID = nil
+            isImportingDocument = false
+            errorMessage = nil
+            retryAction = nil
+            undoDraft = nil
+            undoClearTask?.cancel()
+            clearGeneratedResult()
+            let wasTruncated = pendingText.count > maxCharacters
+            let capped = wasTruncated
+                ? String(pendingText.prefix(maxCharacters))
+                : pendingText
+            withAnimation {
+                text = capped
+                extractedSource = nil
+                importedTitle = pendingTitle
+                importedSourceURL = pendingSourceURL
+                noticeMessage = wasTruncated ? "Shared text was shortened to \(maxCharacters.formatted()) characters." : nil
+            }
+        }
+    }
+
+    private func generate(runID: UUID) async {
+        errorMessage = nil
+        retryAction = nil
+        savedToLibrary = false
+        isGenerating = true
+        generationProgress = nil
+        chunkProgress = nil
+        let inputText = trimmedText
+        activeGenerationText = inputText
+        let voice = appState.selectedVoice
+        let secondVoice = resolvedDialogueVoice
+        let sourceTitle = activeSourceTitle
+        let sourceURLString = activeSourceURLString
+        let sourceDomain = activeSourceDomain
+        BackgroundGeneration.shared.begin(title: sourceTitle ?? "Generated speech")
+        defer {
+            if activeGenerationID == runID {
+                isGenerating = false
+                chunkProgress = nil
+                generationProgress = nil
+                generationTask = nil
+                activeGenerationID = nil
+            }
+        }
+
+        let streamTitle = sourceTitle ?? "Generated speech · \(voice.name)"
+        let wantsStream = streamWhileGenerating && !usesVoiceControls
+        let initialEstimate = max(1.0, Double(inputText.count) / 14.0)
+
+        var didStartStream = false
+        var measuredParagraphTimings: [ParagraphTiming]?
+        do {
+            let synthesis: (url: URL, fromCache: Bool)
+            if usesVoiceControls {
+                synthesis = try await appState.engine.synthesizeControlled(
+                    text: inputText,
+                    voices: [voice, secondVoice],
+                    controls: voiceControls,
+                    dialogue: dialogueMode,
+                    progress: { done, total in
+                        guard activeGenerationID == runID else { return }
+                        chunkProgress = (done, total)
+                    },
+                    onDetailedProgress: { progress in
+                        guard activeGenerationID == runID else { return }
+                        generationProgress = progress
+                    }
+                )
+            } else {
+                synthesis = try await appState.engine.synthesizeLong(
+                    text: inputText,
+                    voice: voice,
+                    progress: { done, total in
+                        guard activeGenerationID == runID else { return }
+                        chunkProgress = (done, total)
+                    },
+                    onDetailedProgress: { progress in
+                        guard activeGenerationID == runID else { return }
+                        generationProgress = progress
+                        if didStartStream {
+                            appState.liveStream.updateEstimatedDuration(progress.estimatedTotalAudioSeconds)
+                        }
+                    },
+                    onStreamStart: wantsStream ? {
+                        guard activeGenerationID == runID else { return false }
+                        appState.player.stop()
+                        didStartStream = appState.liveStream.start(
+                            title: streamTitle,
+                            subtitle: voice.name,
+                            estimatedDuration: initialEstimate
+                        )
+                        return didStartStream
+                    } : nil,
+                    onFrame: wantsStream ? { samples in
+                        guard activeGenerationID == runID, didStartStream else { return }
+                        appState.liveStream.enqueue(samples: samples)
+                    } : nil,
+                    onParagraphTimings: { timings in
+                        measuredParagraphTimings = timings
+                    }
+                )
+            }
+            var moved = false
+            defer {
+                if !moved && !synthesis.fromCache {
+                    try? FileManager.default.removeItem(at: synthesis.url)
+                }
+            }
+            guard !Task.isCancelled, activeGenerationID == runID else {
+                throw CancellationError()
+            }
+            let url = try makeShareableTempURL(
+                title: sourceTitle,
+                text: inputText,
+                voiceName: voice.name
+            )
+            do {
+                let fromCache = synthesis.fromCache
+                let sourceFile = synthesis.url
+                let isCloned = voice.isCloned
+                let voiceName = voice.name
+                try await Task.detached(priority: .userInitiated) {
+                    try? FileManager.default.removeItem(at: url)
+                    if fromCache {
+                        try FileManager.default.copyItem(at: sourceFile, to: url)
+                    } else {
+                        try FileManager.default.moveItem(at: sourceFile, to: url)
+                    }
+                    if isCloned,
+                       let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize),
+                       size <= 25_000_000,
+                       let raw = try? Data(contentsOf: url) {
+                        let disclosed = CloneSafety.addingDisclosure(to: raw, voiceName: voiceName)
+                        if disclosed != raw {
+                            try disclosed.write(to: url, options: .atomic)
+                        }
+                    }
+                }.value
+                if !fromCache {
+                    moved = true
+                }
+            } catch {
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                throw error
+            }
+            if didStartStream {
+                appState.liveStream.finishScheduling()
+            }
+            clearGeneratedResult(stopLiveStream: !didStartStream)
+            generatedURL = url
+            BackgroundGeneration.shared.finish(success: true)
+            appState.activeSpeakURL = url
+            generatedText = inputText
+            generatedVoiceName = voice.name
+            generatedVoiceID = voice.isCloned ? voice.id : nil
+            generatedVoicePresetID = voice.presetID
+            generatedVoiceIsCloned = voice.isCloned
+            generatedSourceURL = sourceURLString
+            generatedSourceTitle = sourceTitle
+            generatedSourceDomain = sourceDomain
+            generatedParagraphTimings = measuredParagraphTimings
+        } catch is CancellationError {
+            if activeGenerationID == runID {
+                appState.liveStream.stop()
+                BackgroundGeneration.shared.finish(success: false)
+            }
+            return
+        } catch {
+            if activeGenerationID == runID {
+                appState.liveStream.stop()
+                BackgroundGeneration.shared.finish(success: false)
+                let message = TTSEngine.friendlyMessage(for: error)
+                errorMessage = message
+                retryAction = trimmedText.isEmpty ? nil : { startGeneration() }
+                TTSEngine.logError(message)
+            }
+        }
+    }
+
+    private func saveToLibrary(url: URL) {
+        Task { @MainActor in
+            _ = await saveToLibraryAsync(url: url)
+        }
+    }
+
+    private func saveToLibraryAsync(url: URL) async -> LibraryClip? {
+        if let savedClipID,
+           let existing = appState.libraryStore.clips.first(where: { $0.id == savedClipID }) {
+            return existing
+        }
+        guard !savedToLibrary && !isSavingToLibrary else { return nil }
+        isSavingToLibrary = true
+        defer { isSavingToLibrary = false }
+        let textSnapshot = generatedText
+        let voiceNameSnapshot = generatedVoiceName
+        let voiceIDSnapshot = generatedVoiceID
+        let voicePresetIDSnapshot = generatedVoicePresetID
+        let sourceURLSnapshot = generatedSourceURL
+        let sourceTitleSnapshot = generatedSourceTitle
+        let timingsSnapshot = generatedParagraphTimings
+        do {
+            let clip = try await appState.libraryStore.addAsync(
+                wavFileURL: url,
+                text: textSnapshot,
+                voiceName: voiceNameSnapshot,
+                voiceID: voiceIDSnapshot,
+                voicePresetID: voicePresetIDSnapshot,
+                sourceURL: sourceURLSnapshot,
+                sourceTitle: sourceTitleSnapshot,
+                preferredRate: nil,
+                paragraphTimings: timingsSnapshot
+            )
+            savedToLibrary = true
+            savedClipID = clip.id
+            if appState.player.playingKey == "speak-preview" && appState.player.currentURL == url {
+                let savedURL = appState.libraryStore.url(for: clip)
+                appState.player.handoffKey(
+                    to: clip.id.uuidString,
+                    url: savedURL,
+                    paragraphTimings: clip.paragraphTimings
+                )
+            }
+            if LibraryAudioFormat.preferred == .m4a && appState.player.playingKey != clip.id.uuidString {
+                do {
+                    try await appState.convertClipToM4A(clip)
+                } catch {
+                    let message = "Saved as WAV, but M4A conversion failed: \(error.localizedDescription)"
+                    retryAction = nil
+                    errorMessage = message
+                    TTSEngine.logError(message)
+                }
+            }
+            return clip
+        } catch {
+            retryAction = nil
+            errorMessage = "Could not save to library: \(error.localizedDescription)"
+            return nil
+        }
+    }
+}
