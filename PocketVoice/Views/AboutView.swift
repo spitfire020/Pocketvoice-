@@ -236,9 +236,9 @@ struct AboutView: View {
                     }
                 )) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Compatibility mode (skip Neural Engine)")
+                        Text("Compatibility mode")
                             .font(.subheadline)
-                        Text("Enable if generation stalls or fails to load.")
+                        Text("Skips Neural Engine if generation stalls or fails.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }

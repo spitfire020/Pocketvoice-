@@ -564,7 +564,7 @@ struct OnboardingView: View {
                         .foregroundStyle(Theme.success(for: colorScheme))
                     Text("Everything works offline now.")
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Theme.secondaryText(for: colorScheme))
                 case .notPrepared:
                     Label("One-time model download", systemImage: "arrow.down.circle")
                         .font(.headline)
@@ -662,14 +662,16 @@ struct ModelStatusView: View {
         case .notPrepared:
             Card(style: .standard, padding: 12) {
                 HStack(spacing: 12) {
-                    Image(systemName: "arrow.down.circle")
+                    Image(systemName: appState.engine.isCachedOnDisk ? "internaldrive.fill" : "arrow.down.circle")
                         .foregroundStyle(accent)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Model not loaded")
+                        Text(appState.engine.isCachedOnDisk ? "Model ready to wake" : "Model not loaded")
                             .font(.subheadline.weight(.semibold))
-                        Text("Loads automatically when you generate · \(appState.engine.precision.shortTitle).")
+                        Text(appState.engine.isCachedOnDisk
+                             ? "Cached on-device · loads automatically when needed."
+                             : "Downloads automatically when you generate · \(appState.engine.precision.shortTitle).")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Theme.secondaryText(for: colorScheme))
                     }
                     Spacer()
                     Button("Load") {

@@ -47,12 +47,52 @@ enum SentenceTiming {
         options: [.caseInsensitive]
     )
 
-    static func spans(for rawText: String) -> [SentenceSpan] {
+    /// Pre-tokenized word ranges and timing weights for a single active sentence.
+    struct CachedWordTiming: Equatable {
+        let sentenceID: Int
+        let ranges: [Range<String.Index>]
+        let endFractions: [Double]
+        let isMarkup: [Bool]
+    }
+
+    static func spans(for rawText: String, paragraphTimings: [ParagraphTiming]? = nil) -> [SentenceSpan] {
         let normalized = rawText
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
         let trimmedWhole = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedWhole.isEmpty else { return [] }
+
+        // Anchor each paragraph's sentences directly to measured PocketTtsSession bounds when available.
+        if let timings = paragraphTimings, !timings.isEmpty {
+            let blocks = normalized
+                .components(separatedBy: "\n\n")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            let timingByIndex = Dictionary(uniqueKeysWithValues: timings.map { ($0.paragraphIndex, $0) })
+            if blocks.count > 1 && blocks.indices.allSatisfy({ timingByIndex[$0] != nil }) {
+                var anchored: [SentenceSpan] = []
+                var nextID = 0
+                for (blockIndex, block) in blocks.enumerated() {
+                    guard let bound = timingByIndex[blockIndex] else { continue }
+                    let blockStart = min(1, max(0, bound.startFraction))
+                    let blockEnd = max(blockStart + 0.0001, min(1, bound.endFraction))
+                    let blockDuration = blockEnd - blockStart
+                    let subSpans = spans(for: block, paragraphTimings: nil)
+                    for sub in subSpans {
+                        anchored.append(SentenceSpan(
+                            id: nextID,
+                            text: sub.text,
+                            start: blockStart + sub.start * blockDuration,
+                            end: blockStart + sub.end * blockDuration
+                        ))
+                        nextID += 1
+                    }
+                }
+                if !anchored.isEmpty {
+                    return anchored
+                }
+            }
+        }
 
         var pieces: [(text: String, endsParagraph: Bool)] = []
         let paragraphs = normalized.components(separatedBy: "\n")
@@ -104,9 +144,13 @@ enum SentenceTiming {
         return result
     }
 
-    static func startTimes(text: String?, duration: TimeInterval) -> [TimeInterval] {
+    static func startTimes(
+        text: String?,
+        duration: TimeInterval,
+        paragraphTimings: [ParagraphTiming]? = nil
+    ) -> [TimeInterval] {
         guard let text, duration.isFinite, duration > 0 else { return [] }
-        let items = spans(for: text)
+        let items = spans(for: text, paragraphTimings: paragraphTimings)
         guard !items.isEmpty else { return [] }
         return items.map { duration * $0.start }
     }
@@ -132,14 +176,45 @@ enum SentenceTiming {
         return spans.last?.id
     }
 
+    static func wordTiming(for span: SentenceSpan) -> CachedWordTiming {
+        let words = wordRanges(in: span.text)
+        guard !words.isEmpty else {
+            return CachedWordTiming(sentenceID: span.id, ranges: [], endFractions: [], isMarkup: [])
+        }
+        var weights: [Double] = []
+        weights.reserveCapacity(words.count)
+        var markupFlags: [Bool] = []
+        markupFlags.reserveCapacity(words.count)
+        for range in words {
+            let token = span.text[range]
+            markupFlags.append(token.hasPrefix("[") && token.hasSuffix("]"))
+            var weight = Double(max(1, token.count))
+            for ch in token {
+                if ",;:—–".contains(ch) { weight += 3.0 }
+                else if ".!?".contains(ch) { weight += 5.5 }
+            }
+            weights.append(weight)
+        }
+        let total = max(1, weights.reduce(0, +))
+        var cursor = 0.0
+        var ends: [Double] = []
+        ends.reserveCapacity(weights.count)
+        for weight in weights {
+            cursor += weight
+            ends.append(cursor / total)
+        }
+        return CachedWordTiming(sentenceID: span.id, ranges: words, endFractions: ends, isMarkup: markupFlags)
+    }
+
     /// Builds a word-by-word karaoke `AttributedString` for a single active sentence.
-    /// Called only for the currently spoken sentence so 60,000-character articles stay fast.
+    /// Uses optional pre-tokenized `CachedWordTiming` so 0.12s ticks stay zero-allocation on text scans.
     static func highlightedSentence(
         _ span: SentenceSpan,
         progress: Double,
         fontSize: CGFloat,
         accent: Color,
-        colorScheme: ColorScheme
+        colorScheme: ColorScheme,
+        cachedTiming: CachedWordTiming? = nil
     ) -> AttributedString {
         var attributed = AttributedString(span.text)
         let upcomingFont = Font.system(size: fontSize, weight: .regular, design: .default)
@@ -157,40 +232,25 @@ enum SentenceTiming {
             localProgress = 0
         }
 
-        let words = wordRanges(in: span.text)
-        guard !words.isEmpty else {
+        let timing = (cachedTiming?.sentenceID == span.id) ? cachedTiming! : wordTiming(for: span)
+        guard !timing.ranges.isEmpty else {
             attributed.foregroundColor = Color.primary
             attributed.font = spokenFont
             return attributed
         }
 
-        let weights: [Double] = words.map { range in
-            let token = span.text[range]
-            var weight = Double(max(1, token.count))
-            for ch in token {
-                if ",;:—–".contains(ch) { weight += 3.0 }
-                else if ".!?".contains(ch) { weight += 5.5 }
-            }
-            return weight
-        }
-        let totalWeight = max(1, weights.reduce(0, +))
-
-        var cursor = 0.0
-        var activeWordIndex = words.count - 1
-        for (idx, weight) in weights.enumerated() {
-            let endFraction = (cursor + weight) / totalWeight
-            if localProgress < endFraction || idx == words.count - 1 {
+        var activeWordIndex = timing.ranges.count - 1
+        for (idx, endFraction) in timing.endFractions.enumerated() {
+            if localProgress < endFraction || idx == timing.ranges.count - 1 {
                 activeWordIndex = idx
                 break
             }
-            cursor += weight
         }
 
-        for (idx, range) in words.enumerated() {
+        for (idx, range) in timing.ranges.enumerated() {
             guard let attrRange = Range(range, in: attributed) else { continue }
-            let token = span.text[range]
-            if token.hasPrefix("[") && token.hasSuffix("]") {
-                attributed[attrRange].foregroundColor = Color.secondary.opacity(0.6)
+            if timing.isMarkup[idx] {
+                attributed[attrRange].foregroundColor = Theme.secondaryText(for: colorScheme)
                 continue
             }
             if idx < activeWordIndex {
@@ -273,12 +333,14 @@ enum SentenceTiming {
 struct LiveCaptionTicker: View {
     let text: String
     let progress: Double?
+    var paragraphTimings: [ParagraphTiming]? = nil
     var onOpenTranscript: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .subheadline) private var captionBaseSize: CGFloat = 16
     @State private var cachedSpans: [SentenceSpan] = []
+    @State private var cachedWordTiming: SentenceTiming.CachedWordTiming?
     @State private var tapCount = 0
 
     private var activeID: Int? {
@@ -313,7 +375,7 @@ struct LiveCaptionTicker: View {
                     } else {
                         Text(cachedSpans.count > 1 ? "Preview · \(cachedSpans.count) sentences" : "Transcript")
                             .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Theme.secondaryText(for: colorScheme))
                     }
                     Spacer()
                     HStack(spacing: 3) {
@@ -340,7 +402,8 @@ struct LiveCaptionTicker: View {
                                         progress: progress,
                                         fontSize: min(captionBaseSize, 20),
                                         accent: accent,
-                                        colorScheme: colorScheme
+                                        colorScheme: colorScheme,
+                                        cachedTiming: cachedWordTiming
                                     )
                                 )
                             } else {
@@ -380,9 +443,22 @@ struct LiveCaptionTicker: View {
         .buttonStyle(PressableButtonStyle())
         .sensoryFeedback(.selection, trigger: tapCount)
         .accessibilityLabel(displayedSpan.map { "Live transcript: \($0.text). Tap to read full transcript." } ?? "Open full transcript")
-        .onAppear { cachedSpans = SentenceTiming.spans(for: text) }
+        .onAppear {
+            cachedSpans = SentenceTiming.spans(for: text, paragraphTimings: paragraphTimings)
+            if let span = displayedSpan {
+                cachedWordTiming = SentenceTiming.wordTiming(for: span)
+            }
+        }
         .onChange(of: text) { _, newText in
-            cachedSpans = SentenceTiming.spans(for: newText)
+            cachedSpans = SentenceTiming.spans(for: newText, paragraphTimings: paragraphTimings)
+            cachedWordTiming = displayedSpan.map(SentenceTiming.wordTiming(for:))
+        }
+        .onChange(of: paragraphTimings) { _, newTimings in
+            cachedSpans = SentenceTiming.spans(for: text, paragraphTimings: newTimings)
+            cachedWordTiming = displayedSpan.map(SentenceTiming.wordTiming(for:))
+        }
+        .onChange(of: displayedSpan?.id) { _, _ in
+            cachedWordTiming = displayedSpan.map(SentenceTiming.wordTiming(for:))
         }
     }
 }
@@ -395,6 +471,8 @@ struct TranscriptHighlightView: View {
     let text: String
     /// Playback progress `0...1`; nil when inactive or before playback starts.
     let progress: Double?
+    /// Measured per-paragraph bounds (`0...1`) when available from `TTSEngine`.
+    var paragraphTimings: [ParagraphTiming]? = nil
     /// Compact mode renders a small sliding window around the active sentence.
     var compact = false
     /// Optional fixed scroll height for embedded full-transcript panes.
@@ -411,6 +489,7 @@ struct TranscriptHighlightView: View {
     @AppStorage("transcriptFontScale") private var fontScaleRaw: Int = TranscriptFontScale.regular.rawValue
     @ScaledMetric(relativeTo: .body) private var baseBodySize: CGFloat = 16
     @State private var cachedSpans: [SentenceSpan] = []
+    @State private var cachedWordTiming: SentenceTiming.CachedWordTiming?
     @State private var isExpanded = false
     @State private var autoFollow = true
     @State private var lastTappedID: Int?
@@ -513,7 +592,7 @@ struct TranscriptHighlightView: View {
                     if let hintText {
                         Text(hintText)
                             .font(.caption2)
-                            .foregroundStyle(.secondary.opacity(0.75))
+                            .foregroundStyle(Theme.hintText(for: colorScheme))
                     }
                     Spacer()
                     if compact && !isExpanded && cachedSpans.count > 6 {
@@ -527,11 +606,36 @@ struct TranscriptHighlightView: View {
             }
         }
         .sensoryFeedback(.selection, trigger: lastTappedID)
-        .onAppear { cachedSpans = SentenceTiming.spans(for: text) }
+        .onAppear {
+            cachedSpans = SentenceTiming.spans(for: text, paragraphTimings: paragraphTimings)
+            if let id = activeID, cachedSpans.indices.contains(id) {
+                cachedWordTiming = SentenceTiming.wordTiming(for: cachedSpans[id])
+            }
+        }
         .onChange(of: text) { _, newText in
-            cachedSpans = SentenceTiming.spans(for: newText)
+            cachedSpans = SentenceTiming.spans(for: newText, paragraphTimings: paragraphTimings)
             isExpanded = false
             autoFollow = true
+            if let id = activeID, cachedSpans.indices.contains(id) {
+                cachedWordTiming = SentenceTiming.wordTiming(for: cachedSpans[id])
+            } else {
+                cachedWordTiming = nil
+            }
+        }
+        .onChange(of: paragraphTimings) { _, newTimings in
+            cachedSpans = SentenceTiming.spans(for: text, paragraphTimings: newTimings)
+            if let id = activeID, cachedSpans.indices.contains(id) {
+                cachedWordTiming = SentenceTiming.wordTiming(for: cachedSpans[id])
+            } else {
+                cachedWordTiming = nil
+            }
+        }
+        .onChange(of: activeID) { _, newID in
+            if let newID, cachedSpans.indices.contains(newID) {
+                cachedWordTiming = SentenceTiming.wordTiming(for: cachedSpans[newID])
+            } else {
+                cachedWordTiming = nil
+            }
         }
     }
 
@@ -547,7 +651,7 @@ struct TranscriptHighlightView: View {
             } else {
                 Text(cachedSpans.count == 1 ? "1 sentence" : "\(cachedSpans.count) sentences")
                     .font(.caption.weight(.medium).monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Theme.secondaryText(for: colorScheme))
             }
 
             Spacer(minLength: 4)
@@ -603,7 +707,7 @@ struct TranscriptHighlightView: View {
                         )
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle(autoFollow ? accent : .secondary)
+                .foregroundStyle(autoFollow ? accent : Theme.secondaryText(for: colorScheme))
             }
 
             if compact && cachedSpans.count > 6 {
@@ -669,7 +773,8 @@ struct TranscriptHighlightView: View {
                             progress: progress,
                             fontSize: effectiveFontSize,
                             accent: accent,
-                            colorScheme: colorScheme
+                            colorScheme: colorScheme,
+                            cachedTiming: cachedWordTiming
                         )
                     )
                 } else {
@@ -678,7 +783,7 @@ struct TranscriptHighlightView: View {
                         .foregroundStyle(
                             isIdle
                                 ? Color.primary.opacity(0.86)
-                                : (isPast ? Color.secondary.opacity(0.62) : Color.primary.opacity(0.76))
+                                : (isPast ? Theme.hintText(for: colorScheme) : Color.primary.opacity(0.76))
                         )
                 }
             }

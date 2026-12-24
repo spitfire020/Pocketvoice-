@@ -40,6 +40,9 @@ final class AppState {
     @ObservationIgnored var activeSpeakURL: URL?
     @ObservationIgnored var activeCloneURL: URL?
     @ObservationIgnored var activeRecordingURL: URL?
+    /// Lets PlayerView trigger saving the currently generated Speak preview and receive the new LibraryClip.
+    @ObservationIgnored var onSaveActiveSpeak: (@MainActor () async -> LibraryClip?)?
+    @ObservationIgnored private var togglePlaybackObserver: NSObjectProtocol?
 
     var protectedTempURLs: Set<URL> {
         var urls: Set<URL> = engine.activeTempURLs
@@ -91,6 +94,33 @@ final class AppState {
                 self.lastSavedPositions[uuid] = position
                 self.libraryStore.updatePosition(clipID: uuid, position: position)
             }
+        }
+
+        togglePlaybackObserver = NotificationCenter.default.addObserver(
+            forName: .pocketVoiceTogglePlayback,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.player.isPlaying {
+                    self.player.pause()
+                } else if self.player.playingKey != nil {
+                    self.player.resume()
+                } else if self.liveStream.isActive {
+                    if self.liveStream.isPaused {
+                        self.liveStream.resume()
+                    } else {
+                        self.liveStream.pause()
+                    }
+                }
+            }
+        }
+    }
+
+    deinit {
+        if let togglePlaybackObserver {
+            NotificationCenter.default.removeObserver(togglePlaybackObserver)
         }
     }
 
@@ -242,8 +272,12 @@ struct PocketVoiceApp: App {
                 }
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .active {
+                        appState.player.setUIUpdatesPaused(false)
                         appState.consumeSharedInbox()
-                    } else if phase == .background || phase == .inactive {
+                    } else if phase == .background {
+                        appState.player.setUIUpdatesPaused(true)
+                        appState.player.persistCurrentPosition()
+                    } else if phase == .inactive {
                         appState.player.persistCurrentPosition()
                     }
                 }

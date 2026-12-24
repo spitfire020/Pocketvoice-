@@ -159,7 +159,8 @@ final class LibraryStore {
         voicePresetID: String? = nil,
         sourceURL: String? = nil,
         sourceTitle: String? = nil,
-        preferredRate: Float? = nil
+        preferredRate: Float? = nil,
+        paragraphTimings: [ParagraphTiming]? = nil
     ) throws -> LibraryClip {
         let id = UUID()
         let filename = "\(id.uuidString).wav"
@@ -186,7 +187,8 @@ final class LibraryStore {
             sourceURL: sourceURL,
             sourceTitle: sourceTitle,
             durationSeconds: WAVStitcher.duration(ofFileAt: destination),
-            preferredRate: preferredRate
+            preferredRate: preferredRate,
+            paragraphTimings: paragraphTimings
         )
         clips.insert(clip, at: 0)
         fileSizes[id] = Self.fileSize(at: destination)
@@ -212,7 +214,8 @@ final class LibraryStore {
         voicePresetID: String? = nil,
         sourceURL: String? = nil,
         sourceTitle: String? = nil,
-        preferredRate: Float? = nil
+        preferredRate: Float? = nil,
+        paragraphTimings: [ParagraphTiming]? = nil
     ) async throws -> LibraryClip {
         let id = UUID()
         let filename = "\(id.uuidString).wav"
@@ -244,7 +247,8 @@ final class LibraryStore {
             sourceURL: sourceURL,
             sourceTitle: sourceTitle,
             durationSeconds: duration,
-            preferredRate: preferredRate
+            preferredRate: preferredRate,
+            paragraphTimings: paragraphTimings
         )
         clips.insert(clip, at: 0)
         fileSizes[id] = size

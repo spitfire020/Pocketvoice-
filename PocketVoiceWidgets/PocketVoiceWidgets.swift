@@ -1,4 +1,5 @@
 import ActivityKit
+import AppIntents
 import SwiftUI
 import WidgetKit
 
@@ -19,7 +20,7 @@ struct NowPlayingProvider: TimelineProvider {
         completion(Timeline(entries: [entry()], policy: .never))
     }
     private func entry() -> NowPlayingEntry {
-        let appGroupID = "group.com.vignesh.pocketvoice"
+        let appGroupID = WidgetPalette.appGroupID
         guard FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) != nil,
               let defaults = UserDefaults(suiteName: appGroupID) else {
             return NowPlayingEntry(date: .now, title: nil, isPlaying: false)
@@ -33,8 +34,11 @@ struct NowPlayingProvider: TimelineProvider {
 
 struct NowPlayingWidgetView: View {
     @Environment(\.widgetFamily) private var family
+    @Environment(\.colorScheme) private var colorScheme
     var entry: NowPlayingEntry
+
     var body: some View {
+        let accent = WidgetPalette.accentColor(for: colorScheme)
         Group {
             if family == .accessoryRectangular {
                 HStack(spacing: 6) {
@@ -49,7 +53,7 @@ struct NowPlayingWidgetView: View {
             } else {
                 VStack(alignment: .leading, spacing: 6) {
                     Image(systemName: entry.isPlaying ? "waveform" : "text.bubble.fill")
-                        .foregroundStyle(.purple)
+                        .foregroundStyle(accent)
                     Text(entry.title ?? "Read with PocketVoice")
                         .font(.headline).lineLimit(2)
                     Text(entry.isPlaying ? "Now playing" : "Tap to open")
@@ -77,40 +81,64 @@ struct PocketVoiceNowPlayingWidget: Widget {
 struct PocketVoiceLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: NowPlayingAttributes.self) { context in
-            HStack {
+            let accent = WidgetPalette.accentColor(for: .dark)
+            HStack(spacing: 12) {
                 Image(systemName: context.state.isPlaying ? "waveform" : "pause.circle.fill")
-                    .foregroundStyle(.purple)
-                VStack(alignment: .leading) {
-                    Text(context.state.title).font(.headline).lineLimit(1)
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(accent)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(context.state.title)
+                        .font(.headline)
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
                     if context.state.duration.isFinite, context.state.duration > 0 {
                         let safeElapsed = context.state.elapsed.isFinite
                             ? min(max(0, context.state.elapsed), context.state.duration)
                             : 0
                         ProgressView(value: safeElapsed, total: context.state.duration)
+                            .tint(accent)
                     }
                 }
+                Button(intent: TogglePlaybackIntent()) {
+                    Image(systemName: context.state.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.black)
+                        .frame(width: 34, height: 34)
+                        .background(accent, in: Circle())
+                }
+                .buttonStyle(.plain)
             }
             .padding()
             .widgetURL(URL(string: "pocketvoice://speak"))
-            .activityBackgroundTint(.black.opacity(0.85))
+            .activityBackgroundTint(.black.opacity(0.88))
             .activitySystemActionForegroundColor(.white)
         } dynamicIsland: { context in
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    Image(systemName: "waveform").foregroundStyle(.purple)
+                    Image(systemName: "waveform")
+                        .foregroundStyle(WidgetPalette.accentColor(for: .dark))
                 }
                 DynamicIslandExpandedRegion(.center) {
-                    Text(context.state.title).lineLimit(1)
+                    Text(context.state.title)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    Image(systemName: context.state.isPlaying ? "pause.fill" : "play.fill")
+                    Button(intent: TogglePlaybackIntent()) {
+                        Image(systemName: context.state.isPlaying ? "pause.fill" : "play.fill")
+                            .foregroundStyle(WidgetPalette.accentColor(for: .dark))
+                    }
+                    .buttonStyle(.plain)
                 }
             } compactLeading: {
-                Image(systemName: "waveform").foregroundStyle(.purple)
+                Image(systemName: "waveform")
+                    .foregroundStyle(WidgetPalette.accentColor(for: .dark))
             } compactTrailing: {
                 Image(systemName: context.state.isPlaying ? "pause.fill" : "play.fill")
+                    .foregroundStyle(WidgetPalette.accentColor(for: .dark))
             } minimal: {
-                Image(systemName: "waveform").foregroundStyle(.purple)
+                Image(systemName: "waveform")
+                    .foregroundStyle(WidgetPalette.accentColor(for: .dark))
             }
             .widgetURL(URL(string: "pocketvoice://speak"))
         }

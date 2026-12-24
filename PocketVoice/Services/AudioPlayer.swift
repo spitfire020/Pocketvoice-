@@ -19,6 +19,7 @@ final class AudioPlayer: NSObject {
         var subtitle: String?
         var text: String? = nil
         var preferredRate: Float? = nil
+        var paragraphTimings: [ParagraphTiming]? = nil
     }
 
     private(set) var isPlaying = false
@@ -66,6 +67,8 @@ final class AudioPlayer: NSObject {
     private(set) var sentenceStartTimes: [TimeInterval] = []
     /// Active transcript text for the currently loaded item (used by PlayerView).
     private(set) var activeText: String?
+    /// Measured per-paragraph bounds (`0...1`) when available for the active item.
+    private(set) var activeParagraphTimings: [ParagraphTiming]?
     var errorMessage: String?
 
     var currentURL: URL? { currentItem?.url }
@@ -88,6 +91,7 @@ final class AudioPlayer: NSObject {
     @ObservationIgnored private var engineStartedAt: Date?
     @ObservationIgnored private var engineGeneration = 0
     @ObservationIgnored private var suppressRateRestart = false
+    @ObservationIgnored private var uiUpdatesPaused = false
     var currentPlaybackTime: TimeInterval {
         playbackTime(atRate: playbackRate)
     }
@@ -100,6 +104,7 @@ final class AudioPlayer: NSObject {
         return player?.currentTime ?? currentTime
     }
     @ObservationIgnored private var pendingText: String?
+    @ObservationIgnored private var pendingParagraphTimings: [ParagraphTiming]?
     @ObservationIgnored private var currentItem: QueueItem?
     @ObservationIgnored private var progressTimer: Timer?
     @ObservationIgnored private var sleepTimer: Timer?
@@ -131,9 +136,27 @@ final class AudioPlayer: NSObject {
 
     // MARK: - Playback
 
-    func play(url: URL, key: String? = nil, title: String? = nil, subtitle: String? = nil, startAt: TimeInterval = 0, text: String? = nil, preferredRate: Float? = nil) {
-        let item = QueueItem(url: url, key: key ?? url.absoluteString, title: title ?? "PocketVoice", subtitle: subtitle, text: text, preferredRate: preferredRate)
+    func play(
+        url: URL,
+        key: String? = nil,
+        title: String? = nil,
+        subtitle: String? = nil,
+        startAt: TimeInterval = 0,
+        text: String? = nil,
+        preferredRate: Float? = nil,
+        paragraphTimings: [ParagraphTiming]? = nil
+    ) {
+        let item = QueueItem(
+            url: url,
+            key: key ?? url.absoluteString,
+            title: title ?? "PocketVoice",
+            subtitle: subtitle,
+            text: text,
+            preferredRate: preferredRate,
+            paragraphTimings: paragraphTimings
+        )
         pendingText = text
+        pendingParagraphTimings = paragraphTimings
         if let preferredRate {
             suppressRateRestart = true
             playbackRate = preferredRate
@@ -142,13 +165,52 @@ final class AudioPlayer: NSObject {
         start(item, startAt: startAt, autoPlay: true)
     }
 
-    func toggle(url: URL, key: String? = nil, title: String? = nil, subtitle: String? = nil, startAt: TimeInterval = 0, text: String? = nil, preferredRate: Float? = nil) {
+    func toggle(
+        url: URL,
+        key: String? = nil,
+        title: String? = nil,
+        subtitle: String? = nil,
+        startAt: TimeInterval = 0,
+        text: String? = nil,
+        preferredRate: Float? = nil,
+        paragraphTimings: [ParagraphTiming]? = nil
+    ) {
         let resolvedKey = key ?? url.absoluteString
         if playingKey == resolvedKey, currentItem?.url == url, player != nil || engine != nil {
             if isPlaying { pause() } else { resume() }
         } else {
-            play(url: url, key: resolvedKey, title: title, subtitle: subtitle, startAt: startAt, text: text, preferredRate: preferredRate)
+            play(
+                url: url,
+                key: resolvedKey,
+                title: title,
+                subtitle: subtitle,
+                startAt: startAt,
+                text: text,
+                preferredRate: preferredRate,
+                paragraphTimings: paragraphTimings
+            )
         }
+    }
+
+    /// Seamlessly re-keys the active item (e.g. after saving a Speak preview to Library)
+    /// without stopping audio playback so bookmarks and resume persistence unlock immediately.
+    func handoffKey(to newKey: String, url: URL? = nil, paragraphTimings: [ParagraphTiming]? = nil) {
+        guard var item = currentItem else { return }
+        item.key = newKey
+        if let url { item.url = url }
+        if let paragraphTimings {
+            item.paragraphTimings = paragraphTimings
+            activeParagraphTimings = paragraphTimings
+            sentenceStartTimes = SentenceTiming.startTimes(
+                text: activeText,
+                duration: duration,
+                paragraphTimings: paragraphTimings
+            )
+        }
+        currentItem = item
+        playingKey = newKey
+        reportPosition(force: true)
+        updateNowPlayingInfo()
     }
 
     private func activatePlaybackSession() throws {
@@ -193,7 +255,12 @@ final class AudioPlayer: NSObject {
             nowPlayingSubtitle = item.subtitle
             duration = player.duration
             activeText = pendingText
-            sentenceStartTimes = SentenceTiming.startTimes(text: pendingText, duration: player.duration)
+            activeParagraphTimings = pendingParagraphTimings
+            sentenceStartTimes = SentenceTiming.startTimes(
+                text: pendingText,
+                duration: player.duration,
+                paragraphTimings: pendingParagraphTimings
+            )
             currentTime = player.currentTime
             lastReportedSecond = -1
             updateSleepFade()
@@ -254,7 +321,12 @@ final class AudioPlayer: NSObject {
             nowPlayingTitle = item.title; nowPlayingSubtitle = item.subtitle
             duration = totalDuration
             activeText = pendingText
-            sentenceStartTimes = SentenceTiming.startTimes(text: pendingText, duration: totalDuration)
+            activeParagraphTimings = pendingParagraphTimings
+            sentenceStartTimes = SentenceTiming.startTimes(
+                text: pendingText,
+                duration: totalDuration,
+                paragraphTimings: pendingParagraphTimings
+            )
             currentTime = engineOffset; lastReportedSecond = -1
             errorMessage = nil
             updateSleepFade()
@@ -277,7 +349,9 @@ final class AudioPlayer: NSObject {
         player?.stop(); player = nil
         currentItem = nil
         pendingText = nil
+        pendingParagraphTimings = nil
         activeText = nil
+        activeParagraphTimings = nil
         isPlaying = false
         playingKey = nil
         nowPlayingTitle = nil
@@ -357,7 +431,9 @@ final class AudioPlayer: NSObject {
         stopEngine()
         currentItem = nil
         pendingText = nil
+        pendingParagraphTimings = nil
         activeText = nil
+        activeParagraphTimings = nil
         isPlaying = false
         playingKey = nil
         nowPlayingTitle = nil
@@ -426,8 +502,8 @@ final class AudioPlayer: NSObject {
         }
     }
 
-    static func sentenceStarts(text: String?, duration: TimeInterval) -> [TimeInterval] {
-        SentenceTiming.startTimes(text: text, duration: duration)
+    static func sentenceStarts(text: String?, duration: TimeInterval, paragraphTimings: [ParagraphTiming]? = nil) -> [TimeInterval] {
+        SentenceTiming.startTimes(text: text, duration: duration, paragraphTimings: paragraphTimings)
     }
 
     // MARK: - Queue
@@ -455,6 +531,7 @@ final class AudioPlayer: NSObject {
         }
         let next = queue.removeFirst()
         pendingText = next.text
+        pendingParagraphTimings = next.paragraphTimings
         if let preferredRate = next.preferredRate {
             suppressRateRestart = true
             playbackRate = preferredRate
@@ -503,8 +580,24 @@ final class AudioPlayer: NSObject {
 
     // MARK: - Progress / resume
 
+    /// Suspends the 0.12s UI polling timer while backgrounded to save battery.
+    /// Lock Screen timing continues smoothly via `MPNowPlayingInfoCenter`.
+    func setUIUpdatesPaused(_ paused: Bool) {
+        uiUpdatesPaused = paused
+        if paused {
+            stopProgressTimer()
+        } else if player != nil || engine != nil {
+            currentTime = currentPlaybackTime
+            updateSleepFade()
+            if isPlaying {
+                startProgressTimer()
+            }
+        }
+    }
+
     private func startProgressTimer() {
         stopProgressTimer()
+        guard !uiUpdatesPaused else { return }
         progressTimer = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.player != nil || self.engine != nil else { return }
