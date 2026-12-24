@@ -25,10 +25,10 @@ enum StudioPalette: String, CaseIterable, Identifiable {
 
     var tagline: String {
         switch self {
-        case .iris: return "Midnight & cobalt"
-        case .ember: return "Warm coral & brass"
-        case .emerald: return "Nordic teal & linen"
-        case .graphite: return "Monochrome studio"
+        case .iris: return "Cobalt & cyan"
+        case .ember: return "Coral & brass"
+        case .emerald: return "Teal & linen"
+        case .graphite: return "Monochrome"
         }
     }
 
@@ -208,6 +208,13 @@ enum Theme {
         scheme == .dark ? palette.primaryDark : palette.primaryLight
     }
 
+    /// Contrast-tuned confirmation green (>= 5.0:1 on white cards and tinted pills).
+    static func success(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.28, green: 0.88, blue: 0.52)
+            : Color(red: 0.04, green: 0.48, blue: 0.22)
+    }
+
     static var gradient: LinearGradient {
         palette.ctaGradient(for: .light)
     }
@@ -335,8 +342,8 @@ struct AppBackground: View {
         let palette = Theme.palette
         let primaryGlow = colorScheme == .dark ? palette.primaryDark : palette.primaryLight
         let secondaryGlow = colorScheme == .dark ? palette.secondaryDark : palette.secondaryLight
-        let primaryAlpha: Double = reduceTransparency ? 0 : (colorScheme == .dark ? 0.24 : 0.13)
-        let secondaryAlpha: Double = reduceTransparency ? 0 : (colorScheme == .dark ? 0.16 : 0.09)
+        let primaryAlpha: Double = reduceTransparency ? 0 : (colorScheme == .dark ? 0.24 : 0.08)
+        let secondaryAlpha: Double = reduceTransparency ? 0 : (colorScheme == .dark ? 0.16 : 0.05)
 
         ZStack {
             palette.canvas(for: colorScheme)
@@ -583,11 +590,11 @@ struct StepIndicator: View {
 
     var body: some View {
         let accent = Theme.adaptiveAccent(for: colorScheme)
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             ForEach(Array(steps.enumerated()), id: \.offset) { index, title in
                 let isDone = index < currentIndex
                 let isCurrent = index == currentIndex
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     ZStack {
                         Circle()
                             .fill(isDone || isCurrent ? accent : Color(.tertiarySystemFill))
@@ -606,12 +613,13 @@ struct StepIndicator: View {
                         .font(.caption.weight(isCurrent ? .bold : .medium))
                         .foregroundStyle(isCurrent ? .primary : .secondary)
                         .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 if index < steps.count - 1 {
                     Capsule()
                         .fill(isDone ? accent.opacity(0.65) : Color(.separator).opacity(0.35))
+                        .frame(minWidth: 10, maxWidth: .infinity)
                         .frame(height: 2)
-                        .frame(maxWidth: .infinity)
                 }
             }
         }
@@ -694,6 +702,8 @@ struct WaveformView: View {
     var barCount = 28
     /// Optional normalized amplitude (0...1) for live microphone metering.
     var level: Float? = nil
+    /// Maximum vertical envelope so compact bars never overflow their container.
+    var maxHeight: CGFloat = 44
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -715,15 +725,16 @@ struct WaveformView: View {
                         .frame(width: 3, height: barHeight(index: index, time: time))
                 }
             }
-            .frame(height: 44)
+            .frame(height: maxHeight)
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: isActive)
         }
         .accessibilityHidden(true)
     }
 
     private func barHeight(index: Int, time: TimeInterval) -> CGFloat {
-        guard isActive else { return 4 }
-        if reduceMotion { return 18 }
+        let idle = max(3, min(4, maxHeight * 0.12))
+        guard isActive else { return idle }
+        if reduceMotion { return max(idle + 2, maxHeight * 0.42) }
         // Taper envelope so outer bars stay calmer than center bars.
         let center = Double(max(1, barCount - 1)) / 2.0
         let normalizedDist = abs(Double(index) - center) / max(1.0, center)
@@ -737,7 +748,9 @@ struct WaveformView: View {
         } else {
             amplitude = 1.0
         }
-        return CGFloat(max(4, min(42, wave * 28 * envelope * amplitude)))
+        let scale = Double(maxHeight) / 44.0
+        let ceiling = max(idle + 2, maxHeight - 2)
+        return CGFloat(max(Double(idle), min(Double(ceiling), wave * 28 * envelope * amplitude * scale)))
     }
 }
 

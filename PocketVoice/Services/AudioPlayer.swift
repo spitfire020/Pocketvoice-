@@ -505,7 +505,7 @@ final class AudioPlayer: NSObject {
 
     private func startProgressTimer() {
         stopProgressTimer()
-        progressTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+        progressTimer = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.player != nil || self.engine != nil else { return }
                 self.currentTime = self.currentPlaybackTime
