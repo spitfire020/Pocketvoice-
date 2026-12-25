@@ -354,7 +354,7 @@ struct SpeakView: View {
                     }
                 )
             }
-            .navigationTitle("Speak")
+            .navigationTitle("Home")
             .navigationBarTitleDisplayMode(.large)
             .scrollDismissesKeyboard(.interactively)
             .toolbar {

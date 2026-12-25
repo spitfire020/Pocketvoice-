@@ -10,6 +10,7 @@ struct ContentView: View {
         let accent = Theme.adaptiveAccent(for: colorScheme)
         tabContainer
             .tint(accent)
+            .preferredColorScheme(.dark)
             .sheet(isPresented: Binding(
                 get: { appState.presentPlayer },
                 set: { appState.presentPlayer = $0 }
@@ -407,7 +408,8 @@ struct AddHubView: View {
                 Image(systemName: "chevron.right").foregroundStyle(.tertiary)
             }
             .padding(16)
-            .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .background(Color(white: 0.11), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(Color.white.opacity(0.07), lineWidth: 0.75))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -470,7 +472,8 @@ struct StatsView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)
-        .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .background(Color(white: 0.11), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(Color.white.opacity(0.07), lineWidth: 0.75))
         .accessibilityElement(children: .combine)
     }
 }

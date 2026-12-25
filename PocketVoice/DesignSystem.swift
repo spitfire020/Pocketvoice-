@@ -105,9 +105,9 @@ enum StudioPalette: String, CaseIterable, Identifiable {
     func surface(for style: SurfaceStyle, scheme: ColorScheme) -> Color {
         if scheme == .dark {
             switch style {
-            case .hero: return Color.white.opacity(0.088)
-            case .standard: return Color.white.opacity(0.056)
-            case .subtle: return Color.white.opacity(0.035)
+            case .hero: return Color(white: 0.13)
+            case .standard: return Color(white: 0.105)
+            case .subtle: return Color(white: 0.08)
             }
         }
         switch style {
@@ -195,7 +195,7 @@ final class ThemeManager {
 
     private init() {
         let saved = UserDefaults.standard.string(forKey: Self.defaultsKey)
-        let resolved = saved.flatMap(StudioPalette.init(rawValue:)) ?? .iris
+        let resolved = saved.flatMap(StudioPalette.init(rawValue:)) ?? .graphite
         palette = resolved
         Self.syncToAppGroup(resolved.rawValue)
     }
@@ -281,8 +281,8 @@ enum Theme {
         )
     }
 
-    static let cardRadius: CGFloat = 22
-    static let controlRadius: CGFloat = 14
+    static let cardRadius: CGFloat = 26
+    static let controlRadius: CGFloat = 18
     static let pillRadius: CGFloat = 999
 }
 
@@ -363,8 +363,8 @@ struct AppBackground: View {
         let palette = Theme.palette
         let primaryGlow = colorScheme == .dark ? palette.primaryDark : palette.primaryLight
         let secondaryGlow = colorScheme == .dark ? palette.secondaryDark : palette.secondaryLight
-        let primaryAlpha: Double = reduceTransparency ? 0 : (colorScheme == .dark ? 0.24 : 0.08)
-        let secondaryAlpha: Double = reduceTransparency ? 0 : (colorScheme == .dark ? 0.16 : 0.05)
+        let primaryAlpha: Double = reduceTransparency ? 0 : (colorScheme == .dark ? 0.07 : 0.08)
+        let secondaryAlpha: Double = reduceTransparency ? 0 : (colorScheme == .dark ? 0.04 : 0.05)
 
         ZStack {
             palette.canvas(for: colorScheme)
