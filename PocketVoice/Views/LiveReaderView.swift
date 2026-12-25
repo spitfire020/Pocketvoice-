@@ -174,7 +174,6 @@ struct LiveReaderView: View {
             readerBackground
             readerTextColumn(height: height)
             bottomControls
-            zeroChromeOverlay
         }
     }
 
@@ -275,7 +274,9 @@ struct LiveReaderView: View {
         if !hintSeen { showHint = true; DispatchQueue.main.asyncAfter(deadline: .now() + 4) { showHint = false; hintSeen = true } }
         // Defer mode application (AppStorage writes + animation) out of
         // the onAppear transaction.
-        Task { @MainActor in applyListeningMode(listeningMode, announce: false) }
+        // Listening mode is applied only when the user picks it in
+        // settings; applying on appear mutated AppStorage + appearance
+        // during presentation.
         if reader.isPlaying { scheduleChromeFade() }
         appState.markResumeAppeared()
     }
