@@ -263,7 +263,7 @@ enum SentenceTiming {
                 attributed[attrRange].foregroundColor = Color.primary
                 attributed[attrRange].font = spokenFont
             } else if idx == activeWordIndex {
-                attributed[attrRange].foregroundColor = colorScheme == .dark ? Color.white : accent
+                attributed[attrRange].foregroundColor = Theme.textPrimary
                 attributed[attrRange].backgroundColor = accent.opacity(colorScheme == .dark ? 0.36 : 0.16)
                 attributed[attrRange].font = currentWordFont
             }
@@ -671,7 +671,7 @@ struct TranscriptHighlightView: View {
                     } label: {
                         Text("A")
                             .font(.system(size: 11, weight: .bold))
-                            .frame(width: 28, height: 28)
+                            .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
                             .contentShape(Rectangle())
                     }
                     .disabled(fontScaleRaw <= TranscriptFontScale.compact.rawValue)
@@ -688,14 +688,14 @@ struct TranscriptHighlightView: View {
                     } label: {
                         Text("A")
                             .font(.system(size: 15, weight: .bold))
-                            .frame(width: 28, height: 28)
+                            .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
                             .contentShape(Rectangle())
                     }
                     .disabled(fontScaleRaw >= TranscriptFontScale.extraLarge.rawValue)
                     .accessibilityLabel("Larger transcript text")
                 }
                 .foregroundStyle(.primary)
-                .background(Color(.tertiarySystemFill), in: Capsule())
+                .background(Theme.elevatedColor, in: Capsule())
                 .buttonStyle(.plain)
             }
 
@@ -708,7 +708,7 @@ struct TranscriptHighlightView: View {
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
                         .background(
-                            autoFollow ? accent.opacity(colorScheme == .dark ? 0.20 : 0.13) : Color(.tertiarySystemFill),
+                            autoFollow ? accent.opacity(colorScheme == .dark ? 0.20 : 0.13) : Theme.elevatedColor,
                             in: Capsule()
                         )
                 }

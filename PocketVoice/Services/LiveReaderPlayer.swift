@@ -54,6 +54,7 @@ final class LiveReaderPlayer {
     private(set) var isBuffering = false
     private(set) var isFinished = false
     private(set) var title = "PocketVoice"
+    private(set) var sessionText = ""
     var errorMessage: String?
     /// Sleep timer: wall-clock end (nil = off). Volume fades over the
     /// last `ReaderSleepFade.fadeDuration` seconds, then playback pauses.
@@ -188,6 +189,7 @@ final class LiveReaderPlayer {
     func start(text: String, title: String, settings: LiveReaderSettings, engine: TTSEngine) {
         stop()
         self.engine = engine
+        self.sessionText = text
         self.title = title
         self.settings = settings
         settingsVersion = 0
@@ -238,6 +240,15 @@ final class LiveReaderPlayer {
         sentenceVersions.removeAll()
         sentenceGenerationTokens.removeAll()
         clearSleepTimer(restoreVolume: false)
+        // A stopped reader has no session: the mini-player hides and the
+        // next open starts fresh. (Minimising never calls stop().)
+        sentences = []
+        states = [:]
+        sessionText = ""
+        settings = nil
+        currentIndex = 0
+        positionInSentence = 0
+        isFinished = false
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
     }
 
@@ -638,6 +649,11 @@ final class LiveReaderPlayer {
     /// sentence is generated (for Save/Share). Copies PCM payloads in
     /// chunks, so a long article never sits in RAM as one sample array.
     /// The caller owns the returned file.
+    /// Generated audio for the current sentence, if ready (share export).
+    func currentSentenceAudioURL() -> URL? {
+        sentenceFiles[currentIndex]
+    }
+
     func assembledWAVFileURL() -> URL? {
         guard allGenerated else { return nil }
         var totalSamples = 0

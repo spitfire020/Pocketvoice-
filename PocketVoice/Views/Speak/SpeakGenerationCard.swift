@@ -223,20 +223,20 @@ struct SpeakStickyGenerateBar: View {
                         .buttonStyle(.bordered)
                     } else {
                         PrimaryButton(
-                            title: "Generate",
+                            title: streamWhileGenerating && !usesVoiceControls ? "Listen" : "Generate",
                             systemImage: streamWhileGenerating && !usesVoiceControls ? "play.fill" : "waveform",
                             isLoading: isGenerating,
                             isEnabled: canGenerate,
                             action: onGenerate
                         )
                         .frame(maxWidth: 168)
-                        .accessibilityLabel("Generate speech")
+                        .accessibilityLabel(streamWhileGenerating && !usesVoiceControls ? "Listen now" : "Generate speech")
                     }
                 }
-                .padding(.horizontal, 16)
+                .padding(.horizontal, Theme.screenMargin)
                 .padding(.vertical, 10)
             }
-            .background(.ultraThinMaterial)
+            .background(Theme.surfaceColor)
             .transition(.move(edge: .bottom).combined(with: .opacity))
         }
     }

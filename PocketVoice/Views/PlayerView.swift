@@ -256,7 +256,7 @@ struct PlayerView: View {
             VoiceAvatar(name: artworkSeed, size: 38)
             VStack(alignment: .leading, spacing: 2) {
                 Text(appState.player.nowPlayingTitle ?? "Nothing playing")
-                    .font(.system(.subheadline, design: .rounded).weight(.bold))
+                    .font(.system(.subheadline, design: .serif).weight(.bold))
                     .lineLimit(1)
                 HStack(spacing: 6) {
                     if let subtitle = appState.player.nowPlayingSubtitle {
@@ -288,11 +288,8 @@ struct PlayerView: View {
 
         return ZStack {
             Circle()
-                .strokeBorder(
-                    Theme.orbGradient(seed: artworkSeed),
-                    lineWidth: 2
-                )
-                .opacity(isPlaying ? 0.36 : 0.14)
+                .strokeBorder(isPlaying ? Theme.accentColor : Theme.hairline, lineWidth: 2)
+                .opacity(isPlaying ? 0.55 : 1)
                 .frame(width: ringSize, height: ringSize)
                 .scaleEffect(reduceMotion ? 1.0 : (isPlaying ? 1.03 : 0.96))
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: isPlaying)
@@ -302,18 +299,7 @@ struct PlayerView: View {
                 .frame(width: size, height: size)
                 .overlay(
                     Circle()
-                        .fill(
-                            RadialGradient(
-                                colors: [Color.white.opacity(0.32), .clear],
-                                center: .topLeading,
-                                startRadius: 4,
-                                endRadius: size * 0.78
-                            )
-                        )
-                )
-                .overlay(
-                    Circle()
-                        .strokeBorder(Color.white.opacity(0.28), lineWidth: 1.0)
+                        .strokeBorder(Theme.hairline, lineWidth: 0.75)
                 )
                 .shadow(
                     color: Color.black.opacity(colorScheme == .dark ? 0.42 : 0.18),
@@ -326,9 +312,9 @@ struct PlayerView: View {
 
             VStack(spacing: 10) {
                 Text(initials.isEmpty ? "PV" : initials)
-                    .font(.system(size: size * 0.28, weight: .bold, design: .rounded))
+                    .font(.system(size: size * 0.28, weight: .bold, design: .serif))
                     .foregroundStyle(.white)
-                WaveformView(isActive: isPlaying, color: .white, barCount: 14, maxHeight: 28)
+                WaveformView(isActive: isPlaying, barCount: 14, maxHeight: 28)
                     .frame(width: 81, height: 28)
                     .clipped()
             }
@@ -340,7 +326,7 @@ struct PlayerView: View {
     private var titles: some View {
         VStack(spacing: 6) {
             Text(appState.player.nowPlayingTitle ?? "Nothing playing")
-                .font(.system(.title3, design: .rounded).weight(.bold))
+                .font(.system(.title3, design: .serif).weight(.bold))
                 .multilineTextAlignment(.center)
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
@@ -446,8 +432,8 @@ struct PlayerView: View {
                     Circle()
                         .fill(Theme.gradient(for: colorScheme))
                         .frame(width: 72, height: 72)
-                        .overlay(Circle().strokeBorder(Color.white.opacity(0.30), lineWidth: 1))
-                        .shadow(color: accent.opacity(appState.player.isPlaying ? 0.42 : 0.28), radius: 16, x: 0, y: 8)
+
+
                     Image(systemName: appState.player.isPlaying ? "pause.fill" : "play.fill")
                         .font(.title.weight(.bold))
                         .foregroundStyle(Theme.palette.primaryButtonForeground(for: colorScheme))

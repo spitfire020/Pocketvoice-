@@ -26,6 +26,153 @@ final class AppState {
 
     var selectedTab: AppTab = .speak
     var presentPlayer = false
+
+    /// Direct action chosen on the Add tab; SpeakView executes it
+    /// immediately on arrival (paste / URL / file / scan / feed), so
+    /// Add never lands the user on a second menu.
+    enum PendingAddAction: Equatable {
+        case paste, url, file, scan, feed
+    }
+    var pendingAddAction: PendingAddAction?
+
+    /// Hoisted live reader: minimising the reader keeps playback going
+    /// in the mini-player instead of stopping it. The session text/title
+    /// identify the current document so reopening resumes in place and
+    /// only genuinely new text restarts generation.
+    let liveReader = LiveReaderPlayer()
+    var presentLiveReader = false
+    var liveReaderText = ""
+    var liveReaderTitle = ""
+    var liveReaderSettings: LiveReaderSettings?
+    @ObservationIgnored var onSaveLiveReader: ((URL) -> Void)?
+
+    var hasLiveReaderSession: Bool {
+        !liveReader.sentences.isEmpty && !liveReader.isFinished
+    }
+
+    func openLiveReader(text: String, title: String,
+                        settings: LiveReaderSettings,
+                        onSave: @escaping (URL) -> Void) {
+        liveReaderText = text
+        liveReaderTitle = title
+        liveReaderSettings = settings
+        onSaveLiveReader = onSave
+        liveReaderResumeSentence = 0
+        liveReaderResumePaused = false
+        persistLastDocument(sentence: 0)
+        recordListeningDay()
+        presentLiveReader = true
+    }
+
+    // MARK: - Book-first open (resume last document on launch)
+
+    var liveReaderResumeSentence = 0
+    var liveReaderResumePaused = false
+    private static let lastDocTextKey = "lastReaderText"
+    private static let lastDocTitleKey = "lastReaderTitle"
+    private static let lastDocSentenceKey = "lastReaderSentence"
+    private static let lastDocVoiceKey = "lastReaderVoiceKey"
+    private static let resumePendingKey = "lastReaderResumePending"
+
+    func persistLastDocument(sentence: Int) {
+        guard !liveReaderText.isEmpty else { return }
+        let defaults = UserDefaults.standard
+        defaults.set(liveReaderText, forKey: Self.lastDocTextKey)
+        defaults.set(liveReaderTitle, forKey: Self.lastDocTitleKey)
+        defaults.set(sentence, forKey: Self.lastDocSentenceKey)
+        defaults.set(selectedVoiceKey, forKey: Self.lastDocVoiceKey)
+    }
+
+    func markResumeAppeared() {
+        UserDefaults.standard.removeObject(forKey: Self.resumePendingKey)
+    }
+
+    func clearLastDocument() {
+        let defaults = UserDefaults.standard
+        for key in [Self.lastDocTextKey, Self.lastDocTitleKey,
+                    Self.lastDocSentenceKey, Self.lastDocVoiceKey] {
+            defaults.removeObject(forKey: key)
+        }
+    }
+
+    var lastDocumentSummary: (title: String, sentence: Int)? {
+        let defaults = UserDefaults.standard
+        guard let text = defaults.string(forKey: Self.lastDocTextKey),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return (defaults.string(forKey: Self.lastDocTitleKey) ?? "Reading",
+                defaults.integer(forKey: Self.lastDocSentenceKey))
+    }
+
+    /// On launch, reopen the last document in the reader, paused at the
+    /// saved sentence — the book opens where you left it. Returns true
+    /// when a document was resumed.
+    @discardableResult
+    func resumeLastDocumentIfNeeded(autoplay: Bool = false) -> Bool {
+        let defaults = UserDefaults.standard
+        // Crash-loop guard: if the previous auto-resume never finished
+        // appearing, skip it once instead of relaunching into a crash.
+        if defaults.bool(forKey: Self.resumePendingKey) {
+            defaults.removeObject(forKey: Self.resumePendingKey)
+            return false
+        }
+        guard let text = defaults.string(forKey: Self.lastDocTextKey),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !hasLiveReaderSession else { return false }
+        defaults.set(true, forKey: Self.resumePendingKey)
+        let title = defaults.string(forKey: Self.lastDocTitleKey) ?? "Reading"
+        let sentence = defaults.integer(forKey: Self.lastDocSentenceKey)
+        if let voiceKey = defaults.string(forKey: Self.lastDocVoiceKey) {
+            selectedVoiceKey = voiceKey
+        }
+        let second = PresetVoices.all.first { $0.presetID != selectedVoice.presetID }
+            ?? PresetVoices.defaultVoice
+        liveReaderText = text
+        liveReaderTitle = title
+        liveReaderSettings = LiveReaderSettings(
+            voice: selectedVoice,
+            secondVoice: second,
+            controls: VoiceControls(speed: 1.0, pitchSemitones: 0),
+            expressiveness: engine.expressiveness,
+            dialogue: false
+        )
+        onSaveLiveReader = nil
+        liveReaderResumeSentence = max(0, sentence)
+        liveReaderResumePaused = !autoplay
+        presentLiveReader = true
+        return true
+    }
+
+    /// Default save for a resumed document (no SpeakView closure).
+    func saveResumedReaderFile(_ fileURL: URL) {
+        let text = liveReaderText
+        let title = liveReaderTitle
+        let voice = selectedVoice
+        Task { @MainActor in
+            _ = try? await libraryStore.addAsync(
+                wavFileURL: fileURL, text: text, voiceName: voice.name,
+                voiceID: voice.isCloned ? voice.id : nil,
+                voicePresetID: voice.presetID, sourceTitle: title)
+        }
+    }
+
+    // MARK: - Listening streak
+
+    private static let listeningDaysKey = "listeningDays"
+
+    func recordListeningDay() {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        let today = formatter.string(from: Date())
+        var days = UserDefaults.standard.stringArray(forKey: Self.listeningDaysKey) ?? []
+        if !days.contains(today) {
+            days.append(today)
+            UserDefaults.standard.set(Array(days.suffix(400)), forKey: Self.listeningDaysKey)
+        }
+    }
+
+    var listeningDays: Set<String> {
+        Set(UserDefaults.standard.stringArray(forKey: Self.listeningDaysKey) ?? [])
+    }
     /// Populated by `pocketvoice://extract?url=...` deep links (e.g. Share Extension / Shortcuts).
     var pendingExtractURL: String?
     /// Populated by `pocketvoice://speak?text=...` deep links or Safari DOM extraction.
@@ -76,6 +223,7 @@ final class AppState {
         engine.pronunciationTransform = { [weak self] in self?.pronunciationStore.apply(to: $0) ?? $0 }
         player.onWillStartPlayback = { [weak self] in
             self?.liveStream.stop(deactivateSession: false)
+            self?.recordListeningDay()
         }
         player.onRemotePlayFallback = { [weak self] in
             guard let self, self.liveStream.isActive, self.liveStream.isPaused else { return false }
@@ -342,7 +490,54 @@ final class AppState {
 
 @main
 struct PocketVoiceApp: App {
-    init() { BackgroundGeneration.shared.register() }
+    init() {
+        BackgroundGeneration.shared.register()
+        // New York navigation titles on the Paper Reader canvas.
+        // Dynamic colours keep light/dark identical in layout.
+        let appearance = UINavigationBarAppearance()
+        appearance.configureWithOpaqueBackground()
+        appearance.backgroundColor = UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 23 / 255, green: 21 / 255, blue: 18 / 255, alpha: 1)
+                : UIColor(red: 250 / 255, green: 246 / 255, blue: 239 / 255, alpha: 1)
+        }
+        appearance.shadowColor = .clear
+        let serif = UIFontDescriptor.preferredFontDescriptor(withTextStyle: .largeTitle)
+            .withDesign(.serif)
+        if let serif {
+            appearance.largeTitleTextAttributes = [
+                .font: UIFont(descriptor: serif, size: 34),
+                .foregroundColor: UIColor { traits in
+                    traits.userInterfaceStyle == .dark
+                        ? UIColor(red: 245 / 255, green: 239 / 255, blue: 230 / 255, alpha: 1)
+                        : UIColor(red: 28 / 255, green: 25 / 255, blue: 23 / 255, alpha: 1)
+                },
+            ]
+        }
+        let titleSerif = UIFontDescriptor.preferredFontDescriptor(withTextStyle: .headline)
+            .withDesign(.serif)
+        if let titleSerif {
+            appearance.titleTextAttributes = [
+                .font: UIFont(descriptor: titleSerif, size: 17),
+                .foregroundColor: UIColor { traits in
+                    traits.userInterfaceStyle == .dark
+                        ? UIColor(red: 245 / 255, green: 239 / 255, blue: 230 / 255, alpha: 1)
+                        : UIColor(red: 28 / 255, green: 25 / 255, blue: 23 / 255, alpha: 1)
+                },
+            ]
+        }
+        UINavigationBar.appearance().standardAppearance = appearance
+        UINavigationBar.appearance().scrollEdgeAppearance = appearance
+        UINavigationBar.appearance().compactAppearance = appearance
+        // Forms/Lists (sheets, Library) sit on the same paper canvas.
+        let paper = UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 23 / 255, green: 21 / 255, blue: 18 / 255, alpha: 1)
+                : UIColor(red: 250 / 255, green: 246 / 255, blue: 239 / 255, alpha: 1)
+        }
+        UITableView.appearance().backgroundColor = paper
+        UICollectionView.appearance().backgroundColor = paper
+    }
     @State private var appState = AppState()
     @Environment(\.scenePhase) private var scenePhase
 

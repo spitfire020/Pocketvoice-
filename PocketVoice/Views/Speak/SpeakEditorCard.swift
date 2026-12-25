@@ -97,21 +97,22 @@ struct SpeakEditorCard: View {
                     } label: {
                         Label(isImportingDocument ? "Importing…" : "Import", systemImage: "plus.circle.fill")
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(accent)
-                            .padding(.vertical, 8)
+                            .foregroundStyle(Theme.textPrimary)
                             .padding(.horizontal, 6)
+                            .frame(minHeight: Theme.minTouchTarget)
                             .contentShape(Rectangle())
                     }
                     .disabled(isImportingDocument)
                     .accessibilityLabel("Import text from clipboard, file, scan, URL, podcast feed, or subtitles")
+                    .accessibilityHint("Opens import options")
 
                     if !text.isEmpty {
                         Button(action: onClear) {
                             Text("Clear")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(Theme.secondaryText(for: colorScheme))
-                                .padding(.vertical, 8)
                                 .padding(.horizontal, 6)
+                                .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -127,8 +128,8 @@ struct SpeakEditorCard: View {
 
                 ZStack(alignment: .topLeading) {
                     if text.isEmpty {
-                        Text("Type, paste, or share an article to hear it read aloud in English…")
-                            .font(.body)
+                        Text("Type, paste, or share an article to hear it read aloud…")
+                            .font(.system(.body, design: .serif))
                             .foregroundStyle(Theme.hintText(for: colorScheme))
                             .padding(.top, 8)
                             .padding(.leading, 5)
@@ -137,7 +138,9 @@ struct SpeakEditorCard: View {
                     }
                     TextEditor(text: $text)
                         .focused(isKeyboardFocused)
-                        .font(.body)
+                        .font(.system(.body, design: .serif))
+                        .foregroundStyle(Theme.textPrimary)
+                        .tint(Theme.accentColor)
                         .frame(minHeight: text.isEmpty ? 132 : 168)
                         .scrollContentBackground(.hidden)
                         .accessibilityLabel("Text to speak")
@@ -154,6 +157,7 @@ struct SpeakEditorCard: View {
                             if DocumentScanView.isAvailable {
                                 QuickActionChip(title: "Scan", systemImage: "doc.viewfinder", action: onOpenScanner)
                             }
+                            QuickActionChip(title: "Feed", systemImage: "antenna.radiowaves.left.and.right", action: onOpenFeedImport)
                         }
                     }
 
@@ -165,15 +169,17 @@ struct SpeakEditorCard: View {
                                 } label: {
                                     HStack(spacing: 5) {
                                         Image(systemName: prompt.icon)
-                                            .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(accent)
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(Theme.textSecondary)
                                         Text(prompt.label)
-                                            .font(.caption.weight(.medium))
-                                            .foregroundStyle(Theme.secondaryText(for: colorScheme))
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(Theme.textSecondary)
                                     }
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .background(Theme.palette.surface(for: .subtle, scheme: colorScheme), in: Capsule())
+                                    .padding(.horizontal, 12)
+                                    .frame(minHeight: Theme.minTouchTarget)
+                                    .background(Theme.elevatedColor, in: Capsule())
+                                    .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.5))
+                                    .contentShape(Capsule())
                                 }
                                 .buttonStyle(PressableButtonStyle())
                             }
@@ -218,7 +224,7 @@ struct SpeakURLCard: View {
                     Button(action: onClose) {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(Theme.secondaryText(for: colorScheme))
-                            .frame(width: 28, height: 28)
+                            .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Hide URL extractor")
@@ -243,15 +249,15 @@ struct SpeakURLCard: View {
                         if isExtracting {
                             ProgressView()
                                 .tint(Theme.palette.primaryButtonForeground(for: colorScheme))
-                                .frame(width: 72, height: 42)
+                                .frame(width: 76, height: Theme.minTouchTarget)
                         } else {
                             Text("Extract")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(Theme.palette.primaryButtonForeground(for: colorScheme))
-                                .frame(width: 72, height: 42)
+                                .frame(width: 76, height: Theme.minTouchTarget)
                         }
                     }
-                    .background(Theme.gradient(for: colorScheme), in: shape)
+                    .background(Theme.accentColor, in: shape)
                     .buttonStyle(PressableButtonStyle())
                     .disabled(isExtracting || urlText.trimmingCharacters(in: .whitespaces).isEmpty)
                     .accessibilityLabel("Extract article text")
@@ -284,8 +290,8 @@ struct SpeakExtractSuggestion: View {
             .disabled(isExtracting)
         }
         .padding(12)
-        .background(accent.opacity(colorScheme == .dark ? 0.16 : 0.09), in: shape)
-        .overlay(shape.strokeBorder(accent.opacity(0.22), lineWidth: 0.7))
+        .background(Theme.surfaceColor, in: shape)
+        .overlay(shape.strokeBorder(Theme.hairline, lineWidth: 0.75))
         .transition(.opacity)
     }
 }
@@ -307,11 +313,12 @@ struct SpeakUndoBanner: View {
             Button("Undo", action: onUndo)
                 .font(.subheadline.weight(.bold))
                 .foregroundStyle(accent)
+                .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
             Button(action: onDismiss) {
                 Image(systemName: "xmark")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Theme.secondaryText(for: colorScheme))
-                    .frame(width: 28, height: 28)
+                    .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Dismiss undo notice")
@@ -341,14 +348,14 @@ struct SpeakNoticeBanner: View {
                 Image(systemName: "xmark")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Theme.secondaryText(for: colorScheme))
-                    .frame(width: 28, height: 28)
+                    .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Dismiss notice")
         }
         .padding(12)
-        .background(accent.opacity(colorScheme == .dark ? 0.14 : 0.09), in: shape)
-        .overlay(shape.strokeBorder(accent.opacity(0.20), lineWidth: 0.6))
+        .background(Theme.surfaceColor, in: shape)
+        .overlay(shape.strokeBorder(Theme.hairline, lineWidth: 0.75))
     }
 }

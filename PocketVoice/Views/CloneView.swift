@@ -53,6 +53,7 @@ struct CloneView: View {
                 AppBackground()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
+                        PageHeader(eyebrow: "PocketVoice", title: "Clone")
                         Text("Record or import 5–10 seconds of clear speech. Your sample never leaves this phone.")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
@@ -77,7 +78,7 @@ struct CloneView: View {
                             ErrorBanner(message: recorderError)
                         }
                     }
-                    .padding(.horizontal, 18)
+                    .padding(.horizontal, Theme.screenMargin)
                     .padding(.top, 8)
                     .padding(.bottom, 28)
                     .animation(.spring(response: 0.35, dampingFraction: 0.85), value: sampleURL)
@@ -85,6 +86,7 @@ struct CloneView: View {
                 }
             }
             .navigationTitle("Clone")
+            .toolbar(.hidden, for: .navigationBar)
             .scrollDismissesKeyboard(.interactively)
             .toolbar {
                 ToolbarItemGroup(placement: .keyboard) {
@@ -160,12 +162,12 @@ struct CloneView: View {
                     )
                     Spacer()
                     if recorder.isRecording {
-                        StatusPill(title: "REC", systemImage: "record.circle", tint: .red)
+                        StatusPill(title: "REC", systemImage: "record.circle", tint: Theme.danger)
                     }
                 }
 
                 Text("“\(suggestedScript)”")
-                    .font(.subheadline)
+                    .font(.system(.subheadline, design: .serif))
                     .italic()
                     .foregroundStyle(.secondary)
                     .padding(12)
@@ -173,7 +175,7 @@ struct CloneView: View {
                     .background(Theme.palette.surface(for: .subtle, scheme: colorScheme), in: shape)
                     .overlay(shape.strokeBorder(Theme.hairlineBorder(for: .subtle, scheme: colorScheme), lineWidth: 0.6))
 
-                WaveformView(isActive: recorder.isRecording, color: recorder.isRecording ? .red : nil, level: recorder.level)
+                WaveformView(isActive: recorder.isRecording, color: recorder.isRecording ? Theme.danger : nil, level: recorder.level)
                     .frame(maxWidth: .infinity)
 
                 let displayedTime = recorder.isRecording ? recorder.elapsed : min(sampleDuration ?? 0, AudioRecorder.maxDuration)
@@ -188,7 +190,7 @@ struct CloneView: View {
                         StatusPill(
                             title: recorder.elapsed < 5 ? "Keep going…" : "Great length",
                             systemImage: recorder.elapsed < 5 ? "hourglass" : "checkmark",
-                            tint: recorder.elapsed < 5 ? .orange : Theme.success(for: colorScheme)
+                            tint: recorder.elapsed < 5 ? Theme.textSecondary : Theme.accentColor
                         )
                     }
                 }
@@ -209,13 +211,13 @@ struct CloneView: View {
                     .padding(.vertical, 14)
                     .background(
                         isCloning
-                            ? AnyShapeStyle(Color(.tertiarySystemFill))
+                            ? AnyShapeStyle(Theme.elevatedColor)
                             : (recorder.isRecording
-                                ? AnyShapeStyle(Color.red.gradient)
-                                : AnyShapeStyle(Theme.gradient(for: colorScheme))),
+                                ? AnyShapeStyle(Theme.danger)
+                                : AnyShapeStyle(Theme.accentColor)),
                         in: shape
                     )
-                    .shadow(color: (recorder.isRecording ? Color.red : accent).opacity(isCloning ? 0 : 0.28), radius: 12, x: 0, y: 6)
+
                 }
                 .buttonStyle(PressableButtonStyle())
                 .disabled(isCloning)
@@ -263,7 +265,7 @@ struct CloneView: View {
                         if let sampleDuration {
                             Text(durationDescription(for: sampleDuration))
                                 .font(.caption)
-                                .foregroundStyle(sampleDuration >= 5 && sampleDuration <= 10.5 ? Color.secondary : Color.orange)
+                                .foregroundStyle(sampleDuration >= 5 && sampleDuration <= 10.5 ? Color.secondary : Theme.textSecondary)
                         }
                     }
                     Spacer()
@@ -302,11 +304,11 @@ struct CloneView: View {
                 } else if let quality {
                     Label(quality.summary, systemImage: quality.isUsable ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
                         .font(.caption.weight(.medium))
-                        .foregroundStyle(quality.isUsable ? success : .orange)
+                        .foregroundStyle(quality.isUsable ? success : Theme.danger)
                 } else if sampleURL != nil {
                     Label("This sample couldn't be analysed. Try recording again or choosing another WAV, MP3, or M4A file.", systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(Theme.textSecondary)
                 }
 
                 VStack(alignment: .leading, spacing: 8) {

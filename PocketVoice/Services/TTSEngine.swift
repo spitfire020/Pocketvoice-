@@ -119,6 +119,11 @@ final class TTSEngine {
     @ObservationIgnored private var memoryWarningObserver: NSObjectProtocol?
     @ObservationIgnored private var switchGeneration = 0
     @ObservationIgnored private var activeOperations = 0
+    /// FIFO gate serialising every PocketTtsManager inference.
+    /// Concurrent synthesize calls on shared CoreML models abort in
+    /// E5RT (unordered_map::at); actor isolation does not prevent
+    /// re-entrancy at suspension points, so queue explicitly.
+    @ObservationIgnored private var inferenceTail: Task<Void, Never>?
     @ObservationIgnored private(set) var activeTempURLs: Set<URL> = []
     /// Unload the resident model after this long without synthesis.
     private static let idleUnloadSeconds: UInt64 = 180
@@ -168,8 +173,6 @@ final class TTSEngine {
 
     func cancelPrepare() {
         switchGeneration += 1
-        warmUpTask?.cancel()
-        warmUpTask = nil
         prepareTask?.cancel()
         prepareTask = nil
         downloadProgress = nil
@@ -186,8 +189,6 @@ final class TTSEngine {
         let generation = switchGeneration
         useCompatibilityComputeUnits = enabled
         UserDefaults.standard.set(enabled, forKey: Self.compatDefaultsKey)
-        warmUpTask?.cancel()
-        warmUpTask = nil
         if let prepareTask {
             prepareTask.cancel()
             await prepareTask.value
@@ -207,8 +208,6 @@ final class TTSEngine {
         let generation = switchGeneration
         precision = newPrecision
         UserDefaults.standard.set(newPrecision.rawValue, forKey: Self.precisionDefaultsKey)
-        warmUpTask?.cancel()
-        warmUpTask = nil
         if let prepareTask {
             prepareTask.cancel()
             await prepareTask.value
@@ -303,16 +302,8 @@ final class TTSEngine {
                 self.downloadPhaseText = ""
                 self.modelState = .ready
                 self.scheduleIdleUnload()
-                // Warm up ANE/CoreML graphs so first user generation is fast.
-                self.warmUpTask?.cancel()
-                self.warmUpTask = Task { [weak self] in
-                    _ = try? await manager.synthesize(text: "Hi.", voice: "alba")
-                    guard !Task.isCancelled else { return }
-                    await MainActor.run {
-                        guard let self, self.modelState == .ready, self.activeOperations == 0 else { return }
-                        self.scheduleIdleUnload()
-                    }
-                }
+                // No warm-up inference: a background synthesize racing
+                // the first user generation aborts in CoreML/E5RT.
             } catch is CancellationError {
                 UserDefaults.standard.set(false, forKey: "ttsLoadAttemptPending")
                 self.downloadProgress = nil
@@ -336,8 +327,6 @@ final class TTSEngine {
     /// Frees the resident model; downloaded files stay cached for fast reload.
     func unloadIfIdle() {
         guard prepareTask == nil, activeOperations == 0, modelState == .ready else { return }
-        warmUpTask?.cancel()
-        warmUpTask = nil
         manager = nil
         modelState = .notPrepared
         downloadPhaseText = ""
@@ -464,6 +453,16 @@ final class TTSEngine {
         }
     }
 
+    private func withInferenceGate<T>(_ operation: @escaping () async throws -> T) async throws -> T {
+        let previous = inferenceTail
+        let task = Task { @MainActor in
+            await previous?.value
+            return try await operation()
+        }
+        inferenceTail = Task { _ = try? await task.value }
+        return try await task.value
+    }
+
     private func requireManager() async throws -> PocketTtsManager {
         if let manager, isReady { return manager }
         await prepare()
@@ -497,10 +496,14 @@ final class TTSEngine {
 
     /// Synthesizes short speech (e.g. voice previews) and returns WAV data (24 kHz mono).
     func synthesize(text: String, voice: VoiceProfile, normalizeText: Bool = true) async throws -> Data {
+        try await withInferenceGate {
+            try await self.synthesizeLocked(text: text, voice: voice, normalizeText: normalizeText)
+        }
+    }
+
+    private func synthesizeLocked(text: String, voice: VoiceProfile, normalizeText: Bool = true) async throws -> Data {
         let trimmed = prepareSpokenText(text, normalize: normalizeText)
         guard !trimmed.isEmpty else { throw EngineError.emptyText }
-        warmUpTask?.cancel()
-        warmUpTask = nil
         let manager = try await requireManager()
         try Task.checkCancellation()
         let temperature = expressiveness.temperature
@@ -539,10 +542,27 @@ final class TTSEngine {
         onFrame: (([Float]) -> Void)? = nil,
         onParagraphTimings: (([ParagraphTiming]) -> Void)? = nil
     ) async throws -> (url: URL, fromCache: Bool) {
+        try await withInferenceGate {
+            try await self.synthesizeLongLocked(
+                text: text, voice: voice, progress: progress,
+                onDetailedProgress: onDetailedProgress, normalizeText: normalizeText,
+                onStreamStart: onStreamStart, onFrame: onFrame,
+                onParagraphTimings: onParagraphTimings)
+        }
+    }
+
+    private func synthesizeLongLocked(
+        text: String,
+        voice: VoiceProfile,
+        progress: @escaping (Int, Int) -> Void,
+        onDetailedProgress: ((GenerationProgress) -> Void)? = nil,
+        normalizeText: Bool = true,
+        onStreamStart: (() -> Bool)? = nil,
+        onFrame: (([Float]) -> Void)? = nil,
+        onParagraphTimings: (([ParagraphTiming]) -> Void)? = nil
+    ) async throws -> (url: URL, fromCache: Bool) {
         let trimmed = prepareSpokenText(text, normalize: normalizeText)
         guard !trimmed.isEmpty else { throw EngineError.emptyText }
-        warmUpTask?.cancel()
-        warmUpTask = nil
         let requestedPrecision = precision
         let requestedExpressiveness = expressiveness
         let initialCacheURL = Self.synthesisCacheURL(
@@ -1007,8 +1027,12 @@ final class TTSEngine {
     /// Clones a voice from a reference recording (first 10 s used by the encoder)
     /// and saves the resulting voice data to `voiceDataURL` for reuse across launches.
     func cloneVoice(referenceURL: URL, savingTo voiceDataURL: URL) async throws {
-        warmUpTask?.cancel()
-        warmUpTask = nil
+        try await withInferenceGate {
+            try await self.cloneVoiceLocked(referenceURL: referenceURL, savingTo: voiceDataURL)
+        }
+    }
+
+    private func cloneVoiceLocked(referenceURL: URL, savingTo voiceDataURL: URL) async throws {
         let manager = try await requireManager()
         try Task.checkCancellation()
         activeOperations += 1

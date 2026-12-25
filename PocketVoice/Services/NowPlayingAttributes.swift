@@ -21,30 +21,11 @@ enum WidgetPalette {
     static var appGroupID: String? { AppGroupResolver.resolvedID }
     static let defaultsKey = "studioPalette"
 
+    /// Paper Reader amber — the single accent, for playing/interactive states.
     static func accentColor(for scheme: ColorScheme = .dark) -> Color {
-        var raw: String?
-        if let group = AppGroupResolver.defaults {
-            raw = group.string(forKey: defaultsKey)
-        }
-        let palette = raw ?? UserDefaults.standard.string(forKey: defaultsKey) ?? "iris"
-        switch palette {
-        case "ember":
-            return scheme == .dark
-                ? Color(red: 0.96, green: 0.39, blue: 0.24)
-                : Color(red: 0.85, green: 0.28, blue: 0.12)
-        case "emerald":
-            return scheme == .dark
-                ? Color(red: 0.16, green: 0.78, blue: 0.67)
-                : Color(red: 0.04, green: 0.50, blue: 0.44)
-        case "graphite":
-            return scheme == .dark
-                ? Color(red: 0.88, green: 0.89, blue: 0.93)
-                : Color(red: 0.13, green: 0.14, blue: 0.18)
-        default:
-            return scheme == .dark
-                ? Color(red: 0.44, green: 0.41, blue: 1.00)
-                : Color(red: 0.29, green: 0.26, blue: 0.91)
-        }
+        scheme == .dark
+            ? Color(red: 245 / 255, green: 158 / 255, blue: 11 / 255)   // #F59E0B
+            : Color(red: 217 / 255, green: 119 / 255, blue: 6 / 255)    // #D97706
     }
 }
 

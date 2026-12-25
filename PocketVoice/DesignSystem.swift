@@ -2,10 +2,83 @@ import Observation
 import SwiftUI
 import UIKit
 
-// MARK: - Studio Palettes & Live Theme Manager
+// MARK: - PocketVoice design system
+//
+// Paper Reader: one system for every screen, light and dark.
+//   Light: cream #FAF6EF · card #FFFFFF · ink #1C1917 · muted #78716C
+//          amber #D97706 · highlight #FDE68A
+//   Dark:  charcoal #171512 · card #221F1B · cream #F5EFE6
+//          muted #A8A29E · amber #F59E0B · highlight #92400E
+// Amber is the only accent (interactive / playing). SF Pro for UI,
+// New York (`.serif`) for titles and the reader. 20pt margins, 20pt
+// card radius, hairline borders. Tokens are dynamic colours, so every
+// screen, sheet and state follows Settings → Appearance automatically.
 
-/// Four handcrafted acoustic studio themes with dedicated light and dark values.
-/// Every palette is contrast-tuned for legibility on OLED dark and archival light canvases.
+/// Listening modes: one tap retunes chrome, highlight, speed and sleep.
+enum ListeningMode: String, CaseIterable, Identifiable {
+    case focus, flow, sleep
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .focus: return "Focus"
+        case .flow: return "Flow"
+        case .sleep: return "Sleep"
+        }
+    }
+    var systemImage: String {
+        switch self {
+        case .focus: return "scope"
+        case .flow: return "wind"
+        case .sleep: return "moon.zzz.fill"
+        }
+    }
+    var detail: String {
+        switch self {
+        case .focus: return "Controls stay, word karaoke, follow along."
+        case .flow: return "Zero-chrome, sentence highlight, brisker pace."
+        case .sleep: return "Dimmed, slower, 15-minute fade-out timer."
+        }
+    }
+    var suggestedRate: Float {
+        switch self {
+        case .focus: return 1.0
+        case .flow: return 1.25
+        case .sleep: return 0.9
+        }
+    }
+}
+
+/// App appearance, persisted from Settings. `system` follows iOS.
+enum AppearanceMode: String, CaseIterable, Identifiable {
+    case light, dark, system
+    var id: String { rawValue }
+    var title: String { rawValue.capitalized }
+    var systemImage: String {
+        switch self {
+        case .light: return "sun.max.fill"
+        case .dark: return "moon.fill"
+        case .system: return "circle.lefthalf.filled"
+        }
+    }
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .light: return .light
+        case .dark: return .dark
+        case .system: return nil
+        }
+    }
+    static let storageKey = "appearanceMode"
+}
+
+enum SurfaceStyle {
+    case hero
+    case standard
+    case subtle
+}
+
+/// Legacy palette cases are kept so persisted values and the widget app
+/// group keep decoding, but every case now resolves to the single
+/// Paper Reader system above.
 enum StudioPalette: String, CaseIterable, Identifiable {
     case iris
     case ember
@@ -13,172 +86,35 @@ enum StudioPalette: String, CaseIterable, Identifiable {
     case graphite
 
     var id: String { rawValue }
+    var title: String { "Paper Reader" }
+    var tagline: String { "Amber accent" }
 
-    var title: String {
-        switch self {
-        case .iris: return "Iris"
-        case .ember: return "Ember"
-        case .emerald: return "Emerald"
-        case .graphite: return "Graphite"
-        }
-    }
+    var primaryLight: Color { Theme.accentColor }
+    var primaryDark: Color { Theme.accentColor }
+    var secondaryLight: Color { Theme.textSecondary }
+    var secondaryDark: Color { Theme.textSecondary }
+    var tertiary: Color { Theme.accentColor }
 
-    var tagline: String {
-        switch self {
-        case .iris: return "Cobalt & cyan"
-        case .ember: return "Coral & brass"
-        case .emerald: return "Teal & linen"
-        case .graphite: return "Monochrome"
-        }
-    }
-
-    var primaryLight: Color {
-        switch self {
-        case .iris: return Color(red: 0.29, green: 0.26, blue: 0.91)      // #4A42E8
-        case .ember: return Color(red: 0.85, green: 0.28, blue: 0.12)     // #D9481F
-        case .emerald: return Color(red: 0.04, green: 0.50, blue: 0.44)   // #0A8070
-        case .graphite: return Color(red: 0.13, green: 0.14, blue: 0.18)  // #21242E
-        }
-    }
-
-    var primaryDark: Color {
-        switch self {
-        case .iris: return Color(red: 0.44, green: 0.41, blue: 1.00)      // #7068FF
-        case .ember: return Color(red: 0.96, green: 0.39, blue: 0.24)     // #F5643D
-        case .emerald: return Color(red: 0.16, green: 0.78, blue: 0.67)   // #29C7AB
-        case .graphite: return Color(red: 0.88, green: 0.89, blue: 0.93)  // #E0E3ED
-        }
-    }
-
-    var secondaryLight: Color {
-        switch self {
-        case .iris: return Color(red: 0.05, green: 0.56, blue: 0.72)      // #0D8FB8
-        case .ember: return Color(red: 0.78, green: 0.49, blue: 0.11)     // #C77D1C
-        case .emerald: return Color(red: 0.12, green: 0.44, blue: 0.66)   // #1F70A8
-        case .graphite: return Color(red: 0.34, green: 0.36, blue: 0.42)  // #575C6B
-        }
-    }
-
-    var secondaryDark: Color {
-        switch self {
-        case .iris: return Color(red: 0.15, green: 0.75, blue: 0.88)      // #26BFE0
-        case .ember: return Color(red: 0.95, green: 0.68, blue: 0.25)     // #F2AD40
-        case .emerald: return Color(red: 0.28, green: 0.69, blue: 0.90)   // #47B0E6
-        case .graphite: return Color(red: 0.60, green: 0.63, blue: 0.70)  // #99A1B3
-        }
-    }
-
-    var tertiary: Color {
-        switch self {
-        case .iris: return Color(red: 0.90, green: 0.33, blue: 0.48)      // rose coral
-        case .ember: return Color(red: 0.12, green: 0.62, blue: 0.60)     // deep teal counterbalance
-        case .emerald: return Color(red: 0.88, green: 0.56, blue: 0.22)   // warm amber
-        case .graphite: return Color(red: 0.85, green: 0.38, blue: 0.30)  // Leica signal red-amber
-        }
-    }
-
-    /// Primary button foreground keeps strong WCAG contrast even on bright Graphite dark fill.
-    func primaryButtonForeground(for scheme: ColorScheme) -> Color {
-        if self == .graphite && scheme == .dark {
-            return Color(red: 0.06, green: 0.07, blue: 0.09)
-        }
-        return .white
-    }
-
-    func canvas(for scheme: ColorScheme) -> Color {
-        if scheme == .dark {
-            switch self {
-            case .iris: return Color(red: 0.032, green: 0.036, blue: 0.060)     // #08090F OLED midnight
-            case .ember: return Color(red: 0.043, green: 0.035, blue: 0.032)    // #0B0908 carbon espresso
-            case .emerald: return Color(red: 0.027, green: 0.045, blue: 0.042)  // #070B0B pine obsidian
-            case .graphite: return Color(red: 0.028, green: 0.029, blue: 0.034) // #070709 pure studio black
-            }
-        }
-        switch self {
-        case .iris: return Color(red: 0.960, green: 0.964, blue: 0.982)     // #F5F6FA cool porcelain
-        case .ember: return Color(red: 0.972, green: 0.958, blue: 0.940)    // #F8F4F0 warm archival ivory
-        case .emerald: return Color(red: 0.949, green: 0.968, blue: 0.961)  // #F2F7F5 soft linen sage
-        case .graphite: return Color(red: 0.958, green: 0.958, blue: 0.962) // #F4F4F5 gallery paper
-        }
-    }
+    func primaryButtonForeground(for scheme: ColorScheme) -> Color { Theme.onAccent }
+    func canvas(for scheme: ColorScheme) -> Color { Theme.backgroundColor }
 
     func surface(for style: SurfaceStyle, scheme: ColorScheme) -> Color {
-        if scheme == .dark {
-            switch style {
-            case .hero: return Color(white: 0.13)
-            case .standard: return Color(white: 0.105)
-            case .subtle: return Color(white: 0.08)
-            }
-        }
         switch style {
-        case .hero: return Color.white.opacity(0.95)
-        case .standard: return Color.white.opacity(0.78)
-        case .subtle: return Color.black.opacity(0.038)
+        case .hero: return Theme.elevatedColor
+        case .standard: return Theme.surfaceColor
+        case .subtle: return Theme.elevatedColor
         }
     }
 
     func swatchGradient(for scheme: ColorScheme) -> LinearGradient {
-        let p = scheme == .dark ? primaryDark : primaryLight
-        let s = scheme == .dark ? secondaryDark : secondaryLight
-        return LinearGradient(colors: [p, s], startPoint: .topLeading, endPoint: .bottomTrailing)
+        LinearGradient(colors: [Theme.accentColor, Theme.accentColor],
+                       startPoint: .topLeading, endPoint: .bottomTrailing)
     }
 
     func ctaGradient(for scheme: ColorScheme) -> LinearGradient {
-        switch self {
-        case .iris:
-            return LinearGradient(
-                colors: [
-                    Color(red: 0.34, green: 0.30, blue: 0.95),
-                    Color(red: 0.08, green: 0.56, blue: 0.78),
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-        case .ember:
-            return LinearGradient(
-                colors: [
-                    Color(red: 0.92, green: 0.34, blue: 0.16),
-                    Color(red: 0.80, green: 0.21, blue: 0.27),
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-        case .emerald:
-            return LinearGradient(
-                colors: [
-                    Color(red: 0.06, green: 0.58, blue: 0.49),
-                    Color(red: 0.09, green: 0.46, blue: 0.68),
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-        case .graphite:
-            if scheme == .dark {
-                return LinearGradient(
-                    colors: [
-                        Color(red: 0.95, green: 0.96, blue: 0.98),
-                        Color(red: 0.78, green: 0.81, blue: 0.86),
-                    ],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-            }
-            return LinearGradient(
-                colors: [
-                    Color(red: 0.18, green: 0.19, blue: 0.24),
-                    Color(red: 0.09, green: 0.10, blue: 0.13),
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-        }
+        LinearGradient(colors: [Theme.accentColor, Theme.accentColor],
+                       startPoint: .topLeading, endPoint: .bottomTrailing)
     }
-}
-
-enum SurfaceStyle {
-    case hero
-    case standard
-    case subtle
 }
 
 @Observable
@@ -207,83 +143,94 @@ final class ThemeManager {
     }
 }
 
-/// PocketVoice design tokens backed by the live `ThemeManager`.
+/// PocketVoice design tokens.
 enum Theme {
+    // Core palette: dynamic, so light/dark share one layout exactly.
+    private static func dynamic(light: (Double, Double, Double),
+                                dark: (Double, Double, Double),
+                                lightAlpha: Double = 1, darkAlpha: Double = 1) -> Color {
+        Color(uiColor: UIColor { traits in
+            let c = traits.userInterfaceStyle == .dark ? dark : light
+            return UIColor(red: c.0 / 255, green: c.1 / 255, blue: c.2 / 255,
+                           alpha: traits.userInterfaceStyle == .dark ? darkAlpha : lightAlpha)
+        })
+    }
+    static let backgroundColor = dynamic(light: (250, 246, 239), dark: (23, 21, 18))   // #FAF6EF / #171512
+    static let surfaceColor = dynamic(light: (255, 255, 255), dark: (34, 31, 27))       // #FFFFFF / #221F1B
+    static let elevatedColor = dynamic(light: (243, 237, 226), dark: (42, 38, 33))
+    static let accentColor = dynamic(light: (217, 119, 6), dark: (245, 158, 11))        // #D97706 / #F59E0B
+    static let highlightColor = dynamic(light: (253, 230, 138), dark: (146, 64, 14))    // #FDE68A / #92400E
+    static let onAccent = dynamic(light: (28, 25, 23), dark: (23, 21, 18))
+    static let textPrimary = dynamic(light: (28, 25, 23), dark: (245, 239, 230))        // #1C1917 / #F5EFE6
+    static let textSecondary = dynamic(light: (120, 113, 108), dark: (168, 162, 158))   // #78716C / #A8A29E
+    static let textHint = dynamic(light: (120, 113, 108), dark: (168, 162, 158))
+    static let hairline = dynamic(light: (28, 25, 23), dark: (245, 239, 230),
+                                  lightAlpha: 0.10, darkAlpha: 0.10)
+    /// Fixed cream for text sitting on book-cloth cover tiles (both modes).
+    static let onCover = Color(red: 245 / 255, green: 239 / 255, blue: 230 / 255)
+    /// Semantic only (errors / recording), never decorative.
+    static let danger = Color(red: 0.85, green: 0.25, blue: 0.20)
+
+    static let screenMargin: CGFloat = 20
+    static let cardRadius: CGFloat = 20
+    static let controlRadius: CGFloat = 14
+    static let pillRadius: CGFloat = 999
+    static let minTouchTarget: CGFloat = 44
+
+    // Type: SF Pro for UI, New York for titles / reader.
+    static func titleFont(_ style: Font.TextStyle = .title2) -> Font {
+        .system(style, design: .serif).weight(.semibold)
+    }
+    static var headlineFont: Font { .system(.headline, design: .serif).weight(.semibold) }
+
     static var palette: StudioPalette { ThemeManager.shared.palette }
-    static var accent: Color { palette.primaryLight }
-    static var accentDark: Color { palette.primaryDark }
-    static var accentSecondary: Color { palette.secondaryLight }
-    static var accentTertiary: Color { palette.tertiary }
+    static var accent: Color { accentColor }
+    static var accentDark: Color { accentColor }
+    static var accentSecondary: Color { textSecondary }
+    static var accentTertiary: Color { accentColor }
 
-    static func adaptiveAccent(for scheme: ColorScheme) -> Color {
-        scheme == .dark ? palette.primaryDark : palette.primaryLight
-    }
-
-    /// Contrast-tuned confirmation green (>= 5.0:1 on white cards and tinted pills).
-    static func success(for scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 0.28, green: 0.88, blue: 0.52)
-            : Color(red: 0.04, green: 0.48, blue: 0.22)
-    }
-
-    /// Secondary body copy tuned for strict WCAG AA (>= 4.6:1) on light cards.
-    static func secondaryText(for scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color.secondary : Color(red: 0.35, green: 0.35, blue: 0.38)
-    }
-
-    /// Subtle helper / hint micro-copy that still clears WCAG AA (>= 4.5:1) in light mode.
-    static func hintText(for scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color.secondary : Color(red: 0.40, green: 0.40, blue: 0.43)
-    }
+    static func adaptiveAccent(for scheme: ColorScheme) -> Color { accentColor }
+    static func success(for scheme: ColorScheme) -> Color { accentColor }
+    static func secondaryText(for scheme: ColorScheme) -> Color { textSecondary }
+    static func hintText(for scheme: ColorScheme) -> Color { textHint }
 
     static var gradient: LinearGradient {
-        palette.ctaGradient(for: .light)
+        LinearGradient(colors: [accentColor, accentColor], startPoint: .top, endPoint: .bottom)
+    }
+    static func gradient(for scheme: ColorScheme) -> LinearGradient { gradient }
+
+    /// Ambient cover colour: a muted, book-cloth tone derived from the
+    /// document or voice name. It tints covers/orbs only — amber stays
+    /// the interactive/playing signal.
+    static func coverColor(seed: String) -> Color {
+        let palette: [(Double, Double, Double)] = [
+            (0.45, 0.32, 0.22), // terracotta cloth
+            (0.32, 0.42, 0.34), // sage
+            (0.30, 0.38, 0.52), // dusty blue
+            (0.44, 0.34, 0.48), // plum
+            (0.52, 0.42, 0.24), // ochre
+            (0.28, 0.44, 0.46), // deep teal
+            (0.50, 0.30, 0.34), // burgundy
+            (0.36, 0.36, 0.30), // olive stone
+        ]
+        let index = abs(seed.unicodeScalars.reduce(0) { $0 + Int($1.value) * 31 }) % palette.count
+        let (r, g, b) = palette[index]
+        return Color(red: r, green: g, blue: b)
     }
 
-    static func gradient(for scheme: ColorScheme) -> LinearGradient {
-        palette.ctaGradient(for: scheme)
+    static func coverGradient(seed: String) -> LinearGradient {
+        let base = coverColor(seed: seed)
+        return LinearGradient(colors: [base, base.opacity(0.72)],
+                              startPoint: .topLeading, endPoint: .bottomTrailing)
     }
 
     static func orbGradient(seed: String) -> LinearGradient {
-        let palettes: [[Color]] = [
-            [Color(red: 0.34, green: 0.30, blue: 0.94), Color(red: 0.07, green: 0.62, blue: 0.78)],
-            [Color(red: 0.91, green: 0.34, blue: 0.22), Color(red: 0.80, green: 0.22, blue: 0.44)],
-            [Color(red: 0.05, green: 0.57, blue: 0.48), Color(red: 0.14, green: 0.48, blue: 0.76)],
-            [Color(red: 0.86, green: 0.50, blue: 0.13), Color(red: 0.82, green: 0.24, blue: 0.32)],
-            [Color(red: 0.42, green: 0.28, blue: 0.86), Color(red: 0.76, green: 0.28, blue: 0.58)],
-            [Color(red: 0.16, green: 0.34, blue: 0.68), Color(red: 0.12, green: 0.66, blue: 0.64)],
-            [Color(red: 0.24, green: 0.27, blue: 0.36), Color(red: 0.48, green: 0.52, blue: 0.64)],
-        ]
-        let index = abs(seed.unicodeScalars.reduce(0) { $0 + Int($1.value) }) % palettes.count
-        return LinearGradient(colors: palettes[index], startPoint: .topLeading, endPoint: .bottomTrailing)
+        coverGradient(seed: seed)
     }
 
     static func hairlineBorder(for style: SurfaceStyle, scheme: ColorScheme) -> LinearGradient {
-        if scheme == .dark {
-            let topOpacity: Double = style == .hero ? 0.24 : (style == .standard ? 0.13 : 0.07)
-            return LinearGradient(
-                colors: [
-                    Color.white.opacity(topOpacity),
-                    Color.white.opacity(0.03),
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-        }
-        let opacity: Double = style == .hero ? 0.12 : (style == .standard ? 0.075 : 0.05)
-        return LinearGradient(
-            colors: [
-                Color.white.opacity(style == .hero ? 0.90 : 0.65),
-                Color.black.opacity(opacity),
-            ],
-            startPoint: .top,
-            endPoint: .bottom
-        )
+        LinearGradient(colors: [hairline, hairline], startPoint: .top, endPoint: .bottom)
     }
-
-    static let cardRadius: CGFloat = 26
-    static let controlRadius: CGFloat = 18
-    static let pillRadius: CGFloat = 999
 }
 
 // MARK: - Shared Formatters
@@ -351,178 +298,103 @@ enum AccessibilityAnnouncer {
     }
 }
 
-// MARK: - Ambient Background & Tiered Cards
+// MARK: - Fixed page skeleton
 
-/// Atmospheric dual-glow canvas tailored to light archival paper and dark OLED obsidian.
-struct AppBackground: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+/// Every page: eyebrow + serif title left, one round action right.
+/// Body scrolls below; shell owns the fixed mini-player + tab bar.
+struct PageHeader: View {
+    var eyebrow: String
+    var title: String
+    var actionIcon: String? = nil
+    var actionLabel: String? = nil
+    var action: (() -> Void)? = nil
 
     var body: some View {
-        let palette = Theme.palette
-        let primaryGlow = colorScheme == .dark ? palette.primaryDark : palette.primaryLight
-        let secondaryGlow = colorScheme == .dark ? palette.secondaryDark : palette.secondaryLight
-        let primaryAlpha: Double = reduceTransparency ? 0 : (colorScheme == .dark ? 0.07 : 0.08)
-        let secondaryAlpha: Double = reduceTransparency ? 0 : (colorScheme == .dark ? 0.04 : 0.05)
-
-        ZStack {
-            palette.canvas(for: colorScheme)
-            if !reduceTransparency {
-                GeometryReader { geo in
-                    let span = max(geo.size.width, geo.size.height)
-                    ZStack {
-                        RadialGradient(
-                            colors: [primaryGlow.opacity(primaryAlpha), .clear],
-                            center: .center,
-                            startRadius: 10,
-                            endRadius: span * 0.56
-                        )
-                        .frame(width: span * 1.15, height: span * 1.15)
-                        .position(x: geo.size.width * 0.12, y: geo.size.height * 0.04)
-
-                        RadialGradient(
-                            colors: [secondaryGlow.opacity(secondaryAlpha), .clear],
-                            center: .center,
-                            startRadius: 10,
-                            endRadius: span * 0.50
-                        )
-                        .frame(width: span, height: span)
-                        .position(x: geo.size.width * 0.92, y: geo.size.height * 0.36)
-
-                        if colorScheme == .dark {
-                            RadialGradient(
-                                colors: [palette.tertiary.opacity(0.07), .clear],
-                                center: .center,
-                                startRadius: 10,
-                                endRadius: span * 0.42
-                            )
-                            .frame(width: span * 0.85, height: span * 0.85)
-                            .position(x: geo.size.width * 0.24, y: geo.size.height * 0.92)
-                        }
-                    }
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(eyebrow.uppercased())
+                    .font(.caption2.weight(.bold)).tracking(1.2)
+                    .foregroundStyle(Theme.accentColor)
+                Text(title).font(Theme.titleFont(.largeTitle))
+                    .foregroundStyle(Theme.textPrimary).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+            if let actionIcon, let action {
+                Button(action: action) {
+                    Image(systemName: actionIcon)
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                        .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
+                        .background(Theme.surfaceColor, in: Circle())
+                        .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                        .contentShape(Circle())
                 }
-                .allowsHitTesting(false)
+                .buttonStyle(PressableButtonStyle())
+                .accessibilityLabel(actionLabel ?? title)
             }
         }
-        .ignoresSafeArea()
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: palette)
+        .accessibilityElement(children: .contain)
     }
 }
 
-/// Tiered surface card with specular glass catchlight rim and subtle depth.
+// MARK: - Background & cards
+
+/// Paper canvas (cream / charcoal). No glows, no decorative colour.
+struct AppBackground: View {
+    var body: some View {
+        Theme.backgroundColor.ignoresSafeArea()
+    }
+}
+
+/// Solid surface card: 20pt radius, hairline border, quiet shadow.
 struct Card<Content: View>: View {
     var style: SurfaceStyle = .standard
     var padding: CGFloat = 16
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @ViewBuilder var content: Content
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
-        let fill: Color = reduceTransparency
-            ? (colorScheme == .dark ? Color(.secondarySystemBackground) : Color(.systemBackground))
-            : Theme.palette.surface(for: style, scheme: colorScheme)
-        let borderWidth: CGFloat = style == .hero ? 1.0 : 0.75
-        let shadowOpacity: Double = {
-            if reduceTransparency || style == .subtle { return 0 }
-            if style == .hero { return colorScheme == .dark ? 0.34 : 0.08 }
-            return colorScheme == .dark ? 0.16 : 0.04
-        }()
-        let shadowRadius: CGFloat = style == .hero ? 22 : 12
-        let shadowY: CGFloat = style == .hero ? 10 : 5
-
         content
             .padding(padding)
-            .background {
-                ZStack {
-                    if !reduceTransparency && style == .hero {
-                        shape.fill(.ultraThinMaterial)
-                    }
-                    shape.fill(fill)
-                }
-            }
-            .overlay(
-                shape.strokeBorder(
-                    style == .hero && colorScheme == .light
-                        ? LinearGradient(
-                            colors: [
-                                Theme.adaptiveAccent(for: colorScheme).opacity(0.18),
-                                Color.black.opacity(0.06),
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                        : Theme.hairlineBorder(for: style, scheme: colorScheme),
-                    lineWidth: borderWidth
-                )
-            )
-            .shadow(color: Color.black.opacity(shadowOpacity), radius: shadowRadius, x: 0, y: shadowY)
+            .background(Theme.palette.surface(for: style, scheme: colorScheme), in: shape)
+            .overlay(shape.strokeBorder(Theme.hairline, lineWidth: 0.75))
+            .shadow(color: Color.black.opacity(style == .subtle ? 0 : (colorScheme == .dark ? 0.25 : 0.08)),
+                    radius: 12, x: 0, y: 6)
     }
 }
 
-// MARK: - Buttons, Chips & Pills
+// MARK: - Buttons, chips & pills
 
-/// Primary studio call-to-action with inner specular rim and ambient glow.
+/// Primary action: solid amber, ink label. Amber means "tap / playing".
 struct PrimaryButton: View {
     var title: String
     var systemImage: String?
     var isLoading = false
     var isEnabled = true
     var action: () -> Void
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
-        let fg = isEnabled ? Theme.palette.primaryButtonForeground(for: colorScheme) : Color.secondary
-        let glowColor = Theme.adaptiveAccent(for: colorScheme)
-
         Button(action: action) {
             HStack(spacing: 8) {
                 if isLoading {
-                    ProgressView()
-                        .tint(fg)
+                    ProgressView().tint(isEnabled ? Theme.onAccent : Theme.textSecondary)
                 } else if let systemImage {
-                    Image(systemName: systemImage)
-                        .font(.subheadline.weight(.semibold))
+                    Image(systemName: systemImage).font(.subheadline.weight(.semibold))
                 }
-                Text(title)
-                    .font(.headline.weight(.semibold))
-                    .lineLimit(1)
+                Text(title).font(.headline.weight(.semibold)).lineLimit(1)
             }
-            .foregroundStyle(fg)
+            .foregroundStyle(isEnabled ? Theme.onAccent : Theme.textSecondary)
             .frame(maxWidth: .infinity)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 13)
-            .frame(minHeight: 46)
-            .background(
-                isEnabled
-                    ? AnyShapeStyle(Theme.gradient(for: colorScheme))
-                    : AnyShapeStyle(Color(.tertiarySystemFill)),
-                in: shape
-            )
-            .overlay(
-                shape.strokeBorder(
-                    LinearGradient(
-                        colors: [Color.white.opacity(isEnabled ? 0.30 : 0.0), .clear],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    ),
-                    lineWidth: 0.9
-                )
-            )
-            .shadow(
-                color: isEnabled ? glowColor.opacity(colorScheme == .dark ? 0.38 : 0.28) : .clear,
-                radius: 14,
-                x: 0,
-                y: 7
-            )
+            .padding(.horizontal, 16)
+            .frame(minHeight: 52)
+            .background(isEnabled ? Theme.accentColor : Theme.elevatedColor, in: shape)
+            .contentShape(shape)
         }
         .buttonStyle(PressableButtonStyle())
         .disabled(!isEnabled || isLoading)
-        .sensoryFeedback(.impact(weight: .medium), trigger: isLoading) { _, newValue in
-            newValue
-        }
+        .accessibilityLabel(title)
     }
 }
 
@@ -530,87 +402,71 @@ struct PressableButtonStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(reduceMotion ? 1 : (configuration.isPressed ? 0.965 : 1))
-            .opacity(configuration.isPressed ? 0.90 : 1)
-            .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.68), value: configuration.isPressed)
+            .scaleEffect(reduceMotion ? 1 : (configuration.isPressed ? 0.98 : 1))
+            .opacity(configuration.isPressed ? 0.88 : 1)
+            .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.8),
+                       value: configuration.isPressed)
     }
 }
 
-/// Compact capsule badge for metadata like Offline, Live, Warm, or Active.
+/// Quiet metadata pill. Neutral unless a semantic tint is passed.
 struct StatusPill: View {
     var title: String
     var systemImage: String? = nil
     var tint: Color? = nil
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let color = tint ?? Theme.adaptiveAccent(for: colorScheme)
+        let color = tint ?? Theme.textSecondary
         HStack(spacing: 4) {
             if let systemImage {
-                Image(systemName: systemImage)
-                    .font(.caption2.weight(.bold))
+                Image(systemName: systemImage).font(.caption2.weight(.bold))
             }
-            Text(title)
-                .font(.caption2.weight(.semibold))
-                .lineLimit(1)
+            Text(title).font(.caption2.weight(.semibold)).lineLimit(1)
         }
         .foregroundStyle(color)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(color.opacity(colorScheme == .dark ? 0.16 : 0.11), in: Capsule())
-        .overlay(Capsule().strokeBorder(color.opacity(0.18), lineWidth: 0.5))
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
+        .background(Theme.elevatedColor, in: Capsule())
+        .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.5))
     }
 }
 
-/// Tactile pill action chip used in quick actions, active control strips, and filters.
+/// 44pt action chip. Active = amber (interactive state only).
 struct QuickActionChip: View {
     var title: String
     var systemImage: String? = nil
     var isActive = false
     var action: () -> Void
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let accent = Theme.adaptiveAccent(for: colorScheme)
         Button(action: action) {
-            HStack(spacing: 5) {
+            HStack(spacing: 6) {
                 if let systemImage {
-                    Image(systemName: systemImage)
-                        .font(.caption.weight(.semibold))
+                    Image(systemName: systemImage).font(.subheadline.weight(.semibold))
                 }
-                Text(title)
-                    .font(.caption.weight(.semibold))
-                    .lineLimit(1)
+                Text(title).font(.subheadline.weight(.semibold)).lineLimit(1)
             }
-            .foregroundStyle(isActive ? accent : Color.primary)
-            .padding(.horizontal, 11)
-            .padding(.vertical, 7)
-            .frame(minHeight: 34)
-            .background(
-                isActive
-                    ? accent.opacity(colorScheme == .dark ? 0.20 : 0.12)
-                    : (colorScheme == .dark ? Color.white.opacity(0.06) : Color.black.opacity(0.045)),
-                in: Capsule()
-            )
-            .overlay(
-                Capsule().strokeBorder(
-                    isActive ? accent.opacity(0.35) : (colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.06)),
-                    lineWidth: 0.7
-                )
-            )
+            .foregroundStyle(isActive ? Theme.accentColor : Theme.textPrimary)
+            .padding(.horizontal, 14)
+            .frame(minHeight: Theme.minTouchTarget)
+            .background(isActive ? Theme.accentColor.opacity(0.14) : Theme.elevatedColor,
+                        in: Capsule())
+            .overlay(Capsule().strokeBorder(
+                isActive ? Theme.accentColor.opacity(0.45) : Theme.hairline, lineWidth: 0.75))
+            .contentShape(Capsule())
         }
         .buttonStyle(PressableButtonStyle())
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(isActive ? [.isSelected] : [])
     }
 }
 
-/// Minimal horizontal step indicator for multi-step flows (e.g. CloneView).
+/// Minimal horizontal step indicator for multi-step flows (e.g. Clone).
 struct StepIndicator: View {
     var steps: [String]
     var currentIndex: Int
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let accent = Theme.adaptiveAccent(for: colorScheme)
         HStack(spacing: 6) {
             ForEach(Array(steps.enumerated()), id: \.offset) { index, title in
                 let isDone = index < currentIndex
@@ -618,27 +474,27 @@ struct StepIndicator: View {
                 HStack(spacing: 5) {
                     ZStack {
                         Circle()
-                            .fill(isDone || isCurrent ? accent : Color(.tertiarySystemFill))
+                            .fill(isDone || isCurrent ? Theme.accentColor : Theme.elevatedColor)
                             .frame(width: 22, height: 22)
                         if isDone {
                             Image(systemName: "checkmark")
                                 .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(Theme.palette.primaryButtonForeground(for: colorScheme))
+                                .foregroundStyle(Theme.onAccent)
                         } else {
                             Text("\(index + 1)")
-                                .font(.system(size: 11, weight: .bold, design: .rounded))
-                                .foregroundStyle(isCurrent ? Theme.palette.primaryButtonForeground(for: colorScheme) : .secondary)
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(isCurrent ? Theme.onAccent : Theme.textSecondary)
                         }
                     }
                     Text(title)
                         .font(.caption.weight(isCurrent ? .bold : .medium))
-                        .foregroundStyle(isCurrent ? .primary : .secondary)
+                        .foregroundStyle(isCurrent ? Theme.textPrimary : Theme.textSecondary)
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
                 }
                 if index < steps.count - 1 {
                     Capsule()
-                        .fill(isDone ? accent.opacity(0.65) : Color(.separator).opacity(0.35))
+                        .fill(isDone ? Theme.accentColor.opacity(0.6) : Theme.hairline)
                         .frame(minWidth: 10, maxWidth: .infinity)
                         .frame(height: 2)
                 }
@@ -649,100 +505,69 @@ struct StepIndicator: View {
     }
 }
 
-// MARK: - Media Identity & Visuals
+// MARK: - Media identity & visuals
 
-/// Bespoke gradient orb with specular sheen and optional cloned badge.
+/// Neutral circular avatar: initials on elevated surface, hairline ring.
+/// Amber is reserved for the cloned badge / selection ring drawn by callers.
 struct VoiceAvatar: View {
     var name: String
     var size: CGFloat = 46
     var isCloned = false
     var isPlaceholder = false
-    @Environment(\.colorScheme) private var colorScheme
 
     private var initials: String {
         if isPlaceholder { return "" }
-        return name.split(separator: " ").prefix(2).compactMap { $0.first }.map(String.init).joined().uppercased()
+        return name.split(separator: " ").prefix(2).compactMap { $0.first }
+            .map(String.init).joined().uppercased()
     }
 
     var body: some View {
-        let accent = Theme.adaptiveAccent(for: colorScheme)
         ZStack {
-            Circle()
-                .fill(
-                    isPlaceholder
-                        ? AnyShapeStyle(Color(.tertiarySystemFill))
-                        : AnyShapeStyle(Theme.orbGradient(seed: name))
-                )
-            if !isPlaceholder {
-                Circle()
-                    .fill(
-                        RadialGradient(
-                            colors: [Color.white.opacity(0.28), .clear],
-                            center: .topLeading,
-                            startRadius: 1,
-                            endRadius: size * 0.72
-                        )
-                    )
-                Circle()
-                    .strokeBorder(Color.white.opacity(0.24), lineWidth: 0.75)
-            }
+            Circle().fill(isPlaceholder
+                          ? AnyShapeStyle(Theme.elevatedColor)
+                          : AnyShapeStyle(Theme.coverGradient(seed: name)))
+            Circle().strokeBorder(Theme.hairline, lineWidth: 0.75)
             if isPlaceholder {
                 Image(systemName: "waveform")
                     .font(.system(size: size * 0.36, weight: .semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Theme.textSecondary)
             } else {
                 Text(initials.isEmpty ? "?" : initials)
-                    .font(.system(size: size * 0.35, weight: .bold, design: .rounded))
-                    .foregroundStyle(.white)
+                    .font(.system(size: size * 0.34, weight: .semibold, design: .serif))
+                    .foregroundStyle(Theme.onCover)
             }
             if isCloned && !isPlaceholder {
                 Image(systemName: "person.wave.2.fill")
                     .font(.system(size: max(8, size * 0.21), weight: .bold))
-                    .foregroundStyle(Theme.palette.primaryButtonForeground(for: colorScheme))
+                    .foregroundStyle(Theme.onAccent)
                     .padding(size > 38 ? 3.5 : 2.5)
-                    .background(accent, in: Circle())
-                    .overlay(Circle().strokeBorder(Theme.palette.canvas(for: colorScheme), lineWidth: 1.5))
+                    .background(Theme.accentColor, in: Circle())
+                    .overlay(Circle().strokeBorder(Theme.backgroundColor, lineWidth: 1.5))
                     .offset(x: size * 0.34, y: size * 0.34)
             }
         }
         .frame(width: size, height: size)
-        .shadow(
-            color: isPlaceholder ? .clear : Color.black.opacity(colorScheme == .dark ? 0.32 : 0.14),
-            radius: size * 0.18,
-            x: 0,
-            y: size * 0.08
-        )
         .accessibilityHidden(true)
     }
 }
 
-/// Tapered multi-harmonic acoustic equalizer bars reacting smoothly to playback or mic level.
+/// Equalizer bars: amber while playing, warm grey at rest.
 struct WaveformView: View {
     var isActive: Bool
     var color: Color? = nil
     var barCount = 28
-    /// Optional normalized amplitude (0...1) for live microphone metering.
     var level: Float? = nil
-    /// Maximum vertical envelope so compact bars never overflow their container.
     var maxHeight: CGFloat = 44
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let baseColor = color ?? Theme.adaptiveAccent(for: colorScheme)
-        let secondaryColor = color == nil ? (colorScheme == .dark ? Theme.palette.secondaryDark : Theme.palette.secondaryLight) : baseColor.opacity(0.75)
+        let barColor = color ?? (isActive ? Theme.accentColor : Theme.textHint)
         TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isActive || reduceMotion)) { timeline in
             let time = timeline.date.timeIntervalSinceReferenceDate
             HStack(alignment: .center, spacing: 3) {
                 ForEach(0..<barCount, id: \.self) { index in
                     Capsule()
-                        .fill(
-                            LinearGradient(
-                                colors: [baseColor, secondaryColor],
-                                startPoint: .bottom,
-                                endPoint: .top
-                            )
-                        )
+                        .fill(barColor)
                         .frame(width: 3, height: barHeight(index: index, time: time))
                 }
             }
@@ -756,7 +581,6 @@ struct WaveformView: View {
         let idle = max(3, min(4, maxHeight * 0.12))
         guard isActive else { return idle }
         if reduceMotion { return max(idle + 2, maxHeight * 0.42) }
-        // Taper envelope so outer bars stay calmer than center bars.
         let center = Double(max(1, barCount - 1)) / 2.0
         let normalizedDist = abs(Double(index) - center) / max(1.0, center)
         let envelope = max(0.38, 1.0 - normalizedDist * normalizedDist * 0.58)
@@ -764,8 +588,7 @@ struct WaveformView: View {
         let wave = sin(time * 5.8 + phase) * 0.45 + sin(time * 9.1 + phase * 1.65) * 0.30 + 0.85
         let amplitude: Double
         if let level {
-            let clamped = Double(max(0, min(1, level)))
-            amplitude = 0.22 + clamped * 0.78
+            amplitude = 0.22 + Double(max(0, min(1, level))) * 0.78
         } else {
             amplitude = 1.0
         }
@@ -775,49 +598,50 @@ struct WaveformView: View {
     }
 }
 
-/// Section heading with rounded studio typography.
+/// Section heading: New York title, SF Pro subtitle.
 struct SectionTitle: View {
     var title: String
     var subtitle: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(title)
-                .font(.system(.headline, design: .rounded).weight(.bold))
+            Text(title).font(Theme.headlineFont).foregroundStyle(Theme.textPrimary)
             if let subtitle {
-                Text(subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Text(subtitle).font(.caption).foregroundStyle(Theme.textSecondary)
             }
         }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
     }
 }
 
-/// Polished empty state with a glowing studio icon medallion.
+/// Empty state with an optional one-tap call to action.
 struct EmptyStateView: View {
     var systemImage: String
     var title: String
     var message: String
-    @Environment(\.colorScheme) private var colorScheme
+    var actionTitle: String? = nil
+    var action: (() -> Void)? = nil
 
     var body: some View {
-        VStack(spacing: 14) {
-            ZStack {
-                Circle()
-                    .fill(Theme.gradient(for: colorScheme))
-                    .frame(width: 72, height: 72)
-                    .overlay(Circle().strokeBorder(Color.white.opacity(0.28), lineWidth: 1))
-                    .shadow(color: Theme.adaptiveAccent(for: colorScheme).opacity(0.32), radius: 16, x: 0, y: 8)
-                Image(systemName: systemImage)
-                    .font(.system(size: 28, weight: .semibold))
-                    .foregroundStyle(Theme.palette.primaryButtonForeground(for: colorScheme))
-            }
-            Text(title)
-                .font(.system(.title3, design: .rounded).weight(.bold))
+        VStack(spacing: 12) {
+            Image(systemName: systemImage)
+                .font(.system(size: 26, weight: .medium))
+                .foregroundStyle(Theme.textSecondary)
+                .frame(width: 64, height: 64)
+                .background(Theme.elevatedColor, in: Circle())
+                .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                .accessibilityHidden(true)
+            Text(title).font(Theme.titleFont(.title3)).foregroundStyle(Theme.textPrimary)
             Text(message)
                 .font(.subheadline)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Theme.textSecondary)
                 .multilineTextAlignment(.center)
+            if let actionTitle, let action {
+                PrimaryButton(title: actionTitle, action: action)
+                    .frame(maxWidth: 240)
+                    .padding(.top, 4)
+            }
         }
         .padding(.horizontal, 24)
         .padding(.vertical, 20)
@@ -825,31 +649,32 @@ struct EmptyStateView: View {
     }
 }
 
-/// Inline error banner.
+/// Inline error banner (semantic danger tint on surface).
 struct ErrorBanner: View {
     var message: String
     var actionTitle: String? = nil
     var action: (() -> Void)? = nil
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: "exclamationmark.circle.fill")
-                .foregroundStyle(.red)
+                .foregroundStyle(Theme.danger)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 6) {
-                Text(message)
-                    .font(.subheadline)
+                Text(message).font(.subheadline).foregroundStyle(Theme.textPrimary)
                 if let actionTitle, let action {
                     Button(actionTitle, action: action)
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Theme.adaptiveAccent(for: colorScheme))
+                        .foregroundStyle(Theme.accentColor)
+                        .frame(minHeight: Theme.minTouchTarget)
                 }
             }
             Spacer()
         }
-        .padding(12)
-        .background(Color.red.opacity(colorScheme == .dark ? 0.14 : 0.09), in: shape)
-        .overlay(shape.strokeBorder(Color.red.opacity(0.24), lineWidth: 0.7))
+        .padding(14)
+        .background(Theme.surfaceColor, in: shape)
+        .overlay(shape.strokeBorder(Theme.danger.opacity(0.35), lineWidth: 0.75))
+        .accessibilityElement(children: .combine)
     }
 }
