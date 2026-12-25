@@ -509,113 +509,26 @@ struct SpeakView: View {
         return resumable ?? downloaded.first
     }
 
+    /// Dispatcher only: each branch is a separate subview below so the
+    /// two large card bodies type-check independently instead of as one
+    /// `@ViewBuilder` conditional (type-checker timeout / exit 65).
     @ViewBuilder
     private var continueListeningCard: some View {
         if let last = appState.lastDocumentSummary, last.sentence > 0,
            !appState.hasLiveReaderSession {
             // Smart resume: pick the book up exactly where it stopped.
-            Card(style: .hero, padding: 16) {
-                HStack(spacing: 12) {
-                    Text(String(last.title.prefix(1)).uppercased())
-                        .font(.system(.title3, design: .serif).weight(.bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 52, height: 52)
-                        .background(Theme.coverGradient(seed: last.title),
-                                    in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(Theme.hairline, lineWidth: 0.75))
-                        .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Pick up where you left off")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Theme.accentColor)
-                        Text(last.title)
-                            .font(Theme.headlineFont)
-                            .foregroundStyle(Theme.textPrimary)
-                            .lineLimit(2)
-                        Text("Sentence \(last.sentence + 1) · \(appState.selectedVoice.name)")
-                            .font(.caption).foregroundStyle(Theme.textSecondary)
-                    }
-                    Spacer(minLength: 0)
-                    Button {
-                        appState.resumeLastDocumentIfNeeded(autoplay: true)
-                    } label: {
-                        Image(systemName: "play.fill")
-                            .font(.title3.weight(.semibold))
-                            .foregroundStyle(Theme.onAccent)
-                            .frame(width: 52, height: 52)
-                            .background(Theme.accentColor, in: Circle())
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(PressableButtonStyle())
-                    .accessibilityLabel("Resume \(last.title) from sentence \(last.sentence + 1)")
-                }
-            }
+            ResumeDocumentCard(
+                title: last.title,
+                sentence: last.sentence,
+                voiceName: appState.selectedVoice.name,
+                onResume: { _ = appState.resumeLastDocumentIfNeeded(autoplay: true) }
+            )
         } else if let clip = continueClip, appState.player.playingKey != clip.id.uuidString {
-            let isResumable = clip.lastPosition > 5
-            let fraction: Double? = clip.durationSeconds.flatMap { duration in
-                duration > 0 ? min(1, max(0, clip.lastPosition / duration)) : nil
-            }
-            Card(style: .hero, padding: 16) {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 12) {
-                        Text(String(clip.displayTitle.prefix(1)).uppercased())
-                            .font(.system(.title3, design: .serif).weight(.bold))
-                            .foregroundStyle(.white)
-                            .frame(width: 52, height: 52)
-                            .background(Theme.coverGradient(seed: clip.displayTitle),
-                                        in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(Theme.hairline, lineWidth: 0.75))
-                            .accessibilityHidden(true)
-                        Button { playContinueClip(clip, openPlayer: false) } label: {
-                            Image(systemName: "play.fill")
-                                .font(.title3.weight(.semibold))
-                                .foregroundStyle(Theme.onAccent)
-                                .frame(width: 52, height: 52)
-                                .background(Theme.accentColor, in: Circle())
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(PressableButtonStyle())
-                        .accessibilityLabel(isResumable
-                            ? "Resume \(clip.displayTitle) at \(PocketFormatters.time(clip.lastPosition))"
-                            : "Play \(clip.displayTitle)")
-
-                        Button { playContinueClip(clip, openPlayer: true) } label: {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(isResumable ? "Continue listening" : "Listen again")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(Theme.accentColor)
-                                Text(clip.displayTitle)
-                                    .font(Theme.headlineFont)
-                                    .foregroundStyle(Theme.textPrimary)
-                                    .lineLimit(2)
-                                    .multilineTextAlignment(.leading)
-                                Text(continueSubtitle(clip))
-                                    .font(.caption)
-                                    .foregroundStyle(Theme.textSecondary)
-                                    .lineLimit(1)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("\(clip.displayTitle), \(continueSubtitle(clip))")
-                        .accessibilityHint("Opens the full player")
-                    }
-                    if let fraction, isResumable {
-                        GeometryReader { geo in
-                            ZStack(alignment: .leading) {
-                                Capsule().fill(Theme.hairline)
-                                Capsule().fill(Theme.accentColor)
-                                    .frame(width: max(0, geo.size.width * CGFloat(fraction)))
-                            }
-                        }
-                        .frame(height: 3)
-                        .accessibilityLabel("Playback progress \(Int((fraction * 100).rounded())) percent")
-                    }
-                }
-            }
+            ContinueClipCard(
+                clip: clip,
+                subtitle: continueSubtitle(clip),
+                onPlay: { openPlayer in playContinueClip(clip, openPlayer: openPlayer) }
+            )
         }
     }
 
@@ -1688,5 +1601,149 @@ struct SpeakView: View {
             errorMessage = "Could not save to library: \(error.localizedDescription)"
             return nil
         }
+    }
+}
+
+// MARK: - Continue listening cards
+// Split out of `SpeakView.continueListeningCard`: standalone subviews with
+// explicit inputs, so each card body is type-checked on its own.
+
+private struct ContinueCoverTile: View {
+    let title: String
+
+    var body: some View {
+        Text(String(title.prefix(1)).uppercased())
+            .font(.system(.title3, design: .serif).weight(.bold))
+            .foregroundStyle(.white)
+            .frame(width: 52, height: 52)
+            .background(Theme.coverGradient(seed: title),
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Theme.hairline, lineWidth: 0.75))
+            .accessibilityHidden(true)
+    }
+}
+
+private struct ContinuePlayButton: View {
+    let accessibilityLabel: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "play.fill")
+                .font(.title3.weight(.semibold))
+                .foregroundStyle(Theme.onAccent)
+                .frame(width: 52, height: 52)
+                .background(Theme.accentColor, in: Circle())
+                .contentShape(Circle())
+        }
+        .buttonStyle(PressableButtonStyle())
+        .accessibilityLabel(accessibilityLabel)
+    }
+}
+
+private struct ResumeDocumentCard: View {
+    let title: String
+    let sentence: Int
+    let voiceName: String
+    let onResume: () -> Void
+
+    var body: some View {
+        Card(style: .hero, padding: 16) {
+            HStack(spacing: 12) {
+                ContinueCoverTile(title: title)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Pick up where you left off")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.accentColor)
+                    Text(title)
+                        .font(Theme.headlineFont)
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(2)
+                    Text("Sentence \(sentence + 1) · \(voiceName)")
+                        .font(.caption).foregroundStyle(Theme.textSecondary)
+                }
+                Spacer(minLength: 0)
+                ContinuePlayButton(
+                    accessibilityLabel: "Resume \(title) from sentence \(sentence + 1)",
+                    action: onResume
+                )
+            }
+        }
+    }
+}
+
+private struct ContinueClipCard: View {
+    let clip: LibraryClip
+    let subtitle: String
+    /// `true` opens the full player after starting playback.
+    let onPlay: (Bool) -> Void
+
+    private var isResumable: Bool { clip.lastPosition > 5 }
+
+    private var progressFraction: Double? {
+        clip.durationSeconds.flatMap { duration in
+            duration > 0 ? min(1, max(0, clip.lastPosition / duration)) : nil
+        }
+    }
+
+    var body: some View {
+        Card(style: .hero, padding: 16) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 12) {
+                    ContinueCoverTile(title: clip.displayTitle)
+                    ContinuePlayButton(
+                        accessibilityLabel: isResumable
+                            ? "Resume \(clip.displayTitle) at \(PocketFormatters.time(clip.lastPosition))"
+                            : "Play \(clip.displayTitle)",
+                        action: { onPlay(false) }
+                    )
+                    clipTextButton
+                }
+                if let fraction = progressFraction, isResumable {
+                    ContinueProgressBar(fraction: fraction)
+                }
+            }
+        }
+    }
+
+    private var clipTextButton: some View {
+        Button { onPlay(true) } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(isResumable ? "Continue listening" : "Listen again")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.accentColor)
+                Text(clip.displayTitle)
+                    .font(Theme.headlineFont)
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(clip.displayTitle), \(subtitle)")
+        .accessibilityHint("Opens the full player")
+    }
+}
+
+private struct ContinueProgressBar: View {
+    let fraction: Double
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Theme.hairline)
+                Capsule().fill(Theme.accentColor)
+                    .frame(width: max(0, geo.size.width * CGFloat(fraction)))
+            }
+        }
+        .frame(height: 3)
+        .accessibilityLabel("Playback progress \(Int((fraction * 100).rounded())) percent")
     }
 }

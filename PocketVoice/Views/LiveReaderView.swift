@@ -118,66 +118,7 @@ struct LiveReaderView: View {
 
     var body: some View {
         GeometryReader { geo in
-            ZStack(alignment: .bottom) {
-                if isSepia {
-                    Color(red: 0.96, green: 0.91, blue: 0.82).ignoresSafeArea()
-                } else {
-                    AppBackground()
-                }
-                VStack(spacing: 0) {
-                    header
-                        .opacity(chromeVisible ? 1 : 0)
-                        .allowsHitTesting(chromeVisible)
-                    // Text gets 82-88% of the height; dock floats over the rest.
-                    if reader.sentences.isEmpty { emptyState.frame(height: geo.size.height * 0.86) } else { sentenceList.frame(height: geo.size.height * 0.86) }
-                    Spacer(minLength: 0)
-                }
-                VStack(spacing: 8) {
-                    if showHint && !hintSeen { hintPill }
-                    if !followPlayback && chromeVisible { followPill }
-                    if showSearch { searchBar }
-                    dock
-                        .opacity(chromeVisible ? 1 : 0)
-                        .allowsHitTesting(chromeVisible)
-                }
-                .padding(.horizontal, 12)
-                .padding(.bottom, 10)
-                if !chromeVisible {
-                    // Zero-chrome residue: progress hairline + one
-                    // thumb-reachable button to restore controls.
-                    VStack {
-                        Spacer()
-                        HStack {
-                            GeometryReader { geo in
-                                ZStack(alignment: .leading) {
-                                    Capsule().fill(Theme.hairline)
-                                    Capsule().fill(Theme.accentColor)
-                                        .frame(width: geo.size.width * CGFloat(reader.playedFraction))
-                                }
-                            }
-                            .frame(height: 3)
-                            .accessibilityHidden(true)
-                            Button { showChrome() } label: {
-                                Image(systemName: "slider.horizontal.3")
-                                    .font(.body.weight(.semibold))
-                                    .foregroundStyle(Theme.textPrimary)
-                                    .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
-                                    .background(Theme.surfaceColor.opacity(0.85), in: Circle())
-                                    .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
-                                    .contentShape(Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Show reader controls")
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 14)
-                    }
-                    .transition(.opacity)
-                }
-                .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: chromeVisible)
-                .animation(reduceMotion ? nil : .spring(duration: 0.35), value: followPlayback)
-                .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: showHint)
-            }
+            readerRoot(height: geo.size.height)
         }
         .preferredColorScheme(appearance.theme.forcedColorScheme)
         .accessibilityAction(.magicTap) {
@@ -185,50 +126,14 @@ struct LiveReaderView: View {
             AccessibilityAnnouncer.announce(reader.isPlaying ? "Playing" : "Paused")
         }
         .accessibilityAction(.escape) { dismiss() }
-        .onAppear {
-            let isNewSession = reader.sentences.isEmpty || reader.isFinished
-                || appState.liveReaderText != text
-            if isNewSession {
-                appState.player.stop()
-                appState.liveStream.stop()
-                reader.start(text: text, title: title, settings: settings, engine: appState.engine)
-                if appState.liveReaderResumeSentence > 0 {
-                    reader.seek(toSentence: min(appState.liveReaderResumeSentence,
-                                                 max(0, reader.sentences.count - 1)),
-                                autoplay: !appState.liveReaderResumePaused)
-                }
-                if appState.liveReaderResumePaused {
-                    reader.pause()
-                }
-                appState.liveReaderResumeSentence = 0
-                appState.liveReaderResumePaused = false
-            }
-            chapters = ReaderContents.chapters(
-                text: text, sentences: reader.sentences.map(\.text))
-            recomputeSearchMatches()
-            // Lock-screen / headset commands route to the reader while
-            // it is open (AudioPlayer owns the MPRemoteCommandCenter
-            // targets; see AudioPlayer.ReaderRemoteAction).
-            let readerRef = reader
-            appState.player.readerRemoteHandler = { action in
-                readerRef.handleRemoteCommand(action)
-            }
-            if !hintSeen { showHint = true; DispatchQueue.main.asyncAfter(deadline: .now() + 4) { showHint = false; hintSeen = true } }
-            applyListeningMode(listeningMode, announce: false)
-            if reader.isPlaying { scheduleChromeFade() }
-        }
+        .onAppear { handleAppear() }
         .onDisappear {
             // Minimise, not stop: playback continues in the mini-player
             // and lock-screen commands stay routed to this reader.
         }
         .onChange(of: searchQuery) { _, _ in recomputeSearchMatches() }
         .onChange(of: reader.currentIndex) { _, index in
-            appState.persistLastDocument(sentence: index)
-            if hapticTicks && reader.isPlaying {
-                #if canImport(UIKit)
-                UISelectionFeedbackGenerator().selectionChanged()
-                #endif
-            }
+            handleCurrentIndexChange(index)
         }
         .onChange(of: reader.isFinished) { _, finished in
             if finished { appState.clearLastDocument() }
@@ -255,6 +160,118 @@ struct LiveReaderView: View {
             contentsSheet
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
+        }
+    }
+
+    // MARK: - Body sections
+    // Split out of `body` so the background, text column, bottom
+    // controls and zero-chrome overlay each type-check as their own
+    // expression instead of one large `ZStack` (type-checker timeout /
+    // exit 65).
+
+    private func readerRoot(height: CGFloat) -> some View {
+        ZStack(alignment: .bottom) {
+            readerBackground
+            readerTextColumn(height: height)
+            bottomControls
+            zeroChromeOverlay
+        }
+    }
+
+    @ViewBuilder
+    private var readerBackground: some View {
+        if isSepia {
+            Color(red: 0.96, green: 0.91, blue: 0.82).ignoresSafeArea()
+        } else {
+            AppBackground()
+        }
+    }
+
+    private func readerTextColumn(height: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            header
+                .opacity(chromeVisible ? 1 : 0)
+                .allowsHitTesting(chromeVisible)
+            // Text gets 82-88% of the height; dock floats over the rest.
+            readerText(height: height)
+            Spacer(minLength: 0)
+        }
+    }
+
+    @ViewBuilder
+    private func readerText(height: CGFloat) -> some View {
+        if reader.sentences.isEmpty {
+            emptyState.frame(height: height * 0.86)
+        } else {
+            sentenceList.frame(height: height * 0.86)
+        }
+    }
+
+    private var bottomControls: some View {
+        VStack(spacing: 8) {
+            if showHint && !hintSeen { hintPill }
+            if !followPlayback && chromeVisible { followPill }
+            if showSearch { searchBar }
+            dock
+                .opacity(chromeVisible ? 1 : 0)
+                .allowsHitTesting(chromeVisible)
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 10)
+    }
+
+    @ViewBuilder
+    private var zeroChromeOverlay: some View {
+        if !chromeVisible {
+            ZeroChromeOverlay(
+                playedFraction: reader.playedFraction,
+                onShowControls: { showChrome() }
+            )
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: chromeVisible)
+        .animation(reduceMotion ? nil : .spring(duration: 0.35), value: followPlayback)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: showHint)
+    }
+
+    private func handleAppear() {
+        let isNewSession = reader.sentences.isEmpty || reader.isFinished
+            || appState.liveReaderText != text
+        if isNewSession {
+            appState.player.stop()
+            appState.liveStream.stop()
+            reader.start(text: text, title: title, settings: settings, engine: appState.engine)
+            if appState.liveReaderResumeSentence > 0 {
+                reader.seek(toSentence: min(appState.liveReaderResumeSentence,
+                                             max(0, reader.sentences.count - 1)),
+                            autoplay: !appState.liveReaderResumePaused)
+            }
+            if appState.liveReaderResumePaused {
+                reader.pause()
+            }
+            appState.liveReaderResumeSentence = 0
+            appState.liveReaderResumePaused = false
+        }
+        chapters = ReaderContents.chapters(
+            text: text, sentences: reader.sentences.map(\.text))
+        recomputeSearchMatches()
+        // Lock-screen / headset commands route to the reader while
+        // it is open (AudioPlayer owns the MPRemoteCommandCenter
+        // targets; see AudioPlayer.ReaderRemoteAction).
+        let readerRef = reader
+        appState.player.readerRemoteHandler = { action in
+            readerRef.handleRemoteCommand(action)
+        }
+        if !hintSeen { showHint = true; DispatchQueue.main.asyncAfter(deadline: .now() + 4) { showHint = false; hintSeen = true } }
+        applyListeningMode(listeningMode, announce: false)
+        if reader.isPlaying { scheduleChromeFade() }
+    }
+
+    private func handleCurrentIndexChange(_ index: Int) {
+        appState.persistLastDocument(sentence: index)
+        if hapticTicks && reader.isPlaying {
+            #if canImport(UIKit)
+            UISelectionFeedbackGenerator().selectionChanged()
+            #endif
         }
     }
 
@@ -1731,5 +1748,46 @@ struct LiveReaderView: View {
                 .listStyle(.plain)
             }
         }
+    }
+}
+
+/// Zero-chrome residue: progress hairline + one thumb-reachable button
+/// to restore controls. Standalone subview (explicit inputs) so it
+/// type-checks independently of `LiveReaderView.body`.
+private struct ZeroChromeOverlay: View {
+    let playedFraction: Double
+    let onShowControls: () -> Void
+
+    var body: some View {
+        // Zero-chrome residue: progress hairline + one
+        // thumb-reachable button to restore controls.
+        VStack {
+            Spacer()
+            HStack {
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Theme.hairline)
+                        Capsule().fill(Theme.accentColor)
+                            .frame(width: geo.size.width * CGFloat(playedFraction))
+                    }
+                }
+                .frame(height: 3)
+                .accessibilityHidden(true)
+                Button { onShowControls() } label: {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                        .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
+                        .background(Theme.surfaceColor.opacity(0.85), in: Circle())
+                        .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Show reader controls")
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 14)
+        }
+        .transition(.opacity)
     }
 }

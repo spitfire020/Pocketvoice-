@@ -14,43 +14,9 @@ struct ContentView: View {
             .tint(Theme.accentColor)
             .preferredColorScheme(.dark)
             .background(Theme.backgroundColor)
-            .sheet(isPresented: Binding(
-                get: { appState.presentPlayer },
-                set: { appState.presentPlayer = $0 }
-            )) {
-                PlayerView()
-                    .environment(appState)
-                    .presentationBackground(Theme.backgroundColor)
-            }
-            .fullScreenCover(isPresented: Binding(
-                get: { appState.presentLiveReader },
-                set: { appState.presentLiveReader = $0 }
-            )) {
-                if let settings = appState.liveReader.settings ?? appState.liveReaderSettings {
-                    LiveReaderView(
-                        text: appState.liveReaderText,
-                        title: appState.liveReaderTitle,
-                        initialSettings: settings,
-                        onSave: { url in
-                            if let onSave = appState.onSaveLiveReader {
-                                onSave(url)
-                            } else {
-                                appState.saveResumedReaderFile(url)
-                            }
-                        }
-                    )
-                    .environment(appState)
-                }
-            }
-            .fullScreenCover(
-                isPresented: Binding(
-                    get: { !hasSeenOnboarding },
-                    set: { if !$0 { hasSeenOnboarding = true } }
-                )
-            ) {
-                OnboardingView { hasSeenOnboarding = true }
-                    .environment(appState)
-            }
+            .sheet(isPresented: playerPresentationBinding) { playerSheetContent }
+            .fullScreenCover(isPresented: liveReaderPresentationBinding) { liveReaderCoverContent }
+            .fullScreenCover(isPresented: onboardingPresentationBinding) { onboardingCoverContent }
             .task {
                 // Book-first: reopen the last document, paused in place.
                 if hasSeenOnboarding {
@@ -59,10 +25,7 @@ struct ContentView: View {
             }
             .alert(
                 "Something went wrong",
-                isPresented: Binding(
-                    get: { appState.activeServiceError != nil },
-                    set: { if !$0 { appState.dismissActiveServiceError() } }
-                )
+                isPresented: serviceErrorPresentationBinding
             ) {
                 Button("OK", role: .cancel) { appState.dismissActiveServiceError() }
             } message: {
@@ -70,14 +33,82 @@ struct ContentView: View {
             }
     }
 
+    // MARK: - Presentation bindings & cover content
+    // Hoisted out of `body` so each binding and each cover's content
+    // type-checks as its own expression instead of one long modifier
+    // chain (the inline `Binding(get:set:)` closures plus cover content
+    // in a single chain are a classic type-checker timeout / exit 65).
+
+    private var playerPresentationBinding: Binding<Bool> {
+        Binding(
+            get: { appState.presentPlayer },
+            set: { appState.presentPlayer = $0 }
+        )
+    }
+
+    private var liveReaderPresentationBinding: Binding<Bool> {
+        Binding(
+            get: { appState.presentLiveReader },
+            set: { appState.presentLiveReader = $0 }
+        )
+    }
+
+    private var onboardingPresentationBinding: Binding<Bool> {
+        Binding(
+            get: { !hasSeenOnboarding },
+            set: { if !$0 { hasSeenOnboarding = true } }
+        )
+    }
+
+    private var serviceErrorPresentationBinding: Binding<Bool> {
+        Binding(
+            get: { appState.activeServiceError != nil },
+            set: { if !$0 { appState.dismissActiveServiceError() } }
+        )
+    }
+
+    private var sidebarSelectionBinding: Binding<AppTab?> {
+        Binding<AppTab?>(
+            get: { appState.selectedTab },
+            set: { if let tab = $0 { appState.selectedTab = tab } }
+        )
+    }
+
+    private var playerSheetContent: some View {
+        PlayerView()
+            .environment(appState)
+            .presentationBackground(Theme.backgroundColor)
+    }
+
+    @ViewBuilder
+    private var liveReaderCoverContent: some View {
+        if let settings = appState.liveReader.settings ?? appState.liveReaderSettings {
+            LiveReaderView(
+                text: appState.liveReaderText,
+                title: appState.liveReaderTitle,
+                initialSettings: settings,
+                onSave: { url in
+                    if let onSave = appState.onSaveLiveReader {
+                        onSave(url)
+                    } else {
+                        appState.saveResumedReaderFile(url)
+                    }
+                }
+            )
+            .environment(appState)
+        }
+    }
+
+    private var onboardingCoverContent: some View {
+        OnboardingView { hasSeenOnboarding = true }
+            .environment(appState)
+    }
+
     @ViewBuilder
     private var tabContainer: some View {
         if horizontalSizeClass == .regular {
             NavigationSplitView {
-                List(selection: Binding<AppTab?>(
-                    get: { appState.selectedTab },
-                    set: { if let tab = $0 { appState.selectedTab = tab } }
-                )) {
+                List(selection: sidebarSelectionBinding) {
                     Label("Home", systemImage: "house.fill").tag(AppTab.speak)
                     Label("Library", systemImage: "books.vertical.fill").tag(AppTab.library)
                     Label("Add", systemImage: "plus").tag(AppTab.add)
