@@ -51,10 +51,12 @@ struct ContentView: View {
                     get: { appState.selectedTab },
                     set: { if let tab = $0 { appState.selectedTab = tab } }
                 )) {
-                    Label("Speak", systemImage: "text.bubble.fill").tag(AppTab.speak)
+                    Label("Home", systemImage: "house.fill").tag(AppTab.speak)
                     Label("Clone", systemImage: "person.wave.2.fill").tag(AppTab.clone)
                     Label("Voices", systemImage: "person.2.wave.2.fill").tag(AppTab.voices)
-                    Label("Library", systemImage: "folder.fill").tag(AppTab.library)
+                    Label("Library", systemImage: "books.vertical.fill").tag(AppTab.library)
+                    Label("Add", systemImage: "plus").tag(AppTab.add)
+                    Label("Stats", systemImage: "chart.bar.fill").tag(AppTab.stats)
                     Label("Settings", systemImage: "gearshape.fill").tag(AppTab.about)
                 }
                 .navigationTitle("PocketVoice")
@@ -76,6 +78,14 @@ struct ContentView: View {
                         .opacity(appState.selectedTab == .library ? 1 : 0)
                         .allowsHitTesting(appState.selectedTab == .library)
                         .accessibilityHidden(appState.selectedTab != .library)
+                    AddHubView()
+                        .opacity(appState.selectedTab == .add ? 1 : 0)
+                        .allowsHitTesting(appState.selectedTab == .add)
+                        .accessibilityHidden(appState.selectedTab != .add)
+                    StatsView()
+                        .opacity(appState.selectedTab == .stats ? 1 : 0)
+                        .allowsHitTesting(appState.selectedTab == .stats)
+                        .accessibilityHidden(appState.selectedTab != .stats)
                     AboutView()
                         .opacity(appState.selectedTab == .about ? 1 : 0)
                         .allowsHitTesting(appState.selectedTab == .about)
@@ -94,64 +104,34 @@ struct ContentView: View {
         appState.player.playingKey != nil || appState.liveStream.isActive
     }
 
-    @ViewBuilder
+    /// Phone layout: content above a floating dark mini-player card and a
+    /// floating rounded tab bar (Home / Library / Add / Stats / Settings),
+    /// matching the reference bottom bar. Clone and Voices remain reachable
+    /// from the Add hub; the reader's own dock is untouched.
     private var phoneTabs: some View {
-        let selection = Binding(
-            get: { appState.selectedTab },
-            set: { appState.selectedTab = $0 }
-        )
-        if #available(iOS 26.1, *) {
-            TabView(selection: selection) {
-                SpeakView()
-                    .tabItem { Label("Speak", systemImage: "text.bubble.fill") }
-                    .tag(AppTab.speak)
-
-                CloneView()
-                    .tabItem { Label("Clone", systemImage: "person.wave.2.fill") }
-                    .tag(AppTab.clone)
-
-                VoicesView()
-                    .tabItem { Label("Voices", systemImage: "person.2.wave.2.fill") }
-                    .tag(AppTab.voices)
-
-                LibraryView()
-                    .tabItem { Label("Library", systemImage: "folder.fill") }
-                    .tag(AppTab.library)
-
-                AboutView()
-                    .tabItem { Label("Settings", systemImage: "gearshape.fill") }
-                    .tag(AppTab.about)
+        VStack(spacing: 0) {
+            ZStack {
+                SpeakView().tabPage(appState.selectedTab == .speak)
+                CloneView().tabPage(appState.selectedTab == .clone)
+                VoicesView().tabPage(appState.selectedTab == .voices)
+                LibraryView().tabPage(appState.selectedTab == .library)
+                AddHubView().tabPage(appState.selectedTab == .add)
+                StatsView().tabPage(appState.selectedTab == .stats)
+                AboutView().tabPage(appState.selectedTab == .about)
             }
-            .tabViewBottomAccessory(isEnabled: hasActiveAudio) {
-                CompactAccessoryBar(onOpen: openNowPlaying)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            VStack(spacing: 10) {
+                if hasActiveAudio {
+                    NowPlayingBar(onOpen: openNowPlaying)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+                FloatingTabBar()
             }
-        } else {
-            TabView(selection: selection) {
-                SpeakView()
-                    .nowPlayingBarInset()
-                    .tabItem { Label("Speak", systemImage: "text.bubble.fill") }
-                    .tag(AppTab.speak)
-
-                CloneView()
-                    .nowPlayingBarInset()
-                    .tabItem { Label("Clone", systemImage: "person.wave.2.fill") }
-                    .tag(AppTab.clone)
-
-                VoicesView()
-                    .nowPlayingBarInset()
-                    .tabItem { Label("Voices", systemImage: "person.2.wave.2.fill") }
-                    .tag(AppTab.voices)
-
-                LibraryView()
-                    .nowPlayingBarInset()
-                    .tabItem { Label("Library", systemImage: "folder.fill") }
-                    .tag(AppTab.library)
-
-                AboutView()
-                    .nowPlayingBarInset()
-                    .tabItem { Label("Settings", systemImage: "gearshape.fill") }
-                    .tag(AppTab.about)
-            }
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
+            .padding(.bottom, 6)
+            .animation(.spring(response: 0.35, dampingFraction: 0.85), value: hasActiveAudio)
         }
     }
 
@@ -161,20 +141,6 @@ struct ContentView: View {
         } else if appState.liveStream.isActive {
             appState.selectedTab = .speak
         }
-    }
-}
-
-@available(iOS 26.1, *)
-private struct CompactAccessoryBar: View {
-    @Environment(\.tabViewBottomAccessoryPlacement) private var placement
-    var onOpen: () -> Void
-
-    var body: some View {
-        NowPlayingBar(
-            useGlassChrome: true,
-            isInlinePlacement: placement == .inline,
-            onOpen: onOpen
-        )
     }
 }
 
@@ -212,197 +178,300 @@ private extension View {
     }
 }
 
-/// Floating studio mini-player with top-edge progress line, live streaming controls, and glass rim.
+
+/// Floating dark mini-player card above the tab bar: thumbnail, title,
+/// time-remaining subtitle, and a large circular play/pause button.
 struct NowPlayingBar: View {
     @Environment(AppState.self) private var appState
-    @Environment(\.colorScheme) private var colorScheme
-    var useGlassChrome = false
-    var isInlinePlacement = false
     var onOpen: () -> Void
 
     private var isLive: Bool {
         appState.player.playingKey == nil && appState.liveStream.isActive
     }
-
     private var activeIsPlaying: Bool {
         isLive ? !appState.liveStream.isPaused : appState.player.isPlaying
     }
-
     private var activeTitle: String {
-        if isLive {
-            return appState.liveStream.nowPlayingTitle ?? "Streaming live…"
-        }
+        if isLive { return appState.liveStream.nowPlayingTitle ?? "Streaming live…" }
         return appState.player.nowPlayingTitle ?? "Playing"
     }
-
     private var safeDuration: Double {
         let d = isLive ? appState.liveStream.estimatedDuration : appState.player.duration
         return (d.isFinite && d > 0) ? d : 0
     }
-
     private var safeTime: Double {
         let t = isLive ? appState.liveStream.elapsedSeconds : appState.player.currentTime
         guard t.isFinite, t > 0 else { return 0 }
         return safeDuration > 0 ? min(t, safeDuration) : t
     }
-
-    private var progressFraction: Double {
-        safeDuration > 0 ? min(max(safeTime / safeDuration, 0), 1) : 0
+    private var remainingText: String {
+        if isLive { return appState.liveStream.isPaused ? "Live · Paused" : "Live stream" }
+        guard safeDuration > 0 else { return appState.player.nowPlayingSubtitle ?? "Tap for player" }
+        let remaining = max(0, safeDuration - safeTime)
+        if remaining < 60 { return "Less than a minute remaining" }
+        let minutes = Int((remaining / 60).rounded())
+        return minutes == 1 ? "1 minute remaining" : "\(minutes) minutes remaining"
     }
 
     var body: some View {
-        let accent = Theme.adaptiveAccent(for: colorScheme)
-        VStack(spacing: 0) {
-            if !isInlinePlacement && !useGlassChrome {
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Capsule()
-                            .fill(Color.secondary.opacity(0.16))
-                        Capsule()
-                            .fill(Theme.gradient(for: colorScheme))
-                            .frame(width: max(0, geo.size.width * progressFraction))
+        HStack(spacing: 14) {
+            Button(action: onOpen) {
+                HStack(spacing: 14) {
+                    // Thumbnail: light rounded tile with title snippet, like a book cover.
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(activeTitle)
+                            .font(.system(size: 9, weight: .semibold, design: .serif))
+                            .foregroundStyle(.black)
+                            .lineLimit(2)
+                        Divider().background(Color.black.opacity(0.25))
+                        Text(appState.player.nowPlayingSubtitle ?? "PocketVoice")
+                            .font(.system(size: 8))
+                            .foregroundStyle(.black.opacity(0.6))
+                            .lineLimit(2)
+                        Spacer(minLength: 0)
                     }
+                    .padding(7)
+                    .frame(width: 62, height: 62, alignment: .topLeading)
+                    .background(Color(white: 0.93), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .accessibilityHidden(true)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(activeTitle)
+                            .font(.headline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                        Text(remainingText)
+                            .font(.subheadline)
+                            .foregroundStyle(.white.opacity(0.55))
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
                 }
-                .frame(height: 2.5)
-                .padding(.horizontal, 14)
-                .padding(.top, 2)
-                .accessibilityLabel("Playback progress")
-                .accessibilityValue("\(Int(safeTime)) of \(Int(safeDuration)) seconds")
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Now playing: \(activeTitle), \(remainingText)")
+            .accessibilityHint(isLive ? "Shows live speech generation" : "Opens full player")
 
-            HStack(spacing: isInlinePlacement ? 6 : (useGlassChrome ? 10 : 8)) {
-                Button(action: onOpen) {
-                    HStack(spacing: useGlassChrome ? 9 : 10) {
-                        if !isInlinePlacement {
-                            WaveformView(
-                                isActive: activeIsPlaying,
-                                barCount: useGlassChrome ? 5 : 9,
-                                maxHeight: useGlassChrome ? 22 : 28
-                            )
-                            .frame(width: useGlassChrome ? 27 : 51, height: useGlassChrome ? 22 : 28)
-                            .clipped()
-                        }
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(activeTitle)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            if !isInlinePlacement {
-                                Text(subtitleText)
-                                    .font(.caption2.weight(.medium).monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                        }
-                        Spacer(minLength: 4)
-                    }
-                    .contentShape(Rectangle())
+            Button {
+                if isLive {
+                    if appState.liveStream.isPaused { appState.liveStream.resume() } else { appState.liveStream.pause() }
+                } else if appState.player.isPlaying {
+                    appState.player.pause()
+                } else {
+                    appState.player.resume()
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Now playing: \(activeTitle)")
-                .accessibilityHint(isLive ? "Shows live speech generation" : "Opens full player")
-
-                if !isLive && !isInlinePlacement && !useGlassChrome {
-                    Button {
-                        appState.player.skip(by: -15)
-                    } label: {
-                        Image(systemName: "gobackward.15")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.primary)
-                            .frame(minWidth: 34, minHeight: 38)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("Skip back 15 seconds")
-                }
-
-                Button {
-                    if isLive {
-                        if appState.liveStream.isPaused {
-                            appState.liveStream.resume()
-                        } else {
-                            appState.liveStream.pause()
-                        }
-                    } else if appState.player.isPlaying {
-                        appState.player.pause()
-                    } else {
-                        appState.player.resume()
-                    }
-                } label: {
-                    Image(systemName: activeIsPlaying ? "pause.circle.fill" : "play.circle.fill")
-                        .font(.title2)
-                        .foregroundStyle(accent)
-                        .frame(minWidth: 36, minHeight: 36)
-                        .contentShape(Rectangle())
-                }
-                .accessibilityLabel(activeIsPlaying ? "Pause playback" : "Resume playback")
-
-                if !isLive && !isInlinePlacement && !useGlassChrome {
-                    Button {
-                        appState.player.skip(by: 15)
-                    } label: {
-                        Image(systemName: "goforward.15")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.primary)
-                            .frame(minWidth: 34, minHeight: 38)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("Skip forward 15 seconds")
-                }
-
-                Button {
-                    if isLive {
-                        appState.liveStream.stop()
-                    } else {
-                        appState.player.stop()
-                    }
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.title3)
-                        .foregroundStyle(.secondary)
-                        .frame(minWidth: 34, minHeight: 36)
-                        .contentShape(Rectangle())
-                }
-                .accessibilityLabel(isLive ? "Stop live playback" : "Close player")
+            } label: {
+                Image(systemName: activeIsPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: 22, weight: .semibold))
+                    .foregroundStyle(.black)
+                    .frame(width: 58, height: 58)
+                    .background(Color(white: 0.94), in: Circle())
+                    .contentShape(Circle())
             }
-            .padding(.horizontal, isInlinePlacement ? 10 : (useGlassChrome ? 14 : 12))
-            .padding(.vertical, useGlassChrome ? 4 : 7)
+            .buttonStyle(.plain)
+            .accessibilityLabel(activeIsPlaying ? "Pause playback" : "Resume playback")
         }
-        .modifier(NowPlayingBackground(useGlassChrome: useGlassChrome))
-    }
-
-    private var subtitleText: String {
-        if isLive {
-            return appState.liveStream.isPaused ? "Live · Paused" : "Live stream"
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(Color(white: 0.13), in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 28, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75)
+        )
+        .shadow(color: .black.opacity(0.35), radius: 16, x: 0, y: 8)
+        .contextMenu {
+            if !isLive {
+                Button { appState.player.skip(by: -15) } label: { Label("Back 15 seconds", systemImage: "gobackward.15") }
+                Button { appState.player.skip(by: 15) } label: { Label("Forward 15 seconds", systemImage: "goforward.15") }
+            }
+            Button(role: .destructive) {
+                if isLive { appState.liveStream.stop() } else { appState.player.stop() }
+            } label: { Label(isLive ? "Stop live playback" : "Close player", systemImage: "xmark.circle") }
         }
-        var parts: [String] = []
-        if let voice = appState.player.nowPlayingSubtitle, !voice.isEmpty {
-            parts.append(voice)
-        }
-        if safeDuration > 0 {
-            parts.append("\(PocketFormatters.time(safeTime)) / \(PocketFormatters.time(safeDuration))")
-        }
-        if abs(appState.player.playbackRate - 1) > 0.01 {
-            parts.append(PocketFormatters.speed(appState.player.playbackRate))
-        }
-        return parts.isEmpty ? "Tap for player" : parts.joined(separator: " · ")
     }
 }
 
-private struct NowPlayingBackground: ViewModifier {
-    @Environment(\.colorScheme) private var colorScheme
-    var useGlassChrome: Bool
+/// Floating rounded dark tab bar: Home, Library, Add, Stats, Settings.
+/// Clone/Voices highlight Add, since they are reached from the Add hub.
+struct FloatingTabBar: View {
+    @Environment(AppState.self) private var appState
 
-    func body(content: Content) -> some View {
-        if useGlassChrome {
-            content
-        } else {
-            let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
-            content
-                .background(.ultraThinMaterial, in: shape)
-                .background(Theme.palette.surface(for: .hero, scheme: colorScheme), in: shape)
-                .overlay(shape.strokeBorder(Theme.hairlineBorder(for: .hero, scheme: colorScheme), lineWidth: 0.85))
-                .shadow(color: .black.opacity(colorScheme == .dark ? 0.36 : 0.12), radius: 14, x: 0, y: 6)
+    private struct Item: Identifiable {
+        let tab: AppTab
+        let title: String
+        let icon: String
+        var id: AppTab { tab }
+    }
+    private let items: [Item] = [
+        Item(tab: .speak, title: "Home", icon: "house.fill"),
+        Item(tab: .library, title: "Library", icon: "books.vertical.fill"),
+        Item(tab: .add, title: "Add", icon: "plus"),
+        Item(tab: .stats, title: "Stats", icon: "chart.bar.fill"),
+        Item(tab: .about, title: "Settings", icon: "gearshape.fill"),
+    ]
+
+    private func isSelected(_ tab: AppTab) -> Bool {
+        if appState.selectedTab == tab { return true }
+        return tab == .add && (appState.selectedTab == .clone || appState.selectedTab == .voices)
+    }
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(items) { item in
+                Button {
+                    appState.selectedTab = item.tab
+                } label: {
+                    VStack(spacing: 3) {
+                        Image(systemName: item.icon)
+                            .font(.system(size: 21, weight: .semibold))
+                        Text(item.title)
+                            .font(.caption2.weight(.medium))
+                    }
+                    .foregroundStyle(.white.opacity(isSelected(item.tab) ? 1 : 0.75))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9)
+                    .background(
+                        isSelected(item.tab) ? Color.black.opacity(0.55) : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(item.title)
+                .accessibilityAddTraits(isSelected(item.tab) ? [.isSelected] : [])
+            }
         }
+        .padding(6)
+        .background(Color(white: 0.13), in: RoundedRectangle(cornerRadius: 32, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 32, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75)
+        )
+        .shadow(color: .black.opacity(0.35), radius: 16, x: 0, y: 8)
+    }
+}
+
+private extension View {
+    func tabPage(_ isActive: Bool) -> some View {
+        opacity(isActive ? 1 : 0)
+            .allowsHitTesting(isActive)
+            .accessibilityHidden(!isActive)
+    }
+}
+
+/// Add hub: create speech, clone a voice, or browse voices.
+struct AddHubView: View {
+    @Environment(AppState.self) private var appState
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 14) {
+                    hubCard(icon: "text.bubble.fill", title: "New speech",
+                            subtitle: "Type, paste, scan, or import text and listen") {
+                        appState.selectedTab = .speak
+                    }
+                    hubCard(icon: "person.wave.2.fill", title: "Clone a voice",
+                            subtitle: "Record a few seconds to speak in your voice") {
+                        appState.selectedTab = .clone
+                    }
+                    hubCard(icon: "person.2.wave.2.fill", title: "Voices",
+                            subtitle: "Preview preset and cloned voices, phrase board") {
+                        appState.selectedTab = .voices
+                    }
+                    hubCard(icon: "books.vertical.fill", title: "Library",
+                            subtitle: "Saved clips for offline listening") {
+                        appState.selectedTab = .library
+                    }
+                }
+                .padding(18)
+            }
+            .navigationTitle("Add")
+        }
+    }
+
+    private func hubCard(icon: String, title: String, subtitle: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 14) {
+                Image(systemName: icon)
+                    .font(.title3.weight(.semibold))
+                    .frame(width: 48, height: 48)
+                    .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.headline).foregroundStyle(.primary)
+                    Text(subtitle).font(.subheadline).foregroundStyle(.secondary)
+                        .multilineTextAlignment(.leading)
+                }
+                Spacer()
+                Image(systemName: "chevron.right").foregroundStyle(.tertiary)
+            }
+            .padding(16)
+            .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// Simple listening/library stats computed from saved clips and voices.
+struct StatsView: View {
+    @Environment(AppState.self) private var appState
+
+    private var clips: [LibraryClip] { appState.libraryStore.clips }
+    private var totalSeconds: Double { clips.compactMap(\.durationSeconds).reduce(0, +) }
+    private var totalWords: Int {
+        clips.reduce(0) { $0 + $1.text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).count }
+    }
+    private var listenedSeconds: Double { clips.reduce(0) { $0 + min($1.lastPosition, $1.durationSeconds ?? $1.lastPosition) } }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 14) {
+                    HStack(spacing: 14) {
+                        statCard(value: "\(clips.count)", label: clips.count == 1 ? "Saved clip" : "Saved clips", icon: "books.vertical.fill")
+                        statCard(value: durationText(totalSeconds), label: "Total audio", icon: "clock.fill")
+                    }
+                    HStack(spacing: 14) {
+                        statCard(value: "\(totalWords)", label: "Words saved", icon: "text.word.spacing")
+                        statCard(value: durationText(listenedSeconds), label: "Listened", icon: "headphones")
+                    }
+                    HStack(spacing: 14) {
+                        statCard(value: "\(clips.filter(\.isFavourite).count)", label: "Favourites", icon: "heart.fill")
+                        statCard(value: "\(appState.voiceStore.clonedVoices.count)", label: "Cloned voices", icon: "person.wave.2.fill")
+                    }
+                    if clips.isEmpty {
+                        Text("Generate and save speech from Home and your stats will appear here.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.top, 8)
+                    }
+                }
+                .padding(18)
+            }
+            .navigationTitle("Stats")
+        }
+    }
+
+    private func durationText(_ seconds: Double) -> String {
+        if seconds < 60 { return "\(Int(seconds.rounded()))s" }
+        let minutes = Int((seconds / 60).rounded())
+        if minutes < 60 { return "\(minutes)m" }
+        return "\(minutes / 60)h \(minutes % 60)m"
+    }
+
+    private func statCard(value: String, label: String, icon: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Image(systemName: icon).font(.title3).foregroundStyle(.secondary)
+            Text(value).font(.system(.title, design: .rounded).weight(.bold))
+            Text(label).font(.subheadline).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
+        .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .accessibilityElement(children: .combine)
     }
 }
 

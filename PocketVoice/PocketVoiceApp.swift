@@ -7,6 +7,8 @@ enum AppTab: Hashable {
     case clone
     case voices
     case library
+    case add
+    case stats
     case about
 }
 
