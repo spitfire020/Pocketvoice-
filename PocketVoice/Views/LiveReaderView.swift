@@ -218,19 +218,30 @@ struct LiveReaderView: View {
         }
         .padding(.horizontal, 12)
         .padding(.bottom, 10)
-    }
-
-    @ViewBuilder
-    private var zeroChromeOverlay: some View {
-        if !chromeVisible {
-            ZeroChromeOverlay(
-                playedFraction: reader.playedFraction,
-                onShowControls: { showChrome() }
-            )
-        }
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: chromeVisible)
+        // Scoped to the pills they animate (hint / follow transitions);
+        // these were previously chained onto `zeroChromeOverlay`,
+        // whose subtree contains neither pill.
         .animation(reduceMotion ? nil : .spring(duration: 0.35), value: followPlayback)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: showHint)
+    }
+
+    // `Group` gives the if-without-else a single view to attach the
+    // modifier to; chaining `.animation` straight onto the `if`
+    // inside a `@ViewBuilder` is not a valid modifier chain.
+    // Only the chrome fade belongs here: header/dock opacity is
+    // animated by the `withAnimation` in `showChrome()` /
+    // `scheduleChromeFade()`, and the hint/follow animations live
+    // on `bottomControls` with the pills they animate.
+    private var zeroChromeOverlay: some View {
+        Group {
+            if !chromeVisible {
+                ZeroChromeOverlay(
+                    playedFraction: reader.playedFraction,
+                    onShowControls: { showChrome() }
+                )
+            }
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: chromeVisible)
     }
 
     private func handleAppear() {

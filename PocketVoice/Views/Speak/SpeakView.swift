@@ -157,196 +157,249 @@ struct SpeakView: View {
         return min(1, max(0, appState.liveStream.elapsedSeconds / estimated))
     }
 
+    // MARK: - Body
+    // Split into `scrollContent`, its sections and three modifier
+    // groups below so each piece type-checks as its own expression
+    // instead of one ~330-line `body` (type-checker timeout /
+    // exit 65). Behaviour and modifier order are unchanged:
+    // navigation chrome first, then presentations, then lifecycle
+    // observers, all inside the `NavigationStack` as before.
+
     var body: some View {
         NavigationStack {
-            ZStack {
-                AppBackground()
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 14) {
-                            ModelStatusView()
-                            continueListeningCard
-                            topVoiceAndControlsRow
+            lifecycleModifiers(
+                presentationModifiers(
+                    navigationChromeModifiers(speakRoot)))
+        }
+    }
 
-                            SpeakEditorCard(
-                                text: $text,
-                                isKeyboardFocused: $isKeyboardFocused,
-                                wordCountSummary: wordCountSummary,
-                                activeSourceTitle: activeSourceTitle,
-                                activeSourceDomain: activeSourceDomain,
-                                hasExtractedSource: extractedSource != nil,
-                                isExtracting: isExtracting,
-                                isImportingDocument: isImportingDocument,
-                                isResultMatchingText: generatedURL != nil && trimmedText == generatedText,
-                                maxCharacters: maxCharacters,
-                                starterPrompts: starterPrompts,
-                                onPaste: { pasteFromClipboard() },
-                                onOpenFileImporter: {
-                                    subtitleImportOnly = false
-                                    isImportingText = true
-                                },
-                                onOpenFeedImport: {
-                                    feedImportInitialURL = nil
-                                    showFeedImport = true
-                                },
-                                onOpenSubtitleImporter: {
-                                    subtitleImportOnly = true
-                                    isImportingText = true
-                                },
-                                onOpenScanner: { isScanningDocument = true },
-                                onShowURLField: { withAnimation { showURLField = true } },
-                                onToggleURLField: { withAnimation { showURLField.toggle() } },
-                                onClear: { clearDraftWithUndo() },
-                                onApplyStarter: { applyStarterPrompt($0) }
-                            )
+    private var speakRoot: some View {
+        ZStack {
+            AppBackground()
+            scrollContent
+        }
+    }
 
-                            if shareAutoListen {
-                                shareAutoListenBar
-                                    .transition(.opacity.combined(with: .move(edge: .top)))
-                            }
+    // MARK: Scroll content
 
-                            if showURLField {
-                                SpeakURLCard(
-                                    urlText: $urlText,
-                                    isKeyboardFocused: $isKeyboardFocused,
-                                    isExtracting: isExtracting,
-                                    onClose: { withAnimation { showURLField = false } },
-                                    onExtract: { startExtraction(from: urlText) }
-                                )
-                                .transition(.opacity.combined(with: .move(edge: .top)))
-                            } else if ArticleExtractor.looksLikeSingleURL(text) && extractedSource == nil {
-                                SpeakExtractSuggestion(isExtracting: isExtracting) {
-                                    urlText = trimmedText
-                                    showURLField = true
-                                    startExtraction(from: trimmedText)
-                                }
-                            }
-
-                            if undoDraft != nil && !shareAutoListen {
-                                SpeakUndoBanner(
-                                    onUndo: { restoreUndoDraft() },
-                                    onDismiss: {
-                                        undoClearTask?.cancel()
-                                        withAnimation { self.undoDraft = nil }
-                                    }
-                                )
-                                .transition(.opacity.combined(with: .move(edge: .top)))
-                            }
-
-                            if isGenerating || appState.liveStream.isActive {
-                                SpeakGenerationCard(
-                                    isGenerating: isGenerating,
-                                    chunkProgress: chunkProgress,
-                                    generationProgress: generationProgress,
-                                    activeGenerationText: activeGenerationText,
-                                    liveSentenceProgress: liveSentenceProgress,
-                                    onCancelGeneration: { generationTask?.cancel() }
-                                )
-                                .transition(.opacity)
-                            }
-
-                            if let generatedURL {
-                                SpeakResultCard(
-                                    url: generatedURL,
-                                    generatedText: generatedText,
-                                    generatedVoiceName: generatedVoiceName,
-                                    generatedVoiceIsCloned: generatedVoiceIsCloned,
-                                    generatedSourceTitle: generatedSourceTitle,
-                                    generatedSourceDomain: generatedSourceDomain,
-                                    generatedParagraphTimings: generatedParagraphTimings,
-                                    isSpeakPreviewLoaded: isSpeakPreviewLoaded,
-                                    isSpeakPreviewPlaying: isSpeakPreviewPlaying,
-                                    sentenceProgress: sentenceProgress,
-                                    savedToLibrary: savedToLibrary,
-                                    isSavingToLibrary: isSavingToLibrary,
-                                    previewSpeeds: previewSpeeds,
-                                    scrubPosition: $resultScrubPosition,
-                                    scrubActive: $resultScrubActive,
-                                    onTapSentence: { fraction in
-                                        playGenerated(url: generatedURL, fromFraction: fraction)
-                                    },
-                                    onTogglePlay: {
-                                        appState.player.toggle(
-                                            url: resolvedGeneratedURL(fallback: generatedURL),
-                                            key: activeSpeakPlayerKey,
-                                            title: generatedSourceTitle ?? "Generated speech · \(generatedVoiceName)",
-                                            subtitle: generatedVoiceName,
-                                            text: generatedText,
-                                            paragraphTimings: generatedParagraphTimings
-                                        )
-                                    },
-                                    onOpenPlayer: {
-                                        if !isSpeakPreviewLoaded {
-                                            appState.player.play(
-                                                url: resolvedGeneratedURL(fallback: generatedURL),
-                                                key: activeSpeakPlayerKey,
-                                                title: generatedSourceTitle ?? "Generated speech · \(generatedVoiceName)",
-                                                subtitle: generatedVoiceName,
-                                                text: generatedText,
-                                                paragraphTimings: generatedParagraphTimings
-                                            )
-                                        }
-                                        appState.presentPlayer = true
-                                    },
-                                    onSave: { saveToLibrary(url: generatedURL) }
-                                )
-                                .id("generatedResult")
-                                .transition(.move(edge: .bottom).combined(with: .opacity))
-                            }
-
-                            if let noticeMessage {
-                                SpeakNoticeBanner(message: noticeMessage) {
-                                    self.noticeMessage = nil
-                                }
-                            }
-
-                            if let errorMessage {
-                                ErrorBanner(
-                                    message: errorMessage,
-                                    actionTitle: retryAction == nil ? nil : "Try again",
-                                    action: retryAction
-                                )
-                            }
-                        }
-                        .padding(.horizontal, Theme.screenMargin)
-                        .padding(.top, 8)
-                        .padding(.bottom, 28)
-                        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: generatedURL)
-                        .animation(.easeInOut(duration: 0.22), value: isGenerating)
-                        .animation(.easeInOut(duration: 0.22), value: showURLField)
-                        .animation(.easeInOut(duration: 0.2), value: undoDraft != nil)
-                    }
-                    .onChange(of: generatedURL) { _, newValue in
-                        if newValue != nil {
-                            withAnimation { proxy.scrollTo("generatedResult", anchor: .bottom) }
-                        }
-                    }
-                    .onChange(of: isSpeakPreviewLoaded) { _, loaded in
-                        if loaded {
-                            Task { @MainActor in
-                                try? await Task.sleep(nanoseconds: 120_000_000)
-                                withAnimation { proxy.scrollTo("generatedResult", anchor: .bottom) }
-                            }
-                        }
+    private var scrollContent: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                scrollSections
+            }
+            .onChange(of: generatedURL) { _, newValue in
+                if newValue != nil {
+                    withAnimation { proxy.scrollTo("generatedResult", anchor: .bottom) }
+                }
+            }
+            .onChange(of: isSpeakPreviewLoaded) { _, loaded in
+                if loaded {
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 120_000_000)
+                        withAnimation { proxy.scrollTo("generatedResult", anchor: .bottom) }
                     }
                 }
             }
-            .safeAreaInset(edge: .bottom) {
-                SpeakStickyGenerateBar(
-                    isVisible: shouldShowStickyGenerateBar,
-                    isGenerating: isGenerating,
-                    generationProgress: generationProgress,
-                    streamWhileGenerating: streamWhileGenerating,
-                    usesVoiceControls: usesVoiceControls,
-                    compactEstimate: compactEstimate,
-                    shortEstimate: shortEstimate,
-                    canGenerate: !trimmedText.isEmpty && text.count <= maxCharacters,
-                    onCancel: { generationTask?.cancel() },
-                    onGenerate: {
-                        isKeyboardFocused = false
-                        startGeneration()
+        }
+    }
+
+    private var scrollSections: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            ModelStatusView()
+            continueListeningCard
+            topVoiceAndControlsRow
+            editorCard
+            shareAutoListenSection
+            urlSection
+            undoSection
+            generationSection
+            resultSection
+            noticeSection
+            errorSection
+        }
+        .padding(.horizontal, Theme.screenMargin)
+        .padding(.top, 8)
+        .padding(.bottom, 28)
+        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: generatedURL)
+        .animation(.easeInOut(duration: 0.22), value: isGenerating)
+        .animation(.easeInOut(duration: 0.22), value: showURLField)
+        .animation(.easeInOut(duration: 0.2), value: undoDraft != nil)
+    }
+
+    // Each section below is a single (possibly conditional) card,
+    // listed directly in the `VStack` above, so its spacing applies
+    // between cards exactly as when they were written inline.
+    private var editorCard: some View {
+        SpeakEditorCard(
+            text: $text,
+            isKeyboardFocused: $isKeyboardFocused,
+            wordCountSummary: wordCountSummary,
+            activeSourceTitle: activeSourceTitle,
+            activeSourceDomain: activeSourceDomain,
+            hasExtractedSource: extractedSource != nil,
+            isExtracting: isExtracting,
+            isImportingDocument: isImportingDocument,
+            isResultMatchingText: generatedURL != nil && trimmedText == generatedText,
+            maxCharacters: maxCharacters,
+            starterPrompts: starterPrompts,
+            onPaste: { pasteFromClipboard() },
+            onOpenFileImporter: {
+                subtitleImportOnly = false
+                isImportingText = true
+            },
+            onOpenFeedImport: {
+                feedImportInitialURL = nil
+                showFeedImport = true
+            },
+            onOpenSubtitleImporter: {
+                subtitleImportOnly = true
+                isImportingText = true
+            },
+            onOpenScanner: { isScanningDocument = true },
+            onShowURLField: { withAnimation { showURLField = true } },
+            onToggleURLField: { withAnimation { showURLField.toggle() } },
+            onClear: { clearDraftWithUndo() },
+            onApplyStarter: { applyStarterPrompt($0) }
+        )
+    }
+
+    @ViewBuilder
+    private var shareAutoListenSection: some View {
+        if shareAutoListen {
+            shareAutoListenBar
+                .transition(.opacity.combined(with: .move(edge: .top)))
+        }
+    }
+
+    @ViewBuilder
+    private var undoSection: some View {
+        if undoDraft != nil && !shareAutoListen {
+            SpeakUndoBanner(
+                onUndo: { restoreUndoDraft() },
+                onDismiss: {
+                    undoClearTask?.cancel()
+                    withAnimation { self.undoDraft = nil }
+                }
+            )
+            .transition(.opacity.combined(with: .move(edge: .top)))
+        }
+    }
+
+    @ViewBuilder
+    private var urlSection: some View {
+        if showURLField {
+            SpeakURLCard(
+                urlText: $urlText,
+                isKeyboardFocused: $isKeyboardFocused,
+                isExtracting: isExtracting,
+                onClose: { withAnimation { showURLField = false } },
+                onExtract: { startExtraction(from: urlText) }
+            )
+            .transition(.opacity.combined(with: .move(edge: .top)))
+        } else if ArticleExtractor.looksLikeSingleURL(text) && extractedSource == nil {
+            SpeakExtractSuggestion(isExtracting: isExtracting) {
+                urlText = trimmedText
+                showURLField = true
+                startExtraction(from: trimmedText)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var generationSection: some View {
+        if isGenerating || appState.liveStream.isActive {
+            SpeakGenerationCard(
+                isGenerating: isGenerating,
+                chunkProgress: chunkProgress,
+                generationProgress: generationProgress,
+                activeGenerationText: activeGenerationText,
+                liveSentenceProgress: liveSentenceProgress,
+                onCancelGeneration: { generationTask?.cancel() }
+            )
+            .transition(.opacity)
+        }
+    }
+
+    @ViewBuilder
+    private var resultSection: some View {
+        if let generatedURL {
+            SpeakResultCard(
+                url: generatedURL,
+                generatedText: generatedText,
+                generatedVoiceName: generatedVoiceName,
+                generatedVoiceIsCloned: generatedVoiceIsCloned,
+                generatedSourceTitle: generatedSourceTitle,
+                generatedSourceDomain: generatedSourceDomain,
+                generatedParagraphTimings: generatedParagraphTimings,
+                isSpeakPreviewLoaded: isSpeakPreviewLoaded,
+                isSpeakPreviewPlaying: isSpeakPreviewPlaying,
+                sentenceProgress: sentenceProgress,
+                savedToLibrary: savedToLibrary,
+                isSavingToLibrary: isSavingToLibrary,
+                previewSpeeds: previewSpeeds,
+                scrubPosition: $resultScrubPosition,
+                scrubActive: $resultScrubActive,
+                onTapSentence: { fraction in
+                    playGenerated(url: generatedURL, fromFraction: fraction)
+                },
+                onTogglePlay: {
+                    appState.player.toggle(
+                        url: resolvedGeneratedURL(fallback: generatedURL),
+                        key: activeSpeakPlayerKey,
+                        title: generatedSourceTitle ?? "Generated speech · \(generatedVoiceName)",
+                        subtitle: generatedVoiceName,
+                        text: generatedText,
+                        paragraphTimings: generatedParagraphTimings
+                    )
+                },
+                onOpenPlayer: {
+                    if !isSpeakPreviewLoaded {
+                        appState.player.play(
+                            url: resolvedGeneratedURL(fallback: generatedURL),
+                            key: activeSpeakPlayerKey,
+                            title: generatedSourceTitle ?? "Generated speech · \(generatedVoiceName)",
+                            subtitle: generatedVoiceName,
+                            text: generatedText,
+                            paragraphTimings: generatedParagraphTimings
+                        )
                     }
-                )
+                    appState.presentPlayer = true
+                },
+                onSave: { saveToLibrary(url: generatedURL) }
+            )
+            .id("generatedResult")
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+
+    @ViewBuilder
+    private var noticeSection: some View {
+        if let noticeMessage {
+            SpeakNoticeBanner(message: noticeMessage) {
+                self.noticeMessage = nil
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var errorSection: some View {
+        if let errorMessage {
+            ErrorBanner(
+                message: errorMessage,
+                actionTitle: retryAction == nil ? nil : "Try again",
+                action: retryAction
+            )
+        }
+    }
+
+    // MARK: Modifier groups
+
+    private func navigationChromeModifiers<Content: View>(
+        _ content: Content
+    ) -> some View {
+        content
+            .safeAreaInset(edge: .bottom) {
+                stickyGenerateBar
             }
             .navigationTitle("Home")
             .navigationBarTitleDisplayMode(.large)
@@ -357,49 +410,44 @@ struct SpeakView: View {
                     Button("Done") { isKeyboardFocused = false }
                 }
             }
+    }
+
+    private var stickyGenerateBar: some View {
+        SpeakStickyGenerateBar(
+            isVisible: shouldShowStickyGenerateBar,
+            isGenerating: isGenerating,
+            generationProgress: generationProgress,
+            streamWhileGenerating: streamWhileGenerating,
+            usesVoiceControls: usesVoiceControls,
+            compactEstimate: compactEstimate,
+            shortEstimate: shortEstimate,
+            canGenerate: !trimmedText.isEmpty && text.count <= maxCharacters,
+            onCancel: { generationTask?.cancel() },
+            onGenerate: {
+                isKeyboardFocused = false
+                startGeneration()
+            }
+        )
+    }
+
+    private func presentationModifiers<Content: View>(
+        _ content: Content
+    ) -> some View {
+        content
             .sheet(isPresented: $showControlsSheet) {
-                SpeakControlsSheet(
-                    voiceSpeed: $voiceSpeed,
-                    voicePitch: $voicePitch,
-                    dialogueMode: $dialogueMode,
-                    dialogueVoiceKey: $dialogueVoiceKey,
-                    voicePolishRaw: $voicePolishRaw,
-                    streamWhileGenerating: $streamWhileGenerating,
-                    usesVoiceControls: usesVoiceControls,
-                    resolvedDialogueVoice: resolvedDialogueVoice,
-                    voiceKeyProvider: voiceKey(for:),
-                    onInsertMarkup: { snippet in appendSnippet(snippet) }
-                )
-                .environment(appState)
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
+                controlsSheet
             }
             // One fileImporter, two modes: a second fileImporter
             // modifier on the same view can shadow the first.
             .fileImporter(
                 isPresented: $isImportingText,
-                allowedContentTypes: subtitleImportOnly
-                    ? [
-                        UTType(filenameExtension: "srt") ?? .plainText,
-                        UTType(filenameExtension: "vtt") ?? .plainText,
-                        .plainText,
-                    ]
-                    : [
-                        .plainText, .text, .pdf, .image, DocumentImporter.epubType,
-                        UTType(filenameExtension: "docx") ?? .data,
-                        UTType(filenameExtension: "srt") ?? .plainText,
-                        UTType(filenameExtension: "vtt") ?? .plainText,
-                    ],
+                allowedContentTypes: importContentTypes,
                 allowsMultipleSelection: false
             ) { result in
                 handleTextImport(result)
             }
             .sheet(isPresented: $showFeedImport) {
-                FeedImportSheet(initialURL: feedImportInitialURL) { imported in
-                    applyImportedText(imported)
-                }
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
+                feedImportSheet
             }
             .alert("YouTube link", isPresented: $showYouTubeHelp) {
                 Button("Paste transcript") { pasteFromClipboard() }
@@ -415,53 +463,88 @@ struct SpeakView: View {
                     + "(.srt/.vtt) file you already have.")
             }
             .sheet(isPresented: $isScanningDocument) {
-                // The sheet stays open while OCR runs so
-                // DocumentScanView can show page progress and a
-                // cancel button; it is dismissed when OCR finishes.
-                DocumentScanView(
-                    onScanStart: {
-                        isScanProcessing = true
-                        isImportingDocument = true
-                    },
-                    onImported: { imported in
-                        isScanningDocument = false
-                        isScanProcessing = false
-                        isImportingDocument = false
-                        applyImportedText(imported)
-                    },
-                    onCancel: {
-                        isScanningDocument = false
-                        isScanProcessing = false
-                        isImportingDocument = false
-                    },
-                    onError: { message in
-                        isScanningDocument = false
-                        isScanProcessing = false
-                        isImportingDocument = false
-                        retryAction = nil
-                        errorMessage = message
-                    }
-                )
-                .interactiveDismissDisabled(isScanProcessing)
+                documentScanSheet
             }
-            .onAppear {
-                // A share/deep-link payload wins over the saved draft.
-                if !consumePendingDeepLink() {
-                    restoreDraftIfNeeded()
-                }
-                appState.onSaveActiveSpeak = {
-                    guard let url = generatedURL else { return nil }
-                    return await saveToLibraryAsync(url: url)
-                }
-                if appState.engine.modelState == .notPrepared {
-                    Task { await appState.engine.prepare() }
-                }
-                consumePendingAddAction()
+    }
+
+    private var controlsSheet: some View {
+        SpeakControlsSheet(
+            voiceSpeed: $voiceSpeed,
+            voicePitch: $voicePitch,
+            dialogueMode: $dialogueMode,
+            dialogueVoiceKey: $dialogueVoiceKey,
+            voicePolishRaw: $voicePolishRaw,
+            streamWhileGenerating: $streamWhileGenerating,
+            usesVoiceControls: usesVoiceControls,
+            resolvedDialogueVoice: resolvedDialogueVoice,
+            voiceKeyProvider: voiceKey(for:),
+            onInsertMarkup: { snippet in appendSnippet(snippet) }
+        )
+        .environment(appState)
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    private var importContentTypes: [UTType] {
+        subtitleImportOnly
+            ? [
+                UTType(filenameExtension: "srt") ?? .plainText,
+                UTType(filenameExtension: "vtt") ?? .plainText,
+                .plainText,
+            ]
+            : [
+                .plainText, .text, .pdf, .image, DocumentImporter.epubType,
+                UTType(filenameExtension: "docx") ?? .data,
+                UTType(filenameExtension: "srt") ?? .plainText,
+                UTType(filenameExtension: "vtt") ?? .plainText,
+            ]
+    }
+
+    private var feedImportSheet: some View {
+        FeedImportSheet(initialURL: feedImportInitialURL) { imported in
+            applyImportedText(imported)
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    private var documentScanSheet: some View {
+        // The sheet stays open while OCR runs so
+        // DocumentScanView can show page progress and a
+        // cancel button; it is dismissed when OCR finishes.
+        DocumentScanView(
+            onScanStart: {
+                isScanProcessing = true
+                isImportingDocument = true
+            },
+            onImported: { imported in
+                isScanningDocument = false
+                isScanProcessing = false
+                isImportingDocument = false
+                applyImportedText(imported)
+            },
+            onCancel: {
+                isScanningDocument = false
+                isScanProcessing = false
+                isImportingDocument = false
+            },
+            onError: { message in
+                isScanningDocument = false
+                isScanProcessing = false
+                isImportingDocument = false
+                retryAction = nil
+                errorMessage = message
             }
-            .onDisappear {
-                undoClearTask?.cancel()
-                draftStore.flush(currentDraft)
-            }
+        )
+        .interactiveDismissDisabled(isScanProcessing)
+    }
+
+    private func lifecycleModifiers<Content: View>(
+        _ content: Content
+    ) -> some View {
+        content
+            .onAppear { handleAppear() }
+            .onDisappear { handleDisappear() }
             .onChange(of: scenePhase) { _, phase in
                 if phase != .active {
                     draftStore.flush(currentDraft)
@@ -477,19 +560,42 @@ struct SpeakView: View {
                 consumePendingAddAction()
             }
             .onChange(of: text) { _, newValue in
-                if let source = extractedSource, newValue != source.text {
-                    // Keep article metadata with the edited draft.
-                    importedTitle = source.title
-                    importedSourceURL = source.sourceURL.absoluteString
-                    extractedSource = nil
-                }
-                draftStore.scheduleSave(currentDraft)
+                handleTextChange(newValue)
             }
             .onChange(of: urlText) { _, _ in draftStore.scheduleSave(currentDraft) }
             .onChange(of: importedTitle) { _, _ in draftStore.scheduleSave(currentDraft) }
             .onChange(of: importedSourceURL) { _, _ in draftStore.scheduleSave(currentDraft) }
             .sensoryFeedback(.success, trigger: savedToLibrary) { _, newValue in newValue }
+    }
+
+    private func handleAppear() {
+        // A share/deep-link payload wins over the saved draft.
+        if !consumePendingDeepLink() {
+            restoreDraftIfNeeded()
         }
+        appState.onSaveActiveSpeak = {
+            guard let url = generatedURL else { return nil }
+            return await saveToLibraryAsync(url: url)
+        }
+        if appState.engine.modelState == .notPrepared {
+            Task { await appState.engine.prepare() }
+        }
+        consumePendingAddAction()
+    }
+
+    private func handleDisappear() {
+        undoClearTask?.cancel()
+        draftStore.flush(currentDraft)
+    }
+
+    private func handleTextChange(_ newValue: String) {
+        if let source = extractedSource, newValue != source.text {
+            // Keep article metadata with the edited draft.
+            importedTitle = source.title
+            importedSourceURL = source.sourceURL.absoluteString
+            extractedSource = nil
+        }
+        draftStore.scheduleSave(currentDraft)
     }
 
 
