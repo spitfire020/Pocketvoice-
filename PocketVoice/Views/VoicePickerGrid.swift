@@ -24,7 +24,7 @@ struct VoicePickerGrid: View {
     /// Hide the "Voices" title where a navigation title already shows it.
     var showsTitle = true
 
-    @AppStorage("voicePickerLayout") private var layoutRaw = Layout.carousel.rawValue
+    @AppStorage("voicePickerLayout") private var layoutRaw = Layout.grid.rawValue
     @State private var searchText = ""
     @State private var favouritesOnly = false
     @State private var previewingKey: String?
@@ -258,7 +258,7 @@ struct VoicePickerGrid: View {
     private var carousel: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             LazyHStack(alignment: .top, spacing: 20) {
-                addCustomTile.frame(width: 132)
+                addCustomTile.frame(width: 108)
                 ForEach(filteredVoices) { voice in
                     carouselTile(voice)
                 }
@@ -276,7 +276,7 @@ struct VoicePickerGrid: View {
         return VStack(spacing: 10) {
             ZStack(alignment: .bottomTrailing) {
                 Button { handleSelect(voice) } label: {
-                    VoiceAvatar(name: voice.name, size: 124, isCloned: voice.isCloned)
+                    VoiceAvatar(name: voice.name, size: 96, isCloned: voice.isCloned)
                         .overlay(
                             Circle().strokeBorder(
                                 state == .selected ? Theme.accentColor : Theme.hairline,
@@ -309,7 +309,7 @@ struct VoicePickerGrid: View {
             .buttonStyle(.plain)
             .accessibilityHidden(true)
         }
-        .frame(width: 132)
+        .frame(width: 108)
         .contextMenu { contextMenuItems(for: voice) }
     }
 

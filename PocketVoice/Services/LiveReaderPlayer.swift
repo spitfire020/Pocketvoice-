@@ -54,6 +54,7 @@ final class LiveReaderPlayer {
     private(set) var isBuffering = false
     private(set) var isFinished = false
     private(set) var title = "PocketVoice"
+    private(set) var sessionText = ""
     var errorMessage: String?
     /// Sleep timer: wall-clock end (nil = off). Volume fades over the
     /// last `ReaderSleepFade.fadeDuration` seconds, then playback pauses.
@@ -188,6 +189,7 @@ final class LiveReaderPlayer {
     func start(text: String, title: String, settings: LiveReaderSettings, engine: TTSEngine) {
         stop()
         self.engine = engine
+        self.sessionText = text
         self.title = title
         self.settings = settings
         settingsVersion = 0
@@ -242,6 +244,8 @@ final class LiveReaderPlayer {
         // next open starts fresh. (Minimising never calls stop().)
         sentences = []
         states = [:]
+        sessionText = ""
+        settings = nil
         currentIndex = 0
         positionInSentence = 0
         isFinished = false

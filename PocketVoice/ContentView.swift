@@ -86,7 +86,7 @@ struct ContentView: View {
 
     @ViewBuilder
     private var liveReaderCoverContent: some View {
-        if let settings = appState.liveReader.settings ?? appState.liveReaderSettings {
+        if let settings = appState.liveReaderSettings {
             LiveReaderView(
                 text: appState.liveReaderText,
                 title: appState.liveReaderTitle,

@@ -246,7 +246,7 @@ struct LiveReaderView: View {
 
     private func handleAppear() {
         let isNewSession = reader.sentences.isEmpty || reader.isFinished
-            || appState.liveReaderText != text
+            || reader.sessionText != text
         if isNewSession {
             appState.player.stop()
             appState.liveStream.stop()
