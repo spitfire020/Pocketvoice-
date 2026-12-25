@@ -856,6 +856,10 @@ struct SpeakView: View {
         case .url:
             withAnimation { showURLField = true }
             isKeyboardFocused = true
+        case .link(let link):
+            urlText = link
+            withAnimation { showURLField = true }
+            startExtraction(from: link)
         case .file:
             subtitleImportOnly = false
             isImportingText = true

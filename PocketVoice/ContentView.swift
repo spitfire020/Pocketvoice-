@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// App shell: Paper Reader system everywhere. Phone gets content
 /// above a floating mini-player + tab bar; iPad gets a split view.
@@ -305,35 +306,28 @@ struct NowPlayingBar: View {
         HStack(spacing: 12) {
             Button(action: onOpen) {
                 HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(title)
-                            .font(.system(size: 9, weight: .semibold, design: .serif))
-                            .foregroundStyle(Theme.onCover)
-                            .lineLimit(2)
-                        Rectangle().fill(Color.white.opacity(0.35)).frame(height: 0.75)
-                        Text(subtitle)
-                            .font(.system(size: 8))
-                            .foregroundStyle(Color.white.opacity(0.75))
-                            .lineLimit(2)
-                        Spacer(minLength: 0)
-                    }
-                    .padding(7)
-                    .frame(width: 44, height: 44, alignment: .topLeading)
-                    .background(Theme.coverGradient(seed: title),
-                                in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(Theme.hairline, lineWidth: 0.75))
-                    .accessibilityHidden(true)
+                    // Amber play tile, as in the corrected mockups.
+                    Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundStyle(Theme.onAccent)
+                        .frame(width: 38, height: 38)
+                        .background(Theme.accentColor,
+                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .accessibilityHidden(true)
 
-                    VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: 2) {
                         Text(title)
-                            .font(.headline.weight(.semibold))
+                            .font(.subheadline.weight(.bold))
                             .foregroundStyle(Theme.textPrimary)
                             .lineLimit(1)
                         Text(subtitle)
-                            .font(.subheadline)
+                            .font(.caption)
                             .foregroundStyle(Theme.textSecondary)
                             .lineLimit(1)
+                        if let progress {
+                            PaperProgressBar(fraction: progress, height: 2.5)
+                                .padding(.top, 2)
+                        }
                     }
                     Spacer(minLength: 4)
                 }
@@ -345,31 +339,18 @@ struct NowPlayingBar: View {
 
             Button { toggle() } label: {
                 Image(systemName: isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundStyle(Theme.backgroundColor)
-                    .frame(width: 48, height: 48)
-                    .background(Theme.textPrimary, in: Circle())
-                    .contentShape(Circle())
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundStyle(Theme.textPrimary)
+                    .frame(width: 44, height: 48)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(PressableButtonStyle())
             .accessibilityLabel(isPlaying ? "Pause playback" : "Resume playback")
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 12)
         .frame(height: 64)
         .background(Theme.surfaceColor,
                     in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
-        .overlay(alignment: .bottom) {
-            if let progress {
-                GeometryReader { geo in
-                    Capsule().fill(Theme.accentColor)
-                        .frame(width: max(0, geo.size.width * CGFloat(progress)), height: 2.5)
-                }
-                .frame(height: 2.5)
-                .padding(.horizontal, 16)
-                .offset(y: -1)
-                .accessibilityHidden(true)
-            }
-        }
         .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
             .strokeBorder(Theme.hairline, lineWidth: 0.75))
         .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.12), radius: 16, x: 0, y: 8)
@@ -465,127 +446,159 @@ struct FloatingTabBar: View {
     }
 }
 
-/// Add: every row executes immediately. Paste/URL/File/Scan/Feed hand a
-/// pending action to Home, which runs it on arrival — no second menu.
+/// Add, corrected mockup: paste-a-link card, 2x2 bring-it-in tiles,
+/// recent imports. Every tile executes immediately via Home.
 struct AddHubView: View {
     @Environment(AppState.self) private var appState
+    @State private var linkText = ""
+    @State private var showShareHelp = false
+    @FocusState private var linkFocused: Bool
+
+    private var recentClips: [LibraryClip] {
+        Array(appState.libraryStore.clips.sorted { $0.createdAt > $1.createdAt }.prefix(3))
+    }
 
     var body: some View {
         NavigationStack {
             ZStack {
                 AppBackground()
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
-                        PageHeader(eyebrow: "PocketVoice", title: "Add")
-                        shareHero
-                        SectionTitle(title: "Or bring it in",
-                                     subtitle: "One tap starts it — no extra steps.")
-                        actionRow(icon: "doc.text", title: "File",
-                                  subtitle: "PDF, EPUB, DOCX, text or subtitles") {
-                            go(.file)
+                    VStack(alignment: .leading, spacing: 14) {
+                        PageHeader(eyebrow: "PocketVoice · Share-first", title: "Add",
+                                   showAppearanceToggle: true)
+                        pasteLinkCard
+                        tileGrid
+                        SectionHeaderRow(title: "Recent imports") {
+                            appState.selectedTab = .library
                         }
-                        if DocumentScanView.isAvailable {
-                            actionRow(icon: "doc.viewfinder", title: "Scan",
-                                      subtitle: "Photograph pages and listen") {
-                                go(.scan)
+                        if recentClips.isEmpty {
+                            Card(style: .standard) {
+                                Text("Nothing imported yet. Paste a link above, or share an article from Safari.")
+                                    .font(.subheadline)
+                                    .foregroundStyle(Theme.textSecondary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        } else {
+                            ForEach(recentClips) { clip in
+                                recentRow(clip)
                             }
                         }
-                        actionRow(icon: "antenna.radiowaves.left.and.right", title: "Feed / Podcast",
-                                  subtitle: "RSS or Apple Podcasts episode") {
-                            go(.feed)
+                        HStack(spacing: 18) {
+                            secondaryLink("Feed / Podcast", icon: "antenna.radiowaves.left.and.right") { go(.feed) }
+                            secondaryLink("Clone a voice", icon: "person.wave.2.fill") { appState.selectedTab = .clone }
+                            secondaryLink("Voices", icon: "person.2.wave.2.fill") { appState.selectedTab = .voices }
                         }
-
-                        SectionTitle(title: "Voices")
-                            .padding(.top, 10)
-                        actionRow(icon: "person.wave.2.fill", title: "Clone a voice",
-                                  subtitle: "Record a few seconds to speak in your voice") {
-                            appState.selectedTab = .clone
-                        }
-                        actionRow(icon: "person.2.wave.2.fill", title: "Voices",
-                                  subtitle: "Tap to select, play badge to preview") {
-                            appState.selectedTab = .voices
-                        }
+                        .padding(.top, 4)
                     }
                     .padding(.horizontal, Theme.screenMargin)
                     .padding(.top, 8)
                     .padding(.bottom, 28)
                 }
+                .scrollDismissesKeyboard(.interactively)
             }
             .navigationTitle("Add")
             .toolbar(.hidden, for: .navigationBar)
+            .alert("Share from any app", isPresented: $showShareHelp) {
+                Button("Got it", role: .cancel) {}
+            } message: {
+                Text("In Safari or any app, tap Share → PocketVoice. The article arrives ready — tap Listen.")
+            }
         }
     }
 
-    /// Share-first hero: the fastest path is Safari Share → PocketVoice,
-    /// then Listen. Paste is the one-tap equivalent already on-device.
-    private var shareHero: some View {
-        Card(style: .hero, padding: 18) {
+    private var pasteLinkCard: some View {
+        Card(style: .standard, padding: 16) {
             VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 12) {
-                    Image(systemName: "square.and.arrow.up")
-                        .font(.title2.weight(.semibold))
-                        .foregroundStyle(Theme.accentColor)
-                        .frame(width: 52, height: 52)
-                        .background(Theme.elevatedColor, in: Circle())
-                        .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Share it, hear it")
-                            .font(Theme.titleFont(.title3)).foregroundStyle(Theme.textPrimary)
-                        Text("In Safari, tap Share → PocketVoice. "
-                             + "The article arrives ready — tap Listen.")
-                            .font(.subheadline).foregroundStyle(Theme.textSecondary)
+                Text("Paste a link")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(Theme.textPrimary)
+                HStack(spacing: 8) {
+                    TextField("https://…", text: $linkText)
+                        .focused($linkFocused)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .submitLabel(.go)
+                        .onSubmit { submitLink() }
+                        .font(.subheadline)
+                        .foregroundStyle(Theme.textPrimary)
+                    Button("Paste") {
+                        if let pasted = UIPasteboard.general.string {
+                            linkText = pasted.trimmingCharacters(in: .whitespacesAndNewlines)
+                        }
                     }
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(Theme.textPrimary)
+                    .padding(.horizontal, 14)
+                    .frame(minHeight: 32)
+                    .background(Theme.surfaceColor, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                    .accessibilityLabel("Paste link from clipboard")
                 }
-                HStack(spacing: 10) {
-                    PrimaryButton(title: "Paste & listen", systemImage: "doc.on.clipboard") {
-                        go(.paste)
-                    }
-                    Button { go(.url) } label: {
-                        Label("Link", systemImage: "link")
-                            .font(.headline.weight(.semibold))
-                            .foregroundStyle(Theme.textPrimary)
-                            .padding(.horizontal, 16)
-                            .frame(minHeight: 52)
-                            .background(Theme.elevatedColor,
-                                        in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
-                                .strokeBorder(Theme.hairline, lineWidth: 0.75))
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(PressableButtonStyle())
-                    .accessibilityLabel("Extract an article from a link")
+                .padding(.horizontal, 14)
+                .frame(minHeight: 48)
+                .background(Theme.elevatedColor,
+                            in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
+
+                Button { submitLink() } label: {
+                    Text("Add to Library  →")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.backgroundColor)
+                        .frame(maxWidth: .infinity)
+                        .frame(minHeight: 48)
+                        .background(Theme.textPrimary, in: Capsule())
+                        .contentShape(Capsule())
                 }
+                .buttonStyle(PressableButtonStyle())
+                .accessibilityLabel("Add link to library")
             }
         }
     }
 
-    private func go(_ action: AppState.PendingAddAction) {
-        appState.pendingAddAction = action
-        appState.selectedTab = .speak
+    private func submitLink() {
+        let trimmed = linkText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            go(.url)
+        } else {
+            appState.pendingAddAction = .link(trimmed)
+            appState.selectedTab = .speak
+        }
     }
 
-    private func actionRow(icon: String, title: String, subtitle: String,
-                           action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 14) {
-                Image(systemName: icon)
-                    .font(.title3.weight(.medium))
-                    .foregroundStyle(Theme.textPrimary)
-                    .frame(width: 48, height: 48)
-                    .background(Theme.elevatedColor,
-                                in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(.headline).foregroundStyle(Theme.textPrimary)
-                    Text(subtitle).font(.subheadline).foregroundStyle(Theme.textSecondary)
-                        .multilineTextAlignment(.leading)
-                }
-                Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Theme.textHint)
+    private var tileGrid: some View {
+        LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)],
+                  spacing: 12) {
+            tile(icon: "pencil", title: "Paste text", subtitle: "Type or paste") { go(.paste) }
+            if DocumentScanView.isAvailable {
+                tile(icon: "doc.viewfinder", title: "Scan page", subtitle: "Camera OCR") { go(.scan) }
+            } else {
+                tile(icon: "doc.viewfinder", title: "Scan page", subtitle: "Camera OCR") { go(.scan) }
             }
+            tile(icon: "doc.text", title: "Import file", subtitle: "PDF · EPUB · TXT") { go(.file) }
+            tile(icon: "square.and.arrow.up", title: "Share sheet", subtitle: "From any app") {
+                showShareHelp = true
+            }
+        }
+    }
+
+    private func tile(icon: String, title: String, subtitle: String,
+                      action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 6) {
+                Image(systemName: icon)
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(Theme.accentColor)
+                    .accessibilityHidden(true)
+                Spacer(minLength: 10)
+                Text(title)
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(Theme.textPrimary)
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(Theme.textSecondary)
+            }
+            .frame(maxWidth: .infinity, minHeight: 92, alignment: .leading)
             .padding(14)
-            .frame(minHeight: 72)
             .background(Theme.surfaceColor,
                         in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
@@ -595,12 +608,90 @@ struct AddHubView: View {
         .buttonStyle(PressableButtonStyle())
         .accessibilityLabel("\(title). \(subtitle)")
     }
+
+    private func recentRow(_ clip: LibraryClip) -> some View {
+        Button {
+            if clip.isDownloaded {
+                appState.player.play(
+                    url: appState.libraryStore.url(for: clip),
+                    key: clip.id.uuidString,
+                    title: clip.displayTitle,
+                    subtitle: clip.voiceName,
+                    startAt: clip.lastPosition,
+                    text: clip.text,
+                    preferredRate: clip.preferredRate,
+                    paragraphTimings: clip.paragraphTimings)
+                appState.presentPlayer = true
+            } else {
+                appState.selectedTab = .library
+            }
+        } label: {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(clip.displayTitle)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1)
+                    Text(recentMeta(clip))
+                        .font(.caption)
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "play.fill")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(Theme.accentColor)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 16)
+            .frame(minHeight: 60)
+            .background(Theme.surfaceColor,
+                        in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                .strokeBorder(Theme.hairline, lineWidth: 0.75))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressableButtonStyle())
+        .accessibilityLabel("\(clip.displayTitle), \(recentMeta(clip))")
+    }
+
+    private func recentMeta(_ clip: LibraryClip) -> String {
+        var parts: [String] = []
+        if let domain = PocketFormatters.cleanDomain(from: clip.sourceURL) {
+            parts.append(domain)
+        } else {
+            parts.append(clip.voiceName)
+        }
+        if let duration = clip.durationSeconds {
+            parts.append(PocketFormatters.time(duration))
+        }
+        parts.append(clip.isDownloaded ? "ready" : "not downloaded")
+        return parts.joined(separator: " · ")
+    }
+
+    private func secondaryLink(_ title: String, icon: String,
+                               action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: icon)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Theme.textSecondary)
+                .frame(minHeight: Theme.minTouchTarget)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func go(_ action: AppState.PendingAddAction) {
+        appState.pendingAddAction = action
+        appState.selectedTab = .speak
+    }
 }
 
-/// Listening/library stats on the shared theme, with a CTA when empty.
+/// Stats, corrected mockup: streak ring, minutes/words, daily goal,
+/// this-week bars — all from real listening data.
 struct StatsView: View {
     @Environment(AppState.self) private var appState
-    @AppStorage("weeklyListeningGoalDays") private var weeklyGoalDays = 5
+    @AppStorage("dailyListeningGoalMinutes") private var dailyGoalMinutes = 30
 
     private static let dayFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -612,7 +703,6 @@ struct StatsView: View {
         let days = appState.listeningDays
         var count = 0
         var date = Date()
-        // Today not yet listened doesn't break yesterday's streak.
         if !days.contains(Self.dayFormatter.string(from: date)) {
             date = Calendar.current.date(byAdding: .day, value: -1, to: date) ?? date
         }
@@ -630,34 +720,42 @@ struct StatsView: View {
         let label: String
         let listened: Bool
         let isToday: Bool
+        let minutes: Double
     }
 
     private var weekDays: [WeekDay] {
         let calendar = Calendar.current
         let today = calendar.startOfDay(for: Date())
-        let weekday = calendar.component(.weekday, from: today) // 1 = Sunday
+        let weekday = calendar.component(.weekday, from: today)
         let mondayOffset = (weekday + 5) % 7
         let monday = calendar.date(byAdding: .day, value: -mondayOffset, to: today) ?? today
         let labels = ["M", "T", "W", "T", "F", "S", "S"]
         return (0..<7).map { offset in
             let date = calendar.date(byAdding: .day, value: offset, to: monday) ?? monday
+            let key = Self.dayFormatter.string(from: date)
             return WeekDay(
                 id: offset,
                 label: labels[offset],
-                listened: appState.listeningDays.contains(Self.dayFormatter.string(from: date)),
-                isToday: calendar.isDate(date, inSameDayAs: today))
+                listened: appState.listeningDays.contains(key),
+                isToday: calendar.isDate(date, inSameDayAs: today),
+                minutes: appState.listeningMinutes(onDayKey: key))
         }
     }
 
-    private var listenedThisWeek: Int { weekDays.filter(\.listened).count }
-
     private var clips: [LibraryClip] { appState.libraryStore.clips }
-    private var totalSeconds: Double { clips.compactMap(\.durationSeconds).reduce(0, +) }
     private var totalWords: Int {
         clips.reduce(0) { $0 + $1.text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).count }
     }
     private var listenedSeconds: Double {
         clips.reduce(0) { $0 + min($1.lastPosition, $1.durationSeconds ?? $1.lastPosition) }
+    }
+    private var todayMinutes: Double {
+        appState.listeningMinutes(onDayKey: Self.dayFormatter.string(from: Date()))
+    }
+    private var weekMinutes: Double { weekDays.reduce(0) { $0 + $1.minutes } }
+    private var goalFraction: Double {
+        guard dailyGoalMinutes > 0 else { return 0 }
+        return min(1, todayMinutes / Double(dailyGoalMinutes))
     }
 
     var body: some View {
@@ -665,24 +763,20 @@ struct StatsView: View {
             ZStack {
                 AppBackground()
                 ScrollView {
-                    VStack(spacing: 12) {
-                        PageHeader(eyebrow: "PocketVoice", title: "Stats")
+                    VStack(alignment: .leading, spacing: 12) {
+                        PageHeader(eyebrow: "PocketVoice · This week", title: "Stats",
+                                   showAppearanceToggle: true)
                         streakCard
                         HStack(spacing: 12) {
-                            statCard(value: "\(clips.count)",
-                                     label: clips.count == 1 ? "Saved clip" : "Saved clips",
-                                     icon: "book")
-                            statCard(value: durationText(totalSeconds), label: "Total audio", icon: "clock.fill")
+                            metricCard(label: "Minutes",
+                                       value: "\(Int(listenedSeconds / 60)) min",
+                                       detail: "listened in total")
+                            metricCard(label: "Words",
+                                       value: totalWords.formatted(),
+                                       detail: "\(clips.count) saved \(clips.count == 1 ? "clip" : "clips")")
                         }
-                        HStack(spacing: 12) {
-                            statCard(value: "\(totalWords)", label: "Words saved", icon: "text.word.spacing")
-                            statCard(value: durationText(listenedSeconds), label: "Listened", icon: "headphones")
-                        }
-                        HStack(spacing: 12) {
-                            statCard(value: "\(clips.filter(\.isFavourite).count)", label: "Favourites", icon: "heart.fill")
-                            statCard(value: "\(appState.voiceStore.clonedVoices.count)",
-                                     label: "Cloned voices", icon: "person.wave.2.fill")
-                        }
+                        dailyGoalCard
+                        weekCard
                         if clips.isEmpty {
                             Card(style: .standard) {
                                 EmptyStateView(
@@ -707,52 +801,152 @@ struct StatsView: View {
     }
 
     private var streakCard: some View {
-        Card(style: .hero, padding: 16) {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 12) {
-                    Image(systemName: "flame.fill")
-                        .font(.title2)
-                        .foregroundStyle(streak > 0 ? Theme.accentColor : Theme.textHint)
-                        .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(streak == 1 ? "1-day streak" : "\(streak)-day streak")
-                            .font(Theme.headlineFont).foregroundStyle(Theme.textPrimary)
-                        Text(listenedThisWeek >= weeklyGoalDays
-                             ? "Weekly goal reached — \(listenedThisWeek) of \(weeklyGoalDays) days."
-                             : "\(listenedThisWeek) of \(weeklyGoalDays) listening days this week.")
-                            .font(.caption).foregroundStyle(Theme.textSecondary)
+        Card(style: .standard, padding: 16) {
+            HStack(spacing: 16) {
+                ZStack {
+                    Circle()
+                        .stroke(Theme.elevatedColor, lineWidth: 7)
+                    Circle()
+                        .trim(from: 0, to: streak == 0 ? 0.02 : min(1, Double(streak) / 14))
+                        .stroke(Theme.accentColor, style: StrokeStyle(lineWidth: 7, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                    VStack(spacing: 0) {
+                        Text("\(streak)")
+                            .font(.system(size: 30, weight: .semibold, design: .serif))
+                            .foregroundStyle(Theme.textPrimary)
+                        Text("day streak")
+                            .font(.caption2)
+                            .foregroundStyle(Theme.textSecondary)
                     }
-                    Spacer(minLength: 0)
                 }
-                HStack(spacing: 8) {
-                    ForEach(weekDays) { day in
-                        VStack(spacing: 4) {
-                            Circle()
-                                .fill(day.listened ? Theme.accentColor : Theme.elevatedColor)
-                                .frame(width: 30, height: 30)
-                                .overlay(Circle().strokeBorder(
-                                    day.isToday ? Theme.textPrimary : Theme.hairline,
-                                    lineWidth: day.isToday ? 1.5 : 0.75))
-                                .overlay {
-                                    if day.listened {
-                                        Image(systemName: "checkmark")
-                                            .font(.caption2.weight(.bold))
-                                            .foregroundStyle(Theme.onAccent)
-                                    }
+                .frame(width: 92, height: 92)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(streak) day streak")
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(streak >= 3 ? "You're on fire" : streak > 0 ? "Keep it going" : "Start today")
+                        .font(.system(.title3, design: .serif).weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                    Text(streak > 0
+                         ? "Listen today to reach \(streak + 1) days."
+                         : "Listen to anything today to start your streak.")
+                        .font(.caption)
+                        .foregroundStyle(Theme.textSecondary)
+                    HStack(spacing: 5) {
+                        ForEach(weekDays) { day in
+                            ZStack {
+                                Circle()
+                                    .fill(day.listened ? Theme.accentColor : Theme.elevatedColor)
+                                    .frame(width: 22, height: 22)
+                                if day.listened {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundStyle(Theme.onAccent)
+                                } else {
+                                    Text(day.label)
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .foregroundStyle(Theme.textSecondary)
                                 }
+                            }
+                            .overlay(Circle().strokeBorder(
+                                day.isToday ? Theme.textPrimary : Color.clear, lineWidth: 1.25))
+                            .accessibilityLabel("\(day.label)\(day.isToday ? ", today" : "")\(day.listened ? ", listened" : "")")
+                        }
+                    }
+                    .padding(.top, 4)
+                }
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
+    private func metricCard(label: String, value: String, detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(Theme.textSecondary)
+            Text(value)
+                .font(.system(size: 26, weight: .semibold, design: .serif))
+                .foregroundStyle(Theme.textPrimary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+            Text(detail)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(Theme.accentColor)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
+        .background(Theme.surfaceColor,
+                    in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+            .strokeBorder(Theme.hairline, lineWidth: 0.75))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(label): \(value), \(detail)")
+    }
+
+    private var dailyGoalCard: some View {
+        Card(style: .standard, padding: 16) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("Daily goal")
+                        .font(.system(.title3, design: .serif).weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                    Spacer()
+                    Text("\(Int((goalFraction * 100).rounded()))%")
+                        .font(.subheadline.weight(.bold).monospacedDigit())
+                        .foregroundStyle(Theme.accentColor)
+                }
+                PaperProgressBar(fraction: goalFraction, height: 5)
+                Text(goalText)
+                    .font(.caption)
+                    .foregroundStyle(Theme.textSecondary)
+                Stepper(value: $dailyGoalMinutes, in: 5...120, step: 5) {
+                    Text("Goal: \(dailyGoalMinutes) min a day")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                }
+                .accessibilityLabel("Daily listening goal, \(dailyGoalMinutes) minutes")
+            }
+        }
+    }
+
+    private var goalText: String {
+        let done = Int(todayMinutes.rounded())
+        let remaining = max(0, dailyGoalMinutes - done)
+        if remaining == 0 { return "\(done) of \(dailyGoalMinutes) min · goal reached" }
+        return "\(done) of \(dailyGoalMinutes) min · \(remaining) min to go"
+    }
+
+    private var weekCard: some View {
+        let maxMinutes = max(weekDays.map(\.minutes).max() ?? 0, 1)
+        return Card(style: .standard, padding: 16) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("This week")
+                        .font(.system(.title3, design: .serif).weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                    Spacer()
+                    Text("\(durationText(weekMinutes * 60)) total")
+                        .font(.caption)
+                        .foregroundStyle(Theme.textSecondary)
+                }
+                HStack(alignment: .bottom, spacing: 10) {
+                    ForEach(weekDays) { day in
+                        VStack(spacing: 6) {
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill(day.isToday && day.minutes > 0
+                                      ? Theme.accentColor
+                                      : Theme.elevatedColor)
+                                .frame(height: max(10, 64 * CGFloat(day.minutes / maxMinutes)))
                             Text(day.label)
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(day.isToday ? Theme.textPrimary : Theme.textSecondary)
                         }
                         .frame(maxWidth: .infinity)
-                        .accessibilityLabel("\(day.label)\(day.isToday ? ", today" : "")\(day.listened ? ", listened" : "")")
+                        .accessibilityLabel("\(day.label): \(Int(day.minutes.rounded())) minutes")
                     }
                 }
-                Stepper(value: $weeklyGoalDays, in: 1...7) {
-                    Text("Goal: listen \(weeklyGoalDays) \(weeklyGoalDays == 1 ? "day" : "days") a week")
-                        .font(.subheadline).foregroundStyle(Theme.textPrimary)
-                }
-                .accessibilityLabel("Weekly listening goal, \(weeklyGoalDays) days")
+                .frame(height: 92, alignment: .bottom)
             }
         }
     }
@@ -762,22 +956,6 @@ struct StatsView: View {
         let minutes = Int((seconds / 60).rounded())
         if minutes < 60 { return "\(minutes)m" }
         return "\(minutes / 60)h \(minutes % 60)m"
-    }
-
-    private func statCard(value: String, label: String, icon: String) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Image(systemName: icon).font(.title3).foregroundStyle(Theme.textSecondary)
-            Text(value).font(Theme.titleFont(.title)).foregroundStyle(Theme.textPrimary)
-            Text(label).font(.subheadline).foregroundStyle(Theme.textSecondary)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(16)
-        .background(Theme.surfaceColor,
-                    in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
-            .strokeBorder(Theme.hairline, lineWidth: 0.75))
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(label): \(value)")
     }
 }
 

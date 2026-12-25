@@ -308,6 +308,7 @@ struct PageHeader: View {
     var actionIcon: String? = nil
     var actionLabel: String? = nil
     var action: (() -> Void)? = nil
+    var showAppearanceToggle = false
 
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
@@ -315,11 +316,13 @@ struct PageHeader: View {
                 Text(eyebrow.uppercased())
                     .font(.caption2.weight(.bold)).tracking(1.2)
                     .foregroundStyle(Theme.accentColor)
-                Text(title).font(Theme.titleFont(.largeTitle))
+                Text(title).font(.system(size: 34, weight: .semibold, design: .serif))
                     .foregroundStyle(Theme.textPrimary).lineLimit(1)
             }
             Spacer(minLength: 0)
-            if let actionIcon, let action {
+            if showAppearanceToggle {
+                AppearanceToggleButton()
+            } else if let actionIcon, let action {
                 Button(action: action) {
                     Image(systemName: actionIcon)
                         .font(.body.weight(.semibold))
@@ -676,5 +679,77 @@ struct ErrorBanner: View {
         .background(Theme.surfaceColor, in: shape)
         .overlay(shape.strokeBorder(Theme.danger.opacity(0.35), lineWidth: 0.75))
         .accessibilityElement(children: .combine)
+    }
+}
+
+// MARK: - Corrected Paper Reader components
+
+/// Round half-circle appearance toggle shown top-right on every page
+/// header in the corrected mockups. Toggles Light <-> Dark and
+/// persists through the same key Settings uses.
+struct AppearanceToggleButton: View {
+    @AppStorage(AppearanceMode.storageKey) private var appearanceModeRaw = AppearanceMode.system.rawValue
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        Button {
+            appearanceModeRaw = (colorScheme == .dark ? AppearanceMode.light : AppearanceMode.dark).rawValue
+        } label: {
+            Image(systemName: "circle.lefthalf.filled")
+                .font(.body.weight(.semibold))
+                .foregroundStyle(Theme.textPrimary)
+                .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
+                .background(Theme.surfaceColor, in: Circle())
+                .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                .contentShape(Circle())
+        }
+        .buttonStyle(PressableButtonStyle())
+        .accessibilityLabel(colorScheme == .dark ? "Switch to light mode" : "Switch to dark mode")
+    }
+}
+
+/// Amber progress hairline on a warm track, as in the mockups.
+struct PaperProgressBar: View {
+    var fraction: Double
+    var height: CGFloat = 4
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Theme.elevatedColor)
+                Capsule().fill(Theme.accentColor)
+                    .frame(width: max(0, geo.size.width * CGFloat(min(max(fraction, 0), 1))))
+            }
+        }
+        .frame(height: height)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Serif section title with an amber "See all ›" trailing action.
+struct SectionHeaderRow: View {
+    var title: String
+    var actionTitle: String? = "See all"
+    var action: (() -> Void)? = nil
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(title)
+                .font(.system(.title3, design: .serif).weight(.semibold))
+                .foregroundStyle(Theme.textPrimary)
+                .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 0)
+            if let actionTitle, let action {
+                Button(action: action) {
+                    Text("\(actionTitle) ›")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.accentColor)
+                        .frame(minHeight: Theme.minTouchTarget)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(actionTitle), \(title)")
+            }
+        }
     }
 }
