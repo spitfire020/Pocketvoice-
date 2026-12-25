@@ -19,6 +19,10 @@ struct AboutView: View {
     @State private var previewTask: Task<Void, Never>?
     @State private var previewError: String?
     @FocusState private var isDictFocused: Bool
+    @AppStorage("iCloudSyncEnabled") private var iCloudSyncEnabled = false
+    @AppStorage("iCloudLastSync") private var iCloudLastSync: Double = 0
+    @State private var iCloudStatus: String?
+    @State private var iCloudSyncing = false
 
     private static let autoCopyKey = "autoCopySharedText"
 
@@ -31,6 +35,7 @@ struct AboutView: View {
                         appCard
                         ModelStatusView()
                         appearanceCard
+                        iCloudSyncCard
                         storageCard
                         safariShareCard
                         pronunciationCard
@@ -187,6 +192,108 @@ struct AboutView: View {
     }
 
     // MARK: - Audio, Model & Storage
+
+
+    // MARK: - iCloud Sync
+
+    /// iCloud Documents sync for library metadata/clips, cloned voices,
+    /// bookmarks, and pronunciation dictionary. Requires the iCloud
+    /// entitlement (paid Apple Developer Program); under free sideload
+    /// signing the ubiquity container is unavailable and this degrades
+    /// to an explanatory status instead of failing.
+    private var iCloudContainer: URL? {
+        FileManager.default.url(forUbiquityContainerIdentifier: nil)
+    }
+
+    private var iCloudSyncCard: some View {
+        Card(style: .standard) {
+            VStack(alignment: .leading, spacing: 12) {
+                SectionTitle(
+                    title: "iCloud sync",
+                    subtitle: "Sync library, cloned voices, bookmarks, and dictionary across your devices."
+                )
+                Toggle("Sync with iCloud", isOn: $iCloudSyncEnabled)
+                    .onChange(of: iCloudSyncEnabled) { _, enabled in
+                        if enabled { Task { await runICloudSync() } }
+                    }
+                if iCloudContainer == nil {
+                    Label("iCloud isn't available in this build. It needs the paid Apple Developer Program iCloud entitlement; free sideload signing can't provision it. Your data stays on this iPhone.",
+                          systemImage: "icloud.slash")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    HStack {
+                        Button {
+                            Task { await runICloudSync() }
+                        } label: {
+                            if iCloudSyncing {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Label("Sync now", systemImage: "arrow.triangle.2.circlepath.icloud")
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(iCloudSyncing || !iCloudSyncEnabled)
+                        Spacer()
+                        if iCloudLastSync > 0 {
+                            Text("Last synced \(Date(timeIntervalSince1970: iCloudLastSync).formatted(date: .abbreviated, time: .shortened))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                if let iCloudStatus {
+                    Text(iCloudStatus)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private func runICloudSync() async {
+        guard let container = iCloudContainer else {
+            iCloudStatus = "Unavailable: needs paid Developer iCloud entitlement."
+            return
+        }
+        iCloudSyncing = true
+        defer { iCloudSyncing = false }
+        let fm = FileManager.default
+        let remote = container.appendingPathComponent("Documents/PocketVoiceSync", isDirectory: true)
+        let sources: [(local: URL, name: String)] = [
+            (AppDirectories.library.appendingPathComponent("clips.json"), "clips.json"),
+            (AppDirectories.voices.appendingPathComponent("voices.json"), "voices.json"),
+            (AppDirectories.documents.appendingPathComponent("pronunciations.json"), "pronunciations.json"),
+            (AppDirectories.documents.appendingPathComponent("reader-bookmarks.json"), "reader-bookmarks.json"),
+        ]
+        do {
+            try fm.createDirectory(at: remote, withIntermediateDirectories: true)
+            var copied = 0
+            for source in sources where fm.fileExists(atPath: source.local.path) {
+                let dest = remote.appendingPathComponent(source.name)
+                if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
+                try fm.copyItem(at: source.local, to: dest)
+                copied += 1
+            }
+            // Audio + voice sample files, one folder each.
+            for (dir, name) in [(AppDirectories.library, "LibraryAudio"), (AppDirectories.voices, "VoiceFiles")] {
+                let destDir = remote.appendingPathComponent(name, isDirectory: true)
+                try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
+                for file in (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+                where ["wav", "m4a"].contains(file.pathExtension.lowercased()) {
+                    let dest = destDir.appendingPathComponent(file.lastPathComponent)
+                    if !fm.fileExists(atPath: dest.path) {
+                        try fm.copyItem(at: file, to: dest)
+                        copied += 1
+                    }
+                }
+            }
+            iCloudLastSync = Date().timeIntervalSince1970
+            iCloudStatus = "Synced \(copied) item\(copied == 1 ? "" : "s") to iCloud."
+        } catch {
+            iCloudStatus = "Sync failed: \(error.localizedDescription)"
+        }
+    }
 
     private var storageCard: some View {
         let accent = Theme.adaptiveAccent(for: colorScheme)

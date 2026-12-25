@@ -6,6 +6,9 @@ struct SentenceSpan: Identifiable, Equatable {
     let text: String
     let start: Double
     let end: Double
+    /// Original paragraph (line) this sentence belongs to, so the reader
+    /// can flow sentences inside their paragraph instead of chunk blocks.
+    var paragraphIndex: Int = 0
 }
 
 /// Persisted reading scale for the full transcript reader.
@@ -83,7 +86,8 @@ enum SentenceTiming {
                             id: nextID,
                             text: sub.text,
                             start: blockStart + sub.start * blockDuration,
-                            end: blockStart + sub.end * blockDuration
+                            end: blockStart + sub.end * blockDuration,
+                            paragraphIndex: blockIndex
                         ))
                         nextID += 1
                     }
@@ -94,15 +98,17 @@ enum SentenceTiming {
             }
         }
 
-        var pieces: [(text: String, endsParagraph: Bool)] = []
+        var pieces: [(text: String, endsParagraph: Bool, paragraphIndex: Int)] = []
         let paragraphs = normalized.components(separatedBy: "\n")
+        var paragraphIndex = 0
         for paragraph in paragraphs {
             let line = paragraph.trimmingCharacters(in: .whitespaces)
             guard !line.isEmpty else { continue }
             let split = splitSentences(line)
             for (index, sentence) in split.enumerated() {
-                pieces.append((sentence, index == split.count - 1))
+                pieces.append((sentence, index == split.count - 1, paragraphIndex))
             }
+            paragraphIndex += 1
         }
         guard !pieces.isEmpty else {
             return [SentenceSpan(id: 0, text: trimmedWhole, start: 0, end: 1)]

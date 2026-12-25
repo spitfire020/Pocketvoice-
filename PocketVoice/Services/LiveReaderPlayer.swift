@@ -33,6 +33,7 @@ final class LiveReaderPlayer {
     struct Sentence: Identifiable, Equatable {
         let id: Int
         let text: String
+        var paragraphIndex: Int = 0
         /// Rough duration before generation (chars / speaking rate).
         let estimatedDuration: Double
     }
@@ -68,6 +69,9 @@ final class LiveReaderPlayer {
         didSet {
             let clamped = playbackRate.isFinite ? min(4.0, max(0.5, playbackRate)) : 1.0
             if clamped != playbackRate { playbackRate = clamped; return }
+            updatePositionFromNode()
+            positionAnchorSeconds = positionInSentence
+            positionAnchorDate = isPlaying ? Date() : nil
             timePitchNode?.rate = clamped
             updateNowPlaying()
         }
@@ -111,6 +115,12 @@ final class LiveReaderPlayer {
     @ObservationIgnored private var format: AVAudioFormat?
     @ObservationIgnored private var scheduledIndex: Int?
     @ObservationIgnored private var baseOffsetSeconds: Double = 0
+    /// Wall-clock anchor for position-in-sentence. The player node's
+    /// sampleTime is cumulative across buffers, so deriving position from
+    /// it directly clamps at the sentence end and the word highlight
+    /// sticks; anchoring at play/resume/rate-change keeps it exact.
+    @ObservationIgnored private var positionAnchorDate: Date?
+    @ObservationIgnored private var positionAnchorSeconds: Double = 0
     @ObservationIgnored private var positionTimer: Timer?
     @ObservationIgnored private var sleepTimer: Timer?
     @ObservationIgnored private var wantsPlayback = false
@@ -183,7 +193,7 @@ final class LiveReaderPlayer {
         settingsVersion = 0
         let spans = SentenceTiming.spans(for: text)
         sentences = spans.map {
-            Sentence(id: $0.id, text: $0.text,
+            Sentence(id: $0.id, text: $0.text, paragraphIndex: $0.paragraphIndex,
                      estimatedDuration: max(0.6, Double($0.text.count) / 14.0))
         }
         states = Dictionary(uniqueKeysWithValues: sentences.map { ($0.id, SentenceState.pending) })
@@ -239,10 +249,12 @@ final class LiveReaderPlayer {
     }
 
     func pause() {
+        updatePositionFromNode()
         wantsPlayback = false
         isPlaying = false
         playerNode?.pause()
-        updatePositionFromNode()
+        positionAnchorSeconds = positionInSentence
+        positionAnchorDate = nil
         updateNowPlaying()
     }
 
@@ -252,6 +264,8 @@ final class LiveReaderPlayer {
             activateSession()
             playerNode.play()
             isPlaying = true
+            positionAnchorSeconds = positionInSentence
+            positionAnchorDate = Date()
             startPositionTimer()
             updateNowPlaying()
         } else {
@@ -778,6 +792,8 @@ final class LiveReaderPlayer {
         }
         playerNode.play()
         isPlaying = true
+        positionAnchorSeconds = 0
+        positionAnchorDate = Date()
         startPositionTimer()
         updateNowPlaying()
         // Keep generating ahead while this sentence plays.
@@ -829,16 +845,15 @@ final class LiveReaderPlayer {
         }
     }
 
-    /// Position from the player node's rendered sample time — the actual
-    /// played position, so highlighting cannot drift from the audio.
+    /// Position inside the current sentence from the play/resume anchor,
+    /// scaled by playback rate. Completion callbacks advance sentences,
+    /// so this only drives word highlighting and must never clamp early.
     private func updatePositionFromNode() {
         guard isPlaying, scheduledIndex == currentIndex,
-              let playerNode,
-              let nodeTime = playerNode.lastRenderTime,
-              let playerTime = playerNode.playerTime(forNodeTime: nodeTime),
-              playerTime.sampleRate > 0 else { return }
-        let played = Double(playerTime.sampleTime) / playerTime.sampleRate
-        positionInSentence = min(duration(of: currentIndex), max(0, baseOffsetSeconds + played))
+              let positionAnchorDate else { return }
+        let elapsed = Date().timeIntervalSince(positionAnchorDate) * Double(playbackRate)
+        positionInSentence = min(duration(of: currentIndex),
+                                 max(0, positionAnchorSeconds + elapsed))
     }
 
     private func updateNowPlaying() {

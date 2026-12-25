@@ -158,7 +158,7 @@ struct LiveReaderView: View {
         .onChange(of: searchQuery) { _, _ in recomputeSearchMatches() }
         .sheet(isPresented: $showSettings) {
             settingsSheet
-                .presentationDetents([.medium, .large])
+                .presentationDetents([.large, .medium])
                 .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showAppearance) {
@@ -225,34 +225,49 @@ struct LiveReaderView: View {
         return line
     }
 
+    /// Original paragraphs, preserved: sentences flow inline inside their
+    /// paragraph (no per-sentence chunk blocks); the spoken sentence is
+    /// highlighted inline and each sentence is a tappable link.
+    private var paragraphs: [(index: Int, sentences: [LiveReaderPlayer.Sentence])] {
+        Dictionary(grouping: reader.sentences, by: \.paragraphIndex)
+            .sorted { $0.key < $1.key }
+            .map { (index: $0.key, sentences: $0.value) }
+    }
+
     private var sentenceList: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 10) {
-                    ForEach(reader.sentences) { sentence in
-                        sentenceRow(sentence)
-                            .id(sentence.id)
+                LazyVStack(alignment: .leading, spacing: 18) {
+                    ForEach(paragraphs, id: \.index) { paragraph in
+                        paragraphView(paragraph.sentences)
+                            .id(paragraph.index)
                     }
                 }
                 .padding(.horizontal, 20)
                 .padding(.vertical, 12)
-                // Clearance so the last sentences scroll above the dock.
                 .padding(.bottom, 120)
             }
+            .environment(\.openURL, OpenURLAction { url in
+                guard url.scheme == "pocketvoice-sentence",
+                      let id = Int(url.host ?? "") else { return .systemAction }
+                haptic(); hintSeen = true; showHint = false
+                reader.seek(toSentence: id)
+                return .handled
+            })
             .onChange(of: reader.currentIndex) { _, index in
-                guard followPlayback else { return }
+                guard followPlayback,
+                      reader.sentences.indices.contains(index) else { return }
                 withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.35)) {
-                    proxy.scrollTo(index, anchor: .center)
+                    proxy.scrollTo(reader.sentences[index].paragraphIndex, anchor: .center)
                 }
             }
             .onChange(of: scrollRequest) { _, target in
-                guard let target else { return }
+                guard let target, reader.sentences.indices.contains(target) else { return }
                 withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.35)) {
-                    proxy.scrollTo(target, anchor: .center)
+                    proxy.scrollTo(reader.sentences[target].paragraphIndex, anchor: .center)
                 }
                 scrollRequest = nil
             }
-            // VoiceOver rotors: jump between chapters and bookmarks.
             .accessibilityRotor("Chapters") {
                 ForEach(chapters) { chapter in
                     AccessibilityRotorEntry(
@@ -274,92 +289,87 @@ struct LiveReaderView: View {
         }
     }
 
-    private func sentenceRow(_ sentence: LiveReaderPlayer.Sentence) -> some View {
-        let isCurrent = sentence.id == reader.currentIndex && !reader.isFinished
-        let isPlayed = sentence.id < reader.currentIndex || reader.isFinished
-        let state = reader.states[sentence.id]
-        let isBookmarked = bookmarkedIndices.contains(sentence.id)
-        let chapter = chapterBySentence[sentence.id]
-        let matchCount = searchMatches.filter { $0.sentenceIndex == sentence.id }.count
-        return VStack(alignment: .leading, spacing: 2) {
-            if let chapter {
-                Text(chapter.title)
-                    .font(.caption.weight(.bold))
-                    .textCase(.uppercase)
-                    .foregroundStyle(accent)
-                    .padding(.horizontal, 10)
-                    .accessibilityHidden(true)
-            }
-            Button {
-                haptic(); hintSeen = true; showHint = false; reader.seek(toSentence: sentence.id)
-            } label: {
-                HStack(alignment: .top, spacing: 8) {
-                    if state == .generating {
-                        ProgressView().controlSize(.small).padding(.top, 4)
-                    } else if case .failed = state {
-                        Image(systemName: "exclamationmark.triangle")
-                            .foregroundStyle(.orange).padding(.top, 3)
-                    }
-                    Text(attributed(sentence, isCurrent: isCurrent))
-                        .font(readerFont)
-                        .lineSpacing(appearance.lineSpacing(forRenderedSize: renderedFontSize))
-                        .tracking(0.2)
-                        .multilineTextAlignment(.leading)
-                        .foregroundStyle(sentenceForeground(isCurrent: isCurrent, isPlayed: isPlayed))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .fill(isCurrent && appearance.highlightMode != .off
-                                      ? accent.opacity(0.15) : Color.clear)
-                        )
-                        .overlay(alignment: .leading) {
-                            Capsule().fill(isCurrent && appearance.highlightMode != .off
-                                           ? accent : Color.clear)
-                                .frame(width: 3).padding(.vertical, 6)
-                        }
-                        .overlay(alignment: .topTrailing) {
-                            if isBookmarked {
-                                Image(systemName: "bookmark.fill")
-                                    .font(.caption)
-                                    .foregroundStyle(accent)
-                                    .padding(4)
-                                    .accessibilityHidden(true)
-                            }
-                        }
-                        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: isCurrent)
+    private func paragraphView(_ sentences: [LiveReaderPlayer.Sentence]) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(sentences) { sentence in
+                if let chapter = chapterBySentence[sentence.id] {
+                    Text(chapter.title)
+                        .font(.caption.weight(.bold))
+                        .textCase(.uppercase)
+                        .foregroundStyle(accent)
+                        .accessibilityHidden(true)
                 }
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .contextMenu {
+            Text(paragraphAttributed(sentences))
+                .font(readerFont)
+                .lineSpacing(appearance.lineSpacing(forRenderedSize: renderedFontSize))
+                .tracking(0.2)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .tint(.primary)
+        }
+        .contextMenu {
+            if reader.sentences.indices.contains(reader.currentIndex) {
+                let current = reader.sentences[reader.currentIndex]
                 Button {
-                    toggleBookmark(sentence)
+                    toggleBookmark(current)
                 } label: {
-                    Label(isBookmarked ? "Remove bookmark" : "Bookmark sentence",
-                          systemImage: isBookmarked ? "bookmark.slash" : "bookmark")
+                    Label(bookmarkedIndices.contains(current.id) ? "Remove bookmark" : "Bookmark current sentence",
+                          systemImage: bookmarkedIndices.contains(current.id) ? "bookmark.slash" : "bookmark")
                 }
-                Button {
-                    reader.seekPreservingPlayState(toSentence: sentence.id)
-                } label: {
-                    Label("Jump here, keep play state", systemImage: "arrow.turn.down.right")
-                }
-            }
-            .accessibilityLabel(sentenceAccessibilityLabel(
-                sentence, chapter: chapter, isBookmarked: isBookmarked, matchCount: matchCount))
-            .accessibilityHint("Double tap to play from here. Custom actions include bookmarking.")
-            .accessibilityValue(isCurrent ? "Now playing" : isPlayed ? "Played" : "Not played yet")
-            .accessibilityAddTraits(isCurrent ? [.isButton, .isSelected] : .isButton)
-            .accessibilityRotorEntry(id: sentence.id, in: rotorNamespace)
-            .accessibilityAction(named: Text(isBookmarked ? "Remove bookmark" : "Bookmark sentence")) {
-                toggleBookmark(sentence)
-            }
-            .accessibilityAction(named: Text("Jump here, keep play state")) {
-                reader.seekPreservingPlayState(toSentence: sentence.id)
-                AccessibilityAnnouncer.announce("Sentence \(sentence.id + 1)")
             }
         }
+    }
+
+    /// One flowing paragraph: sentence ranges carry tap links, played
+    /// dimming, inline current-sentence highlight, word karaoke, and
+    /// search-match highlighting.
+    private func paragraphAttributed(_ sentences: [LiveReaderPlayer.Sentence]) -> AttributedString {
+        var result = AttributedString()
+        for (offset, sentence) in sentences.enumerated() {
+            if offset > 0 { result += AttributedString(" ") }
+            let isCurrent = sentence.id == reader.currentIndex && !reader.isFinished
+            let isPlayed = sentence.id < reader.currentIndex || reader.isFinished
+            var piece = AttributedString(sentence.text)
+            let full = piece.startIndex..<piece.endIndex
+            piece[full].link = URL(string: "pocketvoice-sentence://\(sentence.id)")
+            piece[full].foregroundColor = sentenceForeground(isCurrent: isCurrent, isPlayed: isPlayed)
+            if isCurrent && appearance.highlightMode != .off {
+                piece[full].backgroundColor = accent.opacity(0.22)
+            }
+            if bookmarkedIndices.contains(sentence.id) {
+                piece[full].underlineStyle = .single
+            }
+            for match in searchMatches where match.sentenceIndex == sentence.id {
+                if let range = attributedRange(in: piece, text: sentence.text,
+                                               startOffset: match.startOffset, endOffset: match.endOffset) {
+                    piece[range].backgroundColor = currentMatchOrdinal == match.id
+                        ? Color.orange.opacity(0.55)
+                        : Color.yellow.opacity(effectiveColorScheme == .dark ? 0.35 : 0.45)
+                }
+            }
+            if isCurrent && appearance.highlightMode == .word {
+                let words = sentence.text.split(separator: " ", omittingEmptySubsequences: false)
+                let totalChars = max(1, sentence.text.count)
+                var cursor = 0
+                for word in words {
+                    let start = cursor
+                    let end = cursor + word.count
+                    cursor = end + 1
+                    let fraction = reader.currentSentenceFraction
+                    if fraction >= Double(start) / Double(totalChars),
+                       fraction < Double(end) / Double(totalChars) + 0.02,
+                       let range = attributedRange(in: piece, text: sentence.text,
+                                                   startOffset: start, endOffset: end) {
+                        piece[range].backgroundColor = accent.opacity(0.5)
+                        piece[range].font = readerFont.weight(.semibold)
+                        break
+                    }
+                }
+            }
+            result += piece
+        }
+        return result
     }
 
     private func sentenceForeground(isCurrent: Bool, isPlayed: Bool) -> Color {
@@ -399,50 +409,6 @@ struct LiveReaderView: View {
         AccessibilityAnnouncer.announce(
             added ? "Bookmarked sentence \(sentence.id + 1)"
                   : "Bookmark removed from sentence \(sentence.id + 1)")
-    }
-
-    /// Search-match highlighting plus (in word highlight mode) word-level
-    /// karaoke inside the current sentence, driven by the sample-accurate
-    /// played fraction of that sentence.
-    private func attributed(_ sentence: LiveReaderPlayer.Sentence, isCurrent: Bool) -> AttributedString {
-        var result = AttributedString(sentence.text)
-        // Search matches in this sentence.
-        for match in searchMatches where match.sentenceIndex == sentence.id {
-            guard let range = attributedRange(
-                in: result, text: sentence.text,
-                startOffset: match.startOffset, endOffset: match.endOffset)
-            else { continue }
-            let isCurrentMatch = currentMatchOrdinal == match.id
-            result[range].backgroundColor = isCurrentMatch
-                ? Color.orange.opacity(0.55)
-                : Color.yellow.opacity(effectiveColorScheme == .dark ? 0.35 : 0.45)
-            if isCurrentMatch {
-                result[range].font = readerFont.weight(.semibold)
-            }
-        }
-        guard isCurrent, appearance.highlightMode == .word else { return result }
-        let words = sentence.text.split(separator: " ", omittingEmptySubsequences: false)
-        guard !words.isEmpty else { return result }
-        let totalChars = max(1, sentence.text.count)
-        var cursor = 0
-        for word in words {
-            let start = cursor
-            let end = cursor + word.count
-            cursor = end + 1
-            let wordStart = Double(start) / Double(totalChars)
-            let wordEnd = Double(end) / Double(totalChars)
-            let fraction = reader.currentSentenceFraction
-            if fraction >= wordStart, fraction < wordEnd + 0.02 {
-                if let range = attributedRange(
-                    in: result, text: sentence.text,
-                    startOffset: start, endOffset: end) {
-                    result[range].backgroundColor = accent.opacity(0.45)
-                    result[range].font = readerFont.weight(.semibold)
-                }
-                break
-            }
-        }
-        return result
     }
 
     private func attributedRange(
@@ -548,14 +514,29 @@ struct LiveReaderView: View {
                 .accessibilityLabel("Playback speed, applies immediately")
                 .accessibilityValue(PocketFormatters.speed(reader.playbackRate))
 
-                Button { showSettings = true } label: {
-                    VStack(spacing: 1) {
-                        Image(systemName: "slider.horizontal.3")
-                        Text(settings.voice.name)
-                            .font(.caption2)
-                            .lineLimit(1)
+                Button { haptic(); showSettings = true } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "person.wave.2.fill")
+                            .font(.subheadline.weight(.semibold))
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text("Voice")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            Text(settings.voice.name)
+                                .font(.caption.weight(.bold))
+                                .lineLimit(1)
+                        }
+                        Image(systemName: "chevron.up")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.secondary)
                     }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(accent.opacity(0.16), in: Capsule())
+                    .overlay(Capsule().strokeBorder(accent.opacity(0.35), lineWidth: 1))
+                    .contentShape(Capsule())
                 }
+                .buttonStyle(.plain)
                 .accessibilityLabel("Voice and settings. Changes apply from sentence \(reader.appliesFromIndex + 1)")
                 .accessibilityHint("Includes sleep timer and pronunciation dictionary")
             }

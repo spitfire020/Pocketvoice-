@@ -519,7 +519,14 @@ struct VoicePickerGrid: View {
         onPreviewStart?()
         let cachedURL = previewCacheURL(for: key)
         if FileManager.default.fileExists(atPath: cachedURL.path) {
+            previewingKey = key
             appState.player.play(url: cachedURL, key: key, title: "\(voice.name) preview", text: previewSentence)
+            if appState.player.playingKey != key || !appState.player.isPlaying {
+                // Cached file unreadable/silent: regenerate instead of
+                // leaving a tap that appears to do nothing.
+                previewingKey = key
+                previewTask = Task { await preview(voice, key: key, cacheURL: cachedURL) }
+            }
             return
         }
         previewingKey = key
