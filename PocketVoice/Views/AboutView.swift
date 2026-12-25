@@ -19,6 +19,7 @@ struct AboutView: View {
     @State private var previewTask: Task<Void, Never>?
     @State private var previewError: String?
     @FocusState private var isDictFocused: Bool
+    @AppStorage(AppearanceMode.storageKey) private var appearanceModeRaw = AppearanceMode.system.rawValue
     @AppStorage("iCloudSyncEnabled") private var iCloudSyncEnabled = false
     @AppStorage("iCloudLastSync") private var iCloudLastSync: Double = 0
     @State private var iCloudStatus: String?
@@ -101,7 +102,7 @@ struct AboutView: View {
                         .frame(width: 56, height: 56)
                         .overlay(
                             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .strokeBorder(Color.white.opacity(0.28), lineWidth: 0.9)
+                                .strokeBorder(Theme.hairline, lineWidth: 0.9)
                         )
                     Image(systemName: "waveform")
                         .font(.title2.weight(.bold))
@@ -126,25 +127,34 @@ struct AboutView: View {
 
     private var appearanceCard: some View {
         Card(style: .standard) {
-            HStack(spacing: 14) {
-                HStack(spacing: 6) {
-                    Circle().fill(Theme.backgroundColor).frame(width: 30, height: 30)
-                        .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
-                    Circle().fill(Theme.surfaceColor).frame(width: 30, height: 30)
-                        .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
-                    Circle().fill(Theme.accentColor).frame(width: 30, height: 30)
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 14) {
+                    HStack(spacing: 6) {
+                        Circle().fill(Theme.backgroundColor).frame(width: 30, height: 30)
+                            .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                        Circle().fill(Theme.surfaceColor).frame(width: 30, height: 30)
+                            .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                        Circle().fill(Theme.accentColor).frame(width: 30, height: 30)
+                    }
+                    .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Paper Reader")
+                            .font(Theme.headlineFont).foregroundStyle(Theme.textPrimary)
+                        Text("Cream in light, charcoal in dark. Amber marks what's tappable or playing.")
+                            .font(.caption).foregroundStyle(Theme.textSecondary)
+                    }
+                    Spacer(minLength: 0)
                 }
-                .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Warm charcoal")
-                        .font(Theme.headlineFont).foregroundStyle(Theme.textPrimary)
-                    Text("One calm dark theme. Mint marks what's tappable or playing.")
-                        .font(.caption).foregroundStyle(Theme.textSecondary)
+                Picker("Appearance", selection: $appearanceModeRaw) {
+                    ForEach(AppearanceMode.allCases) { mode in
+                        Label(mode.title, systemImage: mode.systemImage).tag(mode.rawValue)
+                    }
                 }
-                Spacer(minLength: 0)
+                .pickerStyle(.segmented)
+                .accessibilityLabel("Appearance")
+                .accessibilityHint("Light, dark, or follow the system setting")
             }
         }
-        .accessibilityElement(children: .combine)
     }
 
     // MARK: - Audio, Model & Storage

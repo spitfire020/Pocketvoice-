@@ -1,18 +1,22 @@
 import SwiftUI
 
-/// App shell: one warm-charcoal system everywhere. Phone gets content
+/// App shell: Paper Reader system everywhere. Phone gets content
 /// above a floating mini-player + tab bar; iPad gets a split view.
 /// The live reader is presented from here (hoisted in AppState) so
 /// minimising it keeps playback alive in the mini-player.
 struct ContentView: View {
     @Environment(AppState.self) private var appState
     @AppStorage("hasSeenOnboarding") private var hasSeenOnboarding = false
+    @AppStorage(AppearanceMode.storageKey) private var appearanceModeRaw = AppearanceMode.system.rawValue
+    private var appearanceMode: AppearanceMode {
+        AppearanceMode(rawValue: appearanceModeRaw) ?? .system
+    }
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     var body: some View {
         tabContainer
             .tint(Theme.accentColor)
-            .preferredColorScheme(.dark)
+            .preferredColorScheme(appearanceMode.colorScheme)
             .background(Theme.backgroundColor)
             .sheet(isPresented: playerPresentationBinding) { playerSheetContent }
             .fullScreenCover(isPresented: liveReaderPresentationBinding) { liveReaderCoverContent }
@@ -230,10 +234,11 @@ private extension View {
 }
 
 /// Mini-player: reader session first (minimise ≠ stop), then clip, then
-/// live stream. Mint is the playing/interactive signal; progress is a
-/// mint hairline along the bottom edge.
+/// live stream. Amber is the playing/interactive signal; progress is a
+/// amber hairline along the bottom edge.
 struct NowPlayingBar: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.colorScheme) private var colorScheme
     var onOpen: () -> Void
 
     private enum Source { case reader, clip, live }
@@ -294,7 +299,7 @@ struct NowPlayingBar: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(title)
                             .font(.system(size: 9, weight: .semibold, design: .serif))
-                            .foregroundStyle(Theme.textPrimary)
+                            .foregroundStyle(Theme.onCover)
                             .lineLimit(2)
                         Rectangle().fill(Color.white.opacity(0.35)).frame(height: 0.75)
                         Text(subtitle)
@@ -304,7 +309,7 @@ struct NowPlayingBar: View {
                         Spacer(minLength: 0)
                     }
                     .padding(7)
-                    .frame(width: 56, height: 56, alignment: .topLeading)
+                    .frame(width: 44, height: 44, alignment: .topLeading)
                     .background(Theme.coverGradient(seed: title),
                                 in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -333,15 +338,15 @@ struct NowPlayingBar: View {
                 Image(systemName: isPlaying ? "pause.fill" : "play.fill")
                     .font(.system(size: 20, weight: .semibold))
                     .foregroundStyle(Theme.onAccent)
-                    .frame(width: 52, height: 52)
+                    .frame(width: 44, height: 44)
                     .background(Theme.accentColor, in: Circle())
                     .contentShape(Circle())
             }
             .buttonStyle(PressableButtonStyle())
             .accessibilityLabel(isPlaying ? "Pause playback" : "Resume playback")
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 10)
+        .frame(height: 64)
         .background(Theme.surfaceColor,
                     in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
         .overlay(alignment: .bottom) {
@@ -358,7 +363,7 @@ struct NowPlayingBar: View {
         }
         .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
             .strokeBorder(Theme.hairline, lineWidth: 0.75))
-        .shadow(color: .black.opacity(0.35), radius: 16, x: 0, y: 8)
+        .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.12), radius: 16, x: 0, y: 8)
         .contextMenu {
             if source == .clip {
                 Button { appState.player.skip(by: -15) } label: {
@@ -393,9 +398,10 @@ struct NowPlayingBar: View {
     }
 }
 
-/// Floating tab bar on surface; selected tab is mint, others warm grey.
+/// Floating tab bar on surface; selected tab is amber, others warm grey.
 struct FloatingTabBar: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.colorScheme) private var colorScheme
 
     private struct Item: Identifiable {
         let tab: AppTab
@@ -428,11 +434,11 @@ struct FloatingTabBar: View {
                             .font(.system(size: 20, weight: .semibold))
                         Text(item.title).font(.caption2.weight(.medium))
                     }
-                    .foregroundStyle(selected ? Theme.accentColor : Theme.textSecondary)
-                    .frame(maxWidth: .infinity, minHeight: Theme.minTouchTarget)
-                    .padding(.vertical, 7)
-                    .background(selected ? Theme.elevatedColor : Color.clear,
-                                in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .foregroundStyle(selected ? Theme.onAccent : Theme.textSecondary)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 56)
+                    .background(selected ? Theme.accentColor : Color.clear,
+                                in: Capsule())
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -441,11 +447,12 @@ struct FloatingTabBar: View {
             }
         }
         .padding(6)
+        .frame(height: 68)
         .background(Theme.surfaceColor,
                     in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
             .strokeBorder(Theme.hairline, lineWidth: 0.75))
-        .shadow(color: .black.opacity(0.35), radius: 16, x: 0, y: 8)
+        .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.12), radius: 16, x: 0, y: 8)
     }
 }
 

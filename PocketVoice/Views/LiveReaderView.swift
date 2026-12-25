@@ -112,7 +112,7 @@ struct LiveReaderView: View {
     private var bookmarks: [ReaderBookmark] { bookmarkStore.bookmarks(for: documentID) }
     private var bookmarkedIndices: Set<Int> { Set(bookmarks.map(\.sentenceIndex)) }
     private var chapterBySentence: [Int: ReaderChapter] {
-        Dictionary(uniqueKeysWithValues: chapters.map { ($0.sentenceIndex, $0) })
+        Dictionary(chapters.map { ($0.sentenceIndex, $0) }, uniquingKeysWith: { first, _ in first })
     }
     private let rates: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0]
 
@@ -217,7 +217,7 @@ struct LiveReaderView: View {
                 .allowsHitTesting(chromeVisible)
         }
         .padding(.horizontal, 12)
-        .padding(.bottom, 10)
+        .padding(.bottom, 6)
         // Scoped to the pills they animate (hint / follow transitions);
         // these were previously chained onto `zeroChromeOverlay`,
         // whose subtree contains neither pill.
@@ -275,6 +275,7 @@ struct LiveReaderView: View {
         if !hintSeen { showHint = true; DispatchQueue.main.asyncAfter(deadline: .now() + 4) { showHint = false; hintSeen = true } }
         applyListeningMode(listeningMode, announce: false)
         if reader.isPlaying { scheduleChromeFade() }
+        appState.markResumeAppeared()
     }
 
     private func handleCurrentIndexChange(_ index: Int) {
@@ -375,7 +376,7 @@ struct LiveReaderView: View {
             }
             .accessibilityLabel("Reader options")
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, Theme.screenMargin)
         .padding(.top, 10)
         .padding(.bottom, 6)
     }
@@ -506,7 +507,7 @@ struct LiveReaderView: View {
             piece[full].link = URL(string: "pocketvoice-sentence://\(sentence.id)")
             piece[full].foregroundColor = sentenceForeground(isCurrent: isCurrent, isPlayed: isPlayed)
             if isCurrent && appearance.highlightMode != .off {
-                piece[full].backgroundColor = accent.opacity(0.13)
+                piece[full].backgroundColor = Theme.highlightColor
             }
             if bookmarkedIndices.contains(sentence.id) {
                 piece[full].underlineStyle = .single
@@ -634,6 +635,7 @@ struct LiveReaderView: View {
             chromeVisible = true
         }
         if reader.isPlaying { scheduleChromeFade() }
+        appState.markResumeAppeared()
     }
 
     private func scheduleChromeFade() {
@@ -797,7 +799,7 @@ struct LiveReaderView: View {
                     in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
             .strokeBorder(Theme.hairline, lineWidth: 0.75))
-        .shadow(color: .black.opacity(0.35), radius: 16, x: 0, y: 8)
+        .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.12), radius: 16, x: 0, y: 8)
     }
 
     private var overflowMenu: some View {

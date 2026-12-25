@@ -254,7 +254,7 @@ struct VoicePickerGrid: View {
     // MARK: - Tiles
 
     /// Orb carousel: large ambient orbs you flick through one-thumb;
-    /// tap selects, play badge previews. Selected orb is ringed mint.
+    /// tap selects, play badge previews. Selected orb is ringed amber.
     private var carousel: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             LazyHStack(alignment: .top, spacing: 20) {

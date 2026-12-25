@@ -4,13 +4,15 @@ import UIKit
 
 // MARK: - PocketVoice design system
 //
-// One calm, warm-charcoal system for every screen (shell, Add and Stats
-// included — no second hardcoded-grey system):
-//   background #0E0E11 · surface #1A1A1E · elevated #232329
-//   mint #2EE6A8 is the only accent, reserved for interactive / playing
-//   states. Everything else is warm neutral. SF Pro for UI, New York
-//   (`.serif`) for titles and the reader. 20pt screen margins, 20pt card
-//   radius, hairline borders, no decorative colour or gradients.
+// Paper Reader: one system for every screen, light and dark.
+//   Light: cream #FAF6EF · card #FFFFFF · ink #1C1917 · muted #78716C
+//          amber #D97706 · highlight #FDE68A
+//   Dark:  charcoal #171512 · card #221F1B · cream #F5EFE6
+//          muted #A8A29E · amber #F59E0B · highlight #92400E
+// Amber is the only accent (interactive / playing). SF Pro for UI,
+// New York (`.serif`) for titles and the reader. 20pt margins, 20pt
+// card radius, hairline borders. Tokens are dynamic colours, so every
+// screen, sheet and state follows Settings → Appearance automatically.
 
 /// Listening modes: one tap retunes chrome, highlight, speed and sleep.
 enum ListeningMode: String, CaseIterable, Identifiable {
@@ -46,6 +48,28 @@ enum ListeningMode: String, CaseIterable, Identifiable {
     }
 }
 
+/// App appearance, persisted from Settings. `system` follows iOS.
+enum AppearanceMode: String, CaseIterable, Identifiable {
+    case light, dark, system
+    var id: String { rawValue }
+    var title: String { rawValue.capitalized }
+    var systemImage: String {
+        switch self {
+        case .light: return "sun.max.fill"
+        case .dark: return "moon.fill"
+        case .system: return "circle.lefthalf.filled"
+        }
+    }
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .light: return .light
+        case .dark: return .dark
+        case .system: return nil
+        }
+    }
+    static let storageKey = "appearanceMode"
+}
+
 enum SurfaceStyle {
     case hero
     case standard
@@ -54,7 +78,7 @@ enum SurfaceStyle {
 
 /// Legacy palette cases are kept so persisted values and the widget app
 /// group keep decoding, but every case now resolves to the single
-/// warm-charcoal / mint system above.
+/// Paper Reader system above.
 enum StudioPalette: String, CaseIterable, Identifiable {
     case iris
     case ember
@@ -62,8 +86,8 @@ enum StudioPalette: String, CaseIterable, Identifiable {
     case graphite
 
     var id: String { rawValue }
-    var title: String { "Warm charcoal" }
-    var tagline: String { "Mint accent" }
+    var title: String { "Paper Reader" }
+    var tagline: String { "Amber accent" }
 
     var primaryLight: Color { Theme.accentColor }
     var primaryDark: Color { Theme.accentColor }
@@ -121,18 +145,31 @@ final class ThemeManager {
 
 /// PocketVoice design tokens.
 enum Theme {
-    // Core palette (exact values from the redesign spec).
-    static let backgroundColor = Color(red: 14 / 255, green: 14 / 255, blue: 17 / 255)   // #0E0E11
-    static let surfaceColor = Color(red: 26 / 255, green: 26 / 255, blue: 30 / 255)      // #1A1A1E
-    static let elevatedColor = Color(red: 35 / 255, green: 35 / 255, blue: 41 / 255)     // #232329
-    static let accentColor = Color(red: 46 / 255, green: 230 / 255, blue: 168 / 255)     // #2EE6A8
-    static let onAccent = backgroundColor
-    static let textPrimary = Color(red: 244 / 255, green: 241 / 255, blue: 234 / 255)    // warm white
-    static let textSecondary = Color(red: 169 / 255, green: 164 / 255, blue: 155 / 255)  // warm grey
-    static let textHint = Color(red: 142 / 255, green: 138 / 255, blue: 130 / 255)
-    static let hairline = Color.white.opacity(0.08)
+    // Core palette: dynamic, so light/dark share one layout exactly.
+    private static func dynamic(light: (Double, Double, Double),
+                                dark: (Double, Double, Double),
+                                lightAlpha: Double = 1, darkAlpha: Double = 1) -> Color {
+        Color(uiColor: UIColor { traits in
+            let c = traits.userInterfaceStyle == .dark ? dark : light
+            return UIColor(red: c.0 / 255, green: c.1 / 255, blue: c.2 / 255,
+                           alpha: traits.userInterfaceStyle == .dark ? darkAlpha : lightAlpha)
+        })
+    }
+    static let backgroundColor = dynamic(light: (250, 246, 239), dark: (23, 21, 18))   // #FAF6EF / #171512
+    static let surfaceColor = dynamic(light: (255, 255, 255), dark: (34, 31, 27))       // #FFFFFF / #221F1B
+    static let elevatedColor = dynamic(light: (243, 237, 226), dark: (42, 38, 33))
+    static let accentColor = dynamic(light: (217, 119, 6), dark: (245, 158, 11))        // #D97706 / #F59E0B
+    static let highlightColor = dynamic(light: (253, 230, 138), dark: (146, 64, 14))    // #FDE68A / #92400E
+    static let onAccent = dynamic(light: (28, 25, 23), dark: (23, 21, 18))
+    static let textPrimary = dynamic(light: (28, 25, 23), dark: (245, 239, 230))        // #1C1917 / #F5EFE6
+    static let textSecondary = dynamic(light: (120, 113, 108), dark: (168, 162, 158))   // #78716C / #A8A29E
+    static let textHint = dynamic(light: (120, 113, 108), dark: (168, 162, 158))
+    static let hairline = dynamic(light: (28, 25, 23), dark: (245, 239, 230),
+                                  lightAlpha: 0.10, darkAlpha: 0.10)
+    /// Fixed cream for text sitting on book-cloth cover tiles (both modes).
+    static let onCover = Color(red: 245 / 255, green: 239 / 255, blue: 230 / 255)
     /// Semantic only (errors / recording), never decorative.
-    static let danger = Color(red: 1.0, green: 0.42, blue: 0.37)
+    static let danger = Color(red: 0.85, green: 0.25, blue: 0.20)
 
     static let screenMargin: CGFloat = 20
     static let cardRadius: CGFloat = 20
@@ -163,7 +200,7 @@ enum Theme {
     static func gradient(for scheme: ColorScheme) -> LinearGradient { gradient }
 
     /// Ambient cover colour: a muted, book-cloth tone derived from the
-    /// document or voice name. It tints covers/orbs only — mint stays
+    /// document or voice name. It tints covers/orbs only — amber stays
     /// the interactive/playing signal.
     static func coverColor(seed: String) -> Color {
         let palette: [(Double, Double, Double)] = [
@@ -192,8 +229,7 @@ enum Theme {
     }
 
     static func hairlineBorder(for style: SurfaceStyle, scheme: ColorScheme) -> LinearGradient {
-        LinearGradient(colors: [Color.white.opacity(0.09), Color.white.opacity(0.05)],
-                       startPoint: .top, endPoint: .bottom)
+        LinearGradient(colors: [hairline, hairline], startPoint: .top, endPoint: .bottom)
     }
 }
 
@@ -262,9 +298,48 @@ enum AccessibilityAnnouncer {
     }
 }
 
+// MARK: - Fixed page skeleton
+
+/// Every page: eyebrow + serif title left, one round action right.
+/// Body scrolls below; shell owns the fixed mini-player + tab bar.
+struct PageHeader: View {
+    var eyebrow: String
+    var title: String
+    var actionIcon: String? = nil
+    var actionLabel: String? = nil
+    var action: (() -> Void)? = nil
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(eyebrow.uppercased())
+                    .font(.caption2.weight(.bold)).tracking(1.2)
+                    .foregroundStyle(Theme.accentColor)
+                Text(title).font(Theme.titleFont(.largeTitle))
+                    .foregroundStyle(Theme.textPrimary).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+            if let actionIcon, let action {
+                Button(action: action) {
+                    Image(systemName: actionIcon)
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                        .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
+                        .background(Theme.surfaceColor, in: Circle())
+                        .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                        .contentShape(Circle())
+                }
+                .buttonStyle(PressableButtonStyle())
+                .accessibilityLabel(actionLabel ?? title)
+            }
+        }
+        .accessibilityElement(children: .contain)
+    }
+}
+
 // MARK: - Background & cards
 
-/// Solid warm-charcoal canvas. No glows, no decorative colour.
+/// Paper canvas (cream / charcoal). No glows, no decorative colour.
 struct AppBackground: View {
     var body: some View {
         Theme.backgroundColor.ignoresSafeArea()
@@ -284,14 +359,14 @@ struct Card<Content: View>: View {
             .padding(padding)
             .background(Theme.palette.surface(for: style, scheme: colorScheme), in: shape)
             .overlay(shape.strokeBorder(Theme.hairline, lineWidth: 0.75))
-            .shadow(color: Color.black.opacity(style == .subtle ? 0 : 0.25),
+            .shadow(color: Color.black.opacity(style == .subtle ? 0 : (colorScheme == .dark ? 0.25 : 0.08)),
                     radius: 12, x: 0, y: 6)
     }
 }
 
 // MARK: - Buttons, chips & pills
 
-/// Primary action: solid mint, charcoal label. Mint means "tap / playing".
+/// Primary action: solid amber, ink label. Amber means "tap / playing".
 struct PrimaryButton: View {
     var title: String
     var systemImage: String?
@@ -356,7 +431,7 @@ struct StatusPill: View {
     }
 }
 
-/// 44pt action chip. Active = mint (interactive state only).
+/// 44pt action chip. Active = amber (interactive state only).
 struct QuickActionChip: View {
     var title: String
     var systemImage: String? = nil
@@ -433,7 +508,7 @@ struct StepIndicator: View {
 // MARK: - Media identity & visuals
 
 /// Neutral circular avatar: initials on elevated surface, hairline ring.
-/// Mint is reserved for the cloned badge / selection ring drawn by callers.
+/// Amber is reserved for the cloned badge / selection ring drawn by callers.
 struct VoiceAvatar: View {
     var name: String
     var size: CGFloat = 46
@@ -459,7 +534,7 @@ struct VoiceAvatar: View {
             } else {
                 Text(initials.isEmpty ? "?" : initials)
                     .font(.system(size: size * 0.34, weight: .semibold, design: .serif))
-                    .foregroundStyle(Theme.textPrimary)
+                    .foregroundStyle(Theme.onCover)
             }
             if isCloned && !isPlaceholder {
                 Image(systemName: "person.wave.2.fill")
@@ -476,7 +551,7 @@ struct VoiceAvatar: View {
     }
 }
 
-/// Equalizer bars: mint while playing/recording-active, warm grey at rest.
+/// Equalizer bars: amber while playing, warm grey at rest.
 struct WaveformView: View {
     var isActive: Bool
     var color: Color? = nil

@@ -263,7 +263,7 @@ enum SentenceTiming {
                 attributed[attrRange].foregroundColor = Color.primary
                 attributed[attrRange].font = spokenFont
             } else if idx == activeWordIndex {
-                attributed[attrRange].foregroundColor = colorScheme == .dark ? Color.white : accent
+                attributed[attrRange].foregroundColor = Theme.textPrimary
                 attributed[attrRange].backgroundColor = accent.opacity(colorScheme == .dark ? 0.36 : 0.16)
                 attributed[attrRange].font = currentWordFont
             }

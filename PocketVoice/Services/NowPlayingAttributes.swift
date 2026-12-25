@@ -21,9 +21,11 @@ enum WidgetPalette {
     static var appGroupID: String? { AppGroupResolver.resolvedID }
     static let defaultsKey = "studioPalette"
 
-    /// Mint #2EE6A8 — the single accent, for playing/interactive states.
+    /// Paper Reader amber — the single accent, for playing/interactive states.
     static func accentColor(for scheme: ColorScheme = .dark) -> Color {
-        Color(red: 46 / 255, green: 230 / 255, blue: 168 / 255)
+        scheme == .dark
+            ? Color(red: 245 / 255, green: 158 / 255, blue: 11 / 255)   // #F59E0B
+            : Color(red: 217 / 255, green: 119 / 255, blue: 6 / 255)    // #D97706
     }
 }
 

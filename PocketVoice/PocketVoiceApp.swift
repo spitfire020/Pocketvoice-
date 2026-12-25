@@ -72,6 +72,7 @@ final class AppState {
     private static let lastDocTitleKey = "lastReaderTitle"
     private static let lastDocSentenceKey = "lastReaderSentence"
     private static let lastDocVoiceKey = "lastReaderVoiceKey"
+    private static let resumePendingKey = "lastReaderResumePending"
 
     func persistLastDocument(sentence: Int) {
         guard !liveReaderText.isEmpty else { return }
@@ -80,6 +81,10 @@ final class AppState {
         defaults.set(liveReaderTitle, forKey: Self.lastDocTitleKey)
         defaults.set(sentence, forKey: Self.lastDocSentenceKey)
         defaults.set(selectedVoiceKey, forKey: Self.lastDocVoiceKey)
+    }
+
+    func markResumeAppeared() {
+        UserDefaults.standard.removeObject(forKey: Self.resumePendingKey)
     }
 
     func clearLastDocument() {
@@ -104,9 +109,16 @@ final class AppState {
     @discardableResult
     func resumeLastDocumentIfNeeded(autoplay: Bool = false) -> Bool {
         let defaults = UserDefaults.standard
+        // Crash-loop guard: if the previous auto-resume never finished
+        // appearing, skip it once instead of relaunching into a crash.
+        if defaults.bool(forKey: Self.resumePendingKey) {
+            defaults.removeObject(forKey: Self.resumePendingKey)
+            return false
+        }
         guard let text = defaults.string(forKey: Self.lastDocTextKey),
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !hasLiveReaderSession else { return false }
+        defaults.set(true, forKey: Self.resumePendingKey)
         let title = defaults.string(forKey: Self.lastDocTitleKey) ?? "Reading"
         let sentence = defaults.integer(forKey: Self.lastDocSentenceKey)
         if let voiceKey = defaults.string(forKey: Self.lastDocVoiceKey) {
@@ -480,17 +492,26 @@ final class AppState {
 struct PocketVoiceApp: App {
     init() {
         BackgroundGeneration.shared.register()
-        // New York navigation titles on the warm-charcoal canvas.
+        // New York navigation titles on the Paper Reader canvas.
+        // Dynamic colours keep light/dark identical in layout.
         let appearance = UINavigationBarAppearance()
         appearance.configureWithOpaqueBackground()
-        appearance.backgroundColor = UIColor(red: 14 / 255, green: 14 / 255, blue: 17 / 255, alpha: 1)
+        appearance.backgroundColor = UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 23 / 255, green: 21 / 255, blue: 18 / 255, alpha: 1)
+                : UIColor(red: 250 / 255, green: 246 / 255, blue: 239 / 255, alpha: 1)
+        }
         appearance.shadowColor = .clear
         let serif = UIFontDescriptor.preferredFontDescriptor(withTextStyle: .largeTitle)
             .withDesign(.serif)
         if let serif {
             appearance.largeTitleTextAttributes = [
                 .font: UIFont(descriptor: serif, size: 34),
-                .foregroundColor: UIColor(red: 244 / 255, green: 241 / 255, blue: 234 / 255, alpha: 1),
+                .foregroundColor: UIColor { traits in
+                    traits.userInterfaceStyle == .dark
+                        ? UIColor(red: 245 / 255, green: 239 / 255, blue: 230 / 255, alpha: 1)
+                        : UIColor(red: 28 / 255, green: 25 / 255, blue: 23 / 255, alpha: 1)
+                },
             ]
         }
         let titleSerif = UIFontDescriptor.preferredFontDescriptor(withTextStyle: .headline)
@@ -498,12 +519,24 @@ struct PocketVoiceApp: App {
         if let titleSerif {
             appearance.titleTextAttributes = [
                 .font: UIFont(descriptor: titleSerif, size: 17),
-                .foregroundColor: UIColor(red: 244 / 255, green: 241 / 255, blue: 234 / 255, alpha: 1),
+                .foregroundColor: UIColor { traits in
+                    traits.userInterfaceStyle == .dark
+                        ? UIColor(red: 245 / 255, green: 239 / 255, blue: 230 / 255, alpha: 1)
+                        : UIColor(red: 28 / 255, green: 25 / 255, blue: 23 / 255, alpha: 1)
+                },
             ]
         }
         UINavigationBar.appearance().standardAppearance = appearance
         UINavigationBar.appearance().scrollEdgeAppearance = appearance
         UINavigationBar.appearance().compactAppearance = appearance
+        // Forms/Lists (sheets, Library) sit on the same paper canvas.
+        let paper = UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 23 / 255, green: 21 / 255, blue: 18 / 255, alpha: 1)
+                : UIColor(red: 250 / 255, green: 246 / 255, blue: 239 / 255, alpha: 1)
+        }
+        UITableView.appearance().backgroundColor = paper
+        UICollectionView.appearance().backgroundColor = paper
     }
     @State private var appState = AppState()
     @Environment(\.scenePhase) private var scenePhase
