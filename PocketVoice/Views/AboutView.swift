@@ -33,6 +33,7 @@ struct AboutView: View {
                 AppBackground()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
+                        PageHeader(eyebrow: "PocketVoice", title: "Settings")
                         appCard
                         ModelStatusView()
                         appearanceCard
@@ -51,6 +52,7 @@ struct AboutView: View {
                 .scrollDismissesKeyboard(.interactively)
             }
             .navigationTitle("Settings")
+            .toolbar(.hidden, for: .navigationBar)
             .toolbar {
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()

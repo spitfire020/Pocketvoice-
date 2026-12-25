@@ -205,6 +205,7 @@ struct SpeakView: View {
 
     private var scrollSections: some View {
         VStack(alignment: .leading, spacing: 14) {
+            PageHeader(eyebrow: "PocketVoice", title: "Home")
             ModelStatusView()
             continueListeningCard
             topVoiceAndControlsRow
@@ -403,6 +404,7 @@ struct SpeakView: View {
             }
             .navigationTitle("Home")
             .navigationBarTitleDisplayMode(.large)
+            .toolbar(.hidden, for: .navigationBar)
             .scrollDismissesKeyboard(.interactively)
             .toolbar {
                 ToolbarItemGroup(placement: .keyboard) {

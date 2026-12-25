@@ -77,6 +77,35 @@ struct LibraryView: View {
         appState.libraryStore.clips.filter(\.isDownloaded).count
     }
 
+    private var libraryMenu: some View {
+        Menu {
+            if !downloadedVisibleClips.isEmpty {
+                Section("Queue") {
+                    Button { playAll(downloadedVisibleClips) } label: {
+                        Label("Play all (\(downloadedVisibleClips.count))", systemImage: "play.circle")
+                    }
+                    Button { queueAll(downloadedVisibleClips) } label: {
+                        Label("Queue all (\(downloadedVisibleClips.count))", systemImage: "text.badge.plus")
+                    }
+                }
+            }
+            Picker("Sort by", selection: $sortOrder) {
+                ForEach(SortOrder.allCases, id: \.self) { option in
+                    Text(option.rawValue).tag(option)
+                }
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.body.weight(.semibold))
+                .foregroundStyle(Theme.textPrimary)
+                .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
+                .background(Theme.surfaceColor, in: Circle())
+                .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                .contentShape(Circle())
+        }
+        .accessibilityLabel("Queue and sort clips")
+    }
+
     var body: some View {
         let accent = Theme.adaptiveAccent(for: colorScheme)
         NavigationStack {
@@ -84,6 +113,10 @@ struct LibraryView: View {
                 AppBackground()
                 List {
                     Section {
+                        ZStack(alignment: .topTrailing) {
+                            PageHeader(eyebrow: "PocketVoice", title: "Library")
+                            libraryMenu
+                        }
                         Picker("Filter", selection: $filter) {
                             ForEach(Filter.allCases, id: \.self) { option in
                                 Text(option.rawValue).tag(option)
@@ -203,35 +236,7 @@ struct LibraryView: View {
             }
             .navigationTitle("Library")
             .searchable(text: $searchText, prompt: "Search clips")
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        if !downloadedVisibleClips.isEmpty {
-                            Section("Queue") {
-                                Button {
-                                    playAll(downloadedVisibleClips)
-                                } label: {
-                                    Label("Play all (\(downloadedVisibleClips.count))", systemImage: "play.circle")
-                                }
-                                Button {
-                                    queueAll(downloadedVisibleClips)
-                                } label: {
-                                    Label("Queue all (\(downloadedVisibleClips.count))", systemImage: "text.badge.plus")
-                                }
-                            }
-                        }
-                        Picker("Sort by", selection: $sortOrder) {
-                            ForEach(SortOrder.allCases, id: \.self) { option in
-                                Text(option.rawValue).tag(option)
-                            }
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
-                            .foregroundStyle(Theme.textPrimary)
-                    }
-                    .accessibilityLabel("Queue and sort clips")
-                }
-            }
+            .toolbar(.hidden, for: .navigationBar)
             .alert("Rename clip", isPresented: Binding(
                 get: { clipToRename != nil },
                 set: { if !$0 { clipToRename = nil } }

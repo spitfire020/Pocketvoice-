@@ -467,6 +467,7 @@ struct AddHubView: View {
                 AppBackground()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
+                        PageHeader(eyebrow: "PocketVoice", title: "Add")
                         shareHero
                         SectionTitle(title: "Or bring it in",
                                      subtitle: "One tap starts it — no extra steps.")
@@ -502,6 +503,7 @@ struct AddHubView: View {
                 }
             }
             .navigationTitle("Add")
+            .toolbar(.hidden, for: .navigationBar)
         }
     }
 
@@ -655,6 +657,7 @@ struct StatsView: View {
                 AppBackground()
                 ScrollView {
                     VStack(spacing: 12) {
+                        PageHeader(eyebrow: "PocketVoice", title: "Stats")
                         streakCard
                         HStack(spacing: 12) {
                             statCard(value: "\(clips.count)",
@@ -690,6 +693,7 @@ struct StatsView: View {
                 }
             }
             .navigationTitle("Stats")
+            .toolbar(.hidden, for: .navigationBar)
         }
     }
 

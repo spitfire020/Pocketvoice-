@@ -53,6 +53,7 @@ struct CloneView: View {
                 AppBackground()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
+                        PageHeader(eyebrow: "PocketVoice", title: "Clone")
                         Text("Record or import 5–10 seconds of clear speech. Your sample never leaves this phone.")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
@@ -85,6 +86,7 @@ struct CloneView: View {
                 }
             }
             .navigationTitle("Clone")
+            .toolbar(.hidden, for: .navigationBar)
             .scrollDismissesKeyboard(.interactively)
             .toolbar {
                 ToolbarItemGroup(placement: .keyboard) {

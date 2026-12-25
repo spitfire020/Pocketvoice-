@@ -17,6 +17,8 @@ struct VoicesView: View {
                 AppBackground()
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 14) {
+                        PageHeader(eyebrow: "PocketVoice",
+                                   title: segment == .voices ? "Voices" : "Phrases")
                         Picker("Section", selection: $segment) {
                             ForEach(Segment.allCases, id: \.self) { option in
                                 Text(option.rawValue).tag(option)
@@ -53,6 +55,7 @@ struct VoicesView: View {
                 .scrollDismissesKeyboard(.interactively)
             }
             .navigationTitle(segment == .voices ? "Voices" : "Phrases")
+            .toolbar(.hidden, for: .navigationBar)
             .confirmationDialog(
                 "Delete this cloned voice?",
                 isPresented: Binding(
