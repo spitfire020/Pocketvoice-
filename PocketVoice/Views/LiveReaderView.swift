@@ -140,6 +140,8 @@ struct LiveReaderView: View {
                         .opacity(chromeVisible ? 1 : 0)
                         .allowsHitTesting(chromeVisible)
                 }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 10)
                 if !chromeVisible {
                     // Zero-chrome residue: progress hairline + one
                     // thumb-reachable button to restore controls.
@@ -172,8 +174,6 @@ struct LiveReaderView: View {
                     }
                     .transition(.opacity)
                 }
-                .padding(.horizontal, 12)
-                .padding(.bottom, 10)
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: chromeVisible)
                 .animation(reduceMotion ? nil : .spring(duration: 0.35), value: followPlayback)
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: showHint)
