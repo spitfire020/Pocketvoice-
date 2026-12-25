@@ -645,6 +645,11 @@ final class LiveReaderPlayer {
     /// sentence is generated (for Save/Share). Copies PCM payloads in
     /// chunks, so a long article never sits in RAM as one sample array.
     /// The caller owns the returned file.
+    /// Generated audio for the current sentence, if ready (share export).
+    func currentSentenceAudioURL() -> URL? {
+        sentenceFiles[currentIndex]
+    }
+
     func assembledWAVFileURL() -> URL? {
         guard allGenerated else { return nil }
         var totalSamples = 0

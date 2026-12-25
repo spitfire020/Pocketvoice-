@@ -90,11 +90,19 @@ final class AppState {
         }
     }
 
+    var lastDocumentSummary: (title: String, sentence: Int)? {
+        let defaults = UserDefaults.standard
+        guard let text = defaults.string(forKey: Self.lastDocTextKey),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return (defaults.string(forKey: Self.lastDocTitleKey) ?? "Reading",
+                defaults.integer(forKey: Self.lastDocSentenceKey))
+    }
+
     /// On launch, reopen the last document in the reader, paused at the
     /// saved sentence — the book opens where you left it. Returns true
     /// when a document was resumed.
     @discardableResult
-    func resumeLastDocumentIfNeeded() -> Bool {
+    func resumeLastDocumentIfNeeded(autoplay: Bool = false) -> Bool {
         let defaults = UserDefaults.standard
         guard let text = defaults.string(forKey: Self.lastDocTextKey),
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -117,7 +125,7 @@ final class AppState {
         )
         onSaveLiveReader = nil
         liveReaderResumeSentence = max(0, sentence)
-        liveReaderResumePaused = true
+        liveReaderResumePaused = !autoplay
         presentLiveReader = true
         return true
     }

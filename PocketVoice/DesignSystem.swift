@@ -12,6 +12,40 @@ import UIKit
 //   (`.serif`) for titles and the reader. 20pt screen margins, 20pt card
 //   radius, hairline borders, no decorative colour or gradients.
 
+/// Listening modes: one tap retunes chrome, highlight, speed and sleep.
+enum ListeningMode: String, CaseIterable, Identifiable {
+    case focus, flow, sleep
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .focus: return "Focus"
+        case .flow: return "Flow"
+        case .sleep: return "Sleep"
+        }
+    }
+    var systemImage: String {
+        switch self {
+        case .focus: return "scope"
+        case .flow: return "wind"
+        case .sleep: return "moon.zzz.fill"
+        }
+    }
+    var detail: String {
+        switch self {
+        case .focus: return "Controls stay, word karaoke, follow along."
+        case .flow: return "Zero-chrome, sentence highlight, brisker pace."
+        case .sleep: return "Dimmed, slower, 15-minute fade-out timer."
+        }
+    }
+    var suggestedRate: Float {
+        switch self {
+        case .focus: return 1.0
+        case .flow: return 1.25
+        case .sleep: return 0.9
+        }
+    }
+}
+
 enum SurfaceStyle {
     case hero
     case standard

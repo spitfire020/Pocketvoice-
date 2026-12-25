@@ -511,7 +511,47 @@ struct SpeakView: View {
 
     @ViewBuilder
     private var continueListeningCard: some View {
-        if let clip = continueClip, appState.player.playingKey != clip.id.uuidString {
+        if let last = appState.lastDocumentSummary, last.sentence > 0,
+           !appState.hasLiveReaderSession {
+            // Smart resume: pick the book up exactly where it stopped.
+            Card(style: .hero, padding: 16) {
+                HStack(spacing: 12) {
+                    Text(String(last.title.prefix(1)).uppercased())
+                        .font(.system(.title3, design: .serif).weight(.bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 52, height: 52)
+                        .background(Theme.coverGradient(seed: last.title),
+                                    in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(Theme.hairline, lineWidth: 0.75))
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Pick up where you left off")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.accentColor)
+                        Text(last.title)
+                            .font(Theme.headlineFont)
+                            .foregroundStyle(Theme.textPrimary)
+                            .lineLimit(2)
+                        Text("Sentence \(last.sentence + 1) · \(appState.selectedVoice.name)")
+                            .font(.caption).foregroundStyle(Theme.textSecondary)
+                    }
+                    Spacer(minLength: 0)
+                    Button {
+                        appState.resumeLastDocumentIfNeeded(autoplay: true)
+                    } label: {
+                        Image(systemName: "play.fill")
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(Theme.onAccent)
+                            .frame(width: 52, height: 52)
+                            .background(Theme.accentColor, in: Circle())
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(PressableButtonStyle())
+                    .accessibilityLabel("Resume \(last.title) from sentence \(last.sentence + 1)")
+                }
+            }
+        } else if let clip = continueClip, appState.player.playingKey != clip.id.uuidString {
             let isResumable = clip.lastPosition > 5
             let fraction: Double? = clip.durationSeconds.flatMap { duration in
                 duration > 0 ? min(1, max(0, clip.lastPosition / duration)) : nil

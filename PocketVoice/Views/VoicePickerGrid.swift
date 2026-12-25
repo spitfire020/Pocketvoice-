@@ -28,6 +28,10 @@ struct VoicePickerGrid: View {
     @State private var searchText = ""
     @State private var favouritesOnly = false
     @State private var previewingKey: String?
+    /// A/B audition: pick two voices, hear the same sentence in both.
+    @State private var compareMode = false
+    @State private var compareA: VoiceProfile?
+    @State private var compareB: VoiceProfile?
     @State private var previewTask: Task<Void, Never>?
     @State private var errorMessage: String?
 
@@ -63,9 +67,35 @@ struct VoicePickerGrid: View {
         VStack(alignment: .leading, spacing: 14) {
             searchRow
             headerRow
-            Text("Tap a voice to select it. Use the play badge to preview.")
-                .font(.subheadline)
-                .foregroundStyle(Theme.secondaryText(for: colorScheme))
+            HStack(spacing: 10) {
+                Text(compareMode
+                     ? "Tap two voices to compare A and B."
+                     : "Tap a voice to select it. Use the play badge to preview.")
+                    .font(.subheadline)
+                    .foregroundStyle(Theme.secondaryText(for: colorScheme))
+                Spacer(minLength: 0)
+                Button {
+                    compareMode.toggle()
+                    if !compareMode { compareA = nil; compareB = nil }
+                } label: {
+                    Label(compareMode ? "Done" : "Compare A/B",
+                          systemImage: "arrow.left.arrow.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(compareMode ? Theme.accentColor : Theme.textPrimary)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: Theme.minTouchTarget)
+                        .background(Theme.elevatedColor, in: Capsule())
+                        .overlay(Capsule().strokeBorder(
+                            compareMode ? Theme.accentColor.opacity(0.5) : Theme.hairline,
+                            lineWidth: 0.75))
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(compareMode ? "Exit voice compare" : "Compare two voices")
+            }
+            if compareMode {
+                compareBar
+            }
 
             if let errorMessage {
                 ErrorBanner(message: errorMessage)
@@ -558,10 +588,97 @@ struct VoicePickerGrid: View {
 
     /// Tile tap selects immediately (reader: applies from the next
     /// unplayed sentence, sheet auto-closes, playback auto-resumes).
+    /// In compare mode, taps assign A then B instead.
     private func handleSelect(_ voice: VoiceProfile) {
+        if compareMode {
+            if compareA == nil || compareA?.id == voice.id && compareB == nil {
+                compareA = voice
+                AccessibilityAnnouncer.announce("Voice A: \(voice.name). Tap another voice for B.")
+            } else if compareB == nil || compareB?.id == voice.id {
+                compareB = voice
+                AccessibilityAnnouncer.announce("Voice B: \(voice.name). Play A and B to compare.")
+            } else {
+                compareA = compareB
+                compareB = voice
+            }
+            return
+        }
         stopPreview()
         onSelect(voice)
         AccessibilityAnnouncer.announce("\(voice.name) selected")
+    }
+
+    private var compareBar: some View {
+        Card(style: .hero, padding: 14) {
+            VStack(spacing: 10) {
+                HStack(spacing: 10) {
+                    compareSlot(label: "A", voice: compareA)
+                    Image(systemName: "arrow.left.arrow.right")
+                        .foregroundStyle(Theme.textSecondary)
+                        .accessibilityHidden(true)
+                    compareSlot(label: "B", voice: compareB)
+                }
+                Text("\u{201C}\(previewSentence)\u{201D}")
+                    .font(.system(.caption, design: .serif).italic())
+                    .foregroundStyle(Theme.textSecondary)
+                    .multilineTextAlignment(.center)
+            }
+        }
+    }
+
+    private func compareSlot(label: String, voice: VoiceProfile?) -> some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Text(label)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(Theme.onAccent)
+                    .frame(width: 22, height: 22)
+                    .background(Theme.accentColor, in: Circle())
+                Text(voice?.name ?? "Tap a voice")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(voice == nil ? Theme.textSecondary : Theme.textPrimary)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            HStack(spacing: 8) {
+                Button {
+                    if let voice { startPreview(voice, key: previewKey(for: voice)) }
+                } label: {
+                    Label("Play \(label)", systemImage: "play.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                        .frame(maxWidth: .infinity, minHeight: Theme.minTouchTarget)
+                        .background(Theme.elevatedColor, in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(voice == nil)
+                .opacity(voice == nil ? 0.45 : 1)
+                .accessibilityLabel("Play voice \(label)\(voice.map { ", \($0.name)" } ?? "")")
+                Button {
+                    if let voice {
+                        compareMode = false
+                        compareA = nil
+                        compareB = nil
+                        stopPreview()
+                        onSelect(voice)
+                        AccessibilityAnnouncer.announce("\(voice.name) selected")
+                    }
+                } label: {
+                    Text("Use \(label)")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(Theme.onAccent)
+                        .frame(maxWidth: .infinity, minHeight: Theme.minTouchTarget)
+                        .background(Theme.accentColor, in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(voice == nil)
+                .opacity(voice == nil ? 0.45 : 1)
+                .accessibilityLabel("Use voice \(label)\(voice.map { ", \($0.name)" } ?? "")")
+            }
+        }
+        .frame(maxWidth: .infinity)
     }
 
     /// Play badge previews only; tapping again stops the preview.

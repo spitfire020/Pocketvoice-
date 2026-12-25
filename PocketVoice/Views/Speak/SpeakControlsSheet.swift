@@ -15,6 +15,7 @@ struct SpeakControlsSheet: View {
     var resolvedDialogueVoice: VoiceProfile
     var voiceKeyProvider: (VoiceProfile) -> String
     var onInsertMarkup: (String) -> Void
+    @AppStorage("listeningMode") private var listeningModeRaw = ListeningMode.focus.rawValue
 
     var body: some View {
         let accent = Theme.adaptiveAccent(for: colorScheme)
@@ -23,6 +24,22 @@ struct SpeakControlsSheet: View {
                 AppBackground()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
+                        Card {
+                            VStack(alignment: .leading, spacing: 12) {
+                                SectionTitle(title: "Listening mode",
+                                             subtitle: "Retunes the reader: chrome, highlight, pace and sleep.")
+                                Picker("Listening mode", selection: $listeningModeRaw) {
+                                    ForEach(ListeningMode.allCases) { mode in
+                                        Label(mode.title, systemImage: mode.systemImage)
+                                            .tag(mode.rawValue)
+                                    }
+                                }
+                                .pickerStyle(.segmented)
+                                Text((ListeningMode(rawValue: listeningModeRaw) ?? .focus).detail)
+                                    .font(.caption)
+                                    .foregroundStyle(Theme.textSecondary)
+                            }
+                        }
                         Card {
                             VStack(alignment: .leading, spacing: 12) {
                                 SectionTitle(title: "Delivery", subtitle: "Controls inflection and broadcast warmth.")

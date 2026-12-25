@@ -591,7 +591,7 @@ struct StatsView: View {
         }
     }
 
-    private var listenedThisWeek: Int { weekDays.filter(\.listened).count }
+    private var listenedThisWeek: Int { weekDays.filter { $0.listened }.count }
 
     private var clips: [LibraryClip] { appState.libraryStore.clips }
     private var totalSeconds: Double { clips.compactMap(\.durationSeconds).reduce(0, +) }
