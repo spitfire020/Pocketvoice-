@@ -550,7 +550,7 @@ struct LibraryView: View {
                                 .fill(Theme.hairline)
                             Capsule()
                                 .fill(Theme.accentColor)
-                                .frame(width: max(0, geo.size.width * fraction))
+                                .frame(width: max(0, geo.size.width * CGFloat(fraction)))
                         }
                     }
                     .frame(height: 2.5)

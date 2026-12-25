@@ -608,7 +608,7 @@ struct SpeakView: View {
                             ZStack(alignment: .leading) {
                                 Capsule().fill(Theme.hairline)
                                 Capsule().fill(Theme.accentColor)
-                                    .frame(width: max(0, geo.size.width * fraction))
+                                    .frame(width: max(0, geo.size.width * CGFloat(fraction)))
                             }
                         }
                         .frame(height: 3)

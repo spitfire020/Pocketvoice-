@@ -74,7 +74,7 @@ struct ContentView: View {
     private var tabContainer: some View {
         if horizontalSizeClass == .regular {
             NavigationSplitView {
-                List(selection: Binding(
+                List(selection: Binding<AppTab?>(
                     get: { appState.selectedTab },
                     set: { if let tab = $0 { appState.selectedTab = tab } }
                 )) {
@@ -317,7 +317,7 @@ struct NowPlayingBar: View {
             if let progress {
                 GeometryReader { geo in
                     Capsule().fill(Theme.accentColor)
-                        .frame(width: max(0, geo.size.width * progress), height: 2.5)
+                        .frame(width: max(0, geo.size.width * CGFloat(progress)), height: 2.5)
                 }
                 .frame(height: 2.5)
                 .padding(.horizontal, 16)

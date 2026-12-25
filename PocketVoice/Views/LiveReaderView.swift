@@ -152,7 +152,7 @@ struct LiveReaderView: View {
                                 ZStack(alignment: .leading) {
                                     Capsule().fill(Theme.hairline)
                                     Capsule().fill(Theme.accentColor)
-                                        .frame(width: geo.size.width * reader.playedFraction)
+                                        .frame(width: geo.size.width * CGFloat(reader.playedFraction))
                                 }
                             }
                             .frame(height: 3)
@@ -774,8 +774,7 @@ struct LiveReaderView: View {
 
     private var overflowMenu: some View {
         Menu {
-            Section("Listening mode") {
-                ForEach(ListeningMode.allCases) { mode in
+            ForEach(ListeningMode.allCases) { mode in
                     Button { applyListeningMode(mode) } label: {
                         if listeningMode == mode {
                             Label(mode.title, systemImage: "checkmark")
@@ -783,8 +782,8 @@ struct LiveReaderView: View {
                             Label(mode.title, systemImage: mode.systemImage)
                         }
                     }
-                }
             }
+            Divider()
             Button { showShareSentence = true } label: {
                 Label("Share current sentence", systemImage: "square.and.arrow.up")
             }
