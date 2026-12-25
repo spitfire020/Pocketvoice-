@@ -19,8 +19,10 @@ struct ContentView: View {
             .preferredColorScheme(appearanceMode.colorScheme)
             .background(Theme.backgroundColor)
             .sheet(isPresented: playerPresentationBinding) { playerSheetContent }
-            .fullScreenCover(isPresented: liveReaderPresentationBinding) { liveReaderCoverContent }
-            .fullScreenCover(isPresented: onboardingPresentationBinding) { onboardingCoverContent }
+            // One cover only: two fullScreenCover modifiers on the same
+            // view conflict in SwiftUI presentation. Onboarding and the
+            // reader are mutually exclusive, so they share one cover.
+            .fullScreenCover(isPresented: coverPresentationBinding) { coverContent }
             .task {
                 // Book-first: reopen the last document, paused in place.
                 if hasSeenOnboarding {
@@ -50,18 +52,25 @@ struct ContentView: View {
         )
     }
 
-    private var liveReaderPresentationBinding: Binding<Bool> {
+    private var coverPresentationBinding: Binding<Bool> {
         Binding(
-            get: { appState.presentLiveReader },
-            set: { appState.presentLiveReader = $0 }
+            get: { !hasSeenOnboarding || appState.presentLiveReader },
+            set: { presented in
+                if !presented {
+                    if !hasSeenOnboarding { hasSeenOnboarding = true }
+                    appState.presentLiveReader = false
+                }
+            }
         )
     }
 
-    private var onboardingPresentationBinding: Binding<Bool> {
-        Binding(
-            get: { !hasSeenOnboarding },
-            set: { if !$0 { hasSeenOnboarding = true } }
-        )
+    @ViewBuilder
+    private var coverContent: some View {
+        if !hasSeenOnboarding {
+            onboardingCoverContent
+        } else {
+            liveReaderCoverContent
+        }
     }
 
     private var serviceErrorPresentationBinding: Binding<Bool> {

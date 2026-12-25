@@ -273,7 +273,9 @@ struct LiveReaderView: View {
             readerRef.handleRemoteCommand(action)
         }
         if !hintSeen { showHint = true; DispatchQueue.main.asyncAfter(deadline: .now() + 4) { showHint = false; hintSeen = true } }
-        applyListeningMode(listeningMode, announce: false)
+        // Defer mode application (AppStorage writes + animation) out of
+        // the onAppear transaction.
+        Task { @MainActor in applyListeningMode(listeningMode, announce: false) }
         if reader.isPlaying { scheduleChromeFade() }
         appState.markResumeAppeared()
     }
