@@ -31,7 +31,7 @@ final class AppState {
     /// immediately on arrival (paste / URL / file / scan / feed), so
     /// Add never lands the user on a second menu.
     enum PendingAddAction: Equatable {
-        case paste, url, file, scan, feed
+        case paste, url, link(String), file, scan, feed
     }
     var pendingAddAction: PendingAddAction?
 
@@ -173,6 +173,30 @@ final class AppState {
     var listeningDays: Set<String> {
         Set(UserDefaults.standard.stringArray(forKey: Self.listeningDaysKey) ?? [])
     }
+
+    private static let listeningSecondsKey = "listeningSecondsByDay"
+
+    /// Real listened minutes for a yyyy-MM-dd day key (clip playback;
+    /// reader sessions record the day but not yet the minutes).
+    func listeningMinutes(onDayKey key: String) -> Double {
+        let dict = UserDefaults.standard.dictionary(forKey: Self.listeningSecondsKey) as? [String: Double] ?? [:]
+        return (dict[key] ?? 0) / 60
+    }
+
+    private func addListeningSeconds(_ seconds: Double) {
+        guard seconds > 0, seconds <= 5 else { return }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        let today = formatter.string(from: Date())
+        var dict = UserDefaults.standard.dictionary(forKey: Self.listeningSecondsKey) as? [String: Double] ?? [:]
+        dict[today, default: 0] += seconds
+        if dict.count > 400 {
+            for key in dict.keys.sorted().prefix(dict.count - 400) { dict.removeValue(forKey: key) }
+        }
+        UserDefaults.standard.set(dict, forKey: Self.listeningSecondsKey)
+    }
+
+    @ObservationIgnored private var lastPositionByKey: [String: TimeInterval] = [:]
     /// Populated by `pocketvoice://extract?url=...` deep links (e.g. Share Extension / Shortcuts).
     var pendingExtractURL: String?
     /// Populated by `pocketvoice://speak?text=...` deep links or Safari DOM extraction.
@@ -239,7 +263,12 @@ final class AppState {
         // Persist resume positions for library clips (key = clip UUID),
         // throttling periodic updates to avoid rewriting clips.json every second.
         player.onPositionUpdate = { [weak self] key, position, force in
-            guard let self, let uuid = UUID(uuidString: key) else { return }
+            guard let self else { return }
+            if let last = self.lastPositionByKey[key] {
+                self.addListeningSeconds(position - last)
+            }
+            self.lastPositionByKey[key] = position
+            guard let uuid = UUID(uuidString: key) else { return }
             let lastSaved = self.lastSavedPositions[uuid]
             if force || position == 0 || lastSaved == nil || abs(position - (lastSaved ?? 0)) >= Self.positionSaveInterval {
                 self.lastSavedPositions[uuid] = position

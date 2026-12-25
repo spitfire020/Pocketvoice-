@@ -9,7 +9,8 @@ struct LibraryView: View {
 
     enum Filter: String, CaseIterable {
         case all = "All"
-        case offline = "Offline"
+        case inProgress = "In progress"
+        case finished = "Finished"
         case favourites = "Favourites"
     }
 
@@ -35,7 +36,19 @@ struct LibraryView: View {
         var clips = appState.libraryStore.clips
         switch filter {
         case .all: break
-        case .offline: clips = clips.filter(\.isDownloaded)
+        case .inProgress:
+            clips = clips.filter { clip in
+                guard clip.lastPosition > 5 else { return false }
+                if let duration = clip.durationSeconds, duration > 0 {
+                    return clip.lastPosition < duration - 5
+                }
+                return true
+            }
+        case .finished:
+            clips = clips.filter { clip in
+                guard let duration = clip.durationSeconds, duration > 0 else { return false }
+                return clip.lastPosition >= duration - 5
+            }
         case .favourites: clips = clips.filter(\.isFavourite)
         }
         if !searchText.isEmpty {
@@ -98,7 +111,7 @@ struct LibraryView: View {
             Image(systemName: "ellipsis")
                 .font(.body.weight(.semibold))
                 .foregroundStyle(Theme.textPrimary)
-                .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
+                .frame(width: 36, height: 36)
                 .background(Theme.surfaceColor, in: Circle())
                 .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
                 .contentShape(Circle())
@@ -106,136 +119,104 @@ struct LibraryView: View {
         .accessibilityLabel("Queue and sort clips")
     }
 
+    @State private var showAllClips = false
+
+    private var heroClip: LibraryClip? {
+        continueClips.first ?? visibleClips.first(where: \.isDownloaded) ?? visibleClips.first
+    }
+
+    private var shelfClips: [LibraryClip] {
+        visibleClips.filter { $0.id != heroClip?.id }
+    }
+
+    private var upNextClip: LibraryClip? {
+        shelfClips.first
+    }
+
     var body: some View {
         let accent = Theme.adaptiveAccent(for: colorScheme)
         NavigationStack {
             ZStack {
                 AppBackground()
-                List {
-                    Section {
-                        ZStack(alignment: .topTrailing) {
-                            PageHeader(eyebrow: "PocketVoice", title: "Library")
-                            libraryMenu
-                        }
-                        Picker("Filter", selection: $filter) {
-                            ForEach(Filter.allCases, id: \.self) { option in
-                                Text(option.rawValue).tag(option)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .sensoryFeedback(.selection, trigger: filter)
-                        .accessibilityLabel("Library filter")
-
-                        HStack(spacing: 8) {
-                            StatusPill(
-                                title: "\(downloadedCount) offline · \(PocketFormatters.bytes(appState.libraryStore.downloadedBytes))",
-                                systemImage: "arrow.down.circle.fill",
-                                tint: accent
-                            )
-                            Spacer()
-                            if downloadedVisibleClips.count > 1 {
-                                Button {
-                                    playAll(downloadedVisibleClips)
-                                } label: {
-                                    Label("Play all", systemImage: "play.fill")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(accent)
-                                        .padding(.horizontal, 12)
-                                        .frame(minHeight: Theme.minTouchTarget)
-                                        .background(accent.opacity(colorScheme == .dark ? 0.16 : 0.10), in: Capsule())
-                                }
-                                .buttonStyle(PressableButtonStyle())
-                                .accessibilityLabel("Play all \(downloadedVisibleClips.count) offline clips")
-                            }
-                            Text("\(visibleClips.count) \(visibleClips.count == 1 ? "clip" : "clips")")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(Theme.secondaryText(for: colorScheme))
-                        }
-                        .padding(.top, 2)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        PageHeader(eyebrow: "PocketVoice · Your shelf", title: "Library",
+                                   showAppearanceToggle: true)
+                        searchField
+                        filterChips
 
                         if let noticeMessage {
-                            HStack(spacing: 10) {
-                                Image(systemName: "info.circle.fill")
-                                    .foregroundStyle(accent)
-                                Text(noticeMessage)
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                Button {
-                                    self.noticeMessage = nil
-                                } label: {
-                                    Image(systemName: "xmark")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.secondary)
-                                        .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("Dismiss notice")
-                            }
-                            .padding(12)
-                            .background(accent.opacity(colorScheme == .dark ? 0.14 : 0.09), in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
+                            noticeBanner(noticeMessage, accent: accent)
                         }
-
                         if let errorMessage {
                             ErrorBanner(message: errorMessage)
                         }
-                    }
-                    .listRowBackground(Color.clear)
-                    .listRowSeparator(.hidden)
-                    .listRowInsets(EdgeInsets(top: 6, leading: 20, bottom: 6, trailing: 20))
 
-                    if visibleClips.isEmpty {
-                        Card(style: .standard) {
-                            if filter != .all || !searchText.isEmpty {
-                                EmptyStateView(
-                                    systemImage: !searchText.isEmpty ? "magnifyingglass" : (filter == .favourites ? "star" : "arrow.down.circle"),
-                                    title: emptyTitle,
-                                    message: emptyMessage,
-                                    actionTitle: "Show all clips"
+                        if visibleClips.isEmpty {
+                            Card(style: .standard) {
+                                if filter != .all || !searchText.isEmpty {
+                                    EmptyStateView(
+                                        systemImage: !searchText.isEmpty ? "magnifyingglass" : (filter == .favourites ? "heart" : "books.vertical"),
+                                        title: emptyTitle,
+                                        message: emptyMessage,
+                                        actionTitle: "Show all clips"
+                                    ) {
+                                        filter = .all
+                                        searchText = ""
+                                    }
+                                } else {
+                                    EmptyStateView(
+                                        systemImage: "books.vertical",
+                                        title: emptyTitle,
+                                        message: emptyMessage,
+                                        actionTitle: "Add something to listen to"
+                                    ) {
+                                        appState.selectedTab = .add
+                                    }
+                                }
+                            }
+                        } else {
+                            if let heroClip {
+                                continueCard(heroClip)
+                            }
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                SectionHeaderRow(
+                                    title: "Your bookshelf",
+                                    actionTitle: showAllClips ? "Show shelf" : "See all"
                                 ) {
-                                    filter = .all
-                                    searchText = ""
+                                    showAllClips.toggle()
+                                }
+                                libraryMenu
+                            }
+                            if showAllClips {
+                                storageLine(accent: accent)
+                                ForEach(visibleClips) { clip in
+                                    clipRow(clip, accent: accent)
+                                        .contextMenu {
+                                            clipMenuContent(clip: clip,
+                                                            url: appState.libraryStore.url(for: clip),
+                                                            isBusy: false, isConverting: false)
+                                        }
                                 }
                             } else {
-                                EmptyStateView(
-                                    systemImage: "books.vertical",
-                                    title: emptyTitle,
-                                    message: emptyMessage,
-                                    actionTitle: "Add something to listen to"
-                                ) {
-                                    appState.selectedTab = .add
+                                bookshelfGrid
+                                if let upNextClip {
+                                    Text("Up next · \(upNextClip.displayTitle) — \(upNextClip.voiceName)")
+                                        .font(.caption)
+                                        .foregroundStyle(Theme.textSecondary)
+                                        .lineLimit(1)
+                                        .padding(.top, 2)
                                 }
-                            }
-                        }
-                        .listRowBackground(Color.clear)
-                        .listRowSeparator(.hidden)
-                        .listRowInsets(EdgeInsets(top: 8, leading: 20, bottom: 8, trailing: 20))
-                    } else {
-                        if !continueClips.isEmpty {
-                            Section {
-                                ForEach(continueClips) { clip in
-                                    clipListRow(clip, accent: accent)
-                                }
-                            } header: {
-                                sectionHeader("Continue listening")
-                            }
-                        }
-                        Section {
-                            ForEach(mainClips) { clip in
-                                clipListRow(clip, accent: accent)
-                            }
-                        } header: {
-                            if !continueClips.isEmpty {
-                                sectionHeader("All clips")
                             }
                         }
                     }
+                    .padding(.horizontal, Theme.screenMargin)
+                    .padding(.top, 8)
+                    .padding(.bottom, 28)
                 }
-                .listStyle(.plain)
-                .scrollContentBackground(.hidden)
+                .scrollDismissesKeyboard(.interactively)
             }
             .navigationTitle("Library")
-            .searchable(text: $searchText, prompt: "Search clips")
             .toolbar(.hidden, for: .navigationBar)
             .alert("Rename clip", isPresented: Binding(
                 get: { clipToRename != nil },
@@ -285,11 +266,247 @@ struct LibraryView: View {
         }
     }
 
+    private var searchField: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(Theme.textSecondary)
+                .accessibilityHidden(true)
+            TextField("Search titles, authors…", text: $searchText)
+                .font(.subheadline)
+                .foregroundStyle(Theme.textPrimary)
+                .autocorrectionDisabled()
+                .accessibilityLabel("Search library")
+            if !searchText.isEmpty {
+                Button { searchText = "" } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(Theme.textSecondary)
+                        .frame(width: 32, height: 32)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear search")
+            }
+        }
+        .padding(.horizontal, 16)
+        .frame(minHeight: 46)
+        .background(Theme.surfaceColor, in: Capsule())
+        .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
+    }
+
+    private var filterChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(Filter.allCases, id: \.self) { option in
+                    let selected = filter == option
+                    Button {
+                        filter = option
+                    } label: {
+                        Group {
+                            if option == .favourites {
+                                Image(systemName: "heart.fill")
+                                    .font(.caption.weight(.bold))
+                            } else {
+                                Text(option.rawValue)
+                                    .font(.caption.weight(.semibold))
+                            }
+                        }
+                        .foregroundStyle(selected ? Theme.backgroundColor : Theme.textPrimary)
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 34)
+                        .background(selected ? Theme.textPrimary : Theme.elevatedColor,
+                                    in: Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(PressableButtonStyle())
+                    .accessibilityLabel(option.rawValue)
+                    .accessibilityAddTraits(selected ? [.isSelected] : [])
+                }
+            }
+        }
+        .sensoryFeedback(.selection, trigger: filter)
+    }
+
+    private func noticeBanner(_ message: String, accent: Color) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "info.circle.fill").foregroundStyle(accent)
+            Text(message).font(.subheadline).foregroundStyle(Theme.textPrimary)
+            Spacer()
+            Button { noticeMessage = nil } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.textSecondary)
+                    .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss notice")
+        }
+        .padding(12)
+        .background(Theme.surfaceColor,
+                    in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
+            .strokeBorder(Theme.hairline, lineWidth: 0.75))
+    }
+
+    private func storageLine(accent: Color) -> some View {
+        HStack(spacing: 8) {
+            StatusPill(
+                title: "\(downloadedCount) offline · \(PocketFormatters.bytes(appState.libraryStore.downloadedBytes))",
+                systemImage: "arrow.down.circle.fill",
+                tint: accent)
+            Spacer()
+            if downloadedVisibleClips.count > 1 {
+                Button { playAll(downloadedVisibleClips) } label: {
+                    Label("Play all", systemImage: "play.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(accent)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: Theme.minTouchTarget)
+                        .background(Theme.elevatedColor, in: Capsule())
+                }
+                .buttonStyle(PressableButtonStyle())
+                .accessibilityLabel("Play all \(downloadedVisibleClips.count) offline clips")
+            }
+            Text("\(visibleClips.count) \(visibleClips.count == 1 ? "clip" : "clips")")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(Theme.textSecondary)
+        }
+    }
+
+    private func fraction(of clip: LibraryClip) -> Double {
+        guard let duration = clip.durationSeconds, duration > 0 else { return 0 }
+        return min(max(clip.lastPosition / duration, 0), 1)
+    }
+
+    private func remainingText(of clip: LibraryClip) -> String {
+        guard let duration = clip.durationSeconds, duration > 0 else {
+            return clip.isDownloaded ? "Ready to listen" : "Not downloaded"
+        }
+        let remaining = max(0, duration - clip.lastPosition)
+        if remaining < 60 { return "Less than a minute left" }
+        let minutes = Int((remaining / 60).rounded())
+        if minutes < 60 { return "\(minutes)m left" }
+        return "\(minutes / 60)h \(minutes % 60)m left"
+    }
+
+    private func openClip(_ clip: LibraryClip) {
+        guard clip.isDownloaded else {
+            showAllClips = true
+            return
+        }
+        let url = appState.libraryStore.url(for: clip)
+        if appState.player.playingKey != clip.id.uuidString {
+            appState.player.play(
+                url: url, key: clip.id.uuidString, title: clip.displayTitle,
+                subtitle: clip.voiceName, startAt: clip.lastPosition, text: clip.text,
+                preferredRate: clip.preferredRate, paragraphTimings: clip.paragraphTimings)
+            Task { await fillDurationIfNeeded(clip) }
+        }
+        appState.presentPlayer = true
+    }
+
+    private func coverTile(_ clip: LibraryClip, width: CGFloat, height: CGFloat) -> some View {
+        let initial = clip.displayTitle.first.map(String.init)?.uppercased() ?? "P"
+        return Text(initial)
+            .font(.system(size: height * 0.32, weight: .semibold, design: .serif))
+            .foregroundStyle(Theme.onCover)
+            .frame(width: width, height: height)
+            .background(Theme.coverColor(seed: clip.displayTitle),
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Theme.hairline, lineWidth: 0.75))
+            .accessibilityHidden(true)
+    }
+
+    private func continueCard(_ clip: LibraryClip) -> some View {
+        Button { openClip(clip) } label: {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("CONTINUE READING")
+                        .font(.caption2.weight(.bold)).tracking(1.1)
+                        .foregroundStyle(Theme.accentColor)
+                    Spacer()
+                    Text("\(Int((fraction(of: clip) * 100).rounded()))%")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(Theme.textSecondary)
+                }
+                HStack(spacing: 14) {
+                    coverTile(clip, width: 52, height: 68)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(clip.displayTitle)
+                            .font(.system(.headline, design: .serif).weight(.semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                        Text(clipMeta(clip))
+                            .font(.caption)
+                            .foregroundStyle(Theme.textSecondary)
+                            .lineLimit(1)
+                        PaperProgressBar(fraction: fraction(of: clip), height: 4)
+                            .padding(.top, 4)
+                        Text(remainingText(of: clip))
+                            .font(.caption2)
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+            .padding(16)
+            .background(Theme.surfaceColor,
+                        in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                .strokeBorder(Theme.hairline, lineWidth: 0.75))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressableButtonStyle())
+        .accessibilityLabel("Continue reading \(clip.displayTitle), \(Int((fraction(of: clip) * 100).rounded())) percent, \(remainingText(of: clip))")
+        .contextMenu {
+            clipMenuContent(clip: clip, url: appState.libraryStore.url(for: clip),
+                            isBusy: false, isConverting: false)
+        }
+    }
+
+    private var bookshelfGrid: some View {
+        LazyVGrid(columns: [GridItem(.flexible(), spacing: 14),
+                            GridItem(.flexible(), spacing: 14),
+                            GridItem(.flexible(), spacing: 14)],
+                  alignment: .leading, spacing: 18) {
+            ForEach(shelfClips) { clip in
+                Button { openClip(clip) } label: {
+                    VStack(alignment: .leading, spacing: 6) {
+                        GeometryReader { geo in
+                            coverTile(clip, width: geo.size.width, height: 118)
+                        }
+                        .frame(height: 118)
+                        Text(clip.displayTitle)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                        Text(clip.voiceName)
+                            .font(.caption2)
+                            .foregroundStyle(Theme.textSecondary)
+                            .lineLimit(1)
+                        PaperProgressBar(fraction: fraction(of: clip), height: 3)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(PressableButtonStyle())
+                .accessibilityLabel("\(clip.displayTitle), \(clipMeta(clip))")
+                .contextMenu {
+                    clipMenuContent(clip: clip, url: appState.libraryStore.url(for: clip),
+                                    isBusy: false, isConverting: false)
+                }
+            }
+        }
+    }
+
     private var emptyTitle: String {
         if !searchText.isEmpty { return "No matching clips" }
         switch filter {
         case .all: return "Nothing saved yet"
-        case .offline: return "No offline clips"
+        case .inProgress: return "Nothing in progress"
+        case .finished: return "Nothing finished yet"
         case .favourites: return "No favourites yet"
         }
     }
@@ -298,8 +515,9 @@ struct LibraryView: View {
         if !searchText.isEmpty { return "Try a different search term or clear your filter." }
         switch filter {
         case .all: return "Listen to something from Add, then save it here for offline listening."
-        case .offline: return "Clips you save for offline listening appear here and play with no network."
-        case .favourites: return "Swipe or tap the star on any clip to keep it close."
+        case .inProgress: return "Clips you have started but not finished appear here."
+        case .finished: return "Clips you listen to the end appear here."
+        case .favourites: return "Tap the heart on any clip to keep it close."
         }
     }
 

@@ -53,19 +53,21 @@ struct CloneView: View {
                 AppBackground()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        PageHeader(eyebrow: "PocketVoice", title: "Clone")
-                        Text("Record or import 5–10 seconds of clear speech. Your sample never leaves this phone.")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-
-                        StepIndicator(steps: ["Capture", "Check", "Save"], currentIndex: currentStep)
-                            .padding(.vertical, 4)
+                        PageHeader(eyebrow: "PocketVoice · Step \(currentStep + 1) of 3",
+                                   title: "Clone voice", showAppearanceToggle: true)
+                        Text("Read once. Listen anywhere.")
+                            .font(.system(.title3, design: .serif))
+                            .foregroundStyle(Theme.textSecondary)
 
                         ModelStatusView()
                         captureCard
+                        transportRow
+                        checklistCard
 
                         if sampleURL != nil {
                             detailsCard
+                        } else {
+                            continueButton
                         }
 
                         if let lastCreatedVoiceName {
@@ -150,95 +152,205 @@ struct CloneView: View {
         .overlay(shape.strokeBorder(success.opacity(0.26), lineWidth: 0.8))
     }
 
+    /// Recording card from the corrected mockup: status + timer,
+    /// amber/grey waveform, script line.
     private var captureCard: some View {
-        let accent = Theme.adaptiveAccent(for: colorScheme)
-        let shape = RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
-        return Card(style: .hero) {
-            VStack(alignment: .leading, spacing: 14) {
+        let displayedTime = recorder.isRecording
+            ? recorder.elapsed
+            : min(sampleDuration ?? 0, AudioRecorder.maxDuration)
+        let fraction = min(max(displayedTime / AudioRecorder.maxDuration, 0), 1)
+        return Card(style: .standard, padding: 16) {
+            VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    SectionTitle(
-                        title: sampleURL == nil ? "Capture a voice sample" : "Re-record or replace",
-                        subtitle: "Quiet room · phone 20–30 cm away · natural pace."
-                    )
+                    Text(recorder.isRecording ? "RECORDING" : sampleURL != nil ? "SAMPLE READY" : "READY")
+                        .font(.caption2.weight(.bold)).tracking(1.1)
+                        .foregroundStyle(Theme.accentColor)
                     Spacer()
-                    if recorder.isRecording {
-                        StatusPill(title: "REC", systemImage: "record.circle", tint: Theme.danger)
-                    }
+                    Text("\(PocketFormatters.time(displayedTime)) / \(PocketFormatters.time(AudioRecorder.maxDuration))")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
                 }
-
-                Text("“\(suggestedScript)”")
-                    .font(.system(.subheadline, design: .serif))
-                    .italic()
-                    .foregroundStyle(.secondary)
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Theme.palette.surface(for: .subtle, scheme: colorScheme), in: shape)
-                    .overlay(shape.strokeBorder(Theme.hairlineBorder(for: .subtle, scheme: colorScheme), lineWidth: 0.6))
-
-                WaveformView(isActive: recorder.isRecording, color: recorder.isRecording ? Theme.danger : nil, level: recorder.level)
-                    .frame(maxWidth: .infinity)
-
-                let displayedTime = recorder.isRecording ? recorder.elapsed : min(sampleDuration ?? 0, AudioRecorder.maxDuration)
-                HStack {
-                    Text(PocketFormatters.time(displayedTime))
-                        .font(.title3.monospacedDigit().weight(.bold))
-                    Text("/ 0:10")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    if recorder.isRecording {
-                        StatusPill(
-                            title: recorder.elapsed < 5 ? "Keep going…" : "Great length",
-                            systemImage: recorder.elapsed < 5 ? "hourglass" : "checkmark",
-                            tint: recorder.elapsed < 5 ? Theme.textSecondary : Theme.accentColor
-                        )
-                    }
-                }
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel("Recording time \(PocketFormatters.time(displayedTime)) of 10 seconds")
-
-                Button {
-                    Task { await toggleRecording() }
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: recorder.isRecording ? "stop.fill" : "mic.fill")
-                            .font(.subheadline.weight(.semibold))
-                        Text(recorder.isRecording ? "Stop recording" : "Start recording")
-                            .font(.headline.weight(.semibold))
-                    }
-                    .foregroundStyle(isCloning ? Color.secondary : (recorder.isRecording ? Color.white : Theme.palette.primaryButtonForeground(for: colorScheme)))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 14)
-                    .background(
-                        isCloning
-                            ? AnyShapeStyle(Theme.elevatedColor)
-                            : (recorder.isRecording
-                                ? AnyShapeStyle(Theme.danger)
-                                : AnyShapeStyle(Theme.accentColor)),
-                        in: shape
-                    )
-
-                }
-                .buttonStyle(PressableButtonStyle())
-                .disabled(isCloning)
-                .sensoryFeedback(.impact(weight: .medium), trigger: recorder.isRecording)
-                .accessibilityLabel(recorder.isRecording ? "Stop recording" : "Start recording")
-
-                HStack {
-                    Spacer()
-                    Button {
-                        isImporting = true
-                    } label: {
-                        Label("Import audio file (WAV, MP3, M4A)", systemImage: "square.and.arrow.down")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(accent)
-                            .padding(.vertical, 4)
-                    }
-                    .disabled(recorder.isRecording || isCloning)
-                    Spacer()
+                cloneWaveform(fraction: fraction)
+                Text("“The quick brown fox…”")
+                    .font(.caption)
+                    .foregroundStyle(Theme.textSecondary)
+                Text("Read: “\(suggestedScript)”")
+                    .font(.system(.caption, design: .serif).italic())
+                    .foregroundStyle(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if recorder.isRecording {
+                    Text(recorder.elapsed < 5 ? "Keep going…" : "Great length — tap stop when ready.")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(recorder.elapsed < 5 ? Theme.textSecondary : Theme.accentColor)
                 }
             }
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(recorder.isRecording
+            ? "Recording, \(PocketFormatters.time(displayedTime)) of \(PocketFormatters.time(AudioRecorder.maxDuration))"
+            : "Voice sample capture")
+    }
+
+    private func cloneWaveform(fraction: Double) -> some View {
+        let heights: [CGFloat] = [18, 34, 52, 28, 64, 44, 72, 38, 58, 26, 66, 48,
+                                  30, 70, 42, 56, 24, 62, 36, 68, 46, 32, 60, 40,
+                                  54, 28, 64, 44, 34, 58, 26, 50]
+        return HStack(alignment: .center, spacing: 3) {
+            ForEach(Array(heights.enumerated()), id: \.offset) { index, height in
+                Capsule()
+                    .fill(Double(index) / Double(heights.count) <= fraction
+                          ? Theme.accentColor : Theme.elevatedColor)
+                    .frame(width: 3.5, height: height)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: 76)
+        .accessibilityHidden(true)
+    }
+
+    /// Redo · big rust stop/record · Preview, as in the mockup.
+    private var transportRow: some View {
+        HStack(alignment: .center) {
+            Button {
+                Task { await redo() }
+            } label: {
+                VStack(spacing: 4) {
+                    Image(systemName: "arrow.counterclockwise")
+                        .font(.body.weight(.semibold))
+                    Text("Redo").font(.caption2)
+                }
+                .foregroundStyle(Theme.textPrimary)
+                .frame(width: 64, height: 56)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(PressableButtonStyle())
+            .disabled(isCloning)
+            .accessibilityLabel("Redo recording")
+
+            Spacer()
+
+            Button {
+                Task { await toggleRecording() }
+            } label: {
+                ZStack {
+                    Circle()
+                        .fill(Color(red: 0.78, green: 0.32, blue: 0.10))
+                        .frame(width: 72, height: 72)
+                    if recorder.isRecording {
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(Color.white)
+                            .frame(width: 24, height: 24)
+                    } else {
+                        Image(systemName: "mic.fill")
+                            .font(.title2.weight(.semibold))
+                            .foregroundStyle(Color.white)
+                    }
+                }
+                .contentShape(Circle())
+            }
+            .buttonStyle(PressableButtonStyle())
+            .disabled(isCloning)
+            .sensoryFeedback(.impact(weight: .medium), trigger: recorder.isRecording)
+            .accessibilityLabel(recorder.isRecording ? "Stop recording" : "Start recording")
+
+            Spacer()
+
+            Button {
+                if let sampleURL {
+                    appState.player.toggle(url: sampleURL, key: "clone-preview", title: "Reference sample")
+                }
+            } label: {
+                VStack(spacing: 4) {
+                    Image(systemName: appState.player.isPlaying && appState.player.playingKey == "clone-preview"
+                          ? "stop.fill" : "play.fill")
+                        .font(.body.weight(.semibold))
+                    Text("Preview").font(.caption2)
+                }
+                .foregroundStyle(sampleURL == nil ? Theme.textSecondary : Theme.textPrimary)
+                .frame(width: 64, height: 56)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(PressableButtonStyle())
+            .disabled(sampleURL == nil || recorder.isRecording || isCloning)
+            .accessibilityLabel("Preview reference sample")
+        }
+        .padding(.horizontal, 8)
+    }
+
+    private func redo() async {
+        if recorder.isRecording {
+            _ = recorder.stopRecording()
+        }
+        if appState.player.playingKey == "clone-preview" {
+            appState.player.stop()
+        }
+        if let sampleURL {
+            try? FileManager.default.removeItem(at: sampleURL)
+        }
+        sampleURL = nil
+        appState.activeCloneURL = nil
+        sampleDuration = nil
+        sampleName = ""
+        hasConsent = false
+        quality = nil
+        lastCreatedVoiceName = nil
+        recorder.reset()
+        await toggleRecording()
+    }
+
+    private var checklistCard: some View {
+        Card(style: .standard, padding: 16) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Before you clone")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(Theme.textPrimary)
+                checklistRow("Your voice, your consent")
+                checklistRow("On-device · delete anytime")
+                checklistRow("Quality check before saving")
+                Button {
+                    isImporting = true
+                } label: {
+                    Label("Import audio file (WAV, MP3, M4A)", systemImage: "square.and.arrow.down")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.accentColor)
+                        .frame(minHeight: Theme.minTouchTarget)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(recorder.isRecording || isCloning)
+                .accessibilityLabel("Import audio file")
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func checklistRow(_ text: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "checkmark")
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(Theme.textSecondary)
+                .accessibilityHidden(true)
+            Text(text)
+                .font(.caption)
+                .foregroundStyle(Theme.textSecondary)
+        }
+    }
+
+    private var continueButton: some View {
+        Button {
+            Task { await toggleRecording() }
+        } label: {
+            Text(recorder.isRecording ? "Stop  →" : "Continue  →")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(Theme.backgroundColor)
+                .frame(maxWidth: .infinity)
+                .frame(minHeight: 52)
+                .background(Theme.textPrimary, in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(PressableButtonStyle())
+        .disabled(isCloning)
+        .accessibilityLabel(recorder.isRecording ? "Stop recording" : "Start recording to continue")
     }
 
     private var detailsCard: some View {
@@ -335,14 +447,14 @@ struct CloneView: View {
                 )
 
                 PrimaryButton(
-                    title: isCloning ? "Cloning on-device…" : "Create cloned voice",
+                    title: isCloning ? "Cloning on-device…" : "Continue  →",
                     systemImage: "person.wave.2.fill",
                     isLoading: isCloning,
                     isEnabled: canSave
                 ) {
                     Task { await saveClone() }
                 }
-                .accessibilityLabel("Create cloned voice")
+                .accessibilityLabel("Create cloned voice and continue")
 
                 if isCloning {
                     Text("First clone downloads the voice encoder on-device — keep PocketVoice open.")
