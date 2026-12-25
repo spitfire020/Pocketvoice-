@@ -654,7 +654,7 @@ struct VoicePickerGrid: View {
                 .buttonStyle(.plain)
                 .disabled(voice == nil)
                 .opacity(voice == nil ? 0.45 : 1)
-                .accessibilityLabel("Play voice \(label)\(voice.map { ", \($0.name)" } ?? "")")
+                .accessibilityLabel(voice == nil ? "Play voice \(label)" : "Play voice \(label), \(voice!.name)")
                 Button {
                     if let voice {
                         compareMode = false
@@ -675,7 +675,7 @@ struct VoicePickerGrid: View {
                 .buttonStyle(.plain)
                 .disabled(voice == nil)
                 .opacity(voice == nil ? 0.45 : 1)
-                .accessibilityLabel("Use voice \(label)\(voice.map { ", \($0.name)" } ?? "")")
+                .accessibilityLabel(voice == nil ? "Use voice \(label)" : "Use voice \(label), \(voice!.name)")
             }
         }
         .frame(maxWidth: .infinity)

@@ -1042,13 +1042,13 @@ struct LiveReaderView: View {
                         Rectangle()
                             .fill(Theme.textHint.opacity(0.7))
                             .frame(width: 1.5, height: 8)
-                            .offset(x: width * fraction(atSentence: index))
+                            .offset(x: width * CGFloat(fraction(atSentence: index)))
                     }
                     ForEach(chapters) { chapter in
                         Rectangle()
                             .fill(Theme.textPrimary)
                             .frame(width: 2, height: 12)
-                            .offset(x: width * fraction(atSentence: chapter.sentenceIndex))
+                            .offset(x: width * CGFloat(fraction(atSentence: chapter.sentenceIndex)))
                     }
                     Capsule().fill(accent.opacity(0.35))
                         .frame(width: width * generated)
@@ -1557,9 +1557,9 @@ struct LiveReaderView: View {
                         title: "No chapters detected",
                         message: "Headings like “Chapter 2”, Markdown # headings and short ALL-CAPS lines become chapter cards here.")
                 } else {
-                    ForEach(Array(chapters.enumerated()), id: \.element.id) { offset, chapter in
-                        chapterCard(title: chapter.title,
-                                    sentenceIndex: chapter.sentenceIndex,
+                    ForEach(chapters.indices, id: \.self) { offset in
+                        chapterCard(title: chapters[offset].title,
+                                    sentenceIndex: chapters[offset].sentenceIndex,
                                     endSentence: offset + 1 < chapters.count
                                         ? chapters[offset + 1].sentenceIndex - 1
                                         : reader.sentences.count - 1)

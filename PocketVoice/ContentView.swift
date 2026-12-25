@@ -576,7 +576,14 @@ struct StatsView: View {
         return count
     }
 
-    private var weekDays: [(label: String, listened: Bool, isToday: Bool)] {
+    private struct WeekDay: Identifiable {
+        let id: Int
+        let label: String
+        let listened: Bool
+        let isToday: Bool
+    }
+
+    private var weekDays: [WeekDay] {
         let calendar = Calendar.current
         let today = calendar.startOfDay(for: Date())
         let weekday = calendar.component(.weekday, from: today) // 1 = Sunday
@@ -585,13 +592,15 @@ struct StatsView: View {
         let labels = ["M", "T", "W", "T", "F", "S", "S"]
         return (0..<7).map { offset in
             let date = calendar.date(byAdding: .day, value: offset, to: monday) ?? monday
-            return (labels[offset],
-                    appState.listeningDays.contains(Self.dayFormatter.string(from: date)),
-                    calendar.isDate(date, inSameDayAs: today))
+            return WeekDay(
+                id: offset,
+                label: labels[offset],
+                listened: appState.listeningDays.contains(Self.dayFormatter.string(from: date)),
+                isToday: calendar.isDate(date, inSameDayAs: today))
         }
     }
 
-    private var listenedThisWeek: Int { weekDays.filter { $0.listened }.count }
+    private var listenedThisWeek: Int { weekDays.filter(\.listened).count }
 
     private var clips: [LibraryClip] { appState.libraryStore.clips }
     private var totalSeconds: Double { clips.compactMap(\.durationSeconds).reduce(0, +) }
@@ -665,7 +674,7 @@ struct StatsView: View {
                     Spacer(minLength: 0)
                 }
                 HStack(spacing: 8) {
-                    ForEach(Array(weekDays.enumerated()), id: \.offset) { _, day in
+                    ForEach(weekDays) { day in
                         VStack(spacing: 4) {
                             Circle()
                                 .fill(day.listened ? Theme.accentColor : Theme.elevatedColor)
