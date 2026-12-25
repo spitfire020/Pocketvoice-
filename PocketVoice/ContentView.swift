@@ -346,9 +346,9 @@ struct NowPlayingBar: View {
             Button { toggle() } label: {
                 Image(systemName: isPlaying ? "pause.fill" : "play.fill")
                     .font(.system(size: 20, weight: .semibold))
-                    .foregroundStyle(Theme.onAccent)
-                    .frame(width: 44, height: 44)
-                    .background(Theme.accentColor, in: Circle())
+                    .foregroundStyle(Theme.backgroundColor)
+                    .frame(width: 48, height: 48)
+                    .background(Theme.textPrimary, in: Circle())
                     .contentShape(Circle())
             }
             .buttonStyle(PressableButtonStyle())
@@ -419,11 +419,11 @@ struct FloatingTabBar: View {
         var id: AppTab { tab }
     }
     private let items: [Item] = [
-        Item(tab: .speak, title: "Home", icon: "house.fill"),
-        Item(tab: .library, title: "Library", icon: "books.vertical.fill"),
+        Item(tab: .speak, title: "Home", icon: "house"),
+        Item(tab: .library, title: "Library", icon: "book"),
         Item(tab: .add, title: "Add", icon: "plus"),
-        Item(tab: .stats, title: "Stats", icon: "chart.bar.fill"),
-        Item(tab: .about, title: "Settings", icon: "gearshape.fill"),
+        Item(tab: .stats, title: "Stats", icon: "chart.bar"),
+        Item(tab: .about, title: "Settings", icon: "gearshape"),
     ]
 
     private func isSelected(_ tab: AppTab) -> Bool {
@@ -440,14 +440,14 @@ struct FloatingTabBar: View {
                 } label: {
                     VStack(spacing: 3) {
                         Image(systemName: item.icon)
-                            .font(.system(size: 20, weight: .semibold))
-                        Text(item.title).font(.caption2.weight(.medium))
+                            .font(.system(size: 21, weight: selected ? .semibold : .regular))
+                        Text(item.title).font(.caption2.weight(selected ? .semibold : .regular))
+                        Capsule().fill(selected ? Theme.accentColor : Color.clear)
+                            .frame(width: 18, height: 2.5)
                     }
-                    .foregroundStyle(selected ? Theme.onAccent : Theme.textSecondary)
+                    .foregroundStyle(selected ? Theme.textPrimary : Theme.textSecondary)
                     .frame(maxWidth: .infinity)
                     .frame(height: 56)
-                    .background(selected ? Theme.accentColor : Color.clear,
-                                in: Capsule())
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -671,7 +671,7 @@ struct StatsView: View {
                         HStack(spacing: 12) {
                             statCard(value: "\(clips.count)",
                                      label: clips.count == 1 ? "Saved clip" : "Saved clips",
-                                     icon: "books.vertical.fill")
+                                     icon: "book")
                             statCard(value: durationText(totalSeconds), label: "Total audio", icon: "clock.fill")
                         }
                         HStack(spacing: 12) {

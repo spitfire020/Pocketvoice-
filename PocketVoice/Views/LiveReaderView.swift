@@ -716,13 +716,13 @@ struct LiveReaderView: View {
 
                 Button { haptic(); reader.togglePlayPause() } label: {
                     ZStack {
-                        Circle().fill(Theme.accentColor).frame(width: 64, height: 64)
+                        Circle().fill(Theme.textPrimary).frame(width: 56, height: 56)
                         if reader.isBuffering {
-                            ProgressView().tint(Theme.onAccent)
+                            ProgressView().tint(Theme.backgroundColor)
                         } else {
                             Image(systemName: reader.isPlaying ? "pause.fill" : "play.fill")
                                 .font(.title2)
-                                .foregroundStyle(Theme.onAccent)
+                                .foregroundStyle(Theme.backgroundColor)
                         }
                     }
                     .contentShape(Circle())
@@ -798,11 +798,11 @@ struct LiveReaderView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .background(Theme.surfaceColor,
-                    in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+        .background(Theme.elevatedColor,
+                    in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 28, style: .continuous)
             .strokeBorder(Theme.hairline, lineWidth: 0.75))
-        .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.12), radius: 16, x: 0, y: 8)
+        .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.10), radius: 16, x: 0, y: 8)
     }
 
     private var overflowMenu: some View {

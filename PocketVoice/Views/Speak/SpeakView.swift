@@ -205,9 +205,11 @@ struct SpeakView: View {
 
     private var scrollSections: some View {
         VStack(alignment: .leading, spacing: 14) {
-            PageHeader(eyebrow: "PocketVoice", title: "Home")
+            paperHomeHeader
             ModelStatusView()
             continueListeningCard
+            browseChips
+            libraryShelf
             topVoiceAndControlsRow
             editorCard
             shareAutoListenSection
@@ -225,6 +227,106 @@ struct SpeakView: View {
         .animation(.easeInOut(duration: 0.22), value: isGenerating)
         .animation(.easeInOut(duration: 0.22), value: showURLField)
         .animation(.easeInOut(duration: 0.2), value: undoDraft != nil)
+    }
+
+
+    private var greeting: String {
+        let h = Calendar.current.component(.hour, from: Date())
+        return h < 12 ? "Good morning," : (h < 18 ? "Good afternoon," : "Good evening,")
+    }
+    private var paperHomeHeader: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: "book.fill").foregroundStyle(Theme.backgroundColor)
+                    .frame(width: 38, height: 38).background(Theme.textPrimary, in: Circle())
+                Text("PocketVoice").font(.system(size: 24, design: .serif))
+                    .foregroundStyle(Theme.textPrimary)
+                Spacer()
+                Button { appState.selectedTab = .voices } label: {
+                    VoiceAvatar(name: appState.selectedVoice.name, size: 38,
+                                isCloned: appState.selectedVoice.isCloned)
+                }.buttonStyle(.plain).accessibilityLabel("Voices")
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(greeting).font(.system(size: 36, design: .serif)).lineLimit(1).minimumScaleFactor(0.8)
+                    .foregroundStyle(Theme.textPrimary)
+                Text("What are you reading today?")
+                    .font(.system(size: 29, design: .serif)).lineLimit(1).minimumScaleFactor(0.75)
+                    .foregroundStyle(Theme.textSecondary)
+                Text(Date().formatted(.dateTime.weekday(.wide).month(.wide).day()).uppercased())
+                    .font(.caption.weight(.semibold)).tracking(1.4)
+                    .foregroundStyle(Theme.textSecondary).padding(.top, 8)
+            }
+            Button { appState.selectedTab = .library } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(Theme.textSecondary)
+                    Text("Search books, articles, topics…")
+                        .foregroundStyle(Theme.textSecondary)
+                    Spacer()
+                    Image(systemName: "slider.horizontal.3").foregroundStyle(Theme.textPrimary)
+                }
+                .padding(.horizontal, 18).frame(height: 52)
+                .background(Theme.surfaceColor, in: Capsule())
+                .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
+            }.buttonStyle(.plain).accessibilityLabel("Search your library")
+        }
+    }
+    private var browseChips: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack { Text("Browse").font(.system(size: 24, design: .serif))
+                .foregroundStyle(Theme.textPrimary); Spacer()
+                Button("See all ›") { appState.selectedTab = .library }
+                    .font(.subheadline).foregroundStyle(Theme.accentColor) }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(["All", "Articles", "Books", "Essays", "Podcasts", "Favourites"], id: \.self) { name in
+                        Button { appState.selectedTab = .library } label: {
+                            Text(name).font(.subheadline.weight(name == "All" ? .semibold : .regular))
+                                .foregroundStyle(name == "All" ? Theme.backgroundColor : Theme.textPrimary)
+                                .padding(.horizontal, 16).frame(height: 38)
+                                .background(name == "All" ? Theme.textPrimary : Theme.surfaceColor, in: Capsule())
+                                .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                        }.buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+    }
+    @ViewBuilder private var libraryShelf: some View {
+        let clips = Array(appState.libraryStore.clips.prefix(8))
+        if !clips.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack { Text("Your Library").font(.system(size: 24, design: .serif))
+                    .foregroundStyle(Theme.textPrimary); Spacer()
+                    Button("See all ›") { appState.selectedTab = .library }
+                        .font(.subheadline).foregroundStyle(Theme.accentColor) }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(alignment: .top, spacing: 14) {
+                        ForEach(clips) { clip in
+                            Button { appState.selectedTab = .library } label: {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        Text(clip.displayTitle.uppercased())
+                                            .font(.system(size: 11, weight: .semibold, design: .serif))
+                                            .foregroundStyle(Theme.onCover).lineLimit(4)
+                                        Spacer()
+                                        Image(systemName: "book.fill")
+                                            .foregroundStyle(Theme.onCover.opacity(0.8))
+                                    }.padding(10).frame(width: 104, height: 150, alignment: .topLeading)
+                                    .background(Theme.coverGradient(seed: clip.displayTitle),
+                                                in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    Text(clip.displayTitle).font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(Theme.textPrimary).lineLimit(2)
+                                        .multilineTextAlignment(.leading)
+                                    Text(clip.voiceName).font(.caption)
+                                        .foregroundStyle(Theme.textSecondary).lineLimit(1)
+                                }.frame(width: 104, alignment: .leading)
+                            }.buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Each section below is a single (possibly conditional) card,
@@ -1720,14 +1822,19 @@ private struct ContinueCoverTile: View {
     let title: String
 
     var body: some View {
-        Text(String(title.prefix(1)).uppercased())
-            .font(.system(.title3, design: .serif).weight(.bold))
-            .foregroundStyle(.white)
-            .frame(width: 52, height: 52)
-            .background(Theme.coverGradient(seed: title),
-                        in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Theme.hairline, lineWidth: 0.75))
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title.uppercased())
+                .font(.system(size: 10, weight: .semibold, design: .serif))
+                .foregroundStyle(Theme.onCover).lineLimit(5)
+            Spacer(minLength: 0)
+            Image(systemName: "book.fill").foregroundStyle(Theme.onCover.opacity(0.85))
+        }
+        .padding(9)
+        .frame(width: 84, height: 122, alignment: .topLeading)
+        .background(Theme.coverGradient(seed: title),
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .strokeBorder(Theme.hairline, lineWidth: 0.75))
             .accessibilityHidden(true)
     }
 }
@@ -1740,9 +1847,9 @@ private struct ContinuePlayButton: View {
         Button(action: action) {
             Image(systemName: "play.fill")
                 .font(.title3.weight(.semibold))
-                .foregroundStyle(Theme.onAccent)
-                .frame(width: 52, height: 52)
-                .background(Theme.accentColor, in: Circle())
+                .foregroundStyle(Theme.backgroundColor)
+                .frame(width: 48, height: 48)
+                .background(Theme.textPrimary, in: Circle())
                 .contentShape(Circle())
         }
         .buttonStyle(PressableButtonStyle())
@@ -1761,7 +1868,7 @@ private struct ResumeDocumentCard: View {
             HStack(spacing: 12) {
                 ContinueCoverTile(title: title)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Pick up where you left off")
+                    Text("CONTINUE READING")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(Theme.accentColor)
                     Text(title)
@@ -1818,7 +1925,7 @@ private struct ContinueClipCard: View {
     private var clipTextButton: some View {
         Button { onPlay(true) } label: {
             VStack(alignment: .leading, spacing: 3) {
-                Text(isResumable ? "Continue listening" : "Listen again")
+                Text(isResumable ? "CONTINUE READING" : "LISTEN AGAIN")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Theme.accentColor)
                 Text(clip.displayTitle)
