@@ -379,17 +379,17 @@ struct PrimaryButton: View {
         Button(action: action) {
             HStack(spacing: 8) {
                 if isLoading {
-                    ProgressView().tint(isEnabled ? Theme.onAccent : Theme.textSecondary)
+                    ProgressView().tint(isEnabled ? Theme.backgroundColor : Theme.textSecondary)
                 } else if let systemImage {
                     Image(systemName: systemImage).font(.subheadline.weight(.semibold))
                 }
                 Text(title).font(.headline.weight(.semibold)).lineLimit(1)
             }
-            .foregroundStyle(isEnabled ? Theme.onAccent : Theme.textSecondary)
+            .foregroundStyle(isEnabled ? Theme.backgroundColor : Theme.textSecondary)
             .frame(maxWidth: .infinity)
             .padding(.horizontal, 16)
             .frame(minHeight: 52)
-            .background(isEnabled ? Theme.accentColor : Theme.elevatedColor, in: shape)
+            .background(isEnabled ? Theme.textPrimary : Theme.elevatedColor, in: shape)
             .contentShape(shape)
         }
         .buttonStyle(PressableButtonStyle())

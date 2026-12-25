@@ -248,10 +248,10 @@ struct SpeakView: View {
                 }.buttonStyle(.plain).accessibilityLabel("Voices")
             }
             VStack(alignment: .leading, spacing: 2) {
-                Text(greeting).font(.system(size: 40, design: .serif))
+                Text(greeting).font(.system(size: 36, design: .serif)).lineLimit(1).minimumScaleFactor(0.8)
                     .foregroundStyle(Theme.textPrimary)
                 Text("What are you reading today?")
-                    .font(.system(size: 32, design: .serif))
+                    .font(.system(size: 29, design: .serif)).lineLimit(1).minimumScaleFactor(0.75)
                     .foregroundStyle(Theme.textSecondary)
                 Text(Date().formatted(.dateTime.weekday(.wide).month(.wide).day()).uppercased())
                     .font(.caption.weight(.semibold)).tracking(1.4)
