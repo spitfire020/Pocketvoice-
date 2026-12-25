@@ -158,7 +158,7 @@ struct LiveReaderView: View {
         .onChange(of: searchQuery) { _, _ in recomputeSearchMatches() }
         .sheet(isPresented: $showSettings) {
             settingsSheet
-                .presentationDetents([.medium, .large])
+                .presentationDetents([.large, .medium])
                 .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showAppearance) {
@@ -514,14 +514,29 @@ struct LiveReaderView: View {
                 .accessibilityLabel("Playback speed, applies immediately")
                 .accessibilityValue(PocketFormatters.speed(reader.playbackRate))
 
-                Button { showSettings = true } label: {
-                    VStack(spacing: 1) {
-                        Image(systemName: "slider.horizontal.3")
-                        Text(settings.voice.name)
-                            .font(.caption2)
-                            .lineLimit(1)
+                Button { haptic(); showSettings = true } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "person.wave.2.fill")
+                            .font(.subheadline.weight(.semibold))
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text("Voice")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            Text(settings.voice.name)
+                                .font(.caption.weight(.bold))
+                                .lineLimit(1)
+                        }
+                        Image(systemName: "chevron.up")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.secondary)
                     }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(accent.opacity(0.16), in: Capsule())
+                    .overlay(Capsule().strokeBorder(accent.opacity(0.35), lineWidth: 1))
+                    .contentShape(Capsule())
                 }
+                .buttonStyle(.plain)
                 .accessibilityLabel("Voice and settings. Changes apply from sentence \(reader.appliesFromIndex + 1)")
                 .accessibilityHint("Includes sleep timer and pronunciation dictionary")
             }
