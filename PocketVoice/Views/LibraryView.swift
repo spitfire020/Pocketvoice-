@@ -56,6 +56,23 @@ struct LibraryView: View {
         return clips
     }
 
+    /// Resumable clips surfaced first so continuing is one tap.
+    private var continueClips: [LibraryClip] {
+        guard filter == .all, searchText.isEmpty else { return [] }
+        return visibleClips.filter { clip in
+            guard clip.isDownloaded, clip.lastPosition > 5 else { return false }
+            if let duration = clip.durationSeconds, duration > 0 {
+                return clip.lastPosition < duration - 5
+            }
+            return true
+        }
+    }
+
+    private var mainClips: [LibraryClip] {
+        let continueIDs = Set(continueClips.map(\.id))
+        return visibleClips.filter { !continueIDs.contains($0.id) }
+    }
+
     private var downloadedCount: Int {
         appState.libraryStore.clips.filter(\.isDownloaded).count
     }
@@ -90,8 +107,8 @@ struct LibraryView: View {
                                     Label("Play all", systemImage: "play.fill")
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(accent)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 5)
+                                        .padding(.horizontal, 12)
+                                        .frame(minHeight: Theme.minTouchTarget)
                                         .background(accent.opacity(colorScheme == .dark ? 0.16 : 0.10), in: Capsule())
                                 }
                                 .buttonStyle(PressableButtonStyle())
@@ -117,7 +134,7 @@ struct LibraryView: View {
                                     Image(systemName: "xmark")
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(.secondary)
-                                        .frame(width: 28, height: 28)
+                                        .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityLabel("Dismiss notice")
@@ -132,65 +149,52 @@ struct LibraryView: View {
                     }
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
-                    .listRowInsets(EdgeInsets(top: 6, leading: 18, bottom: 6, trailing: 18))
+                    .listRowInsets(EdgeInsets(top: 6, leading: 20, bottom: 6, trailing: 20))
 
                     if visibleClips.isEmpty {
-                        Card(style: .subtle) {
-                            VStack(spacing: 12) {
+                        Card(style: .standard) {
+                            if filter != .all || !searchText.isEmpty {
                                 EmptyStateView(
-                                    systemImage: !searchText.isEmpty ? "magnifyingglass" : (filter == .favourites ? "star.fill" : "folder.fill"),
+                                    systemImage: !searchText.isEmpty ? "magnifyingglass" : (filter == .favourites ? "star" : "arrow.down.circle"),
                                     title: emptyTitle,
-                                    message: emptyMessage
-                                )
-                                if filter != .all || !searchText.isEmpty {
-                                    PrimaryButton(title: "Show all clips", systemImage: "line.3.horizontal.decrease.circle") {
-                                        filter = .all
-                                        searchText = ""
-                                    }
-                                    .frame(maxWidth: 220)
-                                    .padding(.bottom, 8)
-                                } else {
-                                    PrimaryButton(title: "Generate speech", systemImage: "text.bubble.fill") {
-                                        appState.selectedTab = .speak
-                                    }
-                                    .frame(maxWidth: 220)
-                                    .padding(.bottom, 8)
+                                    message: emptyMessage,
+                                    actionTitle: "Show all clips"
+                                ) {
+                                    filter = .all
+                                    searchText = ""
+                                }
+                            } else {
+                                EmptyStateView(
+                                    systemImage: "books.vertical",
+                                    title: emptyTitle,
+                                    message: emptyMessage,
+                                    actionTitle: "Add something to listen to"
+                                ) {
+                                    appState.selectedTab = .add
                                 }
                             }
                         }
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
-                        .listRowInsets(EdgeInsets(top: 8, leading: 18, bottom: 8, trailing: 18))
+                        .listRowInsets(EdgeInsets(top: 8, leading: 20, bottom: 8, trailing: 20))
                     } else {
-                        ForEach(visibleClips) { clip in
-                            clipRow(clip, accent: accent)
-                                .listRowBackground(Color.clear)
-                                .listRowSeparator(.hidden)
-                                .listRowInsets(EdgeInsets(top: 5, leading: 18, bottom: 5, trailing: 18))
-                                .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                                    Button {
-                                        appState.libraryStore.toggleFavourite(clip)
-                                    } label: {
-                                        Label(clip.isFavourite ? "Unstar" : "Star", systemImage: clip.isFavourite ? "star.slash" : "star.fill")
-                                    }
-                                    .tint(.yellow)
-
-                                    if clip.isDownloaded {
-                                        Button {
-                                            enqueuePlayNext(clip)
-                                        } label: {
-                                            Label("Next", systemImage: "text.line.first.and.arrowtriangle.forward")
-                                        }
-                                        .tint(accent)
-                                    }
+                        if !continueClips.isEmpty {
+                            Section {
+                                ForEach(continueClips) { clip in
+                                    clipListRow(clip, accent: accent)
                                 }
-                                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                    Button(role: .destructive) {
-                                        clipToDelete = clip
-                                    } label: {
-                                        Label("Delete", systemImage: "trash")
-                                    }
-                                }
+                            } header: {
+                                sectionHeader("Continue listening")
+                            }
+                        }
+                        Section {
+                            ForEach(mainClips) { clip in
+                                clipListRow(clip, accent: accent)
+                            }
+                        } header: {
+                            if !continueClips.isEmpty {
+                                sectionHeader("All clips")
+                            }
                         }
                     }
                 }
@@ -287,7 +291,7 @@ struct LibraryView: View {
     private var emptyMessage: String {
         if !searchText.isEmpty { return "Try a different search term or clear your filter." }
         switch filter {
-        case .all: return "Generate speech in Speak, then save it here for offline listening."
+        case .all: return "Listen to something from Add, then save it here for offline listening."
         case .offline: return "Clips you save for offline listening appear here and play with no network."
         case .favourites: return "Swipe or tap the star on any clip to keep it close."
         }
@@ -361,6 +365,46 @@ struct LibraryView: View {
         }
     }
 
+    private func sectionHeader(_ title: String) -> some View {
+        Text(title)
+            .font(Theme.headlineFont)
+            .foregroundStyle(Theme.textPrimary)
+            .textCase(nil)
+            .padding(.top, 6)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private func clipListRow(_ clip: LibraryClip, accent: Color) -> some View {
+        clipRow(clip, accent: accent)
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+            .listRowInsets(EdgeInsets(top: 5, leading: 20, bottom: 5, trailing: 20))
+            .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                Button {
+                    appState.libraryStore.toggleFavourite(clip)
+                } label: {
+                    Label(clip.isFavourite ? "Unstar" : "Star",
+                          systemImage: clip.isFavourite ? "star.slash" : "star.fill")
+                }
+                .tint(Theme.elevatedColor)
+                if clip.isDownloaded {
+                    Button {
+                        enqueuePlayNext(clip)
+                    } label: {
+                        Label("Next", systemImage: "text.line.first.and.arrowtriangle.forward")
+                    }
+                    .tint(accent)
+                }
+            }
+            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                Button(role: .destructive) {
+                    clipToDelete = clip
+                } label: {
+                    Label("Delete", systemImage: "trash")
+                }
+            }
+    }
+
     private func clipRow(_ clip: LibraryClip, accent: Color) -> some View {
         let url = appState.libraryStore.url(for: clip)
         let isCurrent = appState.player.playingKey == clip.id.uuidString
@@ -394,18 +438,15 @@ struct LibraryView: View {
                     } label: {
                         ZStack {
                             Circle()
-                                .fill(
-                                    isPlayingThis
-                                        ? AnyShapeStyle(Theme.gradient(for: colorScheme))
-                                        : AnyShapeStyle(accent.opacity(colorScheme == .dark ? 0.18 : 0.11))
-                                )
-                                .frame(width: 44, height: 44)
+                                .fill(isPlayingThis ? Theme.accentColor : Theme.elevatedColor)
+                                .frame(width: 48, height: 48)
+                                .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
                             if isBusy {
                                 ProgressView().controlSize(.small).tint(isPlayingThis ? .white : accent)
                             } else if clip.isDownloaded {
                                 Image(systemName: isPlayingThis ? "pause.fill" : "play.fill")
                                     .font(.subheadline.weight(.bold))
-                                    .foregroundStyle(isPlayingThis ? Theme.palette.primaryButtonForeground(for: colorScheme) : accent)
+                                    .foregroundStyle(isPlayingThis ? Theme.onAccent : accent)
                             } else {
                                 Image(systemName: "arrow.down")
                                     .font(.subheadline.weight(.bold))
@@ -417,9 +458,14 @@ struct LibraryView: View {
                     .disabled(isConverting || (!clip.isDownloaded && regeneratingID != nil))
                     .accessibilityLabel(clip.isDownloaded ? (isPlayingThis ? "Pause \(clip.displayTitle)" : "Play \(clip.displayTitle)") : "Download \(clip.displayTitle)")
 
-                    // Body tap opens full PlayerView.
+                    // Whole row: downloaded opens the player; not
+                    // downloaded regenerates (no hunting for the icon).
                     Button {
-                        guard clip.isDownloaded, !isConverting else { return }
+                        guard !isConverting else { return }
+                        if !clip.isDownloaded {
+                            Task { await regenerate(clip) }
+                            return
+                        }
                         if !isCurrent {
                             appState.player.play(
                                 url: url,
@@ -438,14 +484,14 @@ struct LibraryView: View {
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 5) {
                                 Text(clip.displayTitle)
-                                    .font(.system(.subheadline, design: .rounded).weight(.semibold))
+                                    .font(.system(.subheadline, design: .serif).weight(.semibold))
                                     .foregroundStyle(.primary)
                                     .lineLimit(2)
                                     .multilineTextAlignment(.leading)
                                 if clip.isFavourite {
                                     Image(systemName: "star.fill")
                                         .font(.caption2)
-                                        .foregroundStyle(.yellow)
+                                        .foregroundStyle(Theme.accentColor)
                                 }
                             }
                             Text(clipMeta(clip))
@@ -471,10 +517,16 @@ struct LibraryView: View {
                             }
                             .padding(.top, 2)
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(maxWidth: .infinity, minHeight: Theme.minTouchTarget, alignment: .leading)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(clip.isDownloaded
+                        ? "\(clip.displayTitle), \(clipMeta(clip))"
+                        : "\(clip.displayTitle), not downloaded")
+                    .accessibilityHint(clip.isDownloaded
+                        ? "Opens the full player"
+                        : "Regenerates this clip for offline listening")
 
                     Menu {
                         clipMenuContent(clip: clip, url: url, isBusy: isBusy, isConverting: isConverting)
@@ -482,7 +534,7 @@ struct LibraryView: View {
                         Image(systemName: "ellipsis")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(Theme.secondaryText(for: colorScheme))
-                            .frame(width: 34, height: 44)
+                            .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -494,9 +546,9 @@ struct LibraryView: View {
                     GeometryReader { geo in
                         ZStack(alignment: .leading) {
                             Capsule()
-                                .fill(Color.secondary.opacity(0.18))
+                                .fill(Theme.hairline)
                             Capsule()
-                                .fill(Theme.gradient(for: colorScheme))
+                                .fill(Theme.accentColor)
                                 .frame(width: max(0, geo.size.width * fraction))
                         }
                     }

@@ -43,7 +43,7 @@ struct AboutView: View {
                         diagnosticsCard
                         attributionCard
                     }
-                    .padding(.horizontal, 18)
+                    .padding(.horizontal, Theme.screenMargin)
                     .padding(.top, 8)
                     .padding(.bottom, 28)
                 }
@@ -97,7 +97,7 @@ struct AboutView: View {
             HStack(spacing: 14) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(Theme.gradient(for: colorScheme))
+                        .fill(Theme.elevatedColor)
                         .frame(width: 56, height: 56)
                         .overlay(
                             RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -105,12 +105,12 @@ struct AboutView: View {
                         )
                     Image(systemName: "waveform")
                         .font(.title2.weight(.bold))
-                        .foregroundStyle(Theme.palette.primaryButtonForeground(for: colorScheme))
+                        .foregroundStyle(Theme.accentColor)
                 }
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 8) {
                         Text("PocketVoice")
-                            .font(.system(.title3, design: .rounded).weight(.bold))
+                            .font(.system(.title3, design: .serif).weight(.bold))
                         StatusPill(title: "v\(version)")
                     }
                     Text("On-device English speech & voice cloning with Pocket TTS.")
@@ -122,73 +122,29 @@ struct AboutView: View {
         }
     }
 
-    // MARK: - Live Studio Theme Switcher
+    // MARK: - Appearance (single design system)
 
     private var appearanceCard: some View {
         Card(style: .standard) {
-            VStack(alignment: .leading, spacing: 12) {
-                SectionTitle(
-                    title: "Studio theme",
-                    subtitle: "Switch color atmosphere live across the whole app."
-                )
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-                    ForEach(StudioPalette.allCases) { option in
-                        let isSelected = ThemeManager.shared.palette == option
-                        let optionAccent = colorScheme == .dark ? option.primaryDark : option.primaryLight
-                        let shape = RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.28)) {
-                                ThemeManager.shared.palette = option
-                            }
-                        } label: {
-                            HStack(spacing: 10) {
-                                Circle()
-                                    .fill(option.swatchGradient(for: colorScheme))
-                                    .frame(width: 30, height: 30)
-                                    .overlay(Circle().strokeBorder(Color.white.opacity(0.32), lineWidth: 0.8))
-                                    .overlay {
-                                        if isSelected {
-                                            Image(systemName: "checkmark")
-                                                .font(.caption2.weight(.bold))
-                                                .foregroundStyle(option.primaryButtonForeground(for: colorScheme))
-                                        }
-                                    }
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(option.title)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-                                    Text(option.tagline)
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-                                Spacer(minLength: 0)
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 10)
-                            .background(
-                                isSelected
-                                    ? optionAccent.opacity(colorScheme == .dark ? 0.18 : 0.10)
-                                    : Theme.palette.surface(for: .subtle, scheme: colorScheme),
-                                in: shape
-                            )
-                            .overlay(
-                                shape.strokeBorder(
-                                    isSelected
-                                        ? AnyShapeStyle(optionAccent.opacity(0.55))
-                                        : AnyShapeStyle(Theme.hairlineBorder(for: .subtle, scheme: colorScheme)),
-                                    lineWidth: isSelected ? 1.25 : 0.7
-                                )
-                            )
-                        }
-                        .buttonStyle(PressableButtonStyle())
-                        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
-                    }
+            HStack(spacing: 14) {
+                HStack(spacing: -8) {
+                    Circle().fill(Theme.backgroundColor).frame(width: 30, height: 30)
+                        .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                    Circle().fill(Theme.surfaceColor).frame(width: 30, height: 30)
+                        .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                    Circle().fill(Theme.accentColor).frame(width: 30, height: 30)
                 }
+                .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Warm charcoal")
+                        .font(Theme.headlineFont).foregroundStyle(Theme.textPrimary)
+                    Text("One calm dark theme. Mint marks what's tappable or playing.")
+                        .font(.caption).foregroundStyle(Theme.textSecondary)
+                }
+                Spacer(minLength: 0)
             }
         }
-        .sensoryFeedback(.selection, trigger: ThemeManager.shared.palette)
+        .accessibilityElement(children: .combine)
     }
 
     // MARK: - Audio, Model & Storage
@@ -568,7 +524,7 @@ struct AboutView: View {
         Card(style: .subtle) {
             VStack(alignment: .leading, spacing: 8) {
                 Label("Private & on-device", systemImage: "lock.shield.fill")
-                    .font(.system(.subheadline, design: .rounded).weight(.bold))
+                    .font(.system(.subheadline, design: .serif).weight(.bold))
                     .foregroundStyle(Theme.success(for: colorScheme))
                 Text("No account, no backend, no analytics. Only the one-time model download and URLs you explicitly extract touch the network. Only clone voices you own or have permission to use.")
                     .font(.caption)

@@ -26,6 +26,39 @@ final class AppState {
 
     var selectedTab: AppTab = .speak
     var presentPlayer = false
+
+    /// Direct action chosen on the Add tab; SpeakView executes it
+    /// immediately on arrival (paste / URL / file / scan / feed), so
+    /// Add never lands the user on a second menu.
+    enum PendingAddAction: Equatable {
+        case paste, url, file, scan, feed
+    }
+    var pendingAddAction: PendingAddAction?
+
+    /// Hoisted live reader: minimising the reader keeps playback going
+    /// in the mini-player instead of stopping it. The session text/title
+    /// identify the current document so reopening resumes in place and
+    /// only genuinely new text restarts generation.
+    let liveReader = LiveReaderPlayer()
+    var presentLiveReader = false
+    var liveReaderText = ""
+    var liveReaderTitle = ""
+    var liveReaderSettings: LiveReaderSettings?
+    @ObservationIgnored var onSaveLiveReader: ((URL) -> Void)?
+
+    var hasLiveReaderSession: Bool {
+        !liveReader.sentences.isEmpty && !liveReader.isFinished
+    }
+
+    func openLiveReader(text: String, title: String,
+                        settings: LiveReaderSettings,
+                        onSave: @escaping (URL) -> Void) {
+        liveReaderText = text
+        liveReaderTitle = title
+        liveReaderSettings = settings
+        onSaveLiveReader = onSave
+        presentLiveReader = true
+    }
     /// Populated by `pocketvoice://extract?url=...` deep links (e.g. Share Extension / Shortcuts).
     var pendingExtractURL: String?
     /// Populated by `pocketvoice://speak?text=...` deep links or Safari DOM extraction.

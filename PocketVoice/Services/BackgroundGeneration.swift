@@ -75,6 +75,11 @@ final class BackgroundGeneration {
         UNUserNotificationCenter.current().add(request)
     }
 
+    /// Explicit ask (onboarding): only prompts when undetermined.
+    func requestNotificationPermission() {
+        requestNotificationPermissionIfNeeded()
+    }
+
     private func requestNotificationPermissionIfNeeded() {
         let center = UNUserNotificationCenter.current()
         center.getNotificationSettings { settings in

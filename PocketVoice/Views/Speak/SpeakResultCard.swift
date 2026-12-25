@@ -35,7 +35,7 @@ struct SpeakResultCard: View {
                     VoiceAvatar(name: generatedVoiceName, size: 40, isCloned: generatedVoiceIsCloned)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(generatedSourceTitle ?? "Generated with \(generatedVoiceName)")
-                            .font(.system(.headline, design: .rounded).weight(.bold))
+                            .font(.system(.headline, design: .serif).weight(.bold))
                             .lineLimit(1)
                         Text([generatedVoiceName, generatedSourceDomain].compactMap { $0 }.joined(separator: " · "))
                             .font(.caption)
@@ -99,7 +99,7 @@ struct SpeakResultCard: View {
                             .background(
                                 isSpeakPreviewLoaded
                                     ? accent.opacity(colorScheme == .dark ? 0.18 : 0.11)
-                                    : Color(.tertiarySystemFill),
+                                    : Theme.elevatedColor,
                                 in: Circle()
                             )
                             .overlay(
@@ -129,7 +129,7 @@ struct SpeakResultCard: View {
                             .background(
                                 isSpeakPreviewLoaded
                                     ? accent.opacity(colorScheme == .dark ? 0.18 : 0.11)
-                                    : Color(.tertiarySystemFill),
+                                    : Theme.elevatedColor,
                                 in: Circle()
                             )
                             .overlay(

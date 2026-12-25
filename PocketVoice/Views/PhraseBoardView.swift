@@ -81,7 +81,7 @@ struct PhraseBoardView: View {
                 VoiceAvatar(name: appState.selectedVoice.name, size: 32, isCloned: appState.selectedVoice.isCloned)
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Quick phrases")
-                        .font(.system(.headline, design: .rounded).weight(.bold))
+                        .font(.system(.headline, design: .serif).weight(.bold))
                     Text("Speaking as \(appState.selectedVoice.name)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -115,12 +115,15 @@ struct PhraseBoardView: View {
             }
 
             if visiblePhrases.isEmpty {
-                Card(style: .subtle) {
+                Card(style: .standard) {
                     EmptyStateView(
                         systemImage: "text.bubble",
                         title: "No phrases here",
-                        message: "Tap Add to save phrases you can speak with a single tap offline."
-                    )
+                        message: "Save phrases you can speak with a single tap, offline.",
+                        actionTitle: "Add a phrase"
+                    ) {
+                        showAddSheet = true
+                    }
                 }
             } else {
                 LazyVGrid(columns: gridColumns, spacing: 10) {
@@ -193,7 +196,7 @@ struct PhraseBoardView: View {
                     Image(systemName: "trash")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
-                        .frame(width: 36, height: 44)
+                        .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)

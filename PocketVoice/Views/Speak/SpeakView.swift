@@ -62,7 +62,7 @@ struct SpeakView: View {
     @State private var showYouTubeHelp = false
     @State private var isScanningDocument = false
     @State private var isScanProcessing = false
-    @State private var showLiveReader = false
+    @State private var shareAutoListen = false
 
     private let maxCharacters = ArticleExtractor.maxCharacters
     private static let maxImportBytes = 2_000_000
@@ -165,6 +165,7 @@ struct SpeakView: View {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 14) {
                             ModelStatusView()
+                            continueListeningCard
                             topVoiceAndControlsRow
 
                             SpeakEditorCard(
@@ -199,7 +200,10 @@ struct SpeakView: View {
                                 onApplyStarter: { applyStarterPrompt($0) }
                             )
 
-                            controlsChipStrip
+                            if shareAutoListen {
+                                shareAutoListenBar
+                                    .transition(.opacity.combined(with: .move(edge: .top)))
+                            }
 
                             if showURLField {
                                 SpeakURLCard(
@@ -218,19 +222,9 @@ struct SpeakView: View {
                                 }
                             }
 
-                            if let undoDraft {
+                            if undoDraft != nil && !shareAutoListen {
                                 SpeakUndoBanner(
-                                    onUndo: {
-                                        undoClearTask?.cancel()
-                                        withAnimation {
-                                            text = undoDraft.text
-                                            urlText = undoDraft.urlText
-                                            extractedSource = undoDraft.extractedSource
-                                            importedTitle = undoDraft.importedTitle
-                                            importedSourceURL = undoDraft.importedSourceURL
-                                            self.undoDraft = nil
-                                        }
-                                    },
+                                    onUndo: { restoreUndoDraft() },
                                     onDismiss: {
                                         undoClearTask?.cancel()
                                         withAnimation { self.undoDraft = nil }
@@ -314,9 +308,9 @@ struct SpeakView: View {
                                 )
                             }
                         }
-                        .padding(.horizontal, 18)
+                        .padding(.horizontal, Theme.screenMargin)
                         .padding(.top, 8)
-                        .padding(.bottom, (appState.player.playingKey != nil || appState.liveStream.isActive) ? 88 : 28)
+                        .padding(.bottom, 28)
                         .animation(.spring(response: 0.35, dampingFraction: 0.85), value: generatedURL)
                         .animation(.easeInOut(duration: 0.22), value: isGenerating)
                         .animation(.easeInOut(duration: 0.22), value: showURLField)
@@ -362,21 +356,6 @@ struct SpeakView: View {
                     Spacer()
                     Button("Done") { isKeyboardFocused = false }
                 }
-            }
-            .fullScreenCover(isPresented: $showLiveReader) {
-                LiveReaderView(
-                    text: trimmedText,
-                    title: activeSourceTitle ?? "Generated speech",
-                    initialSettings: LiveReaderSettings(
-                        voice: appState.selectedVoice,
-                        secondVoice: resolvedDialogueVoice,
-                        controls: voiceControls,
-                        expressiveness: appState.engine.expressiveness,
-                        dialogue: dialogueMode
-                    ),
-                    onSave: { fileURL in handleLiveReaderSave(fileURL) }
-                )
-                .environment(appState)
             }
             .sheet(isPresented: $showControlsSheet) {
                 SpeakControlsSheet(
@@ -477,6 +456,7 @@ struct SpeakView: View {
                 if appState.engine.modelState == .notPrepared {
                     Task { await appState.engine.prepare() }
                 }
+                consumePendingAddAction()
             }
             .onDisappear {
                 undoClearTask?.cancel()
@@ -493,6 +473,9 @@ struct SpeakView: View {
             .onChange(of: appState.pendingSpeakText) { _, _ in
                 consumePendingDeepLink()
             }
+            .onChange(of: appState.pendingAddAction) { _, _ in
+                consumePendingAddAction()
+            }
             .onChange(of: text) { _, newValue in
                 if let source = extractedSource, newValue != source.text {
                     // Keep article metadata with the edited draft.
@@ -506,6 +489,208 @@ struct SpeakView: View {
             .onChange(of: importedTitle) { _, _ in draftStore.scheduleSave(currentDraft) }
             .onChange(of: importedSourceURL) { _, _ in draftStore.scheduleSave(currentDraft) }
             .sensoryFeedback(.success, trigger: savedToLibrary) { _, newValue in newValue }
+        }
+    }
+
+
+    // MARK: - Continue listening
+
+    private var continueClip: LibraryClip? {
+        let downloaded = appState.libraryStore.clips
+            .filter(\.isDownloaded)
+            .sorted { $0.createdAt > $1.createdAt }
+        let resumable = downloaded.first { clip in
+            guard clip.lastPosition > 5 else { return false }
+            if let duration = clip.durationSeconds, duration > 0 {
+                return clip.lastPosition < duration - 5
+            }
+            return true
+        }
+        return resumable ?? downloaded.first
+    }
+
+    @ViewBuilder
+    private var continueListeningCard: some View {
+        if let clip = continueClip, appState.player.playingKey != clip.id.uuidString {
+            let isResumable = clip.lastPosition > 5
+            let fraction: Double? = clip.durationSeconds.flatMap { duration in
+                duration > 0 ? min(1, max(0, clip.lastPosition / duration)) : nil
+            }
+            Card(style: .hero, padding: 16) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 12) {
+                        Button { playContinueClip(clip, openPlayer: false) } label: {
+                            Image(systemName: "play.fill")
+                                .font(.title3.weight(.semibold))
+                                .foregroundStyle(Theme.onAccent)
+                                .frame(width: 52, height: 52)
+                                .background(Theme.accentColor, in: Circle())
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(PressableButtonStyle())
+                        .accessibilityLabel(isResumable
+                            ? "Resume \(clip.displayTitle) at \(PocketFormatters.time(clip.lastPosition))"
+                            : "Play \(clip.displayTitle)")
+
+                        Button { playContinueClip(clip, openPlayer: true) } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(isResumable ? "Continue listening" : "Listen again")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Theme.accentColor)
+                                Text(clip.displayTitle)
+                                    .font(Theme.headlineFont)
+                                    .foregroundStyle(Theme.textPrimary)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+                                Text(continueSubtitle(clip))
+                                    .font(.caption)
+                                    .foregroundStyle(Theme.textSecondary)
+                                    .lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("\(clip.displayTitle), \(continueSubtitle(clip))")
+                        .accessibilityHint("Opens the full player")
+                    }
+                    if let fraction, isResumable {
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(Theme.hairline)
+                                Capsule().fill(Theme.accentColor)
+                                    .frame(width: max(0, geo.size.width * fraction))
+                            }
+                        }
+                        .frame(height: 3)
+                        .accessibilityLabel("Playback progress \(Int((fraction * 100).rounded())) percent")
+                    }
+                }
+            }
+        }
+    }
+
+    private func continueSubtitle(_ clip: LibraryClip) -> String {
+        var parts = [clip.voiceName]
+        if let duration = clip.durationSeconds, duration > 0 {
+            let remaining = max(0, duration - clip.lastPosition)
+            parts.append(clip.lastPosition > 5
+                ? "\(PocketFormatters.time(remaining)) left"
+                : PocketFormatters.time(duration))
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func playContinueClip(_ clip: LibraryClip, openPlayer: Bool) {
+        appState.player.play(
+            url: appState.libraryStore.url(for: clip),
+            key: clip.id.uuidString,
+            title: clip.displayTitle,
+            subtitle: clip.voiceName,
+            startAt: clip.lastPosition,
+            text: clip.text,
+            preferredRate: clip.preferredRate,
+            paragraphTimings: clip.paragraphTimings
+        )
+        if openPlayer { appState.presentPlayer = true }
+    }
+
+    // MARK: - Share import auto-listen
+
+    private var shareAutoListenBar: some View {
+        Card(style: .hero, padding: 14) {
+            HStack(spacing: 12) {
+                Image(systemName: "square.and.arrow.down")
+                    .font(.title3)
+                    .foregroundStyle(Theme.textSecondary)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(isExtracting ? "Extracting shared link…" : "Shared article ready")
+                        .font(.headline).foregroundStyle(Theme.textPrimary)
+                    Text(activeSourceTitle ?? "Listen now, or keep editing below.")
+                        .font(.caption).foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+                if undoDraft != nil {
+                    Button("Undo") { restoreUndoDraft() }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                        .frame(minWidth: 44, minHeight: Theme.minTouchTarget)
+                        .accessibilityLabel("Undo share import and restore previous draft")
+                }
+                Button {
+                    shareAutoListen = false
+                    isKeyboardFocused = false
+                    startGeneration()
+                } label: {
+                    Label("Listen", systemImage: "play.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.onAccent)
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: Theme.minTouchTarget)
+                        .background(Theme.accentColor, in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(PressableButtonStyle())
+                .disabled(isExtracting || trimmedText.isEmpty)
+                .opacity(isExtracting || trimmedText.isEmpty ? 0.5 : 1)
+                .accessibilityLabel("Listen to shared article now")
+                Button {
+                    shareAutoListen = false
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.textSecondary)
+                        .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss shared article bar")
+            }
+        }
+    }
+
+    private func restoreUndoDraft() {
+        guard let undoDraft else { return }
+        undoClearTask?.cancel()
+        shareAutoListen = false
+        withAnimation {
+            text = undoDraft.text
+            urlText = undoDraft.urlText
+            extractedSource = undoDraft.extractedSource
+            importedTitle = undoDraft.importedTitle
+            importedSourceURL = undoDraft.importedSourceURL
+            self.undoDraft = nil
+        }
+    }
+
+    /// Snapshot the current draft before a share import replaces it, so
+    /// the auto-listen bar can offer a one-tap Undo.
+    private func snapshotDraftForShareUndo() -> SpeakDraftSnapshot? {
+        guard !trimmedText.isEmpty else { return nil }
+        return SpeakDraftSnapshot(
+            text: text, urlText: urlText, extractedSource: extractedSource,
+            importedTitle: importedTitle, importedSourceURL: importedSourceURL)
+    }
+
+    // MARK: - Add tab direct actions
+
+    private func consumePendingAddAction() {
+        guard let action = appState.pendingAddAction else { return }
+        appState.pendingAddAction = nil
+        switch action {
+        case .paste: pasteFromClipboard()
+        case .url:
+            withAnimation { showURLField = true }
+            isKeyboardFocused = true
+        case .file:
+            subtitleImportOnly = false
+            isImportingText = true
+        case .scan: isScanningDocument = true
+        case .feed:
+            feedImportInitialURL = nil
+            showFeedImport = true
         }
     }
 
@@ -609,59 +794,6 @@ struct SpeakView: View {
         }
     }
 
-    // MARK: - Active Controls Chip Strip
-
-    private var controlsChipStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                QuickActionChip(
-                    title: appState.engine.expressiveness.title,
-                    systemImage: "waveform.path.ecg",
-                    isActive: appState.engine.expressiveness != .natural
-                ) {
-                    showControlsSheet = true
-                }
-                QuickActionChip(
-                    title: "Polish: \(selectedPolish.title)",
-                    systemImage: "wand.and.stars",
-                    isActive: selectedPolish != .off
-                ) {
-                    showControlsSheet = true
-                }
-                QuickActionChip(
-                    title: (!voiceControls.isDefault)
-                        ? "\(PocketFormatters.speed(Float(voiceSpeed))) · \(voicePitch == 0 ? "0 st" : String(format: "%+.0f st", voicePitch))"
-                        : "Speed & pitch",
-                    systemImage: "gauge.with.dots.needle.50percent",
-                    isActive: !voiceControls.isDefault
-                ) {
-                    showControlsSheet = true
-                }
-                if dialogueMode {
-                    QuickActionChip(
-                        title: "Dialogue: \(resolvedDialogueVoice.name)",
-                        systemImage: "person.2.wave.2.fill",
-                        isActive: true
-                    ) {
-                        showControlsSheet = true
-                    }
-                }
-                QuickActionChip(
-                    title: streamWhileGenerating && !usesVoiceControls ? "Live on" : "Live off",
-                    systemImage: streamWhileGenerating && !usesVoiceControls ? "dot.radiowaves.left.and.right" : "wave.3.left",
-                    isActive: streamWhileGenerating && !usesVoiceControls
-                ) {
-                    if usesVoiceControls {
-                        showControlsSheet = true
-                    } else {
-                        streamWhileGenerating.toggle()
-                    }
-                }
-                .sensoryFeedback(.selection, trigger: streamWhileGenerating)
-            }
-        }
-    }
-
     // MARK: - Helpers & Actions
 
     private func resolvedGeneratedURL(fallback: URL) -> URL {
@@ -734,6 +866,7 @@ struct SpeakView: View {
         clearGeneratedResult()
         undoClearTask?.cancel()
         draftStore.clear()
+        shareAutoListen = false
         withAnimation {
             text = ""
             urlText = ""
@@ -1103,7 +1236,18 @@ struct SpeakView: View {
             appState.liveStream.stop()
             errorMessage = nil
             retryAction = nil
-            showLiveReader = true
+            appState.openLiveReader(
+                text: trimmedText,
+                title: activeSourceTitle ?? "Generated speech",
+                settings: LiveReaderSettings(
+                    voice: appState.selectedVoice,
+                    secondVoice: resolvedDialogueVoice,
+                    controls: voiceControls,
+                    expressiveness: appState.engine.expressiveness,
+                    dialogue: dialogueMode
+                ),
+                onSave: { fileURL in handleLiveReaderSave(fileURL) }
+            )
             return
         }
         generationTask?.cancel()
@@ -1195,6 +1339,7 @@ struct SpeakView: View {
     @discardableResult
     private func consumePendingDeepLink() -> Bool {
         if let pendingURL = appState.pendingExtractURL {
+            let previousDraft = snapshotDraftForShareUndo()
             appState.pendingExtractURL = nil
             appState.pendingSpeakTitle = nil
             appState.pendingSpeakSourceURL = nil
@@ -1204,10 +1349,13 @@ struct SpeakView: View {
             appState.liveStream.stop()
             urlText = pendingURL
             showURLField = true
+            undoDraft = previousDraft
+            shareAutoListen = true
             startExtraction(from: pendingURL)
             return true
         }
         if let pendingText = appState.pendingSpeakText {
+            let previousDraft = snapshotDraftForShareUndo()
             let pendingTitle = appState.pendingSpeakTitle
             let pendingSourceURL = appState.pendingSpeakSourceURL
             appState.pendingSpeakText = nil
@@ -1221,7 +1369,6 @@ struct SpeakView: View {
             isImportingDocument = false
             errorMessage = nil
             retryAction = nil
-            undoDraft = nil
             undoClearTask?.cancel()
             clearGeneratedResult()
             let wasTruncated = pendingText.count > maxCharacters
@@ -1235,6 +1382,8 @@ struct SpeakView: View {
                 importedSourceURL = pendingSourceURL
                 noticeMessage = wasTruncated ? "Shared text was shortened to \(maxCharacters.formatted()) characters." : nil
             }
+            undoDraft = previousDraft
+            shareAutoListen = true
             return true
         }
         return false

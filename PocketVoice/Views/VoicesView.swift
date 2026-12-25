@@ -45,7 +45,7 @@ struct VoicesView: View {
                             )
                         }
                     }
-                    .padding(.horizontal, 18)
+                    .padding(.horizontal, Theme.screenMargin)
                     .padding(.top, 8)
                     .padding(.bottom, 28)
                     .animation(.easeInOut(duration: 0.2), value: segment)

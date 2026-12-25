@@ -238,6 +238,13 @@ final class LiveReaderPlayer {
         sentenceVersions.removeAll()
         sentenceGenerationTokens.removeAll()
         clearSleepTimer(restoreVolume: false)
+        // A stopped reader has no session: the mini-player hides and the
+        // next open starts fresh. (Minimising never calls stop().)
+        sentences = []
+        states = [:]
+        currentIndex = 0
+        positionInSentence = 0
+        isFinished = false
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
     }
 
