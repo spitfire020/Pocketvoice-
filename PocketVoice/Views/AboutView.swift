@@ -127,7 +127,7 @@ struct AboutView: View {
     private var appearanceCard: some View {
         Card(style: .standard) {
             HStack(spacing: 14) {
-                HStack(spacing: -8) {
+                HStack(spacing: 6) {
                     Circle().fill(Theme.backgroundColor).frame(width: 30, height: 30)
                         .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
                     Circle().fill(Theme.surfaceColor).frame(width: 30, height: 30)

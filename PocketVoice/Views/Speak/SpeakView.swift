@@ -519,6 +519,15 @@ struct SpeakView: View {
             Card(style: .hero, padding: 16) {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 12) {
+                        Text(String(clip.displayTitle.prefix(1)).uppercased())
+                            .font(.system(.title3, design: .serif).weight(.bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 52, height: 52)
+                            .background(Theme.coverGradient(seed: clip.displayTitle),
+                                        in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(Theme.hairline, lineWidth: 0.75))
+                            .accessibilityHidden(true)
                         Button { playContinueClip(clip, openPlayer: false) } label: {
                             Image(systemName: "play.fill")
                                 .font(.title3.weight(.semibold))

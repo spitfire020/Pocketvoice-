@@ -227,6 +227,7 @@ struct LibraryView: View {
                         }
                     } label: {
                         Image(systemName: "ellipsis.circle")
+                            .foregroundStyle(Theme.textPrimary)
                     }
                     .accessibilityLabel("Queue and sort clips")
                 }
@@ -438,7 +439,7 @@ struct LibraryView: View {
                     } label: {
                         ZStack {
                             Circle()
-                                .fill(isPlayingThis ? Theme.accentColor : Theme.elevatedColor)
+                                .fill(isPlayingThis ? Theme.accentColor : Theme.coverColor(seed: clip.displayTitle))
                                 .frame(width: 48, height: 48)
                                 .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
                             if isBusy {
@@ -446,7 +447,7 @@ struct LibraryView: View {
                             } else if clip.isDownloaded {
                                 Image(systemName: isPlayingThis ? "pause.fill" : "play.fill")
                                     .font(.subheadline.weight(.bold))
-                                    .foregroundStyle(isPlayingThis ? Theme.onAccent : accent)
+                                    .foregroundStyle(isPlayingThis ? Theme.onAccent : Color.white)
                             } else {
                                 Image(systemName: "arrow.down")
                                     .font(.subheadline.weight(.bold))

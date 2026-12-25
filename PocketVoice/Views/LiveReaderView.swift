@@ -42,6 +42,10 @@ struct LiveReaderView: View {
     /// the mini-player; only Stop (header menu / mini-player) ends it.
     private var reader: LiveReaderPlayer { appState.liveReader }
     @State private var wasPlayingBeforeVoicePreview = false
+    /// Zero-chrome: header/dock fade while playing; tap text or the
+    /// floating button to bring them back. Pausing always shows them.
+    @State private var chromeVisible = true
+    @State private var chromeTask: Task<Void, Never>?
     @State private var settings: LiveReaderSettings
     @State private var showSettings = false
     @State private var showAppearance = false
@@ -116,18 +120,55 @@ struct LiveReaderView: View {
                 }
                 VStack(spacing: 0) {
                     header
+                        .opacity(chromeVisible ? 1 : 0)
+                        .allowsHitTesting(chromeVisible)
                     // Text gets 82-88% of the height; dock floats over the rest.
                     if reader.sentences.isEmpty { emptyState.frame(height: geo.size.height * 0.86) } else { sentenceList.frame(height: geo.size.height * 0.86) }
                     Spacer(minLength: 0)
                 }
                 VStack(spacing: 8) {
                     if showHint && !hintSeen { hintPill }
-                    if !followPlayback { followPill }
+                    if !followPlayback && chromeVisible { followPill }
                     if showSearch { searchBar }
                     dock
+                        .opacity(chromeVisible ? 1 : 0)
+                        .allowsHitTesting(chromeVisible)
+                }
+                if !chromeVisible {
+                    // Zero-chrome residue: progress hairline + one
+                    // thumb-reachable button to restore controls.
+                    VStack {
+                        Spacer()
+                        HStack {
+                            GeometryReader { geo in
+                                ZStack(alignment: .leading) {
+                                    Capsule().fill(Theme.hairline)
+                                    Capsule().fill(Theme.accentColor)
+                                        .frame(width: geo.size.width * reader.playedFraction)
+                                }
+                            }
+                            .frame(height: 3)
+                            .accessibilityHidden(true)
+                            Button { showChrome() } label: {
+                                Image(systemName: "slider.horizontal.3")
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(Theme.textPrimary)
+                                    .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
+                                    .background(Theme.surfaceColor.opacity(0.85), in: Circle())
+                                    .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Show reader controls")
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 14)
+                    }
+                    .transition(.opacity)
                 }
                 .padding(.horizontal, 12)
                 .padding(.bottom, 10)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: chromeVisible)
                 .animation(reduceMotion ? nil : .spring(duration: 0.35), value: followPlayback)
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: showHint)
             }
@@ -145,6 +186,16 @@ struct LiveReaderView: View {
                 appState.player.stop()
                 appState.liveStream.stop()
                 reader.start(text: text, title: title, settings: settings, engine: appState.engine)
+                if appState.liveReaderResumeSentence > 0 {
+                    reader.seek(toSentence: min(appState.liveReaderResumeSentence,
+                                                 max(0, reader.sentences.count - 1)),
+                                autoplay: !appState.liveReaderResumePaused)
+                }
+                if appState.liveReaderResumePaused {
+                    reader.pause()
+                }
+                appState.liveReaderResumeSentence = 0
+                appState.liveReaderResumePaused = false
             }
             chapters = ReaderContents.chapters(
                 text: text, sentences: reader.sentences.map(\.text))
@@ -157,12 +208,22 @@ struct LiveReaderView: View {
                 readerRef.handleRemoteCommand(action)
             }
             if !hintSeen { showHint = true; DispatchQueue.main.asyncAfter(deadline: .now() + 4) { showHint = false; hintSeen = true } }
+            if reader.isPlaying { scheduleChromeFade() }
         }
         .onDisappear {
             // Minimise, not stop: playback continues in the mini-player
             // and lock-screen commands stay routed to this reader.
         }
         .onChange(of: searchQuery) { _, _ in recomputeSearchMatches() }
+        .onChange(of: reader.currentIndex) { _, index in
+            appState.persistLastDocument(sentence: index)
+        }
+        .onChange(of: reader.isFinished) { _, finished in
+            if finished { appState.clearLastDocument() }
+        }
+        .onChange(of: reader.isPlaying) { _, playing in
+            if playing { scheduleChromeFade() } else { showChrome() }
+        }
         .sheet(isPresented: $showSettings) {
             settingsSheet
                 .presentationDetents([.large, .medium])
@@ -195,6 +256,16 @@ struct LiveReaderView: View {
             .accessibilityLabel("Minimise reader")
             .accessibilityHint("Playback continues in the mini-player")
 
+            // Ambient cover tile tinted from the document title.
+            Text(String(title.prefix(1)).uppercased())
+                .font(.system(.headline, design: .serif).weight(.bold))
+                .foregroundStyle(.white)
+                .frame(width: 40, height: 40)
+                .background(Theme.coverGradient(seed: title),
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Theme.hairline, lineWidth: 0.75))
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
                     .font(Theme.headlineFont)
@@ -299,6 +370,9 @@ struct LiveReaderView: View {
                 .padding(.vertical, 12)
                 .padding(.bottom, 120)
             }
+            .simultaneousGesture(TapGesture().onEnded {
+                if !chromeVisible { showChrome() }
+            })
             .environment(\.openURL, OpenURLAction { url in
                 guard url.scheme == "pocketvoice-sentence",
                       let id = Int(url.host ?? "") else { return .systemAction }
@@ -387,7 +461,7 @@ struct LiveReaderView: View {
             piece[full].link = URL(string: "pocketvoice-sentence://\(sentence.id)")
             piece[full].foregroundColor = sentenceForeground(isCurrent: isCurrent, isPlayed: isPlayed)
             if isCurrent && appearance.highlightMode != .off {
-                piece[full].backgroundColor = accent.opacity(0.22)
+                piece[full].backgroundColor = accent.opacity(0.13)
             }
             if bookmarkedIndices.contains(sentence.id) {
                 piece[full].underlineStyle = .single
@@ -413,7 +487,7 @@ struct LiveReaderView: View {
                        fraction < Double(end) / Double(totalChars) + 0.02,
                        let range = attributedRange(in: piece, text: sentence.text,
                                                    startOffset: start, endOffset: end) {
-                        piece[range].backgroundColor = accent.opacity(0.5)
+                        piece[range].backgroundColor = accent.opacity(0.38)
                         piece[range].font = readerFont.weight(.semibold)
                         break
                     }
@@ -500,6 +574,28 @@ struct LiveReaderView: View {
         ContentUnavailableView("Nothing to read", systemImage: "text.book.closed",
             description: Text(reader.isBuffering ? "Preparing your text…" : "Add some text and tap Generate."))
     }
+    private func showChrome() {
+        chromeTask?.cancel()
+        chromeTask = nil
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) {
+            chromeVisible = true
+        }
+        if reader.isPlaying { scheduleChromeFade() }
+    }
+
+    private func scheduleChromeFade() {
+        chromeTask?.cancel()
+        chromeTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard !Task.isCancelled, reader.isPlaying,
+                  !showSettings, !showAppearance, !showContents, !showSearch,
+                  scrubPreviewIndex == nil else { return }
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.4)) {
+                chromeVisible = false
+            }
+        }
+    }
+
     private func haptic() {
         #if canImport(UIKit)
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -526,7 +622,7 @@ struct LiveReaderView: View {
 
                 Button { haptic(); reader.togglePlayPause() } label: {
                     ZStack {
-                        Circle().fill(Theme.accentColor).frame(width: 56, height: 56)
+                        Circle().fill(Theme.accentColor).frame(width: 64, height: 64)
                         if reader.isBuffering {
                             ProgressView().tint(Theme.onAccent)
                         } else {
@@ -584,15 +680,11 @@ struct LiveReaderView: View {
                     HStack(spacing: 6) {
                         VoiceAvatar(name: settings.voice.name, size: 28,
                                     isCloned: settings.voice.isCloned)
-                        VStack(alignment: .leading, spacing: 0) {
-                            Text("Voice")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(Theme.textSecondary)
-                            Text(settings.voice.name)
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(Theme.textPrimary)
-                                .lineLimit(1)
-                        }
+                        Text(settings.voice.name)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                         Image(systemName: "chevron.up")
                             .font(.caption2.weight(.bold))
                             .foregroundStyle(Theme.textSecondary)
@@ -814,8 +906,44 @@ struct LiveReaderView: View {
     /// Three zones: played (accent), generated-but-unplayed (accent 35%),
     /// ungenerated (grey). Dragging snaps to sentence boundaries; seeking
     /// beyond the frontier prioritises generation there.
+    /// Fraction of total duration at a sentence boundary (document map).
+    private func fraction(atSentence index: Int) -> Double {
+        guard reader.totalDuration > 0, index > 0 else { return 0 }
+        let elapsed = reader.sentences.indices.prefix(index)
+            .reduce(0) { $0 + reader.duration(of: $1) }
+        return min(1, elapsed / reader.totalDuration)
+    }
+
+    private var paragraphStartIndices: [Int] {
+        var seen = Set<Int>()
+        return reader.sentences.compactMap { sentence in
+            seen.insert(sentence.paragraphIndex).inserted ? sentence.id : nil
+        }
+    }
+
     private var scrubber: some View {
         VStack(spacing: 4) {
+            if let preview = scrubPreviewIndex, reader.sentences.indices.contains(preview) {
+                // Document-map preview: where you will land.
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(chapters.last(where: { $0.sentenceIndex <= preview })?.title
+                         ?? "Sentence \(preview + 1) of \(reader.sentences.count)")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(Theme.accentColor)
+                        .lineLimit(1)
+                    Text(reader.sentences[preview].text)
+                        .font(.system(.caption, design: .serif))
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(2)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Theme.elevatedColor,
+                            in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
+                .transition(.opacity)
+                .accessibilityHidden(true)
+            }
             GeometryReader { geo in
                 let width = geo.size.width
                 let played = reader.playedFraction
@@ -826,7 +954,20 @@ struct LiveReaderView: View {
                         : 0
                 }
                 ZStack(alignment: .leading) {
-                    Capsule().fill(Color.secondary.opacity(0.25))
+                    Capsule().fill(Theme.hairline)
+                    // Document map: paragraph ticks, taller chapter ticks.
+                    ForEach(paragraphStartIndices, id: \.self) { index in
+                        Rectangle()
+                            .fill(Theme.textHint.opacity(0.7))
+                            .frame(width: 1.5, height: 8)
+                            .offset(x: width * fraction(atSentence: index))
+                    }
+                    ForEach(chapters) { chapter in
+                        Rectangle()
+                            .fill(Theme.textPrimary)
+                            .frame(width: 2, height: 12)
+                            .offset(x: width * fraction(atSentence: chapter.sentenceIndex))
+                    }
                     Capsule().fill(accent.opacity(0.35))
                         .frame(width: width * generated)
                     Capsule().fill(accent)
@@ -837,7 +978,7 @@ struct LiveReaderView: View {
                         .frame(width: 16, height: 16)
                         .offset(x: max(0, min(width - 16, width * (previewFraction ?? played) - 8)))
                 }
-                .frame(height: scrubPreviewIndex == nil ? 6 : 10)
+                .frame(height: scrubPreviewIndex == nil ? 4 : 8)
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: scrubPreviewIndex == nil)
                 .contentShape(Rectangle().inset(by: -12))
                 .gesture(

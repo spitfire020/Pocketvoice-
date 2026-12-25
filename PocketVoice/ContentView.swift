@@ -31,7 +31,13 @@ struct ContentView: View {
                         text: appState.liveReaderText,
                         title: appState.liveReaderTitle,
                         initialSettings: settings,
-                        onSave: { url in appState.onSaveLiveReader?(url) }
+                        onSave: { url in
+                            if let onSave = appState.onSaveLiveReader {
+                                onSave(url)
+                            } else {
+                                appState.saveResumedReaderFile(url)
+                            }
+                        }
                     )
                     .environment(appState)
                 }
@@ -44,6 +50,12 @@ struct ContentView: View {
             ) {
                 OnboardingView { hasSeenOnboarding = true }
                     .environment(appState)
+            }
+            .task {
+                // Book-first: reopen the last document, paused in place.
+                if hasSeenOnboarding {
+                    appState.resumeLastDocumentIfNeeded()
+                }
             }
             .alert(
                 "Something went wrong",
@@ -253,16 +265,16 @@ struct NowPlayingBar: View {
                             .font(.system(size: 9, weight: .semibold, design: .serif))
                             .foregroundStyle(Theme.textPrimary)
                             .lineLimit(2)
-                        Rectangle().fill(Theme.hairline).frame(height: 0.75)
+                        Rectangle().fill(Color.white.opacity(0.35)).frame(height: 0.75)
                         Text(subtitle)
                             .font(.system(size: 8))
-                            .foregroundStyle(Theme.textSecondary)
+                            .foregroundStyle(Color.white.opacity(0.75))
                             .lineLimit(2)
                         Spacer(minLength: 0)
                     }
                     .padding(7)
                     .frame(width: 56, height: 56, alignment: .topLeading)
-                    .background(Theme.elevatedColor,
+                    .background(Theme.coverGradient(seed: title),
                                 in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .strokeBorder(Theme.hairline, lineWidth: 0.75))
@@ -417,16 +429,9 @@ struct AddHubView: View {
                 AppBackground()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
-                        SectionTitle(title: "Listen to something",
+                        shareHero
+                        SectionTitle(title: "Or bring it in",
                                      subtitle: "One tap starts it — no extra steps.")
-                        actionRow(icon: "doc.on.clipboard", title: "Paste",
-                                  subtitle: "Text or a link from your clipboard") {
-                            go(.paste)
-                        }
-                        actionRow(icon: "link", title: "Link",
-                                  subtitle: "Extract an article from a URL") {
-                            go(.url)
-                        }
                         actionRow(icon: "doc.text", title: "File",
                                   subtitle: "PDF, EPUB, DOCX, text or subtitles") {
                             go(.file)
@@ -459,6 +464,49 @@ struct AddHubView: View {
                 }
             }
             .navigationTitle("Add")
+        }
+    }
+
+    /// Share-first hero: the fastest path is Safari Share → PocketVoice,
+    /// then Listen. Paste is the one-tap equivalent already on-device.
+    private var shareHero: some View {
+        Card(style: .hero, padding: 18) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 12) {
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.title2.weight(.semibold))
+                        .foregroundStyle(Theme.accentColor)
+                        .frame(width: 52, height: 52)
+                        .background(Theme.elevatedColor, in: Circle())
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Share it, hear it")
+                            .font(Theme.titleFont(.title3)).foregroundStyle(Theme.textPrimary)
+                        Text("In Safari, tap Share → PocketVoice. "
+                             + "The article arrives ready — tap Listen.")
+                            .font(.subheadline).foregroundStyle(Theme.textSecondary)
+                    }
+                }
+                HStack(spacing: 10) {
+                    PrimaryButton(title: "Paste & listen", systemImage: "doc.on.clipboard") {
+                        go(.paste)
+                    }
+                    Button { go(.url) } label: {
+                        Label("Link", systemImage: "link")
+                            .font(.headline.weight(.semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                            .padding(.horizontal, 16)
+                            .frame(minHeight: 52)
+                            .background(Theme.elevatedColor,
+                                        in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
+                                .strokeBorder(Theme.hairline, lineWidth: 0.75))
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(PressableButtonStyle())
+                    .accessibilityLabel("Extract an article from a link")
+                }
+            }
         }
     }
 
@@ -503,6 +551,47 @@ struct AddHubView: View {
 /// Listening/library stats on the shared theme, with a CTA when empty.
 struct StatsView: View {
     @Environment(AppState.self) private var appState
+    @AppStorage("weeklyListeningGoalDays") private var weeklyGoalDays = 5
+
+    private static let dayFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter
+    }()
+
+    private var streak: Int {
+        let days = appState.listeningDays
+        var count = 0
+        var date = Date()
+        // Today not yet listened doesn't break yesterday's streak.
+        if !days.contains(Self.dayFormatter.string(from: date)) {
+            date = Calendar.current.date(byAdding: .day, value: -1, to: date) ?? date
+        }
+        while days.contains(Self.dayFormatter.string(from: date)) {
+            count += 1
+            guard let previous = Calendar.current.date(byAdding: .day, value: -1, to: date)
+            else { break }
+            date = previous
+        }
+        return count
+    }
+
+    private var weekDays: [(label: String, listened: Bool, isToday: Bool)] {
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        let weekday = calendar.component(.weekday, from: today) // 1 = Sunday
+        let mondayOffset = (weekday + 5) % 7
+        let monday = calendar.date(byAdding: .day, value: -mondayOffset, to: today) ?? today
+        let labels = ["M", "T", "W", "T", "F", "S", "S"]
+        return (0..<7).map { offset in
+            let date = calendar.date(byAdding: .day, value: offset, to: monday) ?? monday
+            return (labels[offset],
+                    appState.listeningDays.contains(Self.dayFormatter.string(from: date)),
+                    calendar.isDate(date, inSameDayAs: today))
+        }
+    }
+
+    private var listenedThisWeek: Int { weekDays.filter(\.listened).count }
 
     private var clips: [LibraryClip] { appState.libraryStore.clips }
     private var totalSeconds: Double { clips.compactMap(\.durationSeconds).reduce(0, +) }
@@ -519,6 +608,7 @@ struct StatsView: View {
                 AppBackground()
                 ScrollView {
                     VStack(spacing: 12) {
+                        streakCard
                         HStack(spacing: 12) {
                             statCard(value: "\(clips.count)",
                                      label: clips.count == 1 ? "Saved clip" : "Saved clips",
@@ -553,6 +643,57 @@ struct StatsView: View {
                 }
             }
             .navigationTitle("Stats")
+        }
+    }
+
+    private var streakCard: some View {
+        Card(style: .hero, padding: 16) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 12) {
+                    Image(systemName: "flame.fill")
+                        .font(.title2)
+                        .foregroundStyle(streak > 0 ? Theme.accentColor : Theme.textHint)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(streak == 1 ? "1-day streak" : "\(streak)-day streak")
+                            .font(Theme.headlineFont).foregroundStyle(Theme.textPrimary)
+                        Text(listenedThisWeek >= weeklyGoalDays
+                             ? "Weekly goal reached — \(listenedThisWeek) of \(weeklyGoalDays) days."
+                             : "\(listenedThisWeek) of \(weeklyGoalDays) listening days this week.")
+                            .font(.caption).foregroundStyle(Theme.textSecondary)
+                    }
+                    Spacer(minLength: 0)
+                }
+                HStack(spacing: 8) {
+                    ForEach(Array(weekDays.enumerated()), id: \.offset) { _, day in
+                        VStack(spacing: 4) {
+                            Circle()
+                                .fill(day.listened ? Theme.accentColor : Theme.elevatedColor)
+                                .frame(width: 30, height: 30)
+                                .overlay(Circle().strokeBorder(
+                                    day.isToday ? Theme.textPrimary : Theme.hairline,
+                                    lineWidth: day.isToday ? 1.5 : 0.75))
+                                .overlay {
+                                    if day.listened {
+                                        Image(systemName: "checkmark")
+                                            .font(.caption2.weight(.bold))
+                                            .foregroundStyle(Theme.onAccent)
+                                    }
+                                }
+                            Text(day.label)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(day.isToday ? Theme.textPrimary : Theme.textSecondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .accessibilityLabel("\(day.label)\(day.isToday ? ", today" : "")\(day.listened ? ", listened" : "")")
+                    }
+                }
+                Stepper(value: $weeklyGoalDays, in: 1...7) {
+                    Text("Goal: listen \(weeklyGoalDays) \(weeklyGoalDays == 1 ? "day" : "days") a week")
+                        .font(.subheadline).foregroundStyle(Theme.textPrimary)
+                }
+                .accessibilityLabel("Weekly listening goal, \(weeklyGoalDays) days")
+            }
         }
     }
 
@@ -681,7 +822,7 @@ struct OnboardingView: View {
                     .background(Theme.elevatedColor, in: Circle())
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Know when speech is ready")
+                    Text("Know when it's ready")
                         .font(.headline).foregroundStyle(Theme.textPrimary)
                     Text("Long articles generate in the background. "
                          + "We'll nudge you when one finishes.")

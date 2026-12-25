@@ -128,10 +128,33 @@ enum Theme {
     }
     static func gradient(for scheme: ColorScheme) -> LinearGradient { gradient }
 
-    /// Voice avatars are neutral now; mint appears only for selection.
+    /// Ambient cover colour: a muted, book-cloth tone derived from the
+    /// document or voice name. It tints covers/orbs only — mint stays
+    /// the interactive/playing signal.
+    static func coverColor(seed: String) -> Color {
+        let palette: [(Double, Double, Double)] = [
+            (0.45, 0.32, 0.22), // terracotta cloth
+            (0.32, 0.42, 0.34), // sage
+            (0.30, 0.38, 0.52), // dusty blue
+            (0.44, 0.34, 0.48), // plum
+            (0.52, 0.42, 0.24), // ochre
+            (0.28, 0.44, 0.46), // deep teal
+            (0.50, 0.30, 0.34), // burgundy
+            (0.36, 0.36, 0.30), // olive stone
+        ]
+        let index = abs(seed.unicodeScalars.reduce(0) { $0 + Int($1.value) * 31 }) % palette.count
+        let (r, g, b) = palette[index]
+        return Color(red: r, green: g, blue: b)
+    }
+
+    static func coverGradient(seed: String) -> LinearGradient {
+        let base = coverColor(seed: seed)
+        return LinearGradient(colors: [base, base.opacity(0.72)],
+                              startPoint: .topLeading, endPoint: .bottomTrailing)
+    }
+
     static func orbGradient(seed: String) -> LinearGradient {
-        LinearGradient(colors: [elevatedColor, surfaceColor],
-                       startPoint: .topLeading, endPoint: .bottomTrailing)
+        coverGradient(seed: seed)
     }
 
     static func hairlineBorder(for style: SurfaceStyle, scheme: ColorScheme) -> LinearGradient {
@@ -391,7 +414,9 @@ struct VoiceAvatar: View {
 
     var body: some View {
         ZStack {
-            Circle().fill(Theme.elevatedColor)
+            Circle().fill(isPlaceholder
+                          ? AnyShapeStyle(Theme.elevatedColor)
+                          : AnyShapeStyle(Theme.coverGradient(seed: name)))
             Circle().strokeBorder(Theme.hairline, lineWidth: 0.75)
             if isPlaceholder {
                 Image(systemName: "waveform")

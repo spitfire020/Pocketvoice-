@@ -57,7 +57,101 @@ final class AppState {
         liveReaderTitle = title
         liveReaderSettings = settings
         onSaveLiveReader = onSave
+        liveReaderResumeSentence = 0
+        liveReaderResumePaused = false
+        persistLastDocument(sentence: 0)
+        recordListeningDay()
         presentLiveReader = true
+    }
+
+    // MARK: - Book-first open (resume last document on launch)
+
+    var liveReaderResumeSentence = 0
+    var liveReaderResumePaused = false
+    private static let lastDocTextKey = "lastReaderText"
+    private static let lastDocTitleKey = "lastReaderTitle"
+    private static let lastDocSentenceKey = "lastReaderSentence"
+    private static let lastDocVoiceKey = "lastReaderVoiceKey"
+
+    func persistLastDocument(sentence: Int) {
+        guard !liveReaderText.isEmpty else { return }
+        let defaults = UserDefaults.standard
+        defaults.set(liveReaderText, forKey: Self.lastDocTextKey)
+        defaults.set(liveReaderTitle, forKey: Self.lastDocTitleKey)
+        defaults.set(sentence, forKey: Self.lastDocSentenceKey)
+        defaults.set(selectedVoiceKey, forKey: Self.lastDocVoiceKey)
+    }
+
+    func clearLastDocument() {
+        let defaults = UserDefaults.standard
+        for key in [Self.lastDocTextKey, Self.lastDocTitleKey,
+                    Self.lastDocSentenceKey, Self.lastDocVoiceKey] {
+            defaults.removeObject(forKey: key)
+        }
+    }
+
+    /// On launch, reopen the last document in the reader, paused at the
+    /// saved sentence — the book opens where you left it. Returns true
+    /// when a document was resumed.
+    @discardableResult
+    func resumeLastDocumentIfNeeded() -> Bool {
+        let defaults = UserDefaults.standard
+        guard let text = defaults.string(forKey: Self.lastDocTextKey),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !hasLiveReaderSession else { return false }
+        let title = defaults.string(forKey: Self.lastDocTitleKey) ?? "Reading"
+        let sentence = defaults.integer(forKey: Self.lastDocSentenceKey)
+        if let voiceKey = defaults.string(forKey: Self.lastDocVoiceKey) {
+            selectedVoiceKey = voiceKey
+        }
+        let second = PresetVoices.all.first { $0.presetID != selectedVoice.presetID }
+            ?? PresetVoices.defaultVoice
+        liveReaderText = text
+        liveReaderTitle = title
+        liveReaderSettings = LiveReaderSettings(
+            voice: selectedVoice,
+            secondVoice: second,
+            controls: VoiceControls(speed: 1.0, pitchSemitones: 0),
+            expressiveness: engine.expressiveness,
+            dialogue: false
+        )
+        onSaveLiveReader = nil
+        liveReaderResumeSentence = max(0, sentence)
+        liveReaderResumePaused = true
+        presentLiveReader = true
+        return true
+    }
+
+    /// Default save for a resumed document (no SpeakView closure).
+    func saveResumedReaderFile(_ fileURL: URL) {
+        let text = liveReaderText
+        let title = liveReaderTitle
+        let voice = selectedVoice
+        Task { @MainActor in
+            _ = try? await libraryStore.addAsync(
+                wavFileURL: fileURL, text: text, voiceName: voice.name,
+                voiceID: voice.isCloned ? voice.id : nil,
+                voicePresetID: voice.presetID, sourceTitle: title)
+        }
+    }
+
+    // MARK: - Listening streak
+
+    private static let listeningDaysKey = "listeningDays"
+
+    func recordListeningDay() {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        let today = formatter.string(from: Date())
+        var days = UserDefaults.standard.stringArray(forKey: Self.listeningDaysKey) ?? []
+        if !days.contains(today) {
+            days.append(today)
+            UserDefaults.standard.set(Array(days.suffix(400)), forKey: Self.listeningDaysKey)
+        }
+    }
+
+    var listeningDays: Set<String> {
+        Set(UserDefaults.standard.stringArray(forKey: Self.listeningDaysKey) ?? [])
     }
     /// Populated by `pocketvoice://extract?url=...` deep links (e.g. Share Extension / Shortcuts).
     var pendingExtractURL: String?
@@ -109,6 +203,7 @@ final class AppState {
         engine.pronunciationTransform = { [weak self] in self?.pronunciationStore.apply(to: $0) ?? $0 }
         player.onWillStartPlayback = { [weak self] in
             self?.liveStream.stop(deactivateSession: false)
+            self?.recordListeningDay()
         }
         player.onRemotePlayFallback = { [weak self] in
             guard let self, self.liveStream.isActive, self.liveStream.isPaused else { return false }
@@ -375,7 +470,33 @@ final class AppState {
 
 @main
 struct PocketVoiceApp: App {
-    init() { BackgroundGeneration.shared.register() }
+    init() {
+        BackgroundGeneration.shared.register()
+        // New York navigation titles on the warm-charcoal canvas.
+        let appearance = UINavigationBarAppearance()
+        appearance.configureWithOpaqueBackground()
+        appearance.backgroundColor = UIColor(red: 14 / 255, green: 14 / 255, blue: 17 / 255, alpha: 1)
+        appearance.shadowColor = .clear
+        let serif = UIFontDescriptor.preferredFontDescriptor(withTextStyle: .largeTitle)
+            .withDesign(.serif)
+        if let serif {
+            appearance.largeTitleTextAttributes = [
+                .font: UIFont(descriptor: serif, size: 34),
+                .foregroundColor: UIColor(red: 244 / 255, green: 241 / 255, blue: 234 / 255, alpha: 1),
+            ]
+        }
+        let titleSerif = UIFontDescriptor.preferredFontDescriptor(withTextStyle: .headline)
+            .withDesign(.serif)
+        if let titleSerif {
+            appearance.titleTextAttributes = [
+                .font: UIFont(descriptor: titleSerif, size: 17),
+                .foregroundColor: UIColor(red: 244 / 255, green: 241 / 255, blue: 234 / 255, alpha: 1),
+            ]
+        }
+        UINavigationBar.appearance().standardAppearance = appearance
+        UINavigationBar.appearance().scrollEdgeAppearance = appearance
+        UINavigationBar.appearance().compactAppearance = appearance
+    }
     @State private var appState = AppState()
     @Environment(\.scenePhase) private var scenePhase
 

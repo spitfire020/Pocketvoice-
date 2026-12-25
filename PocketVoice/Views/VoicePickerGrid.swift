@@ -24,7 +24,7 @@ struct VoicePickerGrid: View {
     /// Hide the "Voices" title where a navigation title already shows it.
     var showsTitle = true
 
-    @AppStorage("voicePickerLayout") private var layoutRaw = Layout.grid.rawValue
+    @AppStorage("voicePickerLayout") private var layoutRaw = Layout.carousel.rawValue
     @State private var searchText = ""
     @State private var favouritesOnly = false
     @State private var previewingKey: String?
@@ -34,6 +34,7 @@ struct VoicePickerGrid: View {
     private let previewSentence = "Hello! This is how I sound reading your text aloud."
 
     enum Layout: String {
+        case carousel
         case grid
         case list
     }
@@ -80,6 +81,8 @@ struct VoicePickerGrid: View {
                     favouritesOnly = false
                     searchText = ""
                 }
+            } else if layout == .carousel {
+                carousel
             } else if layout == .grid {
                 LazyVGrid(
                     columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 3),
@@ -187,6 +190,7 @@ struct VoicePickerGrid: View {
             .accessibilityValue(favouritesOnly ? "On" : "Off")
 
             HStack(spacing: 2) {
+                layoutButton(.carousel, systemImage: "circle.circle", label: "Orb carousel layout")
                 layoutButton(.list, systemImage: "list.bullet", label: "List layout")
                 layoutButton(.grid, systemImage: "square.grid.2x2.fill", label: "Grid layout")
             }
@@ -218,6 +222,66 @@ struct VoicePickerGrid: View {
     }
 
     // MARK: - Tiles
+
+    /// Orb carousel: large ambient orbs you flick through one-thumb;
+    /// tap selects, play badge previews. Selected orb is ringed mint.
+    private var carousel: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            LazyHStack(alignment: .top, spacing: 20) {
+                addCustomTile.frame(width: 132)
+                ForEach(filteredVoices) { voice in
+                    carouselTile(voice)
+                }
+            }
+            .scrollTargetLayout()
+            .padding(.horizontal, 4)
+            .padding(.vertical, 6)
+        }
+        .scrollTargetBehavior(.viewAligned)
+        .accessibilityLabel("Voice carousel")
+    }
+
+    private func carouselTile(_ voice: VoiceProfile) -> some View {
+        let state = tileState(for: voice)
+        return VStack(spacing: 10) {
+            ZStack(alignment: .bottomTrailing) {
+                Button { handleSelect(voice) } label: {
+                    VoiceAvatar(name: voice.name, size: 124, isCloned: voice.isCloned)
+                        .overlay(
+                            Circle().strokeBorder(
+                                state == .selected ? Theme.accentColor : Theme.hairline,
+                                lineWidth: state == .selected ? 3 : 0.75
+                            )
+                        )
+                        .scaleEffect(state == .selected ? 1.04 : 1)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(accessibilityLabel(for: voice, state: state))
+                .accessibilityHint("Selects this voice immediately")
+                .accessibilityAddTraits(state == .selected ? [.isSelected] : [])
+                previewBadge(voice, state: state, size: 36)
+                    .offset(x: 6, y: 6)
+            }
+            Button { handleSelect(voice) } label: {
+                VStack(spacing: 2) {
+                    Text(voice.name)
+                        .font(.headline)
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1)
+                    Text(caption(for: voice, state: state))
+                        .font(.caption)
+                        .foregroundStyle(state == .selected ? Theme.accentColor : Theme.textSecondary)
+                }
+                .frame(maxWidth: .infinity, minHeight: Theme.minTouchTarget)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHidden(true)
+        }
+        .frame(width: 132)
+        .contextMenu { contextMenuItems(for: voice) }
+    }
 
     private var addCustomTile: some View {
         Button {
