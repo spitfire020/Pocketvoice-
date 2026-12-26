@@ -292,6 +292,24 @@ enum OCRService {
         )
     }
 
+    private final class OCRCancellationFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            lock.unlock()
+        }
+
+        var isCancelled: Bool {
+            lock.lock()
+            let value = cancelled
+            lock.unlock()
+            return value
+        }
+    }
+
     static func recognizeText(
         in cgImage: CGImage,
         orientation: CGImagePropertyOrientation = .up
@@ -302,6 +320,7 @@ enum OCRService {
         request.usesLanguageCorrection = true
         request.automaticallyDetectsLanguage = true
         let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation)
+        let cancellation = OCRCancellationFlag()
         let observations: [OCRLineObservation] = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async {
@@ -319,7 +338,10 @@ enum OCRService {
                         }
                         continuation.resume(returning: lines)
                     } catch {
-                        if Task.isCancelled || (error as? VNError)?.code == .requestCancelled {
+                        let nsError = error as NSError
+                        let isVisionCancelled = nsError.domain == VNErrorDomain
+                            && nsError.code == VNErrorCode.requestCancelled.rawValue
+                        if cancellation.isCancelled || isVisionCancelled {
                             continuation.resume(throwing: CancellationError())
                         } else {
                             continuation.resume(throwing: error)
@@ -328,6 +350,7 @@ enum OCRService {
                 }
             }
         } onCancel: {
+            cancellation.cancel()
             request.cancel()
         }
         try Task.checkCancellation()
