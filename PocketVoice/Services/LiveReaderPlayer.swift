@@ -96,6 +96,11 @@ final class LiveReaderPlayer {
         return start..<end
     }
 
+    /// Called at the end of every `stop()` (including the one `start()`
+    /// runs first). AppState wires this to clear
+    /// `AudioPlayer.readerRemoteHandler`, so no stop path can leave
+    /// lock-screen commands routed to a dead reader session.
+    @ObservationIgnored var onStop: (() -> Void)?
     @ObservationIgnored private weak var engine: TTSEngine?
     /// Per-sentence WAV files on disk; samples live in RAM only for the
     /// sentence being generated or played.
@@ -251,6 +256,7 @@ final class LiveReaderPlayer {
         positionInSentence = 0
         isFinished = false
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        onStop?()
     }
 
     // MARK: - Transport
@@ -491,6 +497,7 @@ final class LiveReaderPlayer {
             sampleCounts[i] = nil
         }
         if let priorityIndex, states[priorityIndex] != nil,
+           states[priorityIndex] != .failed,
            !isReady(priorityIndex) {
             return priorityIndex
         }
@@ -618,6 +625,9 @@ final class LiveReaderPlayer {
         } catch {
             guard sessionToken == token else { return }
             states[index] = .failed
+            // A failed sentence must never stay the priority target:
+            // nextGenerationTarget would retry it forever.
+            if priorityIndex == index { priorityIndex = nil }
             errorMessage = TTSEngine.friendlyMessage(for: error)
             if index == currentIndex { isBuffering = false }
         }
@@ -759,6 +769,14 @@ final class LiveReaderPlayer {
 
     private func playCurrentIfReady() {
         guard wantsPlayback, !sentences.isEmpty else { return }
+        // A failed current sentence is terminal until invalidated:
+        // don't re-prioritise it or sit in buffering (errorMessage
+        // already explains; the user can seek past it).
+        if states[currentIndex] == .failed {
+            isBuffering = false
+            isPlaying = false
+            return
+        }
         // Load only the current sentence from the disk cache.
         let sentenceSamples: [Float]?
         if isReady(currentIndex), let file = sentenceFiles[currentIndex],

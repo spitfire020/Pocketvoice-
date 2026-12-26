@@ -143,7 +143,12 @@ struct LiveReaderView: View {
         .onChange(of: reader.isPlaying) { _, playing in
             if playing { scheduleChromeFade() } else { showChrome() }
         }
-        .sheet(isPresented: $showSettings) {
+        .sheet(isPresented: $showSettings, onDismiss: {
+            // Swipe-dismiss included: never leave a voice preview
+            // playing over the resumed reader. No-op when Done /
+            // onSelect already ended the preview.
+            endVoicePreview(resumeReader: true)
+        }) {
             settingsSheet
                 .presentationBackground(Theme.backgroundColor)
                 .presentationCornerRadius(28)
@@ -296,6 +301,27 @@ struct LiveReaderView: View {
         // during presentation.
         if reader.isPlaying { scheduleChromeFade() }
         appState.markResumeAppeared()
+    }
+
+    /// End a settings-sheet voice preview: stop the preview clip
+    /// (it plays through `appState.player`), clear the suppression
+    /// flag so future clip playback stops the reader again, and
+    /// resume the reader if the preview had paused it. Idempotent —
+    /// Done/onSelect call it, then the sheet's onDismiss calls it
+    /// again as a no-op. `resumeReader: false` is for leaving the
+    /// reader entirely (Add custom voice), where playback must not
+    /// restart in the background.
+    private func endVoicePreview(resumeReader: Bool) {
+        if appState.isReaderVoicePreviewActive
+            || appState.player.playingKey?.hasPrefix("voice-preview-") == true {
+            appState.player.stop()
+        }
+        appState.isReaderVoicePreviewActive = false
+        let shouldResume = resumeReader && wasPlayingBeforeVoicePreview
+        wasPlayingBeforeVoicePreview = false
+        if shouldResume {
+            reader.resume()
+        }
     }
 
     private func handleCurrentIndexChange(_ index: Int) {
@@ -1320,18 +1346,24 @@ struct LiveReaderView: View {
                             appState.select(voice)
                             reader.applySettings(settings)
                             showSettings = false
-                            if wasPlayingBeforeVoicePreview {
-                                wasPlayingBeforeVoicePreview = false
-                                reader.resume()
-                            }
+                            // Stop the preview before resuming, or both
+                            // play at once.
+                            endVoicePreview(resumeReader: true)
                         },
                         onAddCustom: {
+                            endVoicePreview(resumeReader: false)
                             showSettings = false
                             dismiss()
                             appState.selectedTab = .clone
                         },
                         onPreviewStart: {
-                            if reader.isPlaying {
+                            // The preview plays through appState.player;
+                            // flag it so starting it doesn't stop the
+                            // reader session it belongs to. Pause a
+                            // buffering reader too, or the sentence
+                            // landing mid-preview plays over it.
+                            appState.isReaderVoicePreviewActive = true
+                            if reader.isPlaying || reader.isBuffering {
                                 wasPlayingBeforeVoicePreview = true
                                 reader.pause()
                             }
@@ -1426,10 +1458,7 @@ struct LiveReaderView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") {
                         showSettings = false
-                        if wasPlayingBeforeVoicePreview {
-                            wasPlayingBeforeVoicePreview = false
-                            reader.resume()
-                        }
+                        endVoicePreview(resumeReader: true)
                     }
                 }
             }

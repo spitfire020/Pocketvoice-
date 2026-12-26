@@ -1,0 +1,90 @@
+# Exact `screenshots` job for .github/workflows/build-ios.yml.
+#
+# HOW TO APPLY (read docs/QUALITY_SYSTEM.md §4 first):
+#   1. Check whether build-ios.yml already has a `screenshots:` job under
+#      `jobs:` — in the main 8ac7a75 snapshot it ALREADY DOES, identical to
+#      the original draft. Appending this again would duplicate the key and
+#      break the workflow. If present, only apply the two hardening deltas
+#      marked HARDENING below, via the GitHub web editor (workflow files
+#      cannot be pushed through the connector — 403).
+#   2. If absent, append everything from `  screenshots:` to end of file
+#      under the existing `jobs:` mapping (keep the two-space indent), via
+#      the GitHub web editor.
+#   3. Then make `screenshots` a required status check on main, alongside
+#      `build` and `unit-tests` (QUALITY_SYSTEM.md §3), and confirm one
+#      green run with a 14-PNG `pocketvoice-screenshots` artifact.
+#
+# Prerequisites already in the app: pocketvoice://tab/<...> deep links
+# (AppState.handleIncomingURL), hasSeenOnboarding + appearanceMode defaults,
+# bundle id com.vignesh.pocketvoice. Model load is deferred until Generate,
+# so no model download is needed. Limits: empty Library/Stats states, no
+# reader/highlight shot yet (phase 2) — screenshots prove layout/colour,
+# not taps or audio.
+  screenshots:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache Swift packages
+        uses: actions/cache@v4
+        with:
+          path: build-shots/SourcePackages
+          key: spm-shots-${{ runner.os }}-${{ hashFiles('PocketVoice.xcodeproj/project.pbxproj') }}
+          restore-keys: |
+            spm-shots-${{ runner.os }}-
+      - name: Build for Simulator (Debug)
+        run: |
+          SIM_ID=$(xcrun simctl list devices available 'iPhone' -j | python3 -c "
+          import json, sys
+          data = json.load(sys.stdin)
+          candidates = []
+          for rt, devs in data.get('devices', {}).items():
+              if 'iOS' not in rt: continue
+              for d in devs:
+                  if d.get('isAvailable') and 'iPhone' in d.get('name', ''):
+                      candidates.append((rt, d['name'], d['udid']))
+          candidates.sort(key=lambda x: (x[0], 'Pro' not in x[1], x[1]), reverse=True)
+          print(candidates[0][2] if candidates else '')
+          ")
+          echo "SIM_ID=$SIM_ID" >> "$GITHUB_ENV"
+          test -n "$SIM_ID"
+          xcodebuild \
+            -project PocketVoice.xcodeproj \
+            -scheme PocketVoice \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$SIM_ID" \
+            -derivedDataPath build-shots \
+            -clonedSourcePackagesDirPath build-shots/SourcePackages \
+            build
+      - name: Boot, install, screenshot every tab (light + dark)
+        run: |
+          APP=$(find build-shots/Build/Products -name "PocketVoice.app" -maxdepth 3 | head -1)
+          test -n "$APP"
+          xcrun simctl boot "$SIM_ID" || true
+          xcrun simctl bootstatus "$SIM_ID" -b
+          xcrun simctl status_bar "$SIM_ID" override --time "9:41" --batteryState charged --batteryLevel 100
+          xcrun simctl install "$SIM_ID" "$APP"
+          mkdir -p screenshots
+          for MODE in light dark; do
+            xcrun simctl spawn "$SIM_ID" defaults write com.vignesh.pocketvoice hasSeenOnboarding -bool true
+            xcrun simctl spawn "$SIM_ID" defaults write com.vignesh.pocketvoice appearanceMode -string "$MODE"
+            xcrun simctl launch "$SIM_ID" com.vignesh.pocketvoice
+            sleep 4
+            for TAB in speak library add stats about clone voices; do
+              xcrun simctl openurl "$SIM_ID" "pocketvoice://tab/$TAB"
+              sleep 2
+              xcrun simctl io "$SIM_ID" screenshot "screenshots/$MODE-$TAB.png"
+            done
+            xcrun simctl terminate "$SIM_ID" com.vignesh.pocketvoice || true
+          done
+          ls -lh screenshots
+          # HARDENING (delta vs the job already in build-ios.yml): a partial
+          # set must fail the job, not pass quietly. 2 modes x 7 tabs = 14.
+          test "$(find screenshots -name '*.png' | wc -l | tr -d ' ')" -eq 14
+      - name: Upload screenshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: pocketvoice-screenshots
+          path: screenshots
+          retention-days: 30
+          # HARDENING: missing artifact is a failure, not a warning.
+          if-no-files-found: error

@@ -344,14 +344,27 @@ enum ArticleExtractor {
     private static func contentCandidates(in html: String) -> [String] {
         var candidates = innerHTML(tag: "article", in: html)
         candidates += innerHTML(tag: "main", in: html)
-        if let regex = try? NSRegularExpression(
-            pattern: #"<(\w+)[^>]+role\s*=\s*[\"']main[\"'][^>]*>([\s\S]*?)</\1\s*>"#,
-            options: [.caseInsensitive]) {
-            for match in regex.matches(in: html, range: NSRange(html.startIndex..., in: html)) {
-                if let range = Range(match.range(at: 2), in: html) {
-                    candidates.append(String(html[range]))
-                }
-            }
+        // Any element with role="main" (usually a <div>), extracted
+        // with balanced nesting for its own tag name: a non-greedy
+        // regex stops at the first inner </div> and silently drops
+        // the rest of the article.
+        let openingPattern = #"<(\w+)\b(?:[^>"']|"[^"]*"|'[^']*')*>"#
+        guard let regex = try? NSRegularExpression(
+            pattern: openingPattern, options: [.caseInsensitive]) else { return candidates }
+        for match in regex.matches(in: html, range: NSRange(html.startIndex..., in: html)) {
+            guard let tagRange = Range(match.range, in: html),
+                  let nameRange = Range(match.range(at: 1), in: html) else { continue }
+            let openingTag = String(html[tagRange])
+            guard !openingTag.hasSuffix("/>"),
+                  openingTag.range(
+                    of: #"\brole\s*=\s*[\"']main[\"']"#,
+                    options: [.regularExpression, .caseInsensitive]) != nil,
+                  let inner = balancedInnerHTML(
+                    tag: String(html[nameRange]),
+                    openingTagEnd: tagRange.upperBound,
+                    in: html)
+            else { continue }
+            candidates.append(inner)
         }
         return candidates
     }
@@ -608,14 +621,56 @@ enum ArticleExtractor {
         return result
     }
 
+    /// Inner HTML of every `<tag>…</tag>` element, outermost and
+    /// nested alike. Each element is matched by walking balanced
+    /// open/close depth for `tag`, so a nested `<article>` (or a
+    /// `<div>` inside `<div role="main">`, via the caller above)
+    /// does not truncate the outer element at the first inner
+    /// closing tag the way a non-greedy regex does.
     private static func innerHTML(tag: String, in html: String) -> [String] {
+        let openingPattern = #"<\s*"# + NSRegularExpression.escapedPattern(for: tag)
+            + #"\b(?:[^>"']|"[^"]*"|'[^']*')*>"#
         guard let regex = try? NSRegularExpression(
-            pattern: #"<\s*"# + tag + #"\b[^>]*>([\s\S]*?)</\s*"# + tag + #"\s*>"#,
-            options: [.caseInsensitive]) else { return [] }
-        return regex.matches(in: html, range: NSRange(html.startIndex..., in: html))
-            .compactMap { match in
-                Range(match.range(at: 1), in: html).map { String(html[$0]) }
+            pattern: openingPattern, options: [.caseInsensitive]) else { return [] }
+        var results: [String] = []
+        for match in regex.matches(in: html, range: NSRange(html.startIndex..., in: html)) {
+            guard let tagRange = Range(match.range, in: html),
+                  !html[tagRange].hasSuffix("/>"),
+                  let inner = balancedInnerHTML(
+                    tag: tag, openingTagEnd: tagRange.upperBound, in: html)
+            else { continue }
+            results.append(inner)
+        }
+        return results
+    }
+
+    /// The content between an already-matched opening tag (ending at
+    /// `openingTagEnd`) and its matching close tag, counting nested
+    /// elements of the same name. Self-closing tags don't change the
+    /// depth; an element with no matching close yields nil.
+    private static func balancedInnerHTML(
+        tag: String, openingTagEnd: String.Index, in html: String
+    ) -> String? {
+        let pattern = #"<\s*(/?)\s*"# + NSRegularExpression.escapedPattern(for: tag)
+            + #"\b(?:[^>"']|"[^"]*"|'[^']*')*>"#
+        guard let regex = try? NSRegularExpression(
+            pattern: pattern, options: [.caseInsensitive]) else { return nil }
+        var depth = 1
+        let searchRange = NSRange(openingTagEnd..., in: html)
+        for match in regex.matches(in: html, range: searchRange) {
+            guard let tagRange = Range(match.range, in: html) else { continue }
+            let isClosing = Range(match.range(at: 1), in: html)
+                .map { !html[$0].isEmpty } ?? false
+            if isClosing {
+                depth -= 1
+                if depth == 0 {
+                    return String(html[openingTagEnd..<tagRange.lowerBound])
+                }
+            } else if !html[tagRange].hasSuffix("/>") {
+                depth += 1
             }
+        }
+        return nil
     }
 
     private static func plainText(fromHTMLFragment fragment: String,

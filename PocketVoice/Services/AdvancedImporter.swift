@@ -179,6 +179,17 @@ enum AdvancedImporter {
         var currentCellParagraphs: [String]?
     }
 
+    /// One open `<w:p>`. Paragraphs nest in practice — a text box
+    /// (`<w:txbxContent>`) inside a run carries its own `<w:p>` — so
+    /// paragraph state is a stack, not scalars: a nested paragraph
+    /// must not wipe the outer paragraph's text or list state.
+    private struct DOCXParagraphContext {
+        var text = ""
+        var isListItem = false
+        var listLevel = 0
+        var inProperties = false
+    }
+
     /// Small token scanner over WordprocessingML. A regex over
     /// `</w:p>` chunks (the previous approach) cannot represent
     /// tables or lists, so tags are walked in document order with
@@ -191,20 +202,14 @@ enum AdvancedImporter {
         var blocks: [DOCXBlock] = []
         var tables: [DOCXTableContext] = []
 
-        var inParagraph = false
-        var inParagraphProperties = false
-        var paragraphIsListItem = false
-        var paragraphListLevel = 0
-        var paragraphText = ""
+        var paragraphStack: [DOCXParagraphContext] = []
         var inTextRun = false
 
         func finishParagraph() {
-            let text = paragraphText.trimmingCharacters(in: .whitespacesAndNewlines)
-            paragraphText = ""
-            let wasListItem = paragraphIsListItem
-            let level = paragraphListLevel
-            paragraphIsListItem = false
-            paragraphListLevel = 0
+            guard let paragraph = paragraphStack.popLast() else { return }
+            let text = paragraph.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let wasListItem = paragraph.isListItem
+            let level = paragraph.listLevel
             guard !text.isEmpty else { return }
             if !tables.isEmpty, tables[tables.count - 1].currentCellParagraphs != nil {
                 tables[tables.count - 1].currentCellParagraphs =
@@ -242,11 +247,11 @@ enum AdvancedImporter {
             range: NSRange(location: 0, length: ns.length)
         )
         for match in tagMatches {
-            if inTextRun, match.range.location > cursor {
+            if inTextRun, match.range.location > cursor, !paragraphStack.isEmpty {
                 let raw = ns.substring(
                     with: NSRange(location: cursor, length: match.range.location - cursor)
                 )
-                paragraphText += decodeEntities(raw)
+                paragraphStack[paragraphStack.count - 1].text += decodeEntities(raw)
             }
             cursor = match.range.location + match.range.length
             let tag = ns.substring(with: match.range)
@@ -297,40 +302,42 @@ enum AdvancedImporter {
                 }
             case "w:p":
                 if isClosing {
-                    if inParagraph { finishParagraph() }
-                    inParagraph = false
-                    inParagraphProperties = false
+                    finishParagraph()
                 } else if isSelfClosing {
                     // Empty paragraph: nothing to emit.
                 } else {
-                    inParagraph = true
-                    paragraphIsListItem = false
-                    paragraphListLevel = 0
-                    paragraphText = ""
+                    paragraphStack.append(DOCXParagraphContext())
                 }
             case "w:pPr":
-                inParagraphProperties = !isClosing && !isSelfClosing
+                if !paragraphStack.isEmpty {
+                    paragraphStack[paragraphStack.count - 1].inProperties =
+                        !isClosing && !isSelfClosing
+                }
             case "w:numPr":
-                if inParagraphProperties, !isClosing {
-                    paragraphIsListItem = true
+                if !isClosing, paragraphStack.last?.inProperties == true {
+                    paragraphStack[paragraphStack.count - 1].isListItem = true
                 }
             case "w:ilvl":
-                if inParagraphProperties, !isClosing,
+                if !isClosing, paragraphStack.last?.inProperties == true,
                    let value = attributeValue(named: "w:val", in: tag),
                    let level = Int(value) {
-                    paragraphListLevel = max(0, level)
+                    paragraphStack[paragraphStack.count - 1].listLevel = max(0, level)
                 }
             case "w:t":
                 inTextRun = !isClosing && !isSelfClosing
             case "w:tab":
-                if inParagraph { paragraphText += " " }
+                if !paragraphStack.isEmpty {
+                    paragraphStack[paragraphStack.count - 1].text += " "
+                }
             case "w:br", "w:cr":
-                if inParagraph { paragraphText += "\n" }
+                if !paragraphStack.isEmpty {
+                    paragraphStack[paragraphStack.count - 1].text += "\n"
+                }
             default:
                 break
             }
         }
-        if inParagraph { finishParagraph() }
+        while !paragraphStack.isEmpty { finishParagraph() }
         while !tables.isEmpty { finishTable() }
         return blocks
     }
@@ -556,24 +563,34 @@ enum AdvancedImporter {
     /// the long edge capped so oversized pages stay within a sane
     /// memory budget for OCR.
     private static func render(page: PDFPage) -> UIImage? {
-        let bounds = page.bounds(for: .cropBox)
-        let maxDimension = max(bounds.width, bounds.height)
-        guard bounds.width > 0, bounds.height > 0, maxDimension.isFinite else { return nil }
-        let targetScale: CGFloat = 300.0 / 72.0
-        let maxPixelEdge: CGFloat = 3508
-        let scale = min(targetScale, maxPixelEdge / maxDimension)
-        let size = CGSize(
-            width: max(1, (bounds.width * scale).rounded()),
-            height: max(1, (bounds.height * scale).rounded())
-        )
-        let renderer = UIGraphicsImageRenderer(size: size)
-        return renderer.image { context in
-            UIColor.white.setFill()
-            context.fill(CGRect(origin: .zero, size: size))
-            context.cgContext.translateBy(x: 0, y: size.height)
-            context.cgContext.scaleBy(x: scale, y: -scale)
-            context.cgContext.translateBy(x: -bounds.origin.x, y: -bounds.origin.y)
-            page.draw(with: .cropBox, to: context.cgContext)
+        // Per-page pool: rendering temporaries are drained before the
+        // next page instead of accumulating across a long document.
+        return autoreleasepool {
+            let bounds = page.bounds(for: .cropBox)
+            let maxDimension = max(bounds.width, bounds.height)
+            guard bounds.width > 0, bounds.height > 0, maxDimension.isFinite else { return nil }
+            let targetScale: CGFloat = 300.0 / 72.0
+            let maxPixelEdge: CGFloat = 3508
+            let scale = min(targetScale, maxPixelEdge / maxDimension)
+            let size = CGSize(
+                width: max(1, (bounds.width * scale).rounded()),
+                height: max(1, (bounds.height * scale).rounded())
+            )
+            // `size` is already in pixels (300 DPI, capped). Without
+            // scale = 1 the renderer multiplies it by the screen
+            // scale (2×/3×), allocating up to ~313 MB for one page.
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            format.opaque = true
+            let renderer = UIGraphicsImageRenderer(size: size, format: format)
+            return renderer.image { context in
+                UIColor.white.setFill()
+                context.fill(CGRect(origin: .zero, size: size))
+                context.cgContext.translateBy(x: 0, y: size.height)
+                context.cgContext.scaleBy(x: scale, y: -scale)
+                context.cgContext.translateBy(x: -bounds.origin.x, y: -bounds.origin.y)
+                page.draw(with: .cropBox, to: context.cgContext)
+            }
         }
     }
 

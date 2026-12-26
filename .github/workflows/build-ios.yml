@@ -89,5 +89,77 @@ jobs:
             -destination "platform=iOS Simulator,id=$SIM_ID" \
             -derivedDataPath build-tests \
             -clonedSourcePackagesDirPath build-tests/SourcePackages \
+                      ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
             test
 
+
+  # App Store screenshots — boots a simulator, installs the app, captures
+  # each tab via the pocketvoice://screenshot/<tab> deep link, uploads PNGs.
+  screenshots:
+    name: App Store screenshots
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Pick an iPhone simulator
+        id: sim
+        run: |
+          SIM_ID=$(xcrun simctl list devices available 'iPhone' -j | python3 -c "
+          import json, sys
+          data = json.load(sys.stdin)
+          candidates = []
+          for rt, devs in data.get('devices', {}).items():
+              if 'iOS' not in rt: continue
+              for d in devs:
+                  if d.get('isAvailable') and 'iPhone' in d.get('name', ''):
+                      candidates.append((rt, d['name'], d['udid']))
+          candidates.sort(key=lambda x: (x[0], 'Pro Max' not in x[1], 'Pro' not in x[1], x[1]), reverse=True)
+          print(candidates[0][2] if candidates else '')
+          ")
+          echo "Selected Simulator UDID: $SIM_ID"
+          test -n "$SIM_ID"
+          echo "id=$SIM_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Boot simulator
+        run: |
+          xcrun simctl boot "${{ steps.sim.outputs.id }}" || true
+          xcrun simctl bootstatus "${{ steps.sim.outputs.id }}" -b
+
+      - name: Build for simulator
+        run: |
+          xcodebuild \
+            -project PocketVoice.xcodeproj \
+            -scheme PocketVoice \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.id }}" \
+            -derivedDataPath build-screenshots \
+            -clonedSourcePackagesDirPath build-screenshots/SourcePackages \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
+            build
+
+      - name: Install app
+        run: |
+          APP_PATH=$(find build-screenshots/Build/Products -name "PocketVoice.app" -maxdepth 3 | head -1)
+          echo "App: $APP_PATH"
+          test -n "$APP_PATH"
+          xcrun simctl install "${{ steps.sim.outputs.id }}" "$APP_PATH"
+
+      - name: Capture screenshots
+        run: |
+          mkdir -p screenshots
+          for tab in today capture voice insights settings; do
+            xcrun simctl openurl "${{ steps.sim.outputs.id }}" "pocketvoice://screenshot/$tab"
+            sleep 4
+            xcrun simctl io "${{ steps.sim.outputs.id }}" screenshot "screenshots/$tab.png"
+          done
+          ls -lh screenshots
+
+      - name: Upload screenshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-store-screenshots
+          path: screenshots
+          retention-days: 30

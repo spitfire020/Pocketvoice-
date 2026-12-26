@@ -193,6 +193,38 @@ final class ImporterTests: XCTestCase {
         XCTAssertTrue(imported.text.contains("• Plums\n\nDone"), imported.text)
     }
 
+    // MARK: - DOCX nested paragraphs (text boxes)
+
+    func testDOCXNestedTextboxParagraphKeepsOuterParagraph() throws {
+        // A text box inside a run carries its own <w:p> nested in the
+        // outer paragraph. Scalar paragraph state would wipe the
+        // outer text before the box and lose the text after it.
+        let innerListItem = """
+        <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr>\
+        <w:r><w:t>Textbox callout</w:t></w:r></w:p>
+        """
+        let body = """
+        <w:p><w:r><w:t>Outer before</w:t></w:r>\
+        <w:r><w:drawing><wp:anchor><a:graphic><a:graphicData>\
+        <wps:wsp><wps:txbx><w:txbxContent>\(innerListItem)</w:txbxContent></wps:txbx></wps:wsp>\
+        </a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>\
+        <w:r><w:t> and outer after</w:t></w:r></w:p>
+        \(paragraph("Following paragraph"))
+        """
+        let docx = makeDOCX(entries: [
+            (name: "word/document.xml", contents: documentXML(body: body)),
+        ])
+        let imported = try AdvancedImporter.docxImportedText(from: docx, title: nil)
+        // Inner list state applies to the textbox paragraph only;
+        // the outer paragraph survives whole and unbulleted.
+        XCTAssertTrue(imported.text.contains("• Textbox callout"), imported.text)
+        XCTAssertTrue(
+            imported.text.contains("Outer before and outer after"), imported.text)
+        XCTAssertFalse(
+            imported.text.contains("• Outer before"), imported.text)
+        XCTAssertTrue(imported.text.contains("Following paragraph"), imported.text)
+    }
+
     // MARK: - OCR ordering / de-hyphenation / confidence
 
     private func line(

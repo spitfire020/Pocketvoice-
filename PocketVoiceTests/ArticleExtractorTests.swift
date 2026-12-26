@@ -109,6 +109,66 @@ final class ArticleExtractorTests: XCTestCase {
         XCTAssertFalse(article.text.contains("Section number"))
     }
 
+    // MARK: - Corpus: balanced container extraction (C7)
+
+    func testRoleMainDivWithNestedDivsIsNotTruncated() throws {
+        // The first inner <div> alone scores past the candidate
+        // threshold, so stopping at its </div> (non-greedy regex)
+        // would silently drop everything after it.
+        let html = page(
+            title: "Nested Main",
+            body: """
+            <div role="main">
+              <div class="lead">\(paragraph("harbour", repeats: 4))</div>
+              <div class="body-copy">
+                \(paragraph("library"))
+                <div class="pull">\(paragraph("ferry"))</div>
+              </div>
+              \(paragraph("winter"))
+            </div>
+            """
+        )
+        let article = try ArticleExtractor.parse(html: html, sourceURL: sourceURL)
+        XCTAssertTrue(article.text.contains("harbour report"), article.text)
+        XCTAssertTrue(article.text.contains("library report"), article.text)
+        XCTAssertTrue(article.text.contains("ferry report"), article.text)
+        XCTAssertTrue(article.text.contains("winter report"), article.text)
+    }
+
+    func testNestedArticleIsNotTruncated() throws {
+        let html = page(
+            title: "Nested Article",
+            body: """
+            <article>
+              \(paragraph("harbour", repeats: 4))
+              <article>\(paragraph("library"))</article>
+              \(paragraph("ferry"))
+            </article>
+            """
+        )
+        let article = try ArticleExtractor.parse(html: html, sourceURL: sourceURL)
+        XCTAssertTrue(article.text.contains("harbour report"), article.text)
+        XCTAssertTrue(article.text.contains("library report"), article.text)
+        XCTAssertTrue(article.text.contains("ferry report"), article.text)
+    }
+
+    func testNestedMainIsNotTruncated() throws {
+        let html = page(
+            title: "Nested Main Element",
+            body: """
+            <main>
+              \(paragraph("harbour", repeats: 4))
+              <main>\(paragraph("library"))</main>
+              \(paragraph("ferry"))
+            </main>
+            """
+        )
+        let article = try ArticleExtractor.parse(html: html, sourceURL: sourceURL)
+        XCTAssertTrue(article.text.contains("harbour report"), article.text)
+        XCTAssertTrue(article.text.contains("library report"), article.text)
+        XCTAssertTrue(article.text.contains("ferry report"), article.text)
+    }
+
     func testLinkDenseParagraphIsDropped() throws {
         let html = page(
             title: "Links",
