@@ -43,6 +43,12 @@ final class AppState {
     /// identify the current document so reopening resumes in place and
     /// only genuinely new text restarts generation.
     let liveReader = LiveReaderPlayer()
+    /// True while the reader's settings sheet is previewing a voice
+    /// through `player`. That preview must not stop the reader session
+    /// it belongs to (the reader is paused for it and resumes after);
+    /// any other clip playback stops the reader so the two never play
+    /// at once. Set/cleared by LiveReaderView's preview lifecycle.
+    @ObservationIgnored var isReaderVoicePreviewActive = false
     var presentLiveReader = false
     var liveReaderText = ""
     var liveReaderTitle = ""
@@ -254,9 +260,25 @@ final class AppState {
             ?? "alba"
 
         engine.pronunciationTransform = { [weak self] in self?.pronunciationStore.apply(to: $0) ?? $0 }
+        // Every reader stop path (mini-player, Stop and close, clip
+        // playback taking over, a fresh session replacing the old one)
+        // releases the lock-screen remote commands back to AudioPlayer.
+        liveReader.onStop = { [weak self] in
+            self?.player.readerRemoteHandler = nil
+        }
         player.onWillStartPlayback = { [weak self] in
-            self?.liveStream.stop(deactivateSession: false)
-            self?.recordListeningDay()
+            guard let self else { return }
+            self.liveStream.stop(deactivateSession: false)
+            // Single audio owner: a clip starting ends the reader
+            // session (which also clears readerRemoteHandler via
+            // onStop) instead of playing over it while the mini-player
+            // hides the clip. The reader's own voice preview is the
+            // one exception — it plays through `player` while the
+            // reader is paused for it.
+            if !self.isReaderVoicePreviewActive {
+                self.liveReader.stop()
+            }
+            self.recordListeningDay()
         }
         player.onRemotePlayFallback = { [weak self] in
             guard let self, self.liveStream.isActive, self.liveStream.isPaused else { return false }

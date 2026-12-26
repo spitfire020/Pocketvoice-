@@ -1441,7 +1441,11 @@ struct SpeakView: View {
         // Live mode is the sentence-level reader player: tap-to-seek,
         // highlighting from played position, settings apply to unplayed
         // sentences. Non-live generation keeps the batch path (Save/Share).
-        if streamWhileGenerating {
+        // Voice controls / dialogue / markup also take the batch path:
+        // the reader strips emphasis markers and relocates inline
+        // pauses, so it cannot honour them (matches generate()'s
+        // wantsStream and the "Generate" button label).
+        if streamWhileGenerating && !usesVoiceControls {
             isKeyboardFocused = false
             generationTask?.cancel()
             appState.liveStream.stop()
