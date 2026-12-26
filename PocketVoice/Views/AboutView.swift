@@ -254,7 +254,8 @@ struct AboutView: View {
                 let destDir = remote.appendingPathComponent(name, isDirectory: true)
                 try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
                 for file in (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
-                where ["wav", "m4a"].contains(file.pathExtension.lowercased()) {
+                where !file.lastPathComponent.hasPrefix(".")
+                    && ["wav", "m4a"].contains(file.pathExtension.lowercased()) {
                     let dest = destDir.appendingPathComponent(file.lastPathComponent)
                     if !fm.fileExists(atPath: dest.path) {
                         try fm.copyItem(at: file, to: dest)
@@ -710,15 +711,15 @@ struct AboutView: View {
     }
 
     private func clearTemporaryFiles() async {
-        let protectedPaths = appState.protectedTempURLs.map(\.path)
+        let protectedPaths = appState.protectedTempURLs.map { $0.standardizedFileURL.path }
         let temp = FileManager.default.temporaryDirectory
         let cacheDir = TTSEngine.synthesisCacheDirectory.standardizedFileURL.path
-        let cacheProtected = protectedPaths.contains { $0 == cacheDir || $0.hasPrefix(cacheDir + "/") }
+        let cacheProtected = protectedPaths.contains { $0 == cacheDir || $0.hasPrefix(cacheDir + "/") || cacheDir.hasPrefix($0 + "/") }
         await Task.detached(priority: .utility) {
             if let contents = try? FileManager.default.contentsOfDirectory(at: temp, includingPropertiesForKeys: nil) {
                 for url in contents {
                     let path = url.standardizedFileURL.path
-                    let isProtected = protectedPaths.contains { $0 == path || $0.hasPrefix(path + "/") }
+                    let isProtected = protectedPaths.contains { $0 == path || $0.hasPrefix(path + "/") || path.hasPrefix($0 + "/") }
                     if !isProtected {
                         try? FileManager.default.removeItem(at: url)
                     }

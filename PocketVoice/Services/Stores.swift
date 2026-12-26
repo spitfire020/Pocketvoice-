@@ -470,6 +470,9 @@ final class LibraryStore {
                 $0.durationSeconds = duration
             }
             guard saved else {
+                if !previousDownloaded {
+                    try? FileManager.default.removeItem(at: destination)
+                }
                 fileSizes[current.id] = previousSize
                 if let idx = clips.firstIndex(where: { $0.id == current.id }) {
                     clips[idx].filename = previousFilename
@@ -507,7 +510,7 @@ final class LibraryStore {
         guard FileManager.default.fileExists(atPath: source.path) else { return }
         let newName = "\(current.id.uuidString).m4a"
         let destination = AppDirectories.library.appendingPathComponent(newName)
-        let staging = AppDirectories.library.appendingPathComponent(".\(current.id.uuidString)-\(UUID().uuidString).m4a.tmp")
+        let staging = AppDirectories.library.appendingPathComponent(".\(current.id.uuidString)-\(UUID().uuidString).tmp.m4a")
         convertingIDs.insert(clip.id)
         defer { convertingIDs.remove(clip.id) }
         do {

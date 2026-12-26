@@ -484,6 +484,7 @@ final class AudioPlayer: NSObject {
     }
 
     func resume() {
+        guard !isPlaying else { return }
         if engine != nil, let node = engineNode {
             onWillStartPlayback?()
             do {
@@ -496,7 +497,14 @@ final class AudioPlayer: NSObject {
             } catch { errorMessage = "Playback could not resume: \(error.localizedDescription)"; isPlaying = false }
             return
         }
-        guard let player else { return }
+        guard let player else {
+            if let item = currentItem {
+                pendingText = activeText
+                pendingParagraphTimings = activeParagraphTimings
+                _ = startWithQueueFallback(item, startAt: currentTime)
+            }
+            return
+        }
         onWillStartPlayback?()
         do {
             try activatePlaybackSession()
@@ -810,9 +818,21 @@ final class AudioPlayer: NSObject {
             let senderID = notification.object.map { ObjectIdentifier($0 as AnyObject) }
             Task { @MainActor in
                 guard let self, let senderID, let engine = self.engine,
-                      senderID == ObjectIdentifier(engine),
-                      self.isPlaying else { return }
-                self.pause()
+                      senderID == ObjectIdentifier(engine) else { return }
+                let savedPosition = self.currentPlaybackTime
+                self.isPlaying = false
+                self.engineOffset = savedPosition
+                self.currentTime = savedPosition
+                self.stopProgressTimer()
+                self.stopEngine()
+                self.reportPosition(force: true)
+                if let item = self.currentItem {
+                    self.pendingText = self.activeText
+                    self.pendingParagraphTimings = self.activeParagraphTimings
+                    _ = self.start(item, startAt: savedPosition, autoPlay: false)
+                } else {
+                    self.updateNowPlayingInfo()
+                }
             }
         }
         sessionObservers = [interruption, routeChange, engineConfigChange]

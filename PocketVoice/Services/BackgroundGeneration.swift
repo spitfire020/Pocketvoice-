@@ -12,7 +12,7 @@ import UserNotifications
 final class BackgroundGeneration {
     static let shared = BackgroundGeneration()
     static let taskIdentifier = "com.vignesh.pocketvoice.generation"
-    private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    private var activeTaskBox: TaskIDBox?
     private var title = "Speech"
 
     private init() {}
@@ -51,17 +51,24 @@ final class BackgroundGeneration {
         let box = TaskIDBox()
         let id = UIApplication.shared.beginBackgroundTask(withName: "PocketVoice generation") { [weak self] in
             let expiredID = box.take()
-            Task { @MainActor [weak self] in
-                if expiredID != .invalid {
+            if expiredID != .invalid {
+                let finishExpired: @MainActor () -> Void = {
                     UIApplication.shared.endBackgroundTask(expiredID)
+                    if self?.activeTaskBox === box {
+                        self?.activeTaskBox = nil
+                    }
                 }
-                if self?.backgroundTaskID == expiredID {
-                    self?.backgroundTaskID = .invalid
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated { finishExpired() }
+                } else {
+                    DispatchQueue.main.sync {
+                        MainActor.assumeIsolated { finishExpired() }
+                    }
                 }
             }
         }
         box.set(id)
-        backgroundTaskID = id
+        activeTaskBox = (id != .invalid) ? box : nil
     }
 
     func finish(success: Bool) {
@@ -90,9 +97,11 @@ final class BackgroundGeneration {
     }
 
     private func endBackgroundTask() {
-        if backgroundTaskID != .invalid {
-            UIApplication.shared.endBackgroundTask(backgroundTaskID)
-            backgroundTaskID = .invalid
+        guard let box = activeTaskBox else { return }
+        activeTaskBox = nil
+        let id = box.take()
+        if id != .invalid {
+            UIApplication.shared.endBackgroundTask(id)
         }
     }
 }
