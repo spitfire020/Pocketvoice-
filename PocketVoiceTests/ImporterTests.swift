@@ -226,6 +226,90 @@ final class ImporterTests: XCTestCase {
         XCTAssertTrue(imported.text.contains("Following paragraph"), imported.text)
     }
 
+    func testDOCXDeflateEntryExtractsText() throws {
+        func makeDeflatedDOCX(entries: [(name: String, contents: String)]) -> Data {
+            var data = Data()
+            var central = Data()
+            func appendU16(_ value: UInt16, to target: inout Data) {
+                target.append(UInt8(value & 0xFF))
+                target.append(UInt8((value >> 8) & 0xFF))
+            }
+            func appendU32(_ value: UInt32, to target: inout Data) {
+                for shift in [0, 8, 16, 24] { target.append(UInt8((value >> shift) & 0xFF)) }
+            }
+            for entry in entries {
+                let name = Data(entry.name.utf8)
+                let raw = Data(entry.contents.utf8)
+                let compressed = deflateRaw(raw)
+                let crc = crc32(raw)
+                let localOffset = UInt32(data.count)
+                appendU32(0x0403_4B50, to: &data)
+                appendU16(20, to: &data)
+                appendU16(0, to: &data)
+                appendU16(8, to: &data)
+                appendU16(0, to: &data)
+                appendU16(0, to: &data)
+                appendU32(crc, to: &data)
+                appendU32(UInt32(compressed.count), to: &data)
+                appendU32(UInt32(raw.count), to: &data)
+                appendU16(UInt16(name.count), to: &data)
+                appendU16(0, to: &data)
+                data.append(name)
+                data.append(compressed)
+
+                appendU32(0x0201_4B50, to: &central)
+                appendU16(20, to: &central)
+                appendU16(20, to: &central)
+                appendU16(0, to: &central)
+                appendU16(8, to: &central)
+                appendU16(0, to: &central)
+                appendU16(0, to: &central)
+                appendU32(crc, to: &central)
+                appendU32(UInt32(compressed.count), to: &central)
+                appendU32(UInt32(raw.count), to: &central)
+                appendU16(UInt16(name.count), to: &central)
+                appendU16(0, to: &central)
+                appendU16(0, to: &central)
+                appendU16(0, to: &central)
+                appendU16(0, to: &central)
+                appendU32(0, to: &central)
+                appendU32(localOffset, to: &central)
+                central.append(name)
+            }
+            let centralOffset = UInt32(data.count)
+            data.append(central)
+            appendU32(0x0605_4B50, to: &data)
+            appendU16(0, to: &data)
+            appendU16(0, to: &data)
+            appendU16(UInt16(entries.count), to: &data)
+            appendU16(UInt16(entries.count), to: &data)
+            appendU32(UInt32(central.count), to: &data)
+            appendU32(centralOffset, to: &data)
+            appendU16(0, to: &data)
+            return data
+        }
+
+        let xml = documentXML(body: paragraph("Compressed DOCX works properly with libcompression."))
+        let docx = makeDeflatedDOCX(entries: [(name: "word/document.xml", contents: xml)])
+        let imported = try AdvancedImporter.docxImportedText(from: docx, title: "Deflated")
+        XCTAssertEqual(imported.text, "Compressed DOCX works properly with libcompression.")
+    }
+
+    func testOCRSortedTopToBottomHandlesTiltedCycleSafely() {
+        var obs: [OCRLineObservation] = [
+            line("C", x: 0.2, y: 0.4850, width: 0.1, height: 0.03),
+            line("B", x: 0.5, y: 0.4858, width: 0.1, height: 0.03),
+            line("A", x: 0.8, y: 0.4866, width: 0.1, height: 0.03),
+        ]
+        for i in 0..<24 {
+            let y = 0.4850 + Double(i) * 0.0005
+            let x = Double((i * 7) % 24) * 0.035
+            obs.append(line("T\(i)", x: x, y: y, width: 0.02, height: 0.03))
+        }
+        let sorted = OCRTextProcessor.sortedTopToBottom(obs)
+        XCTAssertEqual(sorted.count, obs.count)
+    }
+
     // MARK: - OCR ordering / de-hyphenation / confidence
 
     private func line(

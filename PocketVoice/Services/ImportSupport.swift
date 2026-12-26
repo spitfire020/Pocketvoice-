@@ -222,7 +222,7 @@ enum OCRTextProcessor {
     /// vertical centres) left-to-right.
     static func sortedTopToBottom(_ lines: [OCRLineObservation]) -> [OCRLineObservation] {
         let byTop = lines.sorted {
-            if abs($0.boundingBox.midY - $1.boundingBox.midY) > 0.001 {
+            if $0.boundingBox.midY != $1.boundingBox.midY {
                 return $0.boundingBox.midY > $1.boundingBox.midY
             }
             return $0.boundingBox.minX < $1.boundingBox.minX
@@ -292,6 +292,24 @@ enum OCRService {
         )
     }
 
+    private final class OCRCancellationFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            lock.unlock()
+        }
+
+        var isCancelled: Bool {
+            lock.lock()
+            let value = cancelled
+            lock.unlock()
+            return value
+        }
+    }
+
     static func recognizeText(
         in cgImage: CGImage,
         orientation: CGImagePropertyOrientation = .up
@@ -300,7 +318,9 @@ enum OCRService {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = true
+        request.automaticallyDetectsLanguage = true
         let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation)
+        let cancellation = OCRCancellationFlag()
         let observations: [OCRLineObservation] = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async {
@@ -318,11 +338,19 @@ enum OCRService {
                         }
                         continuation.resume(returning: lines)
                     } catch {
-                        continuation.resume(throwing: error)
+                        let nsError = error as NSError
+                        let isVisionCancelled = nsError.domain == VNErrorDomain
+                            && nsError.code == VNErrorCode.requestCancelled.rawValue
+                        if cancellation.isCancelled || isVisionCancelled {
+                            continuation.resume(throwing: CancellationError())
+                        } else {
+                            continuation.resume(throwing: error)
+                        }
                     }
                 }
             }
         } onCancel: {
+            cancellation.cancel()
             request.cancel()
         }
         try Task.checkCancellation()

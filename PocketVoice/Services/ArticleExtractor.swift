@@ -398,6 +398,9 @@ enum ArticleExtractor {
                 continue
             }
             let rawText = plainText(fromHTMLFragment: inner)
+            guard !rawText.isEmpty, !isBoilerplateLine(rawText) else { continue }
+            if let title, rawText.caseInsensitiveCompare(title) == .orderedSame { continue }
+
             // Keep original structure as markdown-style markers the
             // reader renders (heading/list/quote) and speech strips.
             let text: String
@@ -409,11 +412,9 @@ enum ArticleExtractor {
             case "blockquote": text = "> " + rawText
             default: text = rawText
             }
-            guard !text.isEmpty, !isBoilerplateLine(text) else { continue }
-            if let title, rawText.caseInsensitiveCompare(title) == .orderedSame { continue }
 
-            let density = linkDensity(of: inner, totalText: text)
-            let length = text.count
+            let density = linkDensity(of: inner, totalText: rawText)
+            let length = rawText.count
             let keep: Bool
             switch tag {
             case "h1", "h2", "h3", "h4", "h5", "h6":
@@ -423,7 +424,7 @@ enum ArticleExtractor {
             case "blockquote", "pre":
                 keep = length >= 30 && density < 0.5
             default: // p
-                let sentenceLike = text.contains(where: { ".!?…".contains($0) })
+                let sentenceLike = rawText.contains(where: { ".!?…".contains($0) })
                 keep = density < 0.5 && (length >= 50 || (length >= 30 && sentenceLike))
             }
             guard keep else { continue }
@@ -522,6 +523,11 @@ enum ArticleExtractor {
             options: .regularExpression) != nil {
             signals.insert(.jsonLDNotFree)
         }
+        let visibleHTML = replacing(
+            #"<!--[\s\S]*?-->"#,
+            in: removingBlocks(tags: ["script", "style"], from: html),
+            with: ""
+        ).lowercased()
         let phrases = [
             "subscribe to continue reading", "subscribe to read this",
             "subscribe to continue", "this article is for subscribers",
@@ -532,10 +538,10 @@ enum ArticleExtractor {
             "remaining free articles", "subscribe for unlimited access",
             "to continue reading, subscribe", "continue reading with a subscription",
         ]
-        if phrases.contains(where: { lower.contains($0) }) {
+        if phrases.contains(where: { visibleHTML.contains($0) }) {
             signals.insert(.markerPhrase)
         }
-        if lower.range(
+        if visibleHTML.range(
             of: #"(?:class|id)\s*=\s*["'][^"']*(paywall|metered-content|subscriber-only|subscription-wall|regwall|article-meter)[^"']*["']"#,
             options: .regularExpression) != nil {
             signals.insert(.container)
@@ -684,8 +690,10 @@ enum ArticleExtractor {
 
     private static func extractTitle(from html: String) -> String? {
         let patterns = [
-            #"<meta[^>]+property\s*=\s*[\"']og:title[\"'][^>]+content\s*=\s*[\"']([^\"']+)[\"']"#,
-            #"<meta[^>]+content\s*=\s*[\"']([^\"']+)[\"'][^>]+property\s*=\s*[\"']og:title[\"']"#,
+            #"<meta[^>]+property\s*=\s*["']og:title["'][^>]+content\s*=\s*"([^"]+)""#,
+            #"<meta[^>]+property\s*=\s*["']og:title["'][^>]+content\s*=\s*'([^']+)'"#,
+            #"<meta[^>]+content\s*=\s*"([^"]+)"[^>]+property\s*=\s*["']og:title["']"#,
+            #"<meta[^>]+content\s*=\s*'([^']+)'[^>]+property\s*=\s*["']og:title["']"#,
             #"<title[^>]*>([\s\S]*?)</title\s*>"#,
             #"<h1\b[^>]*>([\s\S]*?)</h1\s*>"#
         ]
@@ -763,7 +771,11 @@ extension ArticleExtractor {
 
     /// Call-site compatible form taking the raw user-entered string.
     static func extract(from raw: String) async throws -> ExtractedArticle {
-        guard let url = validatedURL(from: raw) else {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.lowercased().hasPrefix("http://") {
+            throw ArticleExtractionError.insecureURL
+        }
+        guard let url = validatedURL(from: trimmed) else {
             throw ArticleExtractionError.invalidURL
         }
         return try await extract(from: url)
@@ -781,20 +793,35 @@ extension ArticleExtractor {
     static func validatedURL(from raw: String) -> URL? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !trimmed.contains(where: { $0.isWhitespace }) else { return nil }
-        let hasExplicitScheme = trimmed.lowercased().hasPrefix("https://") || trimmed.lowercased().hasPrefix("http://")
+        let lowerTrimmed = trimmed.lowercased()
+        let hasExplicitScheme = lowerTrimmed.hasPrefix("https://") || lowerTrimmed.hasPrefix("http://")
+        if !hasExplicitScheme {
+            // Reject explicit non-HTTP schemes (mailto:, tel:, javascript:, etc.).
+            let beforeSlash = trimmed.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
+            if let colonIndex = beforeSlash.firstIndex(of: ":") {
+                let afterColon = beforeSlash[beforeSlash.index(after: colonIndex)...]
+                let isNumericPort = !afterColon.isEmpty && afterColon.allSatisfy(\.isASCII) && afterColon.allSatisfy(\.isNumber)
+                if !isNumericPort { return nil }
+            }
+        }
         let candidate = hasExplicitScheme ? trimmed : "https://" + trimmed
         guard let url = URL(string: candidate),
               let scheme = url.scheme?.lowercased(),
               scheme == "https",
+              url.user == nil,
+              url.password == nil,
               let host = url.host,
               !isBlockedHost(host) else { return nil }
         if !hasExplicitScheme {
             let parts = host.split(separator: ".")
-            guard parts.count >= 2, let tld = parts.last, tld.count >= 2,
-                  tld.allSatisfy({ $0.isASCII && $0.isLowercase }) else {
+            guard parts.count >= 2, let rawTLD = parts.last, rawTLD.count >= 2 else {
                 return nil
             }
-            let commonTLDs: Set<Substring> = ["com", "org", "net", "io", "dev", "app", "co", "edu", "gov", "uk", "de", "fr", "in", "ai", "me", "info", "blog", "news", "substack"]
+            let tld = rawTLD.lowercased()
+            guard tld.allSatisfy({ $0.isASCII && $0.isLowercase }) else {
+                return nil
+            }
+            let commonTLDs: Set<String> = ["com", "org", "net", "io", "dev", "app", "co", "edu", "gov", "uk", "de", "fr", "in", "ai", "me", "info", "blog", "news", "substack"]
             guard trimmed.contains("/") || host.lowercased().hasPrefix("www.") || commonTLDs.contains(tld) else {
                 return nil
             }

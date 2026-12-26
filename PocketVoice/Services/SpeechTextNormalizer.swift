@@ -17,7 +17,7 @@ enum SpeechTextNormalizer {
     private static let hrRegex = try? NSRegularExpression(pattern: #"(?m)^[-*_]{3,}\s*$"#)
     private static let emphasisRegex = try? NSRegularExpression(pattern: #"(\*\*|__|`)([^`\n]+?)\1"#)
     private static let singleStarRegex = try? NSRegularExpression(pattern: #"(?<!\*)\*([^*\n]+?)\*(?!\*)"#)
-    private static let rupeeRegex = try? NSRegularExpression(pattern: #"(?:₹|\bRs\.?\s*)(\d[\d,]*(?:\.\d{1,2})?)\b"#)
+    private static let rupeeRegex = try? NSRegularExpression(pattern: #"(?:₹\s*|\bRs\.?\s*)(\d[\d,]*(?:\.\d{1,2})?)(?!\.\d)\b"#)
     private static let multiSpaceRegex = try? NSRegularExpression(pattern: #"[ \t]{2,}"#)
     private static let multiNewlineRegex = try? NSRegularExpression(pattern: #"\n{3,}"#)
 
@@ -52,7 +52,7 @@ enum SpeechTextNormalizer {
                 // Give standalone headings/lines a gentle terminal cadence when merging.
                 if idx < lines.count - 1,
                    let last = spoken.last,
-                   !".?:;,".contains(last) {
+                   !"!.?:;,".contains(last) {
                     spoken += "."
                 }
                 processedLines.append(spoken)
