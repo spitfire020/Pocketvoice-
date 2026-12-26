@@ -17,6 +17,7 @@ struct CloneView: View {
     @State private var isAnalysing = false
     @State private var errorMessage: String?
     @State private var lastCreatedVoiceName: String?
+    @State private var showRedoConfirm = false
     @FocusState private var isKeyboardFocused: Bool
 
     private let suggestedScript = """
@@ -103,6 +104,28 @@ struct CloneView: View {
                 recorder.onAutoStop = { url, duration in
                     replaceSample(url: url, duration: duration, name: "Recorded sample", isImported: false)
                 }
+            }
+            .onChange(of: appState.selectedTab) { _, tab in
+                if tab != .clone && recorder.isRecording {
+                    _ = recorder.stopRecording()
+                }
+            }
+            .onDisappear {
+                if recorder.isRecording {
+                    _ = recorder.stopRecording()
+                }
+            }
+            .confirmationDialog(
+                "Discard this take?",
+                isPresented: $showRedoConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("Discard and record again", role: .destructive) {
+                    Task { await redo() }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Your current sample recording will be deleted.")
             }
             .fileImporter(
                 isPresented: $isImporting,
@@ -216,7 +239,11 @@ struct CloneView: View {
     private var transportRow: some View {
         HStack(alignment: .center) {
             Button {
-                Task { await redo() }
+                if !recorder.isRecording && sampleURL != nil {
+                    showRedoConfirm = true
+                } else {
+                    Task { await redo() }
+                }
             } label: {
                 VStack(spacing: 4) {
                     Image(systemName: "arrow.counterclockwise")
@@ -299,6 +326,7 @@ struct CloneView: View {
         sampleName = ""
         hasConsent = false
         quality = nil
+        isAnalysing = false
         lastCreatedVoiceName = nil
         recorder.reset()
         await toggleRecording()
@@ -543,9 +571,11 @@ struct CloneView: View {
             if appState.liveStream.isActive {
                 appState.liveStream.stop()
             }
-            hasConsent = false
-            quality = nil
             await recorder.startRecording()
+            if recorder.isRecording {
+                hasConsent = false
+                quality = nil
+            }
         }
     }
 
@@ -583,6 +613,7 @@ struct CloneView: View {
     }
 
     private func saveClone() async {
+        guard !isCloning else { return }
         guard let clonedSampleURL = sampleURL else { return }
         let trimmedName = voiceName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else { return }

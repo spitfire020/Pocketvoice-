@@ -73,7 +73,9 @@ struct VoicesView: View {
                     }
                     deleteVoice()
                 }
-                Button("Delete voice only", role: .destructive) { deleteVoice() }
+                if deleteClipCount > 0 {
+                    Button("Delete voice only", role: .destructive) { deleteVoice() }
+                }
                 Button("Cancel", role: .cancel) { voiceToDelete = nil }
             } message: {
                 Text(deleteMessage)

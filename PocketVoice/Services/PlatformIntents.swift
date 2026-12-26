@@ -63,7 +63,14 @@ enum PlatformIntentInbox {
             defaults.removeObject(forKey: "pendingShareSpeakTitle")
             defaults.removeObject(forKey: "pendingShareSpeakSourceURL")
         }
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .pocketVoiceSharedInboxDidUpdate, object: nil)
+        }
     }
+}
+
+extension Notification.Name {
+    static let pocketVoiceSharedInboxDidUpdate = Notification.Name("com.vignesh.pocketvoice.sharedInboxDidUpdate")
 }
 
 struct PocketVoiceShortcuts: AppShortcutsProvider {

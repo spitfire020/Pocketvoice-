@@ -36,37 +36,52 @@ final class ShareViewController: UIViewController {
     private var fallbackCopyValue: String?
     private var didFinish = false
     private var didHandleInput = false
+    private var inputTask: Task<Void, Never>?
 
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
         setupUI()
-        Task { await handleInputItems() }
+        inputTask = Task { [weak self] in
+            await self?.handleInputItems()
+        }
     }
 
     private func setupUI() {
         titleLabel.text = "Read with PocketVoice"
         titleLabel.font = .preferredFont(forTextStyle: .headline)
+        titleLabel.adjustsFontForContentSizeCategory = true
+        titleLabel.numberOfLines = 0
         titleLabel.textAlignment = .center
-        statusLabel.text = "Copying page text for PocketVoice…"
+        statusLabel.text = "Preparing page text for PocketVoice…"
         statusLabel.font = .preferredFont(forTextStyle: .subheadline)
+        statusLabel.adjustsFontForContentSizeCategory = true
         statusLabel.textColor = .secondaryLabel
         statusLabel.textAlignment = .center
         statusLabel.numberOfLines = 0
         copyButton.setTitle("Copy text", for: .normal)
+        copyButton.titleLabel?.font = .preferredFont(forTextStyle: .body)
+        copyButton.titleLabel?.adjustsFontForContentSizeCategory = true
         copyButton.isHidden = true
         copyButton.addTarget(self, action: #selector(copyFallback), for: .touchUpInside)
         doneButton.setTitle("Done", for: .normal)
+        doneButton.titleLabel?.font = .preferredFont(forTextStyle: .body)
+        doneButton.titleLabel?.adjustsFontForContentSizeCategory = true
         doneButton.addTarget(self, action: #selector(finish), for: .touchUpInside)
         let stack = UIStackView(arrangedSubviews: [titleLabel, statusLabel, copyButton, doneButton])
         stack.axis = .vertical
         stack.spacing = 16
         stack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(stack)
+        let safe = view.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24),
-            stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24),
-            stack.centerYAnchor.constraint(equalTo: view.centerYAnchor)
+            copyButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
+            doneButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
+            stack.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 24),
+            stack.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -24),
+            stack.centerYAnchor.constraint(equalTo: safe.centerYAnchor),
+            stack.topAnchor.constraint(greaterThanOrEqualTo: safe.topAnchor, constant: 16),
+            stack.bottomAnchor.constraint(lessThanOrEqualTo: safe.bottomAnchor, constant: -16)
         ])
     }
 
@@ -91,6 +106,8 @@ final class ShareViewController: UIViewController {
         // completing the request twice is undefined.
         guard !didFinish else { return }
         didFinish = true
+        inputTask?.cancel()
+        inputTask = nil
         extensionContext?.completeRequest(returningItems: nil)
     }
 
@@ -104,6 +121,7 @@ final class ShareViewController: UIViewController {
 
         // 0. Live Safari DOM extraction via ExtractPage.js (preferred!).
         if let page = await loadPreprocessedPage(from: providers) {
+            guard !Task.isCancelled, !didFinish else { return }
             let cleanText = page.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if cleanText.count >= 10 {
                 let storedInAppGroup = store(
@@ -113,8 +131,8 @@ final class ShareViewController: UIViewController {
                     sourceURL: page.url
                 )
                 statusLabel.text = storedInAppGroup
-                    ? "Copied page text. Opening PocketVoice…"
-                    : "Tap Copy text, then open PocketVoice."
+                    ? "Saved page text. Opening PocketVoice…"
+                    : "Copied to clipboard. Opening PocketVoice…"
                 openApp(text: cleanText, title: page.title, storedInAppGroup: storedInAppGroup)
                 return
             }
@@ -122,7 +140,7 @@ final class ShareViewController: UIViewController {
                 let storedInAppGroup = store(urlString: pageURL, text: nil, title: page.title, sourceURL: pageURL)
                 statusLabel.text = storedInAppGroup
                     ? "Saved link. Opening PocketVoice…"
-                    : "Tap Copy text, then open PocketVoice."
+                    : "Copied link. Opening PocketVoice…"
                 openApp(urlString: pageURL, title: page.title, storedInAppGroup: storedInAppGroup)
                 return
             }
@@ -131,37 +149,59 @@ final class ShareViewController: UIViewController {
         // 1. Webpage / HTML / webarchive attachment fallback.
         if let htmlText = await loadWebpageText(from: providers), htmlText.count >= 40 {
             let fallbackURL = await loadURLString(from: providers)
+            guard !Task.isCancelled, !didFinish else { return }
             let storedInAppGroup = store(urlString: nil, text: htmlText, title: nil, sourceURL: fallbackURL)
             statusLabel.text = storedInAppGroup
-                ? "Copied page text. Opening PocketVoice…"
-                : "Tap Copy text, then open PocketVoice."
+                ? "Saved page text. Opening PocketVoice…"
+                : "Copied to clipboard. Opening PocketVoice…"
             openApp(text: htmlText, title: nil, storedInAppGroup: storedInAppGroup)
             return
         }
 
-        // 2. Plain text, then the item's attributed content text.
+        // 2. Plain text (routing bare HTTP(S) URLs to URL extraction).
         for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
             if let item = await loadItem(from: provider, identifier: UTType.plainText.identifier),
-               let text = Self.text(fromLoadedItem: item), !text.isEmpty {
-                let storedInAppGroup = store(urlString: nil, text: text, title: nil, sourceURL: nil)
-                statusLabel.text = storedInAppGroup ? "Opening PocketVoice…" : "Tap Copy text, then open PocketVoice."
-                openApp(text: text, title: nil, storedInAppGroup: storedInAppGroup)
+               let rawText = Self.text(fromLoadedItem: item) {
+                guard !Task.isCancelled, !didFinish else { return }
+                let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                if Self.isHTTPURLString(trimmed) {
+                    let storedInAppGroup = store(urlString: trimmed, text: nil, title: nil, sourceURL: trimmed)
+                    statusLabel.text = storedInAppGroup ? "Opening PocketVoice…" : "Copied link. Opening PocketVoice…"
+                    openApp(urlString: trimmed, title: nil, storedInAppGroup: storedInAppGroup)
+                    return
+                }
+                let storedInAppGroup = store(urlString: nil, text: trimmed, title: nil, sourceURL: nil)
+                statusLabel.text = storedInAppGroup ? "Opening PocketVoice…" : "Copied to clipboard. Opening PocketVoice…"
+                openApp(text: trimmed, title: nil, storedInAppGroup: storedInAppGroup)
                 return
             }
         }
-        if let attributed = items.compactMap(\.attributedContentText).first?.string,
-           !attributed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let storedInAppGroup = store(urlString: nil, text: attributed, title: nil, sourceURL: nil)
-            statusLabel.text = storedInAppGroup ? "Opening PocketVoice…" : "Tap Copy text, then open PocketVoice."
-            openApp(text: attributed, title: nil, storedInAppGroup: storedInAppGroup)
-            return
+
+        // 3. Prefer public.url over short headline-only attributedContentText.
+        let urlFallback = await loadURLString(from: providers)
+        guard !Task.isCancelled, !didFinish else { return }
+        if let attributed = items.compactMap(\.attributedContentText).first?.string {
+            let trimmedAttributed = attributed.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedAttributed.isEmpty {
+                if let urlFallback, trimmedAttributed.count < 200 {
+                    let storedInAppGroup = store(urlString: urlFallback, text: nil, title: trimmedAttributed, sourceURL: urlFallback)
+                    statusLabel.text = storedInAppGroup ? "Opening PocketVoice…" : "Copied link. Opening PocketVoice…"
+                    openApp(urlString: urlFallback, title: trimmedAttributed, storedInAppGroup: storedInAppGroup)
+                    return
+                }
+                let storedInAppGroup = store(urlString: nil, text: trimmedAttributed, title: nil, sourceURL: urlFallback)
+                statusLabel.text = storedInAppGroup ? "Opening PocketVoice…" : "Copied to clipboard. Opening PocketVoice…"
+                openApp(text: trimmedAttributed, title: nil, storedInAppGroup: storedInAppGroup)
+                return
+            }
         }
 
-        // 3. URL fallback (only when no readable text was provided).
-        if let urlString = await loadURLString(from: providers) {
-            let storedInAppGroup = store(urlString: urlString, text: nil, title: nil, sourceURL: urlString)
-            statusLabel.text = storedInAppGroup ? "Opening PocketVoice…" : "Tap Copy text, then open PocketVoice."
-            openApp(urlString: urlString, title: nil, storedInAppGroup: storedInAppGroup)
+        // 4. URL fallback (only when no readable text was provided).
+        if let urlFallback {
+            let storedInAppGroup = store(urlString: urlFallback, text: nil, title: nil, sourceURL: urlFallback)
+            statusLabel.text = storedInAppGroup ? "Opening PocketVoice…" : "Copied link. Opening PocketVoice…"
+            openApp(urlString: urlFallback, title: nil, storedInAppGroup: storedInAppGroup)
             return
         }
 
@@ -274,6 +314,10 @@ final class ShareViewController: UIViewController {
         if let string = item as? String { return string }
         if let attributed = item as? NSAttributedString { return attributed.string }
         if let data = item as? Data, data.count <= maxAttachmentBytes {
+            return String(data: data, encoding: .utf8)
+        }
+        if let url = item as? URL, url.isFileURL,
+           let data = readCapped(url) {
             return String(data: data, encoding: .utf8)
         }
         return nil

@@ -32,7 +32,7 @@ final class NowPlayingActivity {
         let safeDuration = duration.isFinite ? max(0, duration) : 0
         let safeElapsed = elapsed.isFinite ? min(max(0, elapsed), safeDuration) : 0
         let state = NowPlayingAttributes.ContentState(
-            title: title, isPlaying: isPlaying, elapsed: safeElapsed, duration: safeDuration)
+            title: title, isPlaying: isPlaying, elapsed: safeElapsed, duration: safeDuration, clipKey: clipKey)
         let staleDate = (isPlaying && safeDuration > safeElapsed)
             ? Date().addingTimeInterval(safeDuration - safeElapsed) : nil
         let content = ActivityContent(state: state, staleDate: staleDate)
@@ -40,8 +40,8 @@ final class NowPlayingActivity {
         Task { [weak self] in
             guard let self, self.generation == currentGeneration else { return }
             let existing = Activity<NowPlayingAttributes>.activities
-            if let match = existing.first(where: { $0.attributes.clipKey == clipKey }) {
-                for other in existing where other.id != match.id {
+            if let match = existing.first {
+                for other in existing.dropFirst() {
                     await other.end(nil, dismissalPolicy: .immediate)
                 }
                 guard self.generation == currentGeneration else { return }
@@ -51,12 +51,9 @@ final class NowPlayingActivity {
                 // do not keep pointing at a superseded activity.
                 if self.generation != currentGeneration { self.activity = nil }
             } else {
-                for other in existing {
-                    await other.end(nil, dismissalPolicy: .immediate)
-                }
                 guard self.generation == currentGeneration else { return }
                 self.activity = try? Activity.request(
-                    attributes: NowPlayingAttributes(clipKey: clipKey),
+                    attributes: NowPlayingAttributes(clipKey: "player"),
                     content: content
                 )
             }

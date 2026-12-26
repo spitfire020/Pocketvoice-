@@ -142,10 +142,10 @@ struct PocketVoiceLiveActivity: Widget {
                     .accessibilityLabel(context.state.isPlaying ? "Pause" : "Play")
                 }
             } compactLeading: {
-                Image(systemName: context.state.isPlaying ? "waveform" : "pause.fill")
-                    .foregroundStyle(WidgetPalette.accentColor(for: .dark))
+                Image(systemName: "waveform")
+                    .foregroundStyle(context.state.isPlaying ? WidgetPalette.accentColor(for: .dark) : .secondary)
             } compactTrailing: {
-                Image(systemName: context.state.isPlaying ? "pause.fill" : "play.fill")
+                Image(systemName: context.state.isPlaying ? "speaker.wave.2.fill" : "pause.fill")
                     .foregroundStyle(WidgetPalette.accentColor(for: .dark))
             } minimal: {
                 Image(systemName: context.state.isPlaying ? "waveform" : "pause.fill")

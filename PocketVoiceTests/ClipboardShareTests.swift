@@ -180,6 +180,11 @@ final class ClipboardShareTests: XCTestCase {
         let interval = playing.progressInterval(now: now)
         XCTAssertEqual(interval?.lowerBound, now.addingTimeInterval(-10))
         XCTAssertEqual(interval?.upperBound, now.addingTimeInterval(50))
+        XCTAssertEqual(playing.clipKey, "")
+
+        let keyed = NowPlayingAttributes.ContentState(
+            title: "T", isPlaying: true, elapsed: 0, duration: 10, clipKey: "clip-123")
+        XCTAssertEqual(keyed.clipKey, "clip-123")
     }
 
     func testGateReadsOnlySharePayload() {

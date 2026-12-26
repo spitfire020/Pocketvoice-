@@ -26,10 +26,13 @@ final class PhraseStore {
             ]
         }
     }
+    static let maxCharacters = 500
+    static let maxCategoryCharacters = 40
+
     var categories: [String] { Array(Set(phrases.map(\.category))).sorted() }
     func add(text: String, category: String) {
-        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let c = category.trimmingCharacters(in: .whitespacesAndNewlines)
+        let t = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(Self.maxCharacters))
+        let c = String(category.trimmingCharacters(in: .whitespacesAndNewlines).prefix(Self.maxCategoryCharacters))
         guard !t.isEmpty else { return }
         let resolvedCategory: String
         if c.isEmpty {
@@ -241,13 +244,18 @@ struct PhraseBoardView: View {
                         .lineLimit(2...4)
                         .accessibilityLabel("Phrase to speak")
                         .paperField()
+                    let trimmedCount = newText.trimmingCharacters(in: .whitespacesAndNewlines).count
+                    Text("\(trimmedCount)/\(PhraseStore.maxCharacters)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(trimmedCount > PhraseStore.maxCharacters ? Theme.danger : Theme.textSecondary)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
                     TextField("Category (e.g. Greetings, Work)", text: $newCategory)
                         .accessibilityLabel("Category")
                         .paperField()
                     PrimaryButton(
                         title: "Save phrase",
                         systemImage: "plus.circle.fill",
-                        isEnabled: !newText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        isEnabled: trimmedCount > 0 && trimmedCount <= PhraseStore.maxCharacters
                     ) {
                         store.add(text: newText, category: newCategory)
                         selectedCategory = nil
@@ -297,8 +305,12 @@ struct PhraseBoardView: View {
             speakingID = nil
             return
         }
-        if appState.player.playingKey == key && appState.player.isPlaying {
-            appState.player.stop(persistPosition: false)
+        if appState.player.playingKey == key {
+            if appState.player.isPlaying {
+                appState.player.stop(persistPosition: false)
+            } else {
+                appState.player.resume()
+            }
             return
         }
         speakTask?.cancel()

@@ -10,6 +10,7 @@ struct NowPlayingAttributes: ActivityAttributes {
         var isPlaying: Bool
         var elapsed: Double
         var duration: Double
+        var clipKey: String = ""
 
         /// Finite, clamped values: a NaN/infinite duration or an
         /// elapsed past the end must never reach ProgressView.
@@ -28,7 +29,7 @@ struct NowPlayingAttributes: ActivityAttributes {
             return start...start.addingTimeInterval(safeDuration)
         }
     }
-    var clipKey: String
+    var clipKey: String = "player"
 }
 
 /// Shared App Group palette key + color lookup so widgets and Live Activities

@@ -392,4 +392,60 @@ final class SprintBReaderTests: XCTestCase {
         XCTAssertEqual(grouped[1].map(\.id), [2])
         XCTAssertEqual(grouped[2].map(\.id), [3])
     }
+
+    func testReaderContentsRejectsBareKeywordsAndHandlesRepeatedTitles() {
+        XCTAssertNil(ReaderContents.headingTitle(in: "Chapter"))
+        XCTAssertNil(ReaderContents.headingTitle(in: "Book"))
+        XCTAssertNil(ReaderContents.headingTitle(in: "Book one of the great novels is a long sentence about reading."))
+        XCTAssertEqual(ReaderContents.headingTitle(in: "Chapter 2: Arrival"), "Chapter 2: Arrival")
+
+        let text = """
+        # Interlude
+        First pause.
+
+        # Interlude
+        Second pause.
+        """
+        let sentences = ["Interlude", "First pause.", "Interlude", "Second pause."]
+        let chapters = ReaderContents.chapters(text: text, sentences: sentences)
+        XCTAssertEqual(chapters.count, 2)
+        XCTAssertEqual(chapters.map(\.sentenceIndex), [0, 2])
+    }
+
+    @MainActor
+    func testBookmarkStoreRecoverFromCorruptFile() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("BookmarkRecover-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("reader-bookmarks.json")
+        try Data("{not valid json".utf8).write(to: file)
+
+        let store = ReaderBookmarkStore(fileURL: file)
+        XCTAssertTrue(store.hasLoadError)
+        store.recoverFromCorruptFile()
+        XCTAssertFalse(store.hasLoadError)
+        XCTAssertNil(store.errorMessage)
+        XCTAssertTrue(store.toggle(documentID: "doc", sentenceIndex: 1, snippet: "Saved."))
+        let reloaded = ReaderBookmarkStore(fileURL: file)
+        XCTAssertFalse(reloaded.hasLoadError)
+        XCTAssertEqual(reloaded.bookmarks(for: "doc").count, 1)
+    }
+
+    @MainActor
+    func testPhraseStoreClampsLength() {
+        let store = PhraseStore()
+        let before = store.phrases
+        let longText = String(repeating: "a", count: PhraseStore.maxCharacters + 50)
+        let longCat = String(repeating: "c", count: PhraseStore.maxCategoryCharacters + 20)
+        store.add(text: longText, category: longCat)
+        if let added = store.phrases.last {
+            XCTAssertEqual(added.text.count, PhraseStore.maxCharacters)
+            XCTAssertEqual(added.category.count, PhraseStore.maxCategoryCharacters)
+            store.delete(added)
+        } else {
+            XCTFail("Expected phrase to be added")
+        }
+        XCTAssertEqual(store.phrases.count, before.count)
+    }
 }

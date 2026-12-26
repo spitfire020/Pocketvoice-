@@ -1,4 +1,6 @@
+import AVFoundation
 import SwiftUI
+import UIKit
 import VisionKit
 
 /// Multi-page camera document scan (VisionKit) with on-device OCR.
@@ -53,15 +55,15 @@ struct DocumentScanView: View {
     var body: some View {
         Group {
             switch model.phase {
-            case .scanning:
+            case .checkingPermission, .scanning, .finished:
                 // Placeholder behind the full-screen camera cover; if the
                 // cover is dismissed by any other path this is not a
                 // blank dead end.
                 placeholderView
+            case .permissionDenied:
+                permissionDeniedView
             case .processing:
                 processingView
-            case .finished:
-                placeholderView
             }
         }
         .fullScreenCover(
@@ -82,6 +84,12 @@ struct DocumentScanView: View {
             model.onCancel = onCancel
             model.onError = onError
         }
+        .task {
+            await model.prepareCameraAccess()
+        }
+        .onDisappear {
+            model.cancelOnDismiss()
+        }
     }
 
     private var placeholderView: some View {
@@ -93,6 +101,37 @@ struct DocumentScanView: View {
                     .font(Theme.titleFont(.title3))
                     .foregroundStyle(Theme.textPrimary)
                 Button("Cancel") { model.cameraDidCancel() }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.accentText)
+                    .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
+            }
+            .padding(Theme.screenMargin)
+        }
+        .paperSheet()
+    }
+
+    private var permissionDeniedView: some View {
+        ZStack {
+            AppBackground()
+            VStack(spacing: 18) {
+                Image(systemName: "camera.fill")
+                    .font(.largeTitle)
+                    .foregroundStyle(Theme.textSecondary)
+                    .accessibilityHidden(true)
+                Text("Camera access required")
+                    .font(Theme.titleFont(.title3))
+                    .foregroundStyle(Theme.textPrimary)
+                Text("Allow camera access in Settings to scan printed pages on-device.")
+                    .font(.subheadline)
+                    .foregroundStyle(Theme.textSecondary)
+                    .multilineTextAlignment(.center)
+                PrimaryButton(title: "Open Settings", systemImage: "gear") {
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        UIApplication.shared.open(url)
+                    }
+                }
+                .frame(maxWidth: 260)
+                Button("Cancel") { onCancel() }
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(Theme.accentText)
                     .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
@@ -115,7 +154,7 @@ struct DocumentScanView: View {
                     .foregroundStyle(Theme.textPrimary)
                 if model.totalPages > 0 {
                     ProgressView(
-                        value: Double(model.currentPage),
+                        value: Double(model.completedPages),
                         total: Double(model.totalPages)
                     )
                     .progressViewStyle(.linear)
@@ -160,13 +199,16 @@ struct DocumentScanView: View {
 @MainActor
 final class DocumentScanModel: ObservableObject {
     enum Phase {
+        case checkingPermission
+        case permissionDenied
         case scanning
         case processing
         case finished
     }
 
-    @Published var phase: Phase = .scanning
+    @Published var phase: Phase = .checkingPermission
     @Published var currentPage = 0
+    @Published var completedPages = 0
     @Published var totalPages = 0
     @Published var isCancelling = false
 
@@ -178,6 +220,26 @@ final class DocumentScanModel: ObservableObject {
 
     private var processingTask: Task<Void, Never>?
     private var cancelRequested = false
+    private var dismissed = false
+
+    func prepareCameraAccess() async {
+        guard phase == .checkingPermission else { return }
+        let status = AVCaptureDevice.authorizationStatus(for: .video)
+        switch status {
+        case .authorized:
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard !dismissed, phase == .checkingPermission else { return }
+            phase = .scanning
+        case .notDetermined:
+            let granted = await AVCaptureDevice.requestAccess(for: .video)
+            guard !dismissed, phase == .checkingPermission else { return }
+            phase = granted ? .scanning : .permissionDenied
+        case .denied, .restricted:
+            phase = .permissionDenied
+        @unknown default:
+            phase = .permissionDenied
+        }
+    }
 
     func cancelProcessing() {
         guard phase == .processing, !isCancelling else { return }
@@ -186,14 +248,28 @@ final class DocumentScanModel: ObservableObject {
         processingTask?.cancel()
     }
 
+    func cancelOnDismiss() {
+        // Ignore onDisappear triggered while presenting the camera fullScreenCover.
+        guard phase != .scanning else { return }
+        dismissed = true
+        if phase == .processing {
+            cancelRequested = true
+            processingTask?.cancel()
+            processingTask = nil
+            phase = .finished
+        }
+    }
+
     func cameraDidCancel() {
-        guard phase == .scanning else { return }
+        guard phase == .checkingPermission || phase == .scanning else { return }
+        dismissed = true
         phase = .finished
         onCancel?()
     }
 
     func cameraDidFail(with error: Error) {
         guard phase == .scanning else { return }
+        dismissed = true
         phase = .finished
         onError?("Scanning failed: \(error.localizedDescription)")
     }
@@ -203,6 +279,7 @@ final class DocumentScanModel: ObservableObject {
         phase = .processing
         totalPages = min(scan.pageCount, DocumentScanView.maxPages)
         currentPage = 0
+        completedPages = 0
         onScanStart?()
         processingTask = Task { @MainActor [weak self] in
             await self?.process(scan: scan)
@@ -250,10 +327,15 @@ final class DocumentScanModel: ObservableObject {
                     "Page \(index + 1): text recognition failed (\(error.localizedDescription))."
                 )
             }
+            completedPages = index + 1
             if total >= ArticleExtractor.maxCharacters {
                 stoppedAtCharacterLimit = index + 1 < pageLimit
                 break
             }
+        }
+        if dismissed {
+            processingTask = nil
+            return
         }
         if cancelled {
             warnings.append(
