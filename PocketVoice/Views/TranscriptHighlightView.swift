@@ -77,7 +77,10 @@ enum SentenceTiming {
                 .components(separatedBy: "\n\n")
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
-            let timingByIndex = Dictionary(uniqueKeysWithValues: timings.map { ($0.paragraphIndex, $0) })
+            let timingByIndex = Dictionary(
+                timings.map { ($0.paragraphIndex, $0) },
+                uniquingKeysWith: { _, latest in latest }
+            )
             if blocks.count > 1 && blocks.indices.allSatisfy({ timingByIndex[$0] != nil }) {
                 var anchored: [SentenceSpan] = []
                 var nextID = 0
@@ -260,23 +263,26 @@ enum SentenceTiming {
         _ span: SentenceSpan,
         progress: Double,
         fontSize: CGFloat,
+        weight: Font.Weight = .regular,
         cachedTiming: CachedWordTiming? = nil,
         linkURL: URL? = nil
     ) -> Text {
-        func segment(_ string: String) -> Text {
-            guard let linkURL else { return Text(string) }
+        let font = Font.system(size: fontSize, weight: weight, design: .serif)
+        func segment(_ string: String, color: Color) -> Text {
+            guard let linkURL else {
+                return Text(string).font(font).foregroundColor(color)
+            }
             var attributed = AttributedString(string)
             attributed.link = linkURL
-            return Text(attributed)
+            attributed.foregroundColor = color
+            return Text(attributed).font(font).foregroundColor(color)
         }
-        let font = Font.system(size: fontSize, design: .serif)
         let duration = max(0.0001, span.end - span.start)
         let localProgress = progress.isFinite
             ? min(1, max(0, (progress - span.start) / duration)) : 0
         let timing = (cachedTiming?.sentenceID == span.id) ? cachedTiming! : wordTiming(for: span)
         guard !timing.ranges.isEmpty else {
-            return segment(span.text).font(font)
-                .foregroundColor(Theme.textPrimary)
+            return segment(span.text, color: Theme.textPrimary)
                 .customAttribute(SentenceHighlightAttribute())
         }
         var activeWordIndex = timing.ranges.count - 1
@@ -290,31 +296,30 @@ enum SentenceTiming {
         var cursor = span.text.startIndex
         for (idx, range) in timing.ranges.enumerated() {
             if cursor < range.lowerBound {
-                result = result + segment(String(span.text[cursor..<range.lowerBound]))
-                    .font(font).foregroundColor(Theme.textPrimary)
+                result = result + segment(String(span.text[cursor..<range.lowerBound]), color: Theme.textPrimary)
                     .customAttribute(SentenceHighlightAttribute())
             }
-            var piece = segment(String(span.text[range])).font(font)
+            let word = String(span.text[range])
+            let piece: Text
             if timing.isMarkup[idx] {
-                piece = piece.foregroundColor(Theme.textSecondary)
+                piece = segment(word, color: Theme.textSecondary)
                     .customAttribute(SentenceHighlightAttribute())
             } else if idx < activeWordIndex {
-                piece = piece.foregroundColor(Theme.textPrimary)
+                piece = segment(word, color: Theme.textPrimary)
                     .customAttribute(SentenceHighlightAttribute())
             } else if idx == activeWordIndex {
-                piece = piece.foregroundColor(Theme.textPrimary)
+                piece = segment(word, color: Theme.textPrimary)
                     .customAttribute(SentenceHighlightAttribute())
                     .customAttribute(WordHighlightAttribute())
             } else {
-                piece = piece.foregroundColor(Theme.textPrimary.opacity(0.68))
+                piece = segment(word, color: Theme.textPrimary.opacity(0.68))
                     .customAttribute(SentenceHighlightAttribute())
             }
             result = result + piece
             cursor = range.upperBound
         }
         if cursor < span.text.endIndex {
-            result = result + segment(String(span.text[cursor...]))
-                .font(font).foregroundColor(Theme.textPrimary)
+            result = result + segment(String(span.text[cursor...]), color: Theme.textPrimary)
                 .customAttribute(SentenceHighlightAttribute())
         }
         return result
@@ -534,10 +539,29 @@ struct TranscriptHighlightView: View {
     @AppStorage("transcriptFontScale") private var fontScaleRaw: Int = TranscriptFontScale.regular.rawValue
     @ScaledMetric(relativeTo: .body) private var baseBodySize: CGFloat = 16
     @State private var cachedSpans: [SentenceSpan] = []
+    @State private var cachedParagraphs: [[SentenceSpan]] = []
     @State private var cachedWordTiming: SentenceTiming.CachedWordTiming?
     @State private var isExpanded = false
     @State private var autoFollow = true
     @State private var lastTappedID: Int?
+
+    static func groupParagraphs(_ spans: [SentenceSpan]) -> [[SentenceSpan]] {
+        var result: [[SentenceSpan]] = []
+        for span in spans {
+            if let last = result.last?.last, last.paragraphIndex == span.paragraphIndex {
+                result[result.count - 1].append(span)
+            } else {
+                result.append([span])
+            }
+        }
+        return result
+    }
+
+    private func rebuildCachedSpans(text: String, timings: [ParagraphTiming]?) {
+        let spans = SentenceTiming.spans(for: text, paragraphTimings: timings)
+        cachedSpans = spans
+        cachedParagraphs = Self.groupParagraphs(spans)
+    }
 
     private var fontScale: TranscriptFontScale {
         TranscriptFontScale(rawValue: fontScaleRaw) ?? .regular
@@ -653,13 +677,13 @@ struct TranscriptHighlightView: View {
         }
         .sensoryFeedback(.selection, trigger: lastTappedID)
         .onAppear {
-            cachedSpans = SentenceTiming.spans(for: text, paragraphTimings: paragraphTimings)
+            rebuildCachedSpans(text: text, timings: paragraphTimings)
             if let id = activeID, cachedSpans.indices.contains(id) {
                 cachedWordTiming = SentenceTiming.wordTiming(for: cachedSpans[id])
             }
         }
         .onChange(of: text) { _, newText in
-            cachedSpans = SentenceTiming.spans(for: newText, paragraphTimings: paragraphTimings)
+            rebuildCachedSpans(text: newText, timings: paragraphTimings)
             isExpanded = false
             autoFollow = true
             if let id = activeID, cachedSpans.indices.contains(id) {
@@ -669,7 +693,7 @@ struct TranscriptHighlightView: View {
             }
         }
         .onChange(of: paragraphTimings) { _, newTimings in
-            cachedSpans = SentenceTiming.spans(for: text, paragraphTimings: newTimings)
+            rebuildCachedSpans(text: text, timings: newTimings)
             if let id = activeID, cachedSpans.indices.contains(id) {
                 cachedWordTiming = SentenceTiming.wordTiming(for: cachedSpans[id])
             } else {
@@ -777,22 +801,28 @@ struct TranscriptHighlightView: View {
     /// cards), tap a sentence to play from there.
     @ViewBuilder
     private func sentenceList(spans: [SentenceSpan], currentID: Int?, accent: Color) -> some View {
-        let paragraphs = Dictionary(grouping: spans, by: \.paragraphIndex)
-            .sorted { $0.key < $1.key }
+        let paragraphs = (compact && !isExpanded && cachedSpans.count > 6)
+            ? Self.groupParagraphs(spans)
+            : cachedParagraphs
         LazyVStack(alignment: .leading, spacing: compact && !isExpanded ? 10 : 14) {
             ForEach(paragraphs.indices, id: \.self) { index in
-                let paragraphSpans = paragraphs[index].value
+                let paragraphSpans = paragraphs[index]
                 paragraphView(paragraphSpans, currentID: currentID)
                     .id(paragraphSpans.first?.id ?? 0)
             }
         }
-        .onOpenURL { url in
+        .environment(\.openURL, OpenURLAction { url in
             guard url.scheme == "pocketvoice-sentence",
-                  let raw = url.host, let fraction = Double(raw),
-                  let onTapSentence else { return }
+                  let raw = url.host, let id = Int(raw),
+                  let span = cachedSpans.first(where: { $0.id == id }),
+                  let onTapSentence else {
+                return .systemAction
+            }
+            lastTappedID = span.id
             autoFollow = true
-            onTapSentence(fraction)
-        }
+            onTapSentence(span.start)
+            return .handled
+        })
     }
 
     private func paragraphView(_ spans: [SentenceSpan], currentID: Int?) -> some View {
@@ -826,38 +856,26 @@ struct TranscriptHighlightView: View {
         let isCurrent = span.id == currentID
         let isPast = currentID.map { span.id < $0 } ?? false
         let size = kind == .heading ? effectiveFontSize * 1.15 : effectiveFontSize
-        var piece: Text
+        let weight: Font.Weight = kind == .heading ? .semibold : .regular
+        let linkURL = onTapSentence == nil ? nil : URL(string: "pocketvoice-sentence://\(span.id)")
         if isCurrent, let progress {
-            piece = SentenceTiming.highlightedText(
+            return SentenceTiming.highlightedText(
                 span, progress: progress, fontSize: size,
+                weight: weight,
                 cachedTiming: cachedWordTiming,
-                linkURL: onTapSentence == nil ? nil
-                    : URL(string: "pocketvoice-sentence://\(span.start)"))
-        } else {
-            piece = Text(span.text)
-                .font(.system(size: size,
-                              weight: kind == .heading ? .semibold : .regular,
-                              design: .serif))
-                .foregroundColor(currentID == nil
-                    ? Theme.textPrimary
-                    : isPast ? Theme.textSecondary
-                    : Theme.textPrimary.opacity(0.82))
+                linkURL: linkURL)
         }
-        if onTapSentence != nil,
-           let url = URL(string: "pocketvoice-sentence://\(span.start)") {
+        let color: Color = currentID == nil
+            ? Theme.textPrimary
+            : isPast ? Theme.textSecondary
+            : Theme.textPrimary.opacity(0.82)
+        let font = Font.system(size: size, weight: weight, design: .serif)
+        if let linkURL {
             var attributed = AttributedString(span.text)
-            attributed.link = url
-            if !isCurrent {
-                piece = Text(attributed)
-                    .font(.system(size: size,
-                                  weight: kind == .heading ? .semibold : .regular,
-                                  design: .serif))
-                    .foregroundColor(currentID == nil
-                        ? Theme.textPrimary
-                        : isPast ? Theme.textSecondary
-                        : Theme.textPrimary.opacity(0.82))
-            }
+            attributed.link = linkURL
+            attributed.foregroundColor = color
+            return Text(attributed).font(font).foregroundColor(color)
         }
-        return piece
+        return Text(span.text).font(font).foregroundColor(color)
     }
 }

@@ -186,6 +186,10 @@ struct PlayerView: View {
                 refreshSearchCache()
             }
             .onAppear {
+                if appState.player.playingKey == nil {
+                    dismiss()
+                    return
+                }
                 refreshNavigationCache()
             }
             .onDisappear {

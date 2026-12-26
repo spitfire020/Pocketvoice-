@@ -580,11 +580,18 @@ final class LibraryStore {
         update(clip.id) { $0.durationSeconds = seconds }
     }
 
-    func updatePosition(clipID: UUID, position: Double) {
+    func updatePosition(clipID: UUID, position: Double, completed: Bool? = nil) {
         guard let index = clips.firstIndex(where: { $0.id == clipID }) else { return }
-        guard clips[index].lastPosition != position else { return }
-        clips[index].lastPosition = position
-        save()
+        var changed = false
+        if clips[index].lastPosition != position {
+            clips[index].lastPosition = position
+            changed = true
+        }
+        if let completed, clips[index].isCompleted != completed {
+            clips[index].isCompleted = completed
+            changed = true
+        }
+        if changed { save() }
     }
 
     @discardableResult

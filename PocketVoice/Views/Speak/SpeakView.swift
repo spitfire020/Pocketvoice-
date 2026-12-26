@@ -1886,7 +1886,8 @@ struct SpeakView: View {
         let voiceNameSnapshot = generatedVoiceName
         let voiceIDSnapshot = generatedVoiceID
         let voicePresetIDSnapshot = generatedVoicePresetID
-        if let savedClipID,
+        if savedToLibrary,
+           let savedClipID,
            let existing = appState.libraryStore.clips.first(where: { $0.id == savedClipID }),
            existing.text.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedSnapshot,
            existing.isDownloaded,
