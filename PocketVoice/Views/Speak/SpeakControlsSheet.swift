@@ -33,6 +33,9 @@ struct SpeakControlsSheet: View {
                                         (value: $0.rawValue, title: $0.title, systemImage: $0.systemImage)
                                     },
                                     selection: $listeningModeRaw)
+                                .onChange(of: listeningModeRaw) { _, _ in
+                                    UserDefaults.standard.set(true, forKey: "listeningModePendingApply")
+                                }
                                 Text((ListeningMode(rawValue: listeningModeRaw) ?? .focus).detail)
                                     .font(.caption)
                                     .foregroundStyle(Theme.textSecondary)

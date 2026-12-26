@@ -39,6 +39,7 @@ targets:
         CODE_SIGN_ENTITLEMENTS: PocketVoice/PocketVoice.entitlements
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        ENABLE_TESTABILITY: YES
     info:
       path: PocketVoice/Info.plist
       properties:
@@ -48,13 +49,15 @@ targets:
         NSSupportsLiveActivities: true
         UIBackgroundModes:
           - audio
-          - processing
-        BGTaskSchedulerPermittedIdentifiers:
-          - com.vignesh.pocketvoice.generation
         NSCameraUsageDescription: PocketVoice scans pages with the camera and reads them aloud on this device. Scans never leave your phone.
         NSMicrophoneUsageDescription: PocketVoice records a short sample of your voice so it can clone it on this device. Recordings never leave your phone.
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
         CFBundleURLTypes:
           - CFBundleTypeRole: Editor
             CFBundleURLName: com.vignesh.pocketvoice
@@ -136,9 +139,14 @@ targets:
         SKIP_INSTALL: YES
         APPLICATION_EXTENSION_API_ONLY: YES
         CODE_SIGN_ENTITLEMENTS: PocketVoiceWidgets/PocketVoiceWidgets.entitlements
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
+          - "@executable_path/../../Frameworks"
     info:
       path: PocketVoiceWidgets/Info.plist
       properties:
+        CFBundleDisplayName: PocketVoice
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     entitlements:

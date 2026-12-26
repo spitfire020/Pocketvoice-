@@ -205,7 +205,7 @@ struct SpeakStickyGenerateBar: View {
                         if isGenerating, let p = generationProgress {
                             Text("\(Int((p.fraction * 100).rounded()))% complete")
                                 .font(.subheadline.weight(.semibold).monospacedDigit())
-                                .foregroundStyle(accent)
+                                .foregroundStyle(Theme.accentText)
                             Text(p.etaSeconds.map { PocketFormatters.eta($0) } ?? "Estimating time…")
                                 .font(.caption)
                                 .foregroundStyle(Theme.secondaryText(for: colorScheme))

@@ -51,6 +51,8 @@ struct FeedImportSheet: View {
                     }
                     .disabled(isLoadingFeed || importingEpisodeID != nil
                         || urlText.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .foregroundStyle(Theme.accentText)
+                    .listRowBackground(Theme.surfaceColor)
                 } header: {
                     Text("Podcast / RSS feed")
                 } footer: {
@@ -64,6 +66,7 @@ struct FeedImportSheet: View {
                         Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
                             .font(.subheadline)
                             .foregroundStyle(Theme.danger)
+                            .listRowBackground(Theme.surfaceColor)
                     }
                 }
 
@@ -72,7 +75,7 @@ struct FeedImportSheet: View {
                         VStack(alignment: .leading, spacing: 3) {
                             Text(feed.title)
                                 .font(Theme.headlineFont)
-                            .foregroundStyle(Theme.textPrimary)
+                                .foregroundStyle(Theme.textPrimary)
                             if let author = feed.author, !author.isEmpty {
                                 Text(author)
                                     .font(.subheadline)
@@ -83,35 +86,46 @@ struct FeedImportSheet: View {
                                 .foregroundStyle(Theme.secondaryText(for: colorScheme))
                         }
                         .padding(.vertical, 2)
+                        .listRowBackground(Theme.surfaceColor)
                         ForEach(feed.warnings, id: \.self) { warning in
                             Label(warning, systemImage: "info.circle")
                                 .font(.caption)
                                 .foregroundStyle(Theme.secondaryText(for: colorScheme))
+                                .listRowBackground(Theme.surfaceColor)
                         }
                     }
 
                     Section("Episodes") {
                         ForEach(feed.episodes) { episode in
+                            let isUnavailable = !episode.hasUsableTranscript && !episode.hasShowNotes
                             Button {
                                 importEpisode(episode, from: feed)
                             } label: {
-                                episodeRow(episode)
+                                episodeRow(episode, isUnavailable: isUnavailable)
                             }
                             .buttonStyle(.plain)
-                            .disabled(importingEpisodeID != nil || !episode.hasUsableTranscript && !episode.hasShowNotes)
-                            .accessibilityLabel(accessibilityLabel(for: episode))
+                            .disabled(importingEpisodeID != nil || isUnavailable)
+                            .accessibilityLabel(accessibilityLabel(for: episode, isUnavailable: isUnavailable))
                             .listRowBackground(Theme.surfaceColor)
                         }
                     }
                 }
             }
             .scrollContentBackground(.hidden)
+            .scrollDismissesKeyboard(.interactively)
             .background(Theme.backgroundColor)
             .navigationTitle("Feed / Podcast")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button("Cancel") {
+                        isURLFieldFocused = false
+                        dismiss()
+                    }
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") { isURLFieldFocused = false }
                 }
             }
             .onAppear {
@@ -128,7 +142,7 @@ struct FeedImportSheet: View {
     }
 
     @ViewBuilder
-    private func episodeRow(_ episode: FeedEpisode) -> some View {
+    private func episodeRow(_ episode: FeedEpisode, isUnavailable: Bool) -> some View {
         HStack(alignment: .top, spacing: 10) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(episode.title)
@@ -159,13 +173,14 @@ struct FeedImportSheet: View {
             Spacer()
             if importingEpisodeID == episode.id {
                 ProgressView()
-            } else {
+            } else if !isUnavailable {
                 Image(systemName: "chevron.right")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Theme.secondaryText(for: colorScheme))
             }
         }
         .padding(.vertical, 3)
+        .opacity(isUnavailable ? 0.5 : 1)
         .contentShape(Rectangle())
     }
 
@@ -182,17 +197,21 @@ struct FeedImportSheet: View {
             )
     }
 
-    private func accessibilityLabel(for episode: FeedEpisode) -> String {
+    private func accessibilityLabel(for episode: FeedEpisode, isUnavailable: Bool) -> String {
         var parts = [episode.title, episode.availabilityBadge]
         if let date = episode.publishedAt {
             parts.append(date.formatted(date: .abbreviated, time: .omitted))
+        }
+        if isUnavailable {
+            parts.append("unavailable")
         }
         return parts.joined(separator: ", ")
     }
 
     private func loadFeed() {
         let raw = urlText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty, !isLoadingFeed else { return }
+        guard !raw.isEmpty, !isLoadingFeed, importingEpisodeID == nil else { return }
+        isURLFieldFocused = false
         // Honest dead ends instead of a confusing fetch failure.
         switch FeedImporter.classify(raw) {
         case .youtube:
@@ -209,7 +228,6 @@ struct FeedImportSheet: View {
         case .feed, .applePodcasts, .article:
             break
         }
-        isURLFieldFocused = false
         errorMessage = nil
         isLoadingFeed = true
         loadTask?.cancel()
@@ -231,6 +249,7 @@ struct FeedImportSheet: View {
 
     private func importEpisode(_ episode: FeedEpisode, from feed: PodcastFeed) {
         guard importingEpisodeID == nil else { return }
+        isURLFieldFocused = false
         errorMessage = nil
         importingEpisodeID = episode.id
         loadTask?.cancel()

@@ -47,6 +47,7 @@ struct LiveReaderView: View {
     @State private var chromeVisible = true
     @State private var chromeTask: Task<Void, Never>?
     @AppStorage("listeningMode") private var listeningModeRaw = ListeningMode.focus.rawValue
+    @AppStorage("listeningModePendingApply") private var listeningModePendingApply = false
     @AppStorage("hapticTicks") private var hapticTicks = true
     private var listeningMode: ListeningMode {
         ListeningMode(rawValue: listeningModeRaw) ?? .focus
@@ -342,10 +343,20 @@ struct LiveReaderView: View {
         if !hintSeen { showHint = true; DispatchQueue.main.asyncAfter(deadline: .now() + 4) { showHint = false; hintSeen = true } }
         // Defer mode application (AppStorage writes + animation) out of
         // the onAppear transaction.
-        // Listening mode is applied only when the user picks it in
-        // settings; applying on appear mutated AppStorage + appearance
-        // during presentation.
-        if reader.isPlaying { scheduleChromeFade() }
+        if isNewSession {
+            if listeningModePendingApply {
+                listeningModePendingApply = false
+                let pendingMode = listeningMode
+                Task { @MainActor in
+                    await Task.yield()
+                    guard !reader.sentences.isEmpty else { return }
+                    applyListeningMode(pendingMode, announce: false)
+                }
+            } else if listeningMode == .sleep && !reader.isSleepTimerActive {
+                reader.setSleepTimer(minutes: 15)
+            }
+        }
+        if listeningMode != .focus && reader.isPlaying { scheduleChromeFade() }
         appState.markResumeAppeared()
     }
 

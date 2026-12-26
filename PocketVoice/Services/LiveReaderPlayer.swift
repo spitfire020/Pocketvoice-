@@ -101,6 +101,8 @@ final class LiveReaderPlayer {
     /// `AudioPlayer.readerRemoteHandler`, so no stop path can leave
     /// lock-screen commands routed to a dead reader session.
     @ObservationIgnored var onStop: (() -> Void)?
+    @ObservationIgnored var onListeningSeconds: ((Double) -> Void)?
+    @ObservationIgnored private var listeningAnchorDate: Date?
     @ObservationIgnored private weak var engine: TTSEngine?
     /// Per-sentence WAV files on disk; samples live in RAM only for the
     /// sentence being generated or played.
@@ -240,6 +242,7 @@ final class LiveReaderPlayer {
     }
 
     func stop(deactivateSession: Bool = true) {
+        flushListeningClock(keepRunning: false)
         let hadActiveSession = !sentences.isEmpty || audioEngine != nil
         sessionToken += 1
         generationTask?.cancel()
@@ -295,6 +298,7 @@ final class LiveReaderPlayer {
 
     func pause() {
         updatePositionFromNode()
+        flushListeningClock(keepRunning: false)
         wantsPlayback = false
         isPlaying = false
         isBuffering = false
@@ -312,6 +316,7 @@ final class LiveReaderPlayer {
             guard activateSession() else { return }
             playerNode.play()
             isPlaying = true
+            listeningAnchorDate = Date()
             positionAnchorSeconds = positionInSentence
             positionAnchorDate = Date()
             startPositionTimer()
@@ -325,6 +330,7 @@ final class LiveReaderPlayer {
     /// prioritises generation at the target sentence.
     func seek(toSentence index: Int, autoplay: Bool = true) {
         guard sentences.indices.contains(index) else { return }
+        flushListeningClock(keepRunning: false)
         sessionToken += 1
         generationTask?.cancel()
         generationTask = nil
@@ -886,6 +892,7 @@ final class LiveReaderPlayer {
                 guard let self, let senderID, let engine = self.audioEngine,
                       senderID == ObjectIdentifier(engine) else { return }
                 self.updatePositionFromNode()
+                self.flushListeningClock(keepRunning: false)
                 self.playerNode?.stop()
                 self.audioEngine?.stop()
                 self.playerNode = nil
@@ -992,6 +999,7 @@ final class LiveReaderPlayer {
         }
         playerNode.play()
         isPlaying = true
+        listeningAnchorDate = Date()
         positionAnchorSeconds = 0
         positionAnchorDate = Date()
         startPositionTimer()
@@ -1001,6 +1009,7 @@ final class LiveReaderPlayer {
     }
 
     private func advanceAfterSentence(_ index: Int) {
+        flushListeningClock(keepRunning: false)
         guard index == currentIndex else { return }
         if let stopAt = sleepStopAtSentence, index + 1 >= stopAt {
             // End-of-chapter sleep timer: pause on the boundary instead
@@ -1054,6 +1063,22 @@ final class LiveReaderPlayer {
         let elapsed = Date().timeIntervalSince(positionAnchorDate) * Double(playbackRate)
         positionInSentence = min(duration(of: currentIndex),
                                  max(0, positionAnchorSeconds + elapsed))
+        flushListeningClock(keepRunning: true)
+    }
+
+    private func flushListeningClock(keepRunning: Bool) {
+        guard let anchor = listeningAnchorDate else { return }
+        let now = Date()
+        let elapsed = now.timeIntervalSince(anchor)
+        if keepRunning {
+            guard elapsed >= 1.0 else { return }
+            listeningAnchorDate = now
+        } else {
+            listeningAnchorDate = nil
+        }
+        if elapsed > 0 {
+            onListeningSeconds?(elapsed)
+        }
     }
 
     private func updateNowPlaying() {

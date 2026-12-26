@@ -356,8 +356,79 @@ final class FeedImporterTests: XCTestCase {
 
     func testBlockedHosts() {
         XCTAssertTrue(FeedImporter.isBlockedHost("localhost"))
+        XCTAssertTrue(FeedImporter.isBlockedHost("localhost."))
         XCTAssertTrue(FeedImporter.isBlockedHost("192.168.1.10"))
         XCTAssertTrue(FeedImporter.isBlockedHost("10.0.0.5"))
+        XCTAssertTrue(FeedImporter.isBlockedHost("100.64.0.1"))
+        XCTAssertTrue(FeedImporter.isBlockedHost("::"))
+        XCTAssertTrue(FeedImporter.isBlockedHost("::1"))
+        XCTAssertTrue(FeedImporter.isBlockedHost("::ffff:127.0.0.1"))
+        XCTAssertTrue(FeedImporter.isBlockedHost("::ffff:10.0.0.1"))
+        XCTAssertTrue(FeedImporter.isBlockedHost("fe80::1%en0"))
         XCTAssertFalse(FeedImporter.isBlockedHost("example.com"))
+    }
+
+    func testWhitespaceBlankLinesSplitCueBlocks() {
+        let srt = "1\n00:00:00,000 --> 00:00:01,000\nFirst cue.\n   \n2\n00:00:05,000 --> 00:00:06,000\nSecond cue."
+        let result = SubtitleParser.parse(srt, format: .srt)
+        XCTAssertEqual(result.cueCount, 2)
+        XCTAssertEqual(result.text, "First cue.\n\nSecond cue.")
+    }
+
+    func testPlainTextTranscriptPreservesBlankLineParagraphs() {
+        let plain = "First line.\nSecond line.\n\nNew paragraph."
+        let result = SubtitleParser.parse(plain, format: .plain)
+        XCTAssertEqual(result.text, "First line. Second line.\n\nNew paragraph.")
+    }
+
+    func testRelativeURLsAtomXHTMLAndNestedElements() throws {
+        let atom = """
+        <?xml version="1.0" encoding="utf-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom" xmlns:podcast="https://podcastindex.org/namespace/1.0">
+          <title>Relative Feed</title>
+          <entry>
+            <title>Real Episode Title</title>
+            <image><title>Wrong Nested Title</title></image>
+            <id>rel-1</id>
+            <link rel="alternate" href="/episodes/1"/>
+            <link rel="enclosure" href="/audio/1.mp3"/>
+            <podcast:transcript url="transcripts/1.vtt" type="text/vtt" language="en"/>
+            <content type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml"><p>First para.</p><p>Second para.</p></div></content>
+          </entry>
+        </feed>
+        """
+        let feed = try FeedImporter.parseFeed(
+            data: Data(atom.utf8),
+            feedURL: URL(string: "https://example.com/podcasts/feed.xml")!
+        )
+        XCTAssertEqual(feed.episodes.count, 1)
+        let ep = feed.episodes[0]
+        XCTAssertEqual(ep.title, "Real Episode Title")
+        XCTAssertEqual(ep.link?.absoluteString, "https://example.com/episodes/1")
+        XCTAssertEqual(ep.enclosureURL?.absoluteString, "https://example.com/audio/1.mp3")
+        XCTAssertEqual(ep.transcripts.first?.url.absoluteString, "https://example.com/podcasts/transcripts/1.vtt")
+        XCTAssertEqual(ep.showNotes, "First para.\n\nSecond para.")
+    }
+
+    func testImportEpisodeRethrowsCancellation() async throws {
+        let feed = try FeedImporter.parseFeed(
+            data: Data(rssFixture.utf8),
+            feedURL: URL(string: "https://example.com/feed.xml")!
+        )
+        let cancellingImporter = FeedImporter { _ in throw CancellationError() }
+        do {
+            _ = try await cancellingImporter.importEpisode(feed.episodes[0], from: feed)
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {
+            // Expected
+        }
+
+        let urlCancelledImporter = FeedImporter { _ in throw URLError(.cancelled) }
+        do {
+            _ = try await urlCancelledImporter.importEpisode(feed.episodes[0], from: feed)
+            XCTFail("Expected CancellationError for URLError(.cancelled)")
+        } catch is CancellationError {
+            // Expected
+        }
     }
 }

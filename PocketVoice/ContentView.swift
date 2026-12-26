@@ -13,12 +13,21 @@ struct ContentView: View {
         AppearanceMode(rawValue: appearanceModeRaw) ?? .system
     }
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @State private var isKeyboardVisible = false
 
     var body: some View {
         tabContainer
             .tint(Theme.accentColor)
             .preferredColorScheme(appearanceMode.colorScheme)
             .background(Theme.backgroundColor)
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { notification in
+                if let frame = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect {
+                    isKeyboardVisible = frame.height > 80
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+                isKeyboardVisible = false
+            }
             .sheet(isPresented: playerPresentationBinding) { playerSheetContent }
             // One cover only: two fullScreenCover modifiers on the same
             // view conflict in SwiftUI presentation. Onboarding and the
@@ -34,7 +43,7 @@ struct ContentView: View {
                 "Something went wrong",
                 isPresented: serviceErrorPresentationBinding
             ) {
-                Button("OK", role: .cancel) { appState.dismissActiveServiceError() }
+                Button("OK", role: .cancel) {}
             } message: {
                 Text(appState.activeServiceError ?? "")
             }
@@ -118,6 +127,18 @@ struct ContentView: View {
             .environment(appState)
     }
 
+    private var tabPages: some View {
+        ZStack {
+            SpeakView().tabPage(appState.selectedTab == .speak)
+            CloneView().tabPage(appState.selectedTab == .clone)
+            VoicesView().tabPage(appState.selectedTab == .voices)
+            LibraryView().tabPage(appState.selectedTab == .library)
+            AddHubView().tabPage(appState.selectedTab == .add)
+            StatsView().tabPage(appState.selectedTab == .stats)
+            AboutView().tabPage(appState.selectedTab == .about)
+        }
+    }
+
     @ViewBuilder
     private var tabContainer: some View {
         if horizontalSizeClass == .regular {
@@ -137,17 +158,11 @@ struct ContentView: View {
             } detail: {
                 ZStack {
                     AppBackground()
-                    SpeakView().tabPage(appState.selectedTab == .speak)
-                    CloneView().tabPage(appState.selectedTab == .clone)
-                    VoicesView().tabPage(appState.selectedTab == .voices)
-                    LibraryView().tabPage(appState.selectedTab == .library)
-                    AddHubView().tabPage(appState.selectedTab == .add)
-                    StatsView().tabPage(appState.selectedTab == .stats)
-                    AboutView().tabPage(appState.selectedTab == .about)
+                    tabPages
+                        .frame(maxWidth: 860)
+                        .frame(maxWidth: .infinity)
                 }
-                .frame(maxWidth: 860)
-                .frame(maxWidth: .infinity)
-                .nowPlayingBarInset()
+                .nowPlayingBarInset(isKeyboardVisible: isKeyboardVisible)
             }
         } else {
             phoneTabs
@@ -164,28 +179,24 @@ struct ContentView: View {
         VStack(spacing: 0) {
             ZStack {
                 AppBackground()
-                SpeakView().tabPage(appState.selectedTab == .speak)
-                CloneView().tabPage(appState.selectedTab == .clone)
-                VoicesView().tabPage(appState.selectedTab == .voices)
-                LibraryView().tabPage(appState.selectedTab == .library)
-                AddHubView().tabPage(appState.selectedTab == .add)
-                StatsView().tabPage(appState.selectedTab == .stats)
-                AboutView().tabPage(appState.selectedTab == .about)
+                tabPages
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            VStack(spacing: 10) {
-                if hasActiveAudio && !appState.presentLiveReader {
-                    NowPlayingBar(onOpen: openNowPlaying)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+            if !isKeyboardVisible {
+                VStack(spacing: 10) {
+                    if hasActiveAudio && !appState.presentLiveReader {
+                        NowPlayingBar(onOpen: openNowPlaying)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                    FloatingTabBar()
                 }
-                FloatingTabBar()
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
+                .padding(.bottom, 6)
+                .background(Theme.backgroundColor)
+                .animation(.spring(response: 0.35, dampingFraction: 0.85), value: hasActiveAudio)
             }
-            .padding(.horizontal, 12)
-            .padding(.top, 8)
-            .padding(.bottom, 6)
-            .background(Theme.backgroundColor)
-            .animation(.spring(response: 0.35, dampingFraction: 0.85), value: hasActiveAudio)
         }
         .background(Theme.backgroundColor)
     }
@@ -204,6 +215,7 @@ struct ContentView: View {
 private struct NowPlayingBarInset: ViewModifier {
     @Environment(AppState.self) private var appState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var isKeyboardVisible: Bool
 
     private var hasActiveAudio: Bool {
         appState.hasLiveReaderSession
@@ -214,7 +226,7 @@ private struct NowPlayingBarInset: ViewModifier {
     func body(content: Content) -> some View {
         content
             .safeAreaInset(edge: .bottom) {
-                if hasActiveAudio && !appState.presentLiveReader {
+                if hasActiveAudio && !appState.presentLiveReader && !isKeyboardVisible {
                     NowPlayingBar(onOpen: {
                         if appState.hasLiveReaderSession {
                             appState.presentLiveReader = true
@@ -235,7 +247,9 @@ private struct NowPlayingBarInset: ViewModifier {
 }
 
 private extension View {
-    func nowPlayingBarInset() -> some View { modifier(NowPlayingBarInset()) }
+    func nowPlayingBarInset(isKeyboardVisible: Bool) -> some View {
+        modifier(NowPlayingBarInset(isKeyboardVisible: isKeyboardVisible))
+    }
     func tabPage(_ isActive: Bool) -> some View {
         opacity(isActive ? 1 : 0)
             .allowsHitTesting(isActive)
@@ -262,6 +276,13 @@ struct NowPlayingBar: View {
         case .reader: return appState.liveReader.isPlaying
         case .clip: return appState.player.isPlaying
         case .live: return !appState.liveStream.isPaused
+        }
+    }
+    private var sourceIcon: String {
+        switch source {
+        case .reader: return isPlaying ? "waveform" : "book.fill"
+        case .clip: return isPlaying ? "waveform" : "headphones"
+        case .live: return "dot.radiowaves.left.and.right"
         }
     }
     private var title: String {
@@ -306,8 +327,7 @@ struct NowPlayingBar: View {
         HStack(spacing: 12) {
             Button(action: onOpen) {
                 HStack(spacing: 12) {
-                    // Amber play tile, as in the corrected mockups.
-                    Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                    Image(systemName: sourceIcon)
                         .font(.system(size: 15, weight: .bold))
                         .foregroundStyle(Theme.onAccent)
                         .frame(width: 38, height: 38)
@@ -348,7 +368,8 @@ struct NowPlayingBar: View {
             .accessibilityLabel(isPlaying ? "Pause playback" : "Resume playback")
         }
         .padding(.horizontal, 12)
-        .frame(height: 64)
+        .padding(.vertical, 8)
+        .frame(minHeight: 64)
         .background(Theme.surfaceColor,
                     in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
@@ -408,8 +429,7 @@ struct FloatingTabBar: View {
     ]
 
     private func isSelected(_ tab: AppTab) -> Bool {
-        if appState.selectedTab == tab { return true }
-        return tab == .add && (appState.selectedTab == .clone || appState.selectedTab == .voices)
+        appState.selectedTab == tab
     }
 
     var body: some View {
@@ -422,13 +442,16 @@ struct FloatingTabBar: View {
                     VStack(spacing: 3) {
                         Image(systemName: item.icon)
                             .font(.system(size: 21, weight: selected ? .semibold : .regular))
-                        Text(item.title).font(.caption2.weight(selected ? .semibold : .regular))
+                        Text(item.title)
+                            .font(.caption2.weight(selected ? .semibold : .regular))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                         Capsule().fill(selected ? Theme.accentColor : Color.clear)
                             .frame(width: 18, height: 2.5)
                     }
                     .foregroundStyle(selected ? Theme.textPrimary : Theme.textSecondary)
                     .frame(maxWidth: .infinity)
-                    .frame(height: 56)
+                    .frame(minHeight: 56)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -437,7 +460,7 @@ struct FloatingTabBar: View {
             }
         }
         .padding(6)
-        .frame(height: 68)
+        .frame(minHeight: 68)
         .background(Theme.surfaceColor,
                     in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
@@ -497,6 +520,15 @@ struct AddHubView: View {
             }
             .navigationTitle("Add")
             .toolbar(.hidden, for: .navigationBar)
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") { linkFocused = false }
+                }
+            }
+            .onChange(of: appState.selectedTab) { _, tab in
+                if tab != .add { linkFocused = false }
+            }
             .alert("Share from any app", isPresented: $showShareHelp) {
                 Button("Got it", role: .cancel) {}
             } message: {
@@ -507,8 +539,14 @@ struct AddHubView: View {
 
     @ViewBuilder private var secondaryLinks: some View {
         secondaryLink("Feed / Podcast", icon: "antenna.radiowaves.left.and.right") { go(.feed) }
-        secondaryLink("Clone a voice", icon: "person.wave.2.fill") { appState.selectedTab = .clone }
-        secondaryLink("Voices", icon: "person.2.wave.2.fill") { appState.selectedTab = .voices }
+        secondaryLink("Clone a voice", icon: "person.wave.2.fill") {
+            linkFocused = false
+            appState.selectedTab = .clone
+        }
+        secondaryLink("Voices", icon: "person.2.wave.2.fill") {
+            linkFocused = false
+            appState.selectedTab = .voices
+        }
     }
 
     @State private var addNotice: String?
@@ -586,6 +624,8 @@ struct AddHubView: View {
             return
         }
         addNotice = nil
+        linkFocused = false
+        linkText = ""
         appState.pendingAddAction = .link(candidate)
         appState.selectedTab = .speak
     }
@@ -634,16 +674,19 @@ struct AddHubView: View {
 
     private func recentRow(_ clip: LibraryClip) -> some View {
         Button {
+            linkFocused = false
             if clip.isDownloaded {
-                appState.player.play(
-                    url: appState.libraryStore.url(for: clip),
-                    key: clip.id.uuidString,
-                    title: clip.displayTitle,
-                    subtitle: clip.voiceName,
-                    startAt: clip.lastPosition,
-                    text: clip.text,
-                    preferredRate: clip.preferredRate,
-                    paragraphTimings: clip.paragraphTimings)
+                if appState.player.playingKey != clip.id.uuidString {
+                    appState.player.play(
+                        url: appState.libraryStore.url(for: clip),
+                        key: clip.id.uuidString,
+                        title: clip.displayTitle,
+                        subtitle: clip.voiceName,
+                        startAt: clip.lastPosition,
+                        text: clip.text,
+                        preferredRate: clip.preferredRate,
+                        paragraphTimings: clip.paragraphTimings)
+                }
                 appState.presentPlayer = true
             } else {
                 appState.selectedTab = .library
@@ -706,6 +749,7 @@ struct AddHubView: View {
     }
 
     private func go(_ action: AppState.PendingAddAction) {
+        linkFocused = false
         appState.pendingAddAction = action
         appState.selectedTab = .speak
     }
@@ -717,20 +761,14 @@ struct StatsView: View {
     @Environment(AppState.self) private var appState
     @AppStorage("dailyListeningGoalMinutes") private var dailyGoalMinutes = 30
 
-    private static let dayFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter
-    }()
-
     private var streak: Int {
         let days = appState.listeningDays
         var count = 0
         var date = Date()
-        if !days.contains(Self.dayFormatter.string(from: date)) {
+        if !days.contains(AppState.dayKey(for: date)) {
             date = Calendar.current.date(byAdding: .day, value: -1, to: date) ?? date
         }
-        while days.contains(Self.dayFormatter.string(from: date)) {
+        while days.contains(AppState.dayKey(for: date)) {
             count += 1
             guard let previous = Calendar.current.date(byAdding: .day, value: -1, to: date)
             else { break }
@@ -758,7 +796,7 @@ struct StatsView: View {
         let fullLabels = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
         return (0..<7).map { offset in
             let date = calendar.date(byAdding: .day, value: offset, to: monday) ?? monday
-            let key = Self.dayFormatter.string(from: date)
+            let key = AppState.dayKey(for: date)
             return WeekDay(
                 id: offset,
                 label: labels[offset],
@@ -775,7 +813,10 @@ struct StatsView: View {
     }
     private var listenedMinutes: Double { appState.totalListeningMinutes }
     private var todayMinutes: Double {
-        appState.listeningMinutes(onDayKey: Self.dayFormatter.string(from: Date()))
+        appState.listeningMinutes(onDayKey: AppState.dayKey())
+    }
+    private var listenedToday: Bool {
+        appState.listeningDays.contains(AppState.dayKey())
     }
     private var weekMinutes: Double { weekDays.reduce(0) { $0 + $1.minutes } }
     private var goalFraction: Double {
@@ -802,7 +843,7 @@ struct StatsView: View {
                         }
                         dailyGoalCard
                         weekCard
-                        if clips.isEmpty {
+                        if clips.isEmpty && listenedMinutes < 0.5 && appState.listeningDays.isEmpty {
                             Card(style: .standard) {
                                 EmptyStateView(
                                     systemImage: "waveform",
@@ -852,9 +893,11 @@ struct StatsView: View {
                     Text(streak >= 3 ? "You're on fire" : streak > 0 ? "Keep it going" : "Start today")
                         .font(.system(.title3, design: .serif).weight(.semibold))
                         .foregroundStyle(Theme.textPrimary)
-                    Text(streak > 0
-                         ? "Listen today to reach \(streak + 1) days."
-                         : "Listen to anything today to start your streak.")
+                    Text(streak > 0 && listenedToday
+                         ? "You've kept your streak alive today. Come back tomorrow for \(streak + 1) days."
+                         : streak > 0
+                            ? "Listen today to reach \(streak + 1) days."
+                            : "Listen to anything today to start your streak.")
                         .font(.caption)
                         .foregroundStyle(Theme.textSecondary)
                     HStack(spacing: 4) {
@@ -875,6 +918,7 @@ struct StatsView: View {
                             }
                             .overlay(Circle().strokeBorder(
                                 day.isToday ? Theme.textPrimary : Color.clear, lineWidth: 1.25))
+                            .accessibilityElement(children: .ignore)
                             .accessibilityLabel("\(day.fullLabel)\(day.isToday ? ", today" : "")\(day.listened ? ", listened" : "")")
                         }
                     }
@@ -970,6 +1014,7 @@ struct StatsView: View {
                                 .foregroundStyle(day.isToday ? Theme.textPrimary : Theme.textSecondary)
                         }
                         .frame(maxWidth: .infinity)
+                        .accessibilityElement(children: .ignore)
                         .accessibilityLabel("\(day.fullLabel)\(day.isToday ? ", today" : ""): \(Int(day.minutes.rounded())) minutes")
                     }
                 }
@@ -994,6 +1039,7 @@ struct OnboardingView: View {
     @State private var downloadStartedAt: Date?
     @State private var downloadStartProgress: Double = 0
     @State private var sampleState: SampleState = .idle
+    @State private var sampleTask: Task<Void, Never>?
     @State private var notificationsAsked = false
 
     private enum SampleState { case idle, preparing, failed }
@@ -1039,13 +1085,28 @@ struct OnboardingView: View {
                     PrimaryButton(
                         title: appState.engine.isReady ? "Get started" : "Continue while it downloads",
                         systemImage: "arrow.right",
-                        action: onFinish
+                        action: {
+                            stopOnboardingSample()
+                            onFinish()
+                        }
                     )
                     .accessibilityLabel("Continue to PocketVoice")
                     Spacer(minLength: 12)
                 }
                 .padding(.horizontal, Theme.screenMargin)
             }
+        }
+        .onDisappear {
+            stopOnboardingSample()
+        }
+    }
+
+    private func stopOnboardingSample() {
+        sampleTask?.cancel()
+        sampleTask = nil
+        sampleState = .idle
+        if appState.player.playingKey == "onboarding-sample" {
+            appState.player.stop(persistPosition: false)
         }
     }
 
@@ -1123,21 +1184,34 @@ struct OnboardingView: View {
             appState.player.resume()
             return
         }
+        sampleTask?.cancel()
         sampleState = .preparing
-        Task { @MainActor in
+        sampleTask = Task { @MainActor in
+            defer { sampleTask = nil }
             await appState.engine.prepare()
+            guard !Task.isCancelled else {
+                sampleState = .idle
+                return
+            }
             do {
                 let voice = PresetVoices.defaultVoice
                 let data = try await appState.engine.synthesize(
                     text: "Welcome to PocketVoice. Share any article, and I'll read it aloud — "
                         + "entirely on this phone, no account and no cloud.",
                     voice: voice)
+                try Task.checkCancellation()
                 let url = FileManager.default.temporaryDirectory
                     .appendingPathComponent("onboarding-sample.wav")
                 try data.write(to: url, options: .atomic)
+                guard !Task.isCancelled else {
+                    sampleState = .idle
+                    return
+                }
                 sampleState = .idle
                 appState.player.play(url: url, key: "onboarding-sample",
                                      title: "PocketVoice sample", subtitle: voice.name)
+            } catch is CancellationError {
+                sampleState = .idle
             } catch {
                 sampleState = .failed
             }
@@ -1170,15 +1244,20 @@ struct OnboardingView: View {
                                   (value: TTSEngine.ModelPrecision.full, title: "Full ~767 MB", systemImage: String?.none)],
                         selection: Binding(
                             get: { appState.engine.precision },
-                            set: { newValue in Task { await appState.engine.setPrecision(newValue) } }))
-                    .disabled(appState.engine.modelState == .loading)
+                            set: { newValue in
+                                guard newValue != appState.engine.precision else { return }
+                                stopOnboardingSample()
+                                downloadStartedAt = nil
+                                Task { await appState.engine.setPrecision(newValue) }
+                            }))
+                    .disabled(appState.engine.modelState == .loading || appState.engine.modelState == .preparing)
                     Text("Compact (int8) is recommended — smaller download, less RAM.")
                         .font(.caption).foregroundStyle(Theme.textSecondary)
                 }
                 switch appState.engine.modelState {
                 case .ready:
                     Label("On-device model ready", systemImage: "checkmark.circle.fill")
-                        .font(.headline).foregroundStyle(Theme.accentColor)
+                        .font(.headline).foregroundStyle(Theme.accentText)
                     Text("Everything works offline now.")
                         .font(.subheadline).foregroundStyle(Theme.textSecondary)
                 case .notPrepared:
@@ -1188,7 +1267,7 @@ struct OnboardingView: View {
                         .font(.subheadline).foregroundStyle(Theme.textSecondary)
                     Button("Download now") { Task { await appState.engine.prepare() } }
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Theme.accentColor)
+                        .foregroundStyle(Theme.accentText)
                         .frame(minHeight: Theme.minTouchTarget)
                 case .preparing:
                     VStack(alignment: .leading, spacing: 8) {
@@ -1201,7 +1280,7 @@ struct OnboardingView: View {
                             if let progress = appState.engine.downloadProgress {
                                 Text("\(Int((progress * 100).rounded()))%")
                                     .font(.subheadline.weight(.bold).monospacedDigit())
-                                    .foregroundStyle(Theme.accentColor)
+                                    .foregroundStyle(Theme.accentText)
                             }
                         }
                         if let progress = appState.engine.downloadProgress {
@@ -1235,7 +1314,7 @@ struct OnboardingView: View {
                     HStack(spacing: 10) {
                         Button("Try again") { Task { await appState.engine.prepare() } }
                             .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Theme.accentColor)
+                            .foregroundStyle(Theme.accentText)
                             .frame(minHeight: Theme.minTouchTarget)
                         if appState.engine.precision == .full {
                             Button("Switch to Compact") {
@@ -1294,7 +1373,7 @@ struct ModelStatusView: View {
                         if let progress = appState.engine.downloadProgress {
                             Text("\(Int((progress * 100).rounded()))%")
                                 .font(.caption.weight(.bold).monospacedDigit())
-                                .foregroundStyle(Theme.accentColor)
+                                .foregroundStyle(Theme.accentText)
                         }
                         Button("Cancel", role: .destructive) { appState.engine.cancelPrepare() }
                             .font(.caption.weight(.semibold))
@@ -1340,7 +1419,7 @@ struct ModelStatusView: View {
                     VStack(spacing: 6) {
                         Button("Retry") { Task { await appState.engine.prepare() } }
                             .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Theme.accentColor)
+                            .foregroundStyle(Theme.accentText)
                             .frame(minHeight: Theme.minTouchTarget)
                         if appState.engine.precision == .full {
                             Button("Compact") {
