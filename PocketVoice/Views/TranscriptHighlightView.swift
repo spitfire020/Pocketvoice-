@@ -239,6 +239,23 @@ enum SentenceTiming {
     /// Word-by-word karaoke `Text` for the active sentence: serif,
     /// constant weight (no reflow), rounded sentence + word highlight
     /// via `RoundedHighlightRenderer` (applied by the caller).
+
+    /// Compatibility for tests/callers that need the attributed form.
+    static func highlightedSentence(
+        _ span: SentenceSpan,
+        progress: Double,
+        fontSize: CGFloat,
+        accent: Color,
+        colorScheme: ColorScheme,
+        cachedTiming: CachedWordTiming? = nil
+    ) -> AttributedString {
+        var attributed = AttributedString(span.text)
+        let full = attributed.startIndex..<attributed.endIndex
+        attributed[full].font = .system(size: fontSize, design: .serif)
+        attributed[full].foregroundColor = Theme.textPrimary
+        return attributed
+    }
+
     static func highlightedText(
         _ span: SentenceSpan,
         progress: Double,

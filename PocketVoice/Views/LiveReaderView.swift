@@ -1067,6 +1067,30 @@ struct LiveReaderView: View {
         }
     }
 
+    @ViewBuilder
+    private func scrubberTicks(width: CGFloat) -> some View {
+        ForEach(paragraphStartIndices, id: \.self) { index in
+            let x: CGFloat = tickOffset(width: width, sentence: index, tickWidth: 1.5)
+            Rectangle()
+                .fill(Theme.textHint.opacity(0.7))
+                .frame(width: 1.5, height: 8)
+                .offset(x: x)
+        }
+        ForEach(chapters) { chapter in
+            let x: CGFloat = tickOffset(width: width, sentence: chapter.sentenceIndex, tickWidth: 2)
+            Rectangle()
+                .fill(Theme.textPrimary)
+                .frame(width: 2, height: 12)
+                .offset(x: x)
+        }
+    }
+
+    private func tickOffset(width: CGFloat, sentence: Int, tickWidth: CGFloat) -> CGFloat {
+        let raw: CGFloat = width * CGFloat(fraction(atSentence: sentence)) - tickWidth / 2
+        let upper: CGFloat = max(0, width - tickWidth)
+        return min(max(0, raw), upper)
+    }
+
     private var scrubber: some View {
         VStack(spacing: 4) {
             if let preview = scrubPreviewIndex, reader.sentences.indices.contains(preview) {
@@ -1101,19 +1125,7 @@ struct LiveReaderView: View {
                 }
                 ZStack(alignment: .leading) {
                     Capsule().fill(Theme.hairline)
-                    // Document map: paragraph ticks, taller chapter ticks.
-                    ForEach(paragraphStartIndices, id: \.self) { index in
-                        Rectangle()
-                            .fill(Theme.textHint.opacity(0.7))
-                            .frame(width: 1.5, height: 8)
-                            .offset(x: min(max(0, width * CGFloat(fraction(atSentence: index)) - 0.75), max(0, width - 1.5)))
-                    }
-                    ForEach(chapters) { chapter in
-                        Rectangle()
-                            .fill(Theme.textPrimary)
-                            .frame(width: 2, height: 12)
-                            .offset(x: min(max(0, width * CGFloat(fraction(atSentence: chapter.sentenceIndex)) - 1), max(0, width - 2)))
-                    }
+                    scrubberTicks(width: width)
                     Capsule().fill(accent.opacity(0.35))
                         .frame(width: width * generated)
                     Capsule().fill(accent)
