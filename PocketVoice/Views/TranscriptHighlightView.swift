@@ -763,7 +763,8 @@ struct TranscriptHighlightView: View {
         let paragraphs = Dictionary(grouping: spans, by: \.paragraphIndex)
             .sorted { $0.key < $1.key }
         LazyVStack(alignment: .leading, spacing: compact && !isExpanded ? 10 : 14) {
-            ForEach(paragraphs, id: \.key) { _, paragraphSpans in
+            ForEach(paragraphs.indices, id: \.self) { index in
+                let paragraphSpans = paragraphs[index].value
                 paragraphView(paragraphSpans, currentID: currentID)
                     .id(paragraphSpans.first?.id ?? 0)
             }

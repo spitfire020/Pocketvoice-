@@ -800,13 +800,13 @@ struct RoundedHighlightRenderer: TextRenderer {
         for line in layout {
             for run in line {
                 if run[SentenceHighlightAttribute.self] != nil {
-                    fill(run, color: sentenceColor, insetX: 3, insetY: 1.5, in: context)
+                    fill(run, color: sentenceColor, insetX: 3, insetY: 1.5, in: &context)
                 }
                 if run[SearchHighlightAttribute.self] != nil {
-                    fill(run, color: searchColor, insetX: 2.5, insetY: 1, in: context)
+                    fill(run, color: searchColor, insetX: 2.5, insetY: 1, in: &context)
                 }
                 if run[WordHighlightAttribute.self] != nil {
-                    fill(run, color: wordColor, insetX: 2.5, insetY: 1, in: context)
+                    fill(run, color: wordColor, insetX: 2.5, insetY: 1, in: &context)
                 }
                 context.draw(run)
             }
@@ -815,7 +815,7 @@ struct RoundedHighlightRenderer: TextRenderer {
 
     private func fill(_ run: Text.Layout.Run, color: Color,
                       insetX: CGFloat, insetY: CGFloat,
-                      in context: GraphicsContext) {
+                      in context: inout GraphicsContext) {
         let rect = run.typographicBounds.rect
             .insetBy(dx: -insetX, dy: -insetY)
         guard rect.width > 0, rect.height > 0 else { return }
@@ -836,7 +836,8 @@ struct PaperSegmentedPicker<Value: Hashable>: View {
 
     var body: some View {
         HStack(spacing: 4) {
-            ForEach(options, id: \.value) { option in
+            ForEach(options.indices, id: \.self) { index in
+                let option = options[index]
                 let selected = option.value == selection
                 Button {
                     withAnimation(.easeInOut(duration: 0.18)) { selection = option.value }
