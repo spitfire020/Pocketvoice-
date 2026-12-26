@@ -434,7 +434,20 @@ final class AppState {
             return
         }
         let host = url.host?.lowercased() ?? ""
-        if host == "inbox" {
+        if host == "tab" {
+            // pocketvoice://tab/<speak|library|add|stats|about|clone|voices>
+            // (CI screenshots, Shortcuts, widgets).
+            switch url.pathComponents.dropFirst().first?.lowercased() {
+            case "speak", "home": selectedTab = .speak
+            case "library": selectedTab = .library
+            case "add": selectedTab = .add
+            case "stats": selectedTab = .stats
+            case "about", "settings": selectedTab = .about
+            case "clone": selectedTab = .clone
+            case "voices": selectedTab = .voices
+            default: break
+            }
+        } else if host == "inbox" {
             consumeSharedInbox()
             selectedTab = .speak
         } else if host == "extract",
