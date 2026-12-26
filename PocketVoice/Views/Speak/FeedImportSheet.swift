@@ -36,6 +36,7 @@ struct FeedImportSheet: View {
                         .submitLabel(.go)
                         .onSubmit { loadFeed() }
                         .accessibilityLabel("Feed or Apple Podcasts URL")
+                        .listRowBackground(Theme.surfaceColor)
                     Button {
                         loadFeed()
                     } label: {
@@ -62,7 +63,7 @@ struct FeedImportSheet: View {
                     Section {
                         Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
                             .font(.subheadline)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(Theme.danger)
                     }
                 }
 
@@ -70,7 +71,8 @@ struct FeedImportSheet: View {
                     Section {
                         VStack(alignment: .leading, spacing: 3) {
                             Text(feed.title)
-                                .font(.headline)
+                                .font(Theme.headlineFont)
+                            .foregroundStyle(Theme.textPrimary)
                             if let author = feed.author, !author.isEmpty {
                                 Text(author)
                                     .font(.subheadline)
@@ -98,10 +100,13 @@ struct FeedImportSheet: View {
                             .buttonStyle(.plain)
                             .disabled(importingEpisodeID != nil || !episode.hasUsableTranscript && !episode.hasShowNotes)
                             .accessibilityLabel(accessibilityLabel(for: episode))
+                            .listRowBackground(Theme.surfaceColor)
                         }
                     }
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(Theme.backgroundColor)
             .navigationTitle("Feed / Podcast")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -128,7 +133,7 @@ struct FeedImportSheet: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(episode.title)
                     .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(Theme.textPrimary)
                     .multilineTextAlignment(.leading)
                 HStack(spacing: 6) {
                     if let date = episode.publishedAt {
@@ -168,7 +173,7 @@ struct FeedImportSheet: View {
         let accent = Theme.adaptiveAccent(for: colorScheme)
         return Label(title, systemImage: systemImage)
             .font(.caption2.weight(.semibold))
-            .foregroundStyle(emphasized ? accent : Theme.secondaryText(for: colorScheme))
+            .foregroundStyle(emphasized ? Theme.accentText : Theme.secondaryText(for: colorScheme))
             .padding(.horizontal, 7)
             .padding(.vertical, 3)
             .background(

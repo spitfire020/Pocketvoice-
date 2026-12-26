@@ -17,15 +17,15 @@ struct VoicesView: View {
                 AppBackground()
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 14) {
-                        PageHeader(eyebrow: "PocketVoice",
-                                   title: segment == .voices ? "Voices" : "Phrases")
-                        Picker("Section", selection: $segment) {
-                            ForEach(Segment.allCases, id: \.self) { option in
-                                Text(option.rawValue).tag(option)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .sensoryFeedback(.selection, trigger: segment)
+                        PageHeader(eyebrow: segment == .voices
+                                       ? "PocketVoice · Your voices" : "PocketVoice · Quick phrases",
+                                   title: segment == .voices ? "Voices" : "Phrases",
+                                   showAppearanceToggle: true)
+                        PaperSegmentedPicker(
+                            options: Segment.allCases.map {
+                                (value: $0, title: $0.rawValue, systemImage: nil)
+                            },
+                            selection: $segment)
                         .accessibilityLabel("Switch between voices and phrase board")
 
                         if segment == .phrases {
@@ -64,7 +64,7 @@ struct VoicesView: View {
                 ),
                 titleVisibility: .visible
             ) {
-                Button("Delete voice and its clips", role: .destructive) {
+                Button(deleteClipsTitle, role: .destructive) {
                     if let voiceToDelete {
                         let clipsToDelete = appState.libraryStore.clips.filter { $0.voiceID == voiceToDelete.id }
                         for clip in clipsToDelete {
@@ -76,9 +76,25 @@ struct VoicesView: View {
                 Button("Delete voice only", role: .destructive) { deleteVoice() }
                 Button("Cancel", role: .cancel) { voiceToDelete = nil }
             } message: {
-                Text("The reference recording and cloned voice data will be removed from this phone.")
+                Text(deleteMessage)
             }
         }
+    }
+
+    private var deleteClipCount: Int {
+        guard let voiceToDelete else { return 0 }
+        return appState.libraryStore.clips.filter { $0.voiceID == voiceToDelete.id }.count
+    }
+
+    private var deleteClipsTitle: String {
+        deleteClipCount == 0 ? "Delete voice"
+            : "Delete voice and \(deleteClipCount) \(deleteClipCount == 1 ? "clip" : "clips")"
+    }
+
+    private var deleteMessage: String {
+        deleteClipCount == 0
+            ? "The reference recording and cloned voice data will be removed from this phone."
+            : "The reference recording, cloned voice data and \(deleteClipCount) saved \(deleteClipCount == 1 ? "clip" : "clips") will be removed from this phone."
     }
 
     private func deleteVoice() {

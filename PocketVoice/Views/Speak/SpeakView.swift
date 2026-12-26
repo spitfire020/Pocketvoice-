@@ -7,6 +7,7 @@ struct SpeakView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
 
+    @State private var scrollToEditorRequest = 0
     @State private var text = ""
     @State private var urlText = ""
     @State private var showURLField = false
@@ -187,6 +188,9 @@ struct SpeakView: View {
             ScrollView {
                 scrollSections
             }
+            .onChange(of: scrollToEditorRequest) { _, _ in
+                withAnimation { proxy.scrollTo("editorCard", anchor: .top) }
+            }
             .onChange(of: generatedURL) { _, newValue in
                 if newValue != nil {
                     withAnimation { proxy.scrollTo("generatedResult", anchor: .bottom) }
@@ -211,7 +215,7 @@ struct SpeakView: View {
             browseChips
             libraryShelf
             topVoiceAndControlsRow
-            editorCard
+            editorCard.id("editorCard")
             shareAutoListenSection
             urlSection
             undoSection
@@ -242,9 +246,12 @@ struct SpeakView: View {
                 Text("PocketVoice").font(.system(size: 24, design: .serif))
                     .foregroundStyle(Theme.textPrimary)
                 Spacer()
+                AppearanceToggleButton()
                 Button { appState.selectedTab = .voices } label: {
                     VoiceAvatar(name: appState.selectedVoice.name, size: 38,
                                 isCloned: appState.selectedVoice.isCloned)
+                        .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
+                        .contentShape(Circle())
                 }.buttonStyle(.plain).accessibilityLabel("Voices")
             }
             VStack(alignment: .leading, spacing: 2) {
@@ -255,7 +262,7 @@ struct SpeakView: View {
                     .foregroundStyle(Theme.textSecondary)
                 Text(Date().formatted(.dateTime.weekday(.wide).month(.wide).day()).uppercased())
                     .font(.caption.weight(.semibold)).tracking(1.4)
-                    .foregroundStyle(Theme.textSecondary).padding(.top, 8)
+                    .foregroundStyle(Theme.accentText).padding(.top, 8)
             }
             Button { appState.selectedTab = .library } label: {
                 HStack(spacing: 10) {
@@ -269,6 +276,7 @@ struct SpeakView: View {
                 .background(Theme.surfaceColor, in: Capsule())
                 .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
             }.buttonStyle(.plain).accessibilityLabel("Search your library")
+                .accessibilityHint("Opens Library, where search lives")
         }
     }
     private var browseChips: some View {
@@ -276,17 +284,23 @@ struct SpeakView: View {
             HStack { Text("Browse").font(.system(size: 24, design: .serif))
                 .foregroundStyle(Theme.textPrimary); Spacer()
                 Button("See all ›") { appState.selectedTab = .library }
-                    .font(.subheadline).foregroundStyle(Theme.accentColor) }
+                    .font(.subheadline).foregroundStyle(Theme.accentText)
+                    .frame(minHeight: Theme.minTouchTarget) }
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    ForEach(["All", "Articles", "Books", "Essays", "Podcasts", "Favourites"], id: \.self) { name in
-                        Button { appState.selectedTab = .library } label: {
+                    ForEach(["All", "In progress", "Finished", "Favourites"], id: \.self) { name in
+                        Button {
+                            appState.pendingLibraryFilter = name
+                            appState.selectedTab = .library
+                        } label: {
                             Text(name).font(.subheadline.weight(name == "All" ? .semibold : .regular))
                                 .foregroundStyle(name == "All" ? Theme.backgroundColor : Theme.textPrimary)
-                                .padding(.horizontal, 16).frame(height: 38)
+                                .padding(.horizontal, 16).frame(minHeight: Theme.minTouchTarget)
                                 .background(name == "All" ? Theme.textPrimary : Theme.surfaceColor, in: Capsule())
                                 .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                                .contentShape(Capsule())
                         }.buttonStyle(.plain)
+                        .accessibilityLabel("Browse \(name) in Library")
                     }
                 }
             }
@@ -299,11 +313,12 @@ struct SpeakView: View {
                 HStack { Text("Your Library").font(.system(size: 24, design: .serif))
                     .foregroundStyle(Theme.textPrimary); Spacer()
                     Button("See all ›") { appState.selectedTab = .library }
-                        .font(.subheadline).foregroundStyle(Theme.accentColor) }
+                        .font(.subheadline).foregroundStyle(Theme.accentText)
+                        .frame(minHeight: Theme.minTouchTarget) }
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(alignment: .top, spacing: 14) {
                         ForEach(clips) { clip in
-                            Button { appState.selectedTab = .library } label: {
+                            Button { openShelfClip(clip) } label: {
                                 VStack(alignment: .leading, spacing: 6) {
                                     VStack(alignment: .leading, spacing: 6) {
                                         Text(clip.displayTitle.uppercased())
@@ -322,11 +337,28 @@ struct SpeakView: View {
                                         .foregroundStyle(Theme.textSecondary).lineLimit(1)
                                 }.frame(width: 104, alignment: .leading)
                             }.buttonStyle(.plain)
+                            .accessibilityLabel("\(clip.displayTitle), \(clip.voiceName)\(clip.isDownloaded ? "" : ", not downloaded")")
+                            .accessibilityHint(clip.isDownloaded ? "Opens the full player" : "Opens Library to regenerate this clip")
                         }
                     }
                 }
             }
         }
+    }
+
+    private func openShelfClip(_ clip: LibraryClip) {
+        guard clip.isDownloaded else {
+            appState.selectedTab = .library
+            return
+        }
+        if appState.player.playingKey != clip.id.uuidString {
+            appState.player.play(
+                url: appState.libraryStore.url(for: clip), key: clip.id.uuidString,
+                title: clip.displayTitle, subtitle: clip.voiceName,
+                startAt: clip.lastPosition, text: clip.text,
+                preferredRate: clip.preferredRate, paragraphTimings: clip.paragraphTimings)
+        }
+        appState.presentPlayer = true
     }
 
     // Each section below is a single (possibly conditional) card,
@@ -852,13 +884,16 @@ struct SpeakView: View {
         guard let action = appState.pendingAddAction else { return }
         appState.pendingAddAction = nil
         switch action {
-        case .paste: pasteFromClipboard()
+        case .paste:
+            pasteFromClipboard()
+            scrollToEditorRequest += 1
         case .url:
             withAnimation { showURLField = true }
-            isKeyboardFocused = true
+            scrollToEditorRequest += 1
         case .link(let link):
             urlText = link
             withAnimation { showURLField = true }
+            scrollToEditorRequest += 1
             startExtraction(from: link)
         case .file:
             subtitleImportOnly = false

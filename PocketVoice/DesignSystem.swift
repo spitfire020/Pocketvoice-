@@ -162,14 +162,19 @@ enum Theme {
     static let highlightColor = dynamic(light: (253, 230, 138), dark: (146, 64, 14))    // #FDE68A / #92400E
     static let onAccent = dynamic(light: (28, 25, 23), dark: (23, 21, 18))
     static let textPrimary = dynamic(light: (28, 25, 23), dark: (245, 239, 230))        // #1C1917 / #F5EFE6
-    static let textSecondary = dynamic(light: (120, 113, 108), dark: (168, 162, 158))   // #78716C / #A8A29E
-    static let textHint = dynamic(light: (120, 113, 108), dark: (168, 162, 158))
+    static let textSecondary = dynamic(light: (107, 100, 94), dark: (168, 162, 158))
+    static let textHint = dynamic(light: (107, 100, 94), dark: (168, 162, 158))
+    /// Amber dark enough for small text on cream (bright amber is ~3:1).
+    static let accentText = dynamic(light: (154, 52, 18), dark: (245, 158, 11))
+    static let recordColor = dynamic(light: (185, 65, 18), dark: (224, 108, 48))
     static let hairline = dynamic(light: (28, 25, 23), dark: (245, 239, 230),
                                   lightAlpha: 0.10, darkAlpha: 0.10)
     /// Fixed cream for text sitting on book-cloth cover tiles (both modes).
     static let onCover = Color(red: 245 / 255, green: 239 / 255, blue: 230 / 255)
     /// Semantic only (errors / recording), never decorative.
     static let danger = Color(red: 0.85, green: 0.25, blue: 0.20)
+    /// Sepia reader paper (light-only theme, forces .light scheme).
+    static let sepiaBackground = Color(red: 0.96, green: 0.91, blue: 0.82)
 
     static let screenMargin: CGFloat = 20
     static let cardRadius: CGFloat = 20
@@ -315,9 +320,10 @@ struct PageHeader: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(eyebrow.uppercased())
                     .font(.caption2.weight(.bold)).tracking(1.2)
-                    .foregroundStyle(Theme.accentColor)
+                    .foregroundStyle(Theme.accentText)
                 Text(title).font(.system(size: 34, weight: .semibold, design: .serif))
                     .foregroundStyle(Theme.textPrimary).lineLimit(1)
+                    .minimumScaleFactor(0.75)
             }
             Spacer(minLength: 0)
             if showAppearanceToggle {
@@ -369,7 +375,7 @@ struct Card<Content: View>: View {
 
 // MARK: - Buttons, chips & pills
 
-/// Primary action: solid amber, ink label. Amber means "tap / playing".
+/// Primary action: ink fill, background-colour label. Amber means playing/selected.
 struct PrimaryButton: View {
     var title: String
     var systemImage: String?
@@ -688,14 +694,26 @@ struct ErrorBanner: View {
 /// header in the corrected mockups. Toggles Light <-> Dark and
 /// persists through the same key Settings uses.
 struct AppearanceToggleButton: View {
-    @AppStorage(AppearanceMode.storageKey) private var appearanceModeRaw = AppearanceMode.system.rawValue
-    @Environment(\.colorScheme) private var colorScheme
+    @AppStorage("appearanceMode") private var appearanceMode = "system"
+
+    private var currentLabel: String {
+        switch appearanceMode {
+        case "light": return "Light"
+        case "dark": return "Dark"
+        default: return "System"
+        }
+    }
 
     var body: some View {
-        Button {
-            appearanceModeRaw = (colorScheme == .dark ? AppearanceMode.light : AppearanceMode.dark).rawValue
+        Menu {
+            Picker("Appearance", selection: $appearanceMode) {
+                Label("Light", systemImage: "sun.max").tag("light")
+                Label("Dark", systemImage: "moon").tag("dark")
+                Label("System", systemImage: "circle.lefthalf.filled").tag("system")
+            }
         } label: {
-            Image(systemName: "circle.lefthalf.filled")
+            Image(systemName: appearanceMode == "dark" ? "moon.fill"
+                  : appearanceMode == "light" ? "sun.max.fill" : "circle.lefthalf.filled")
                 .font(.body.weight(.semibold))
                 .foregroundStyle(Theme.textPrimary)
                 .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
@@ -703,12 +721,11 @@ struct AppearanceToggleButton: View {
                 .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
                 .contentShape(Circle())
         }
-        .buttonStyle(PressableButtonStyle())
-        .accessibilityLabel(colorScheme == .dark ? "Switch to light mode" : "Switch to dark mode")
+        .accessibilityLabel("Appearance")
+        .accessibilityValue(currentLabel)
     }
 }
 
-/// Amber progress hairline on a warm track, as in the mockups.
 struct PaperProgressBar: View {
     var fraction: Double
     var height: CGFloat = 4
@@ -751,5 +768,60 @@ struct SectionHeaderRow: View {
                 .accessibilityLabel("\(actionTitle), \(title)")
             }
         }
+    }
+}
+
+// MARK: - Rounded sentence / word highlighting
+
+/// Marks the currently spoken sentence. Drawn by
+/// `RoundedHighlightRenderer` as a rounded rect behind each line
+/// fragment (AttributedString backgroundColor only paints square
+/// corners, which looked harsh against the paper theme).
+struct SentenceHighlightAttribute: TextAttribute {}
+/// Marks the currently spoken word inside the sentence.
+struct WordHighlightAttribute: TextAttribute {}
+/// Marks a search match inside the reader text.
+struct SearchHighlightAttribute: TextAttribute {}
+
+/// Draws rounded-corner highlights behind marked runs, then the text.
+/// Sentence = soft amber wash, word = stronger amber pill, search =
+/// accent wash. Radius scales slightly with run height so large
+/// Dynamic Type still looks like a marker stroke, not a capsule.
+struct RoundedHighlightRenderer: TextRenderer {
+    var sentenceColor: Color = Theme.highlightColor.opacity(0.5)
+    var wordColor: Color = Theme.accentColor.opacity(0.28)
+    var searchColor: Color = Theme.accentColor.opacity(0.22)
+
+    var displayPadding: EdgeInsets {
+        EdgeInsets(top: 2, leading: 4, bottom: 2, trailing: 4)
+    }
+
+    func draw(layout: Text.Layout, in context: inout GraphicsContext) {
+        for line in layout {
+            for run in line {
+                if run[SentenceHighlightAttribute.self] != nil {
+                    fill(run, color: sentenceColor, insetX: 3, insetY: 1.5, in: context)
+                }
+                if run[SearchHighlightAttribute.self] != nil {
+                    fill(run, color: searchColor, insetX: 2.5, insetY: 1, in: context)
+                }
+                if run[WordHighlightAttribute.self] != nil {
+                    fill(run, color: wordColor, insetX: 2.5, insetY: 1, in: context)
+                }
+                context.draw(run)
+            }
+        }
+    }
+
+    private func fill(_ run: Text.Layout.Run, color: Color,
+                      insetX: CGFloat, insetY: CGFloat,
+                      in context: GraphicsContext) {
+        let rect = run.typographicBounds.rect
+            .insetBy(dx: -insetX, dy: -insetY)
+        guard rect.width > 0, rect.height > 0 else { return }
+        let radius = min(7, max(4, rect.height * 0.28))
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+            .path(in: rect)
+        context.fill(shape, with: .color(color))
     }
 }

@@ -147,7 +147,7 @@ struct SpeakEditorCard: View {
                 }
 
                 if text.isEmpty {
-                    Divider().opacity(0.45)
+                    Divider().overlay(Theme.hairline)
 
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
@@ -195,7 +195,7 @@ struct SpeakEditorCard: View {
                         Spacer()
                         Text("\(text.count.formatted()) / \(maxCharacters.formatted())")
                             .font(.caption2.monospacedDigit())
-                            .foregroundStyle(text.count > maxCharacters ? .red : Theme.secondaryText(for: colorScheme))
+                            .foregroundStyle(text.count > maxCharacters ? Theme.danger : Theme.secondaryText(for: colorScheme))
                             .accessibilityLabel("\(text.count) of \(maxCharacters) characters")
                     }
                 }
@@ -242,9 +242,8 @@ struct SpeakURLCard: View {
                                 onExtract()
                             }
                         }
-                        .padding(11)
-                        .background(Theme.palette.surface(for: .subtle, scheme: colorScheme), in: shape)
                         .accessibilityLabel("Article URL")
+                        .paperField()
                     Button(action: onExtract) {
                         if isExtracting {
                             ProgressView()
@@ -283,10 +282,14 @@ struct SpeakExtractSuggestion: View {
             Spacer()
             Button(action: onExtract) {
                 Text("Extract")
-                    .foregroundStyle(Theme.palette.primaryButtonForeground(for: colorScheme))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.backgroundColor)
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: Theme.minTouchTarget)
+                    .background(Theme.textPrimary, in: Capsule())
+                    .contentShape(Capsule())
             }
-            .buttonStyle(.borderedProminent)
-            .tint(accent)
+            .buttonStyle(.plain)
             .disabled(isExtracting)
         }
         .padding(12)

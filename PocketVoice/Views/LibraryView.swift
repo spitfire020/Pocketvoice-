@@ -1,8 +1,8 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Saved clips for offline listening with scannable podcast-style rows,
-/// native swipe actions, and an inline storage summary.
+/// Saved clips for offline listening: Continue hero, bookshelf grid,
+/// full list with context-menu actions, and an inline storage summary.
 struct LibraryView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.colorScheme) private var colorScheme
@@ -81,11 +81,6 @@ struct LibraryView: View {
         }
     }
 
-    private var mainClips: [LibraryClip] {
-        let continueIDs = Set(continueClips.map(\.id))
-        return visibleClips.filter { !continueIDs.contains($0.id) }
-    }
-
     private var downloadedCount: Int {
         appState.libraryStore.clips.filter(\.isDownloaded).count
     }
@@ -111,7 +106,7 @@ struct LibraryView: View {
             Image(systemName: "ellipsis")
                 .font(.body.weight(.semibold))
                 .foregroundStyle(Theme.textPrimary)
-                .frame(width: 36, height: 36)
+                .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
                 .background(Theme.surfaceColor, in: Circle())
                 .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
                 .contentShape(Circle())
@@ -127,10 +122,6 @@ struct LibraryView: View {
 
     private var shelfClips: [LibraryClip] {
         visibleClips.filter { $0.id != heroClip?.id }
-    }
-
-    private var upNextClip: LibraryClip? {
-        shelfClips.first
     }
 
     var body: some View {
@@ -190,23 +181,16 @@ struct LibraryView: View {
                             }
                             if showAllClips {
                                 storageLine(accent: accent)
-                                ForEach(visibleClips) { clip in
+                                ForEach(shelfClips) { clip in
                                     clipRow(clip, accent: accent)
                                         .contextMenu {
                                             clipMenuContent(clip: clip,
                                                             url: appState.libraryStore.url(for: clip),
-                                                            isBusy: false, isConverting: false)
+                                                            isBusy: isBusy(clip), isConverting: appState.libraryStore.convertingIDs.contains(clip.id))
                                         }
                                 }
                             } else {
                                 bookshelfGrid
-                                if let upNextClip {
-                                    Text("Up next · \(upNextClip.displayTitle) — \(upNextClip.voiceName)")
-                                        .font(.caption)
-                                        .foregroundStyle(Theme.textSecondary)
-                                        .lineLimit(1)
-                                        .padding(.top, 2)
-                                }
                             }
                         }
                     }
@@ -216,6 +200,8 @@ struct LibraryView: View {
                 }
                 .scrollDismissesKeyboard(.interactively)
             }
+            .onAppear { consumePendingFilter() }
+            .onChange(of: appState.pendingLibraryFilter) { _, _ in consumePendingFilter() }
             .navigationTitle("Library")
             .toolbar(.hidden, for: .navigationBar)
             .alert("Rename clip", isPresented: Binding(
@@ -224,7 +210,8 @@ struct LibraryView: View {
             )) {
                 TextField("Title", text: $renameText)
                 Button("Save") {
-                    if let clipToRename {
+                    if let clipToRename,
+                       !renameText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         appState.libraryStore.rename(clipToRename, to: renameText)
                     }
                     clipToRename = nil
@@ -266,6 +253,13 @@ struct LibraryView: View {
         }
     }
 
+    private func consumePendingFilter() {
+        guard let raw = appState.pendingLibraryFilter,
+              let option = Filter(rawValue: raw) else { return }
+        filter = option
+        appState.pendingLibraryFilter = nil
+    }
+
     private var searchField: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
@@ -281,7 +275,7 @@ struct LibraryView: View {
                 Button { searchText = "" } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(Theme.textSecondary)
-                        .frame(width: 32, height: 32)
+                        .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Clear search")
@@ -312,7 +306,7 @@ struct LibraryView: View {
                         }
                         .foregroundStyle(selected ? Theme.backgroundColor : Theme.textPrimary)
                         .padding(.horizontal, 14)
-                        .frame(minHeight: 34)
+                        .frame(minHeight: Theme.minTouchTarget)
                         .background(selected ? Theme.textPrimary : Theme.elevatedColor,
                                     in: Capsule())
                         .contentShape(Capsule())
@@ -390,7 +384,10 @@ struct LibraryView: View {
 
     private func openClip(_ clip: LibraryClip) {
         guard clip.isDownloaded else {
-            showAllClips = true
+            // Same as the list row: regenerate, never a silent mode flip.
+            guard regeneratingID == nil else { return }
+            noticeMessage = "Regenerating “\(clip.displayTitle)” for offline listening…"
+            Task { await regenerate(clip) }
             return
         }
         let url = appState.libraryStore.url(for: clip)
@@ -417,13 +414,25 @@ struct LibraryView: View {
             .accessibilityHidden(true)
     }
 
+    private func heroLabel(_ clip: LibraryClip) -> String {
+        if !clip.isDownloaded { return "NOT DOWNLOADED" }
+        let f = fraction(of: clip)
+        if f >= 0.97 { return "LISTEN AGAIN" }
+        if clip.lastPosition > 5 { return "CONTINUE READING" }
+        return "READY TO LISTEN"
+    }
+
+    private func isBusy(_ clip: LibraryClip) -> Bool {
+        regeneratingID == clip.id || appState.libraryStore.convertingIDs.contains(clip.id)
+    }
+
     private func continueCard(_ clip: LibraryClip) -> some View {
         Button { openClip(clip) } label: {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Text("CONTINUE READING")
+                    Text(heroLabel(clip))
                         .font(.caption2.weight(.bold)).tracking(1.1)
-                        .foregroundStyle(Theme.accentColor)
+                        .foregroundStyle(Theme.accentText)
                     Spacer()
                     Text("\(Int((fraction(of: clip) * 100).rounded()))%")
                         .font(.caption.monospacedDigit())
@@ -458,25 +467,25 @@ struct LibraryView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(PressableButtonStyle())
-        .accessibilityLabel("Continue reading \(clip.displayTitle), \(Int((fraction(of: clip) * 100).rounded())) percent, \(remainingText(of: clip))")
+        .accessibilityLabel("\(heroLabel(clip).capitalized) \(clip.displayTitle), \(Int((fraction(of: clip) * 100).rounded())) percent, \(remainingText(of: clip))\(clip.isDownloaded ? "" : ", not downloaded")")
+        .accessibilityHint(clip.isDownloaded ? "Opens the full player" : "Regenerates this clip for offline listening")
         .contextMenu {
             clipMenuContent(clip: clip, url: appState.libraryStore.url(for: clip),
-                            isBusy: false, isConverting: false)
+                            isBusy: isBusy(clip), isConverting: appState.libraryStore.convertingIDs.contains(clip.id))
         }
     }
 
     private var bookshelfGrid: some View {
-        LazyVGrid(columns: [GridItem(.flexible(), spacing: 14),
-                            GridItem(.flexible(), spacing: 14),
-                            GridItem(.flexible(), spacing: 14)],
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 100, maximum: 140), spacing: 14)],
                   alignment: .leading, spacing: 18) {
             ForEach(shelfClips) { clip in
                 Button { openClip(clip) } label: {
                     VStack(alignment: .leading, spacing: 6) {
                         GeometryReader { geo in
-                            coverTile(clip, width: geo.size.width, height: 118)
+                            coverTile(clip, width: geo.size.width,
+                                      height: geo.size.width * 1.18)
                         }
-                        .frame(height: 118)
+                        .aspectRatio(1 / 1.18, contentMode: .fit)
                         Text(clip.displayTitle)
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(Theme.textPrimary)
@@ -492,10 +501,11 @@ struct LibraryView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(PressableButtonStyle())
-                .accessibilityLabel("\(clip.displayTitle), \(clipMeta(clip))")
+                .accessibilityLabel("\(clip.displayTitle), \(clipMeta(clip))\(clip.isDownloaded ? "" : ", not downloaded")")
+                .accessibilityHint(clip.isDownloaded ? "Opens the full player" : "Regenerates this clip for offline listening")
                 .contextMenu {
                     clipMenuContent(clip: clip, url: appState.libraryStore.url(for: clip),
-                                    isBusy: false, isConverting: false)
+                                    isBusy: isBusy(clip), isConverting: appState.libraryStore.convertingIDs.contains(clip.id))
                 }
             }
         }
@@ -517,7 +527,7 @@ struct LibraryView: View {
         case .all: return "Listen to something from Add, then save it here for offline listening."
         case .inProgress: return "Clips you have started but not finished appear here."
         case .finished: return "Clips you listen to the end appear here."
-        case .favourites: return "Tap the heart on any clip to keep it close."
+        case .favourites: return "Long-press a clip and choose Favourite to keep it close."
         }
     }
 
@@ -589,46 +599,6 @@ struct LibraryView: View {
         }
     }
 
-    private func sectionHeader(_ title: String) -> some View {
-        Text(title)
-            .font(Theme.headlineFont)
-            .foregroundStyle(Theme.textPrimary)
-            .textCase(nil)
-            .padding(.top, 6)
-            .accessibilityAddTraits(.isHeader)
-    }
-
-    private func clipListRow(_ clip: LibraryClip, accent: Color) -> some View {
-        clipRow(clip, accent: accent)
-            .listRowBackground(Color.clear)
-            .listRowSeparator(.hidden)
-            .listRowInsets(EdgeInsets(top: 5, leading: 20, bottom: 5, trailing: 20))
-            .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                Button {
-                    appState.libraryStore.toggleFavourite(clip)
-                } label: {
-                    Label(clip.isFavourite ? "Unstar" : "Star",
-                          systemImage: clip.isFavourite ? "star.slash" : "star.fill")
-                }
-                .tint(Theme.elevatedColor)
-                if clip.isDownloaded {
-                    Button {
-                        enqueuePlayNext(clip)
-                    } label: {
-                        Label("Next", systemImage: "text.line.first.and.arrowtriangle.forward")
-                    }
-                    .tint(accent)
-                }
-            }
-            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                Button(role: .destructive) {
-                    clipToDelete = clip
-                } label: {
-                    Label("Delete", systemImage: "trash")
-                }
-            }
-    }
-
     private func clipRow(_ clip: LibraryClip, accent: Color) -> some View {
         let url = appState.libraryStore.url(for: clip)
         let isCurrent = appState.player.playingKey == clip.id.uuidString
@@ -666,15 +636,15 @@ struct LibraryView: View {
                                 .frame(width: 48, height: 48)
                                 .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
                             if isBusy {
-                                ProgressView().controlSize(.small).tint(isPlayingThis ? .white : accent)
+                                ProgressView().controlSize(.small).tint(isPlayingThis ? Theme.onAccent : Theme.onCover)
                             } else if clip.isDownloaded {
                                 Image(systemName: isPlayingThis ? "pause.fill" : "play.fill")
                                     .font(.subheadline.weight(.bold))
-                                    .foregroundStyle(isPlayingThis ? Theme.onAccent : Color.white)
+                                    .foregroundStyle(isPlayingThis ? Theme.onAccent : Theme.onCover)
                             } else {
                                 Image(systemName: "arrow.down")
                                     .font(.subheadline.weight(.bold))
-                                    .foregroundStyle(accent)
+                                    .foregroundStyle(Theme.onCover)
                             }
                         }
                     }
@@ -709,11 +679,11 @@ struct LibraryView: View {
                             HStack(spacing: 5) {
                                 Text(clip.displayTitle)
                                     .font(.system(.subheadline, design: .serif).weight(.semibold))
-                                    .foregroundStyle(.primary)
+                                    .foregroundStyle(Theme.textPrimary)
                                     .lineLimit(2)
                                     .multilineTextAlignment(.leading)
                                 if clip.isFavourite {
-                                    Image(systemName: "star.fill")
+                                    Image(systemName: "heart.fill")
                                         .font(.caption2)
                                         .foregroundStyle(Theme.accentColor)
                                 }
@@ -767,17 +737,7 @@ struct LibraryView: View {
 
                 if clip.isDownloaded, clip.lastPosition > 1, let duration = clip.durationSeconds, duration > 0 {
                     let fraction = min(max(clip.lastPosition / duration, 0), 1)
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            Capsule()
-                                .fill(Theme.hairline)
-                            Capsule()
-                                .fill(Theme.accentColor)
-                                .frame(width: max(0, geo.size.width * CGFloat(fraction)))
-                        }
-                    }
-                    .frame(height: 2.5)
-                    .accessibilityLabel("Playback progress \(Int((fraction * 100).rounded())) percent")
+                    PaperProgressBar(fraction: fraction, height: 3)
                 }
             }
         }
@@ -793,7 +753,7 @@ struct LibraryView: View {
         Button {
             appState.libraryStore.toggleFavourite(clip)
         } label: {
-            Label(clip.isFavourite ? "Unfavourite" : "Favourite", systemImage: clip.isFavourite ? "star.slash" : "star")
+            Label(clip.isFavourite ? "Unfavourite" : "Favourite", systemImage: clip.isFavourite ? "heart.slash" : "heart")
         }
         if clip.isDownloaded {
             Button {

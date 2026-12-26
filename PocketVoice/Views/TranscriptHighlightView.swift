@@ -236,39 +236,32 @@ enum SentenceTiming {
         return CachedWordTiming(sentenceID: span.id, ranges: words, endFractions: ends, isMarkup: markupFlags)
     }
 
-    /// Builds a word-by-word karaoke `AttributedString` for a single active sentence.
-    /// Uses optional pre-tokenized `CachedWordTiming` so 0.12s ticks stay zero-allocation on text scans.
-    static func highlightedSentence(
+    /// Word-by-word karaoke `Text` for the active sentence: serif,
+    /// constant weight (no reflow), rounded sentence + word highlight
+    /// via `RoundedHighlightRenderer` (applied by the caller).
+    static func highlightedText(
         _ span: SentenceSpan,
         progress: Double,
         fontSize: CGFloat,
-        accent: Color,
-        colorScheme: ColorScheme,
-        cachedTiming: CachedWordTiming? = nil
-    ) -> AttributedString {
-        var attributed = AttributedString(span.text)
-        let upcomingFont = Font.system(size: fontSize, weight: .regular, design: .default)
-        let spokenFont = Font.system(size: fontSize, weight: .medium, design: .default)
-        let currentWordFont = Font.system(size: fontSize, weight: .bold, design: .default)
-
-        attributed.font = upcomingFont
-        attributed.foregroundColor = Color.primary.opacity(colorScheme == .dark ? 0.56 : 0.48)
-
-        let localProgress: Double
-        let duration = max(0.0001, span.end - span.start)
-        if progress.isFinite {
-            localProgress = min(1, max(0, (progress - span.start) / duration))
-        } else {
-            localProgress = 0
+        cachedTiming: CachedWordTiming? = nil,
+        linkURL: URL? = nil
+    ) -> Text {
+        func segment(_ string: String) -> Text {
+            guard let linkURL else { return Text(string) }
+            var attributed = AttributedString(string)
+            attributed.link = linkURL
+            return Text(attributed)
         }
-
+        let font = Font.system(size: fontSize, design: .serif)
+        let duration = max(0.0001, span.end - span.start)
+        let localProgress = progress.isFinite
+            ? min(1, max(0, (progress - span.start) / duration)) : 0
         let timing = (cachedTiming?.sentenceID == span.id) ? cachedTiming! : wordTiming(for: span)
         guard !timing.ranges.isEmpty else {
-            attributed.foregroundColor = Color.primary
-            attributed.font = spokenFont
-            return attributed
+            return segment(span.text).font(font)
+                .foregroundStyle(Theme.textPrimary)
+                .customAttribute(SentenceHighlightAttribute())
         }
-
         var activeWordIndex = timing.ranges.count - 1
         for (idx, endFraction) in timing.endFractions.enumerated() {
             if localProgress < endFraction || idx == timing.ranges.count - 1 {
@@ -276,24 +269,38 @@ enum SentenceTiming {
                 break
             }
         }
-
+        var result = Text("")
+        var cursor = span.text.startIndex
         for (idx, range) in timing.ranges.enumerated() {
-            guard let attrRange = Range(range, in: attributed) else { continue }
+            if cursor < range.lowerBound {
+                result = result + segment(String(span.text[cursor..<range.lowerBound]))
+                    .font(font).foregroundStyle(Theme.textPrimary)
+                    .customAttribute(SentenceHighlightAttribute())
+            }
+            var piece = segment(String(span.text[range])).font(font)
             if timing.isMarkup[idx] {
-                attributed[attrRange].foregroundColor = Theme.secondaryText(for: colorScheme)
-                continue
-            }
-            if idx < activeWordIndex {
-                attributed[attrRange].foregroundColor = Color.primary
-                attributed[attrRange].font = spokenFont
+                piece = piece.foregroundStyle(Theme.textSecondary)
+                    .customAttribute(SentenceHighlightAttribute())
+            } else if idx < activeWordIndex {
+                piece = piece.foregroundStyle(Theme.textPrimary)
+                    .customAttribute(SentenceHighlightAttribute())
             } else if idx == activeWordIndex {
-                attributed[attrRange].foregroundColor = Theme.textPrimary
-                attributed[attrRange].backgroundColor = accent.opacity(colorScheme == .dark ? 0.36 : 0.16)
-                attributed[attrRange].font = currentWordFont
+                piece = piece.foregroundStyle(Theme.textPrimary)
+                    .customAttribute(SentenceHighlightAttribute())
+                    .customAttribute(WordHighlightAttribute())
+            } else {
+                piece = piece.foregroundStyle(Theme.textPrimary.opacity(0.68))
+                    .customAttribute(SentenceHighlightAttribute())
             }
+            result = result + piece
+            cursor = range.upperBound
         }
-
-        return attributed
+        if cursor < span.text.endIndex {
+            result = result + segment(String(span.text[cursor...]))
+                .font(font).foregroundStyle(Theme.textPrimary)
+                .customAttribute(SentenceHighlightAttribute())
+        }
+        return result
     }
 
     private static func wordRanges(in text: String) -> [Range<String.Index>] {
@@ -414,32 +421,23 @@ struct LiveCaptionTicker: View {
                             .font(.system(size: 9, weight: .bold))
                     }
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(accent)
+                    .foregroundStyle(Theme.accentText)
                 }
 
                 if let span = displayedSpan {
                     HStack(alignment: .top, spacing: 10) {
-                        Capsule()
-                            .fill(isLive ? AnyShapeStyle(Theme.gradient(for: colorScheme)) : AnyShapeStyle(accent.opacity(0.35)))
-                            .frame(width: 3.5)
-                            .padding(.vertical, 2)
-
                         Group {
                             if isLive, let progress {
-                                Text(
-                                    SentenceTiming.highlightedSentence(
-                                        span,
-                                        progress: progress,
-                                        fontSize: min(captionBaseSize, 20),
-                                        accent: accent,
-                                        colorScheme: colorScheme,
-                                        cachedTiming: cachedWordTiming
-                                    )
-                                )
+                                SentenceTiming.highlightedText(
+                                    span,
+                                    progress: progress,
+                                    fontSize: captionBaseSize,
+                                    cachedTiming: cachedWordTiming)
+                                .textRenderer(RoundedHighlightRenderer())
                             } else {
                                 Text(span.text)
-                                    .font(.system(size: min(captionBaseSize, 20), weight: .medium))
-                                    .foregroundStyle(Color.primary.opacity(0.86))
+                                    .font(.system(size: captionBaseSize, design: .serif))
+                                    .foregroundStyle(Theme.textPrimary)
                             }
                         }
                         .multilineTextAlignment(.leading)
@@ -581,12 +579,12 @@ struct TranscriptHighlightView: View {
                         .onChange(of: activeID) { _, newID in
                             guard autoFollow, let newID else { return }
                             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.28)) {
-                                proxy.scrollTo(newID, anchor: .center)
+                                proxy.scrollTo(paragraphAnchor(for: newID), anchor: .center)
                             }
                         }
                         .onAppear {
                             if autoFollow, let current = activeID {
-                                proxy.scrollTo(current, anchor: .center)
+                                proxy.scrollTo(paragraphAnchor(for: current), anchor: .center)
                             }
                         }
 
@@ -594,7 +592,7 @@ struct TranscriptHighlightView: View {
                             Button {
                                 autoFollow = true
                                 withAnimation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.8)) {
-                                    proxy.scrollTo(current, anchor: .center)
+                                    proxy.scrollTo(paragraphAnchor(for: current), anchor: .center)
                                 }
                             } label: {
                                 Label("Jump to current", systemImage: "arrow.down.to.line.circle.fill")
@@ -630,7 +628,8 @@ struct TranscriptHighlightView: View {
                             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) { isExpanded = true }
                         }
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(accent)
+                        .foregroundStyle(Theme.accentText)
+                        .frame(minHeight: Theme.minTouchTarget)
                     }
                 }
             }
@@ -669,12 +668,18 @@ struct TranscriptHighlightView: View {
         }
     }
 
+    private func paragraphAnchor(for sentenceID: Int) -> Int {
+        guard cachedSpans.indices.contains(sentenceID) else { return sentenceID }
+        let paragraph = cachedSpans[sentenceID].paragraphIndex
+        return cachedSpans.first(where: { $0.paragraphIndex == paragraph })?.id ?? sentenceID
+    }
+
     private func toolbarHeader(accent: Color) -> some View {
         HStack(spacing: 8) {
             if let activeID, !cachedSpans.isEmpty {
                 Text("Sentence \(activeID + 1) of \(cachedSpans.count)")
                     .font(.caption.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(accent)
+                    .foregroundStyle(Theme.accentText)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 4)
                     .background(accent.opacity(colorScheme == .dark ? 0.16 : 0.10), in: Capsule())
@@ -718,7 +723,7 @@ struct TranscriptHighlightView: View {
                     .disabled(fontScaleRaw >= TranscriptFontScale.extraLarge.rawValue)
                     .accessibilityLabel("Larger transcript text")
                 }
-                .foregroundStyle(.primary)
+                .foregroundStyle(Theme.textPrimary)
                 .background(Theme.elevatedColor, in: Capsule())
                 .buttonStyle(.plain)
             }
@@ -730,14 +735,14 @@ struct TranscriptHighlightView: View {
                     Label(autoFollow ? "Following" : "Follow", systemImage: autoFollow ? "location.fill" : "location")
                         .font(.caption.weight(.semibold))
                         .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
+                        .frame(minHeight: Theme.minTouchTarget)
                         .background(
                             autoFollow ? accent.opacity(colorScheme == .dark ? 0.20 : 0.13) : Theme.elevatedColor,
                             in: Capsule()
                         )
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle(autoFollow ? accent : Theme.secondaryText(for: colorScheme))
+                .foregroundStyle(autoFollow ? Theme.accentText : Theme.secondaryText(for: colorScheme))
             }
 
             if compact && cachedSpans.count > 6 {
@@ -745,102 +750,96 @@ struct TranscriptHighlightView: View {
                     withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) { isExpanded = false }
                 }
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(accent)
+                .foregroundStyle(Theme.accentText)
+                .frame(minHeight: Theme.minTouchTarget)
             }
         }
     }
 
+    /// Original paragraphs, sentences flowing inline (never chunk
+    /// cards), tap a sentence to play from there.
     @ViewBuilder
     private func sentenceList(spans: [SentenceSpan], currentID: Int?, accent: Color) -> some View {
-        LazyVStack(alignment: .leading, spacing: compact && !isExpanded ? 6 : 10) {
-            ForEach(spans) { span in
-                let isCurrent = span.id == currentID
-                let isPast = currentID.map { span.id < $0 } ?? false
-                if let onTapSentence {
-                    Button {
-                        lastTappedID = span.id
-                        autoFollow = true
-                        onTapSentence(span.start)
-                    } label: {
-                        sentenceRow(span, isCurrent: isCurrent, isPast: isPast, isIdle: currentID == nil, accent: accent)
-                    }
-                    .buttonStyle(.plain)
-                    .id(span.id)
-                    .accessibilityLabel("Play from sentence \(span.id + 1): \(span.text)")
-                    .accessibilityAddTraits(isCurrent ? [.isSelected] : [])
-                } else {
-                    sentenceRow(span, isCurrent: isCurrent, isPast: isPast, isIdle: currentID == nil, accent: accent)
-                        .id(span.id)
-                        .accessibilityAddTraits(isCurrent ? [.isSelected] : [])
-                }
+        let paragraphs = Dictionary(grouping: spans, by: \.paragraphIndex)
+            .sorted { $0.key < $1.key }
+        LazyVStack(alignment: .leading, spacing: compact && !isExpanded ? 10 : 14) {
+            ForEach(paragraphs, id: \.key) { _, paragraphSpans in
+                paragraphView(paragraphSpans, currentID: currentID)
+                    .id(paragraphSpans.first?.id ?? 0)
             }
+        }
+        .onOpenURL { url in
+            guard url.scheme == "pocketvoice-sentence",
+                  let raw = url.host, let fraction = Double(raw),
+                  let onTapSentence else { return }
+            autoFollow = true
+            onTapSentence(fraction)
         }
     }
 
-    private func sentenceRow(
-        _ span: SentenceSpan,
-        isCurrent: Bool,
-        isPast: Bool,
-        isIdle: Bool,
-        accent: Color
-    ) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
-        let horizontalPad: CGFloat = compact && !isExpanded ? 10 : 12
-        let verticalPad: CGFloat = compact && !isExpanded ? 7 : 9
-
-        return HStack(alignment: .top, spacing: 10) {
-            Capsule()
-                .fill(Theme.gradient(for: colorScheme))
-                .frame(width: 3.5)
-                .padding(.vertical, 2)
-                .opacity(isCurrent ? 1 : 0)
-
-            Group {
-                if isCurrent, let progress {
-                    Text(
-                        SentenceTiming.highlightedSentence(
-                            span,
-                            progress: progress,
-                            fontSize: effectiveFontSize,
-                            accent: accent,
-                            colorScheme: colorScheme,
-                            cachedTiming: cachedWordTiming
-                        )
-                    )
-                } else {
-                    Text(span.text)
-                        .font(.system(size: effectiveFontSize, weight: .regular, design: .default))
-                        .foregroundStyle(
-                            isIdle
-                                ? Color.primary.opacity(0.86)
-                                : (isPast ? Theme.hintText(for: colorScheme) : Color.primary.opacity(0.76))
-                        )
+    private func paragraphView(_ spans: [SentenceSpan], currentID: Int?) -> some View {
+        let kind = spans.first?.blockKind ?? .paragraph
+        var text = Text("")
+        if kind == .listItem {
+            text = text + Text("•  ")
+                .font(.system(size: effectiveFontSize, design: .serif))
+                .foregroundStyle(Theme.accentText)
+        }
+        for (index, span) in spans.enumerated() {
+            if index > 0 { text = text + Text(" ") }
+            text = text + sentenceText(span, currentID: currentID, kind: kind)
+        }
+        return text
+            .textRenderer(RoundedHighlightRenderer())
+            .multilineTextAlignment(.leading)
+            .lineSpacing(compact && !isExpanded ? 3 : 5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.leading, kind == .quote ? 16 : 0)
+            .overlay(alignment: .leading) {
+                if kind == .quote {
+                    Capsule().fill(Theme.accentColor.opacity(0.55))
+                        .frame(width: 3)
                 }
             }
-            .multilineTextAlignment(.leading)
-            .lineSpacing(compact && !isExpanded ? 2.5 : 4.5)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityElement(children: .contain)
+    }
+
+    private func sentenceText(_ span: SentenceSpan, currentID: Int?, kind: BlockKind) -> Text {
+        let isCurrent = span.id == currentID
+        let isPast = currentID.map { span.id < $0 } ?? false
+        let size = kind == .heading ? effectiveFontSize * 1.15 : effectiveFontSize
+        var piece: Text
+        if isCurrent, let progress {
+            piece = SentenceTiming.highlightedText(
+                span, progress: progress, fontSize: size,
+                cachedTiming: cachedWordTiming,
+                linkURL: onTapSentence == nil ? nil
+                    : URL(string: "pocketvoice-sentence://\(span.start)"))
+        } else {
+            piece = Text(span.text)
+                .font(.system(size: size,
+                              weight: kind == .heading ? .semibold : .regular,
+                              design: .serif))
+                .foregroundStyle(currentID == nil
+                    ? Theme.textPrimary
+                    : isPast ? Theme.textSecondary
+                    : Theme.textPrimary.opacity(0.82))
         }
-        .fixedSize(horizontal: false, vertical: true)
-        .padding(.horizontal, horizontalPad)
-        .padding(.vertical, verticalPad)
-        .background(
-            isCurrent
-                ? accent.opacity(colorScheme == .dark ? 0.16 : 0.08)
-                : Color.clear,
-            in: shape
-        )
-        .overlay(
-            shape.strokeBorder(
-                isCurrent ? accent.opacity(colorScheme == .dark ? 0.30 : 0.20) : Color.clear,
-                lineWidth: 0.8
-            )
-        )
-        .shadow(
-            color: isCurrent ? accent.opacity(colorScheme == .dark ? 0.18 : 0.08) : .clear,
-            radius: 10,
-            x: 0,
-            y: 4
-        )
+        if onTapSentence != nil,
+           let url = URL(string: "pocketvoice-sentence://\(span.start)") {
+            var attributed = AttributedString(span.text)
+            attributed.link = url
+            if !isCurrent {
+                piece = Text(attributed)
+                    .font(.system(size: size,
+                                  weight: kind == .heading ? .semibold : .regular,
+                                  design: .serif))
+                    .foregroundStyle(currentID == nil
+                        ? Theme.textPrimary
+                        : isPast ? Theme.textSecondary
+                        : Theme.textPrimary.opacity(0.82))
+            }
+        }
+        return piece
     }
 }
