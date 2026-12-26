@@ -27,7 +27,8 @@ struct VoicePickerGrid: View {
     @AppStorage("voicePickerLayout") private var layoutRaw = Layout.grid.rawValue
     @State private var searchText = ""
     @State private var favouritesOnly = false
-    @State private var previewingKey: String?
+    @State private var synthesizingKey: String?
+    @State private var armedKey: String?
     /// A/B audition: pick two voices, hear the same sentence in both.
     @State private var compareMode = false
     @State private var compareA: VoiceProfile?
@@ -134,6 +135,17 @@ struct VoicePickerGrid: View {
             }
         }
         .onDisappear { stopPreview() }
+        .onChange(of: appState.selectedTab) { _, _ in stopPreview() }
+        .onChange(of: appState.voiceStore.clonedVoices) { _, voices in
+            let validIDs = Set(voices.map(\.id))
+            if let a = compareA, a.isCloned, !validIDs.contains(a.id) { compareA = nil }
+            if let b = compareB, b.isCloned, !validIDs.contains(b.id) { compareB = nil }
+            if let armed = armedKey,
+               armed.hasPrefix("voice-preview-"),
+               !allVoices.contains(where: { previewKey(for: $0) == armed }) {
+                armedKey = nil
+            }
+        }
     }
 
     private var emptyMessage: String {
@@ -401,29 +413,30 @@ struct VoicePickerGrid: View {
 
     /// Play badge: previews without selecting. 44pt touch target.
     private func previewBadge(_ voice: VoiceProfile, state: TileState, size: CGFloat = 32) -> some View {
-        Button { handlePreview(voice) } label: {
+        let key = previewKey(for: voice)
+        let isLoading = synthesizingKey == key
+        let isPlaying = appState.player.playingKey == key && appState.player.isPlaying
+        return Button { handlePreview(voice) } label: {
             ZStack {
                 Circle()
-                    .fill(state == .previewing ? Theme.accentColor : Theme.elevatedColor)
+                    .fill((isLoading || isPlaying) ? Theme.accentColor : Theme.elevatedColor)
                     .frame(width: size, height: size)
                     .overlay(Circle().strokeBorder(
                         state == .selected ? Theme.accentColor : Theme.hairline,
                         lineWidth: state == .selected ? 1.5 : 0.75))
-                if state == .previewing
-                    && !(appState.player.playingKey == previewKey(for: voice)
-                         && appState.player.isPlaying) {
+                if isLoading {
                     ProgressView().controlSize(.small).tint(Theme.onAccent)
                 } else {
-                    Image(systemName: state == .previewing ? "speaker.wave.2.fill" : "play.fill")
+                    Image(systemName: isPlaying ? "speaker.wave.2.fill" : "play.fill")
                         .font(.system(size: size * 0.42, weight: .bold))
-                        .foregroundStyle(state == .previewing ? Theme.onAccent : Theme.accentText)
+                        .foregroundStyle(isPlaying ? Theme.onAccent : Theme.accentText)
                 }
             }
             .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
             .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(state == .previewing
+        .accessibilityLabel((isLoading || isPlaying)
             ? "Stop previewing \(voice.name)" : "Preview \(voice.name)")
         .accessibilityHint("Plays a sample without selecting")
     }
@@ -564,7 +577,8 @@ struct VoicePickerGrid: View {
 
     private func tileState(for voice: VoiceProfile) -> TileState {
         let key = previewKey(for: voice)
-        if previewingKey == key
+        if synthesizingKey == key
+            || armedKey == key
             || (appState.player.isPlaying && appState.player.playingKey == key) {
             return .previewing
         }
@@ -580,9 +594,8 @@ struct VoicePickerGrid: View {
         switch state {
         case .selected: return "Selected"
         case .previewing:
-            return appState.player.playingKey == previewKey(for: voice)
-                && appState.player.isPlaying
-                ? "Tap again to select" : "Preparing…"
+            return synthesizingKey == previewKey(for: voice)
+                ? "Preparing…" : "Tap again to select"
         case .idle: return voice.isCloned ? "Cloned" : "Preset"
         }
     }
@@ -639,9 +652,11 @@ struct VoicePickerGrid: View {
             return
         }
         let key = previewKey(for: voice)
-        let isPreviewing = previewingKey == key
-            || appState.player.playingKey == key
-        guard isPreviewing else {
+        let isArmedOrActive = armedKey == key
+            || synthesizingKey == key
+            || (appState.player.isPlaying && appState.player.playingKey == key)
+        guard isArmedOrActive else {
+            armedKey = key
             startPreview(voice, key: key)
             AccessibilityAnnouncer.announce(
                 "Previewing \(voice.name). Tap again to select.")
@@ -735,20 +750,24 @@ struct VoicePickerGrid: View {
     /// Play badge previews only; tapping again stops the preview.
     private func handlePreview(_ voice: VoiceProfile) {
         let key = previewKey(for: voice)
-        if previewingKey == key || appState.player.playingKey == key {
+        if synthesizingKey == key
+            || (appState.player.isPlaying && appState.player.playingKey == key) {
             stopPreview()
             return
         }
+        armedKey = nil
         startPreview(voice, key: key)
     }
 
     private func stopPreview() {
         previewTask?.cancel()
         previewTask = nil
-        if let previewingKey, appState.player.playingKey == previewingKey {
+        if let activeKey = appState.player.playingKey,
+           activeKey == synthesizingKey || activeKey == armedKey || activeKey.hasPrefix("voice-preview-") {
             appState.player.stop()
         }
-        previewingKey = nil
+        synthesizingKey = nil
+        armedKey = nil
     }
 
     private func previewKey(for voice: VoiceProfile) -> String {
@@ -766,21 +785,19 @@ struct VoicePickerGrid: View {
     private func startPreview(_ voice: VoiceProfile, key: String) {
         previewTask?.cancel()
         previewTask = nil
+        synthesizingKey = nil
         errorMessage = nil
         onPreviewStart?()
         let cachedURL = previewCacheURL(for: key)
         if FileManager.default.fileExists(atPath: cachedURL.path) {
-            previewingKey = key
             appState.player.play(url: cachedURL, key: key, title: "\(voice.name) preview", text: previewSentence)
-            if appState.player.playingKey != key || !appState.player.isPlaying {
-                // Cached file unreadable/silent: regenerate instead of
-                // leaving a tap that appears to do nothing.
-                previewingKey = key
-                previewTask = Task { await preview(voice, key: key, cacheURL: cachedURL) }
+            if appState.player.playingKey == key && appState.player.isPlaying {
+                return
             }
-            return
+            // Cached file unreadable/silent: regenerate instead of
+            // leaving a tap that appears to do nothing.
         }
-        previewingKey = key
+        synthesizingKey = key
         previewTask = Task {
             await preview(voice, key: key, cacheURL: cachedURL)
         }
@@ -788,14 +805,14 @@ struct VoicePickerGrid: View {
 
     private func preview(_ voice: VoiceProfile, key: String, cacheURL: URL) async {
         defer {
-            if previewingKey == key {
-                previewingKey = nil
+            if synthesizingKey == key {
+                synthesizingKey = nil
             }
         }
         do {
             let wavData = try await appState.engine.synthesize(text: previewSentence, voice: voice)
             try Task.checkCancellation()
-            guard previewingKey == key else { return }
+            guard synthesizingKey == key else { return }
             if voice.isCloned && !appState.voiceStore.clonedVoices.contains(where: { $0.id == voice.id }) {
                 return
             }
@@ -804,8 +821,9 @@ struct VoicePickerGrid: View {
         } catch is CancellationError {
             return
         } catch {
-            if previewingKey == key {
+            if synthesizingKey == key {
                 errorMessage = TTSEngine.friendlyMessage(for: error)
+                if armedKey == key { armedKey = nil }
             }
         }
     }

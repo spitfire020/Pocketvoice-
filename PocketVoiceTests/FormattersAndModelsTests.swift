@@ -58,6 +58,7 @@ final class FormattersAndModelsTests: XCTestCase {
         XCTAssertEqual(decoded.isFavourite, false)
         XCTAssertEqual(decoded.isDownloaded, true)
         XCTAssertEqual(decoded.lastPosition, 0)
+        XCTAssertEqual(decoded.isCompleted, false)
         XCTAssertNil(decoded.preferredRate)
         XCTAssertTrue(decoded.bookmarks.isEmpty)
         XCTAssertNil(decoded.paragraphTimings)
@@ -345,5 +346,50 @@ final class SprintBReaderTests: XCTestCase {
         XCTAssertEqual(ReaderSleepFade.volume(endsAt: now, now: now), 0)
         XCTAssertEqual(
             ReaderSleepFade.volume(endsAt: now.addingTimeInterval(-5), now: now), 0)
+    }
+
+    func testLibraryClipCompletedRoundTrips() throws {
+        let clip = LibraryClip(
+            id: UUID(),
+            text: "Short finished clip.",
+            voiceName: "Alba",
+            voicePresetID: "alba",
+            filename: "done.wav",
+            createdAt: Date(timeIntervalSince1970: 1_700_000_000),
+            durationSeconds: 3.0,
+            lastPosition: 0,
+            isCompleted: true
+        )
+        let data = try JSONEncoder().encode(clip)
+        let decoded = try JSONDecoder().decode(LibraryClip.self, from: data)
+        XCTAssertTrue(decoded.isCompleted)
+    }
+
+    func testSentenceTimingHandlesDuplicateParagraphTimingsWithoutCrashing() {
+        let text = "First paragraph.\n\nSecond paragraph."
+        let timings = [
+            ParagraphTiming(paragraphIndex: 0, startFraction: 0.0, endFraction: 0.3),
+            ParagraphTiming(paragraphIndex: 0, startFraction: 0.0, endFraction: 0.6),
+            ParagraphTiming(paragraphIndex: 1, startFraction: 0.6, endFraction: 1.0),
+        ]
+        let spans = SentenceTiming.spans(for: text, paragraphTimings: timings)
+        XCTAssertEqual(spans.count, 2)
+        XCTAssertEqual(spans[0].end, 0.6, accuracy: 0.0001)
+        XCTAssertEqual(spans[1].start, 0.6, accuracy: 0.0001)
+    }
+
+    @MainActor
+    func testTranscriptHighlightGroupParagraphsPreservesOrder() {
+        let spans = [
+            SentenceSpan(id: 0, text: "A.", start: 0.0, end: 0.25, paragraphIndex: 0),
+            SentenceSpan(id: 1, text: "B.", start: 0.25, end: 0.5, paragraphIndex: 0),
+            SentenceSpan(id: 2, text: "C.", start: 0.5, end: 0.75, paragraphIndex: 1),
+            SentenceSpan(id: 3, text: "D.", start: 0.75, end: 1.0, paragraphIndex: 2),
+        ]
+        let grouped = TranscriptHighlightView.groupParagraphs(spans)
+        XCTAssertEqual(grouped.count, 3)
+        XCTAssertEqual(grouped[0].map(\.id), [0, 1])
+        XCTAssertEqual(grouped[1].map(\.id), [2])
+        XCTAssertEqual(grouped[2].map(\.id), [3])
     }
 }

@@ -46,7 +46,8 @@ struct LibraryView: View {
             }
         case .finished:
             clips = clips.filter { clip in
-                guard let duration = clip.durationSeconds, duration > 0 else { return false }
+                if clip.isCompleted { return true }
+                guard let duration = clip.durationSeconds, duration > 5 else { return false }
                 return clip.lastPosition >= duration - 5
             }
         case .favourites: clips = clips.filter(\.isFavourite)
@@ -383,6 +384,7 @@ struct LibraryView: View {
     }
 
     private func openClip(_ clip: LibraryClip) {
+        guard !appState.libraryStore.convertingIDs.contains(clip.id) else { return }
         guard clip.isDownloaded else {
             // Text-only imports and deleted downloads open instantly in
             // LiveReaderView (~1s start) instead of blocking on a full
@@ -427,7 +429,11 @@ struct LibraryView: View {
                 preferredRate: clip.preferredRate, paragraphTimings: clip.paragraphTimings)
             Task { await fillDurationIfNeeded(clip) }
         }
-        appState.presentPlayer = true
+        if appState.player.playingKey == clip.id.uuidString {
+            appState.presentPlayer = true
+        } else if let playerError = appState.player.errorMessage {
+            errorMessage = playerError
+        }
     }
 
     private func coverTile(_ clip: LibraryClip, width: CGFloat, height: CGFloat) -> some View {
@@ -447,8 +453,9 @@ struct LibraryView: View {
         if !clip.isDownloaded {
             return clip.durationSeconds == nil ? "READY TO READ" : "NOT DOWNLOADED"
         }
-        let f = fraction(of: clip)
-        if f >= 0.97 { return "LISTEN AGAIN" }
+        if clip.isCompleted || ((clip.durationSeconds ?? 0) > 5 && fraction(of: clip) >= 0.97) {
+            return "LISTEN AGAIN"
+        }
         if clip.lastPosition > 5 { return "CONTINUE READING" }
         return "READY TO LISTEN"
     }
@@ -884,8 +891,8 @@ struct LibraryView: View {
     }
 
     private func regenerate(_ clip: LibraryClip) async {
+        guard regeneratingID == nil else { return }
         errorMessage = nil
-        noticeMessage = nil
         regeneratingID = clip.id
         defer { regeneratingID = nil }
         let resolved = resolveVoice(for: clip)

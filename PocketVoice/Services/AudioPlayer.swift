@@ -80,6 +80,8 @@ final class AudioPlayer: NSObject {
     /// Called periodically with (key, position, force) so the library can persist
     /// resume positions. Wired up by AppState.
     @ObservationIgnored var onPositionUpdate: ((String, TimeInterval, Bool) -> Void)?
+    /// Called when a clip finishes playing naturally so completion state persists.
+    @ObservationIgnored var onClipFinished: ((String) -> Void)?
     /// Called immediately before activating playback so live streaming stops cleanly.
     @ObservationIgnored var onWillStartPlayback: (() -> Void)?
     /// Called on remote play/toggle commands when no AVAudioPlayer is loaded; returns true if handled.
@@ -479,7 +481,10 @@ final class AudioPlayer: NSObject {
     }
 
     private func finishPlayback() {
-        if let key = playingKey { onPositionUpdate?(key, 0, true) }
+        if let key = playingKey {
+            onPositionUpdate?(key, 0, true)
+            onClipFinished?(key)
+        }
         if queue.isEmpty { stop(persistPosition: false) } else { playNextInQueue() }
     }
 
@@ -1013,6 +1018,7 @@ extension AudioPlayer: AVAudioPlayerDelegate {
             // Finished clips resume from the start next time.
             if let key = self.playingKey {
                 self.onPositionUpdate?(key, 0, true)
+                self.onClipFinished?(key)
             }
             if self.queue.isEmpty {
                 self.stop(persistPosition: false)

@@ -105,6 +105,8 @@ struct LibraryClip: Identifiable, Codable, Equatable {
     var durationSeconds: Double?
     /// Saved playback position for resume.
     var lastPosition: Double = 0
+    /// True once playback finishes the clip naturally (cleared once playing past 5s).
+    var isCompleted: Bool = false
     /// Per-document playback speed memory (nil = use current speed).
     var preferredRate: Float?
     var bookmarks: [ClipBookmark] = []
@@ -126,6 +128,7 @@ struct LibraryClip: Identifiable, Codable, Equatable {
         isDownloaded: Bool = true,
         durationSeconds: Double? = nil,
         lastPosition: Double = 0,
+        isCompleted: Bool = false,
         preferredRate: Float? = nil,
         paragraphTimings: [ParagraphTiming]? = nil
     ) {
@@ -143,6 +146,7 @@ struct LibraryClip: Identifiable, Codable, Equatable {
         self.isDownloaded = isDownloaded
         self.durationSeconds = durationSeconds
         self.lastPosition = lastPosition
+        self.isCompleted = isCompleted
         self.preferredRate = preferredRate
         self.paragraphTimings = paragraphTimings
     }
@@ -163,6 +167,7 @@ struct LibraryClip: Identifiable, Codable, Equatable {
         isDownloaded = try container.decodeIfPresent(Bool.self, forKey: .isDownloaded) ?? true
         durationSeconds = try container.decodeIfPresent(Double.self, forKey: .durationSeconds)
         lastPosition = try container.decodeIfPresent(Double.self, forKey: .lastPosition) ?? 0
+        isCompleted = try container.decodeIfPresent(Bool.self, forKey: .isCompleted) ?? false
         preferredRate = try container.decodeIfPresent(Float.self, forKey: .preferredRate)
         bookmarks = try container.decodeIfPresent([ClipBookmark].self, forKey: .bookmarks) ?? []
         paragraphTimings = try container.decodeIfPresent([ParagraphTiming].self, forKey: .paragraphTimings)

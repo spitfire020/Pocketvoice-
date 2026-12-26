@@ -302,10 +302,20 @@ final class AppState {
             self.lastPositionByKey[key] = position
             guard let uuid = UUID(uuidString: key) else { return }
             let lastSaved = self.lastSavedPositions[uuid]
-            if force || position == 0 || lastSaved == nil || abs(position - (lastSaved ?? 0)) >= Self.positionSaveInterval {
+            let existing = self.libraryStore.clips.first(where: { $0.id == uuid })
+            let shouldClearCompleted = existing?.isCompleted == true
+                && position > 5
+                && (existing?.durationSeconds.map { position < $0 - 5 } ?? true)
+            let completedUpdate: Bool? = shouldClearCompleted ? false : nil
+            if force || position == 0 || shouldClearCompleted || lastSaved == nil || abs(position - (lastSaved ?? 0)) >= Self.positionSaveInterval {
                 self.lastSavedPositions[uuid] = position
-                self.libraryStore.updatePosition(clipID: uuid, position: position)
+                self.libraryStore.updatePosition(clipID: uuid, position: position, completed: completedUpdate)
             }
+        }
+        player.onClipFinished = { [weak self] key in
+            guard let self, let uuid = UUID(uuidString: key) else { return }
+            self.lastSavedPositions[uuid] = 0
+            self.libraryStore.updatePosition(clipID: uuid, position: 0, completed: true)
         }
 
         togglePlaybackObserver = NotificationCenter.default.addObserver(
