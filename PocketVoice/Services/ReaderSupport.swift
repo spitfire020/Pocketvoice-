@@ -8,7 +8,7 @@ import SwiftUI
 
 // MARK: - Appearance (persisted)
 
-struct ReaderAppearance: Codable, Equatable {
+struct ReaderAppearance: Equatable {
     enum FontDesign: String, Codable, CaseIterable, Identifiable {
         case serif, sans, rounded
         var id: String { rawValue }
@@ -81,6 +81,32 @@ struct ReaderAppearance: Codable, Equatable {
     /// SwiftUI `lineSpacing` (extra points between lines) for a rendered size.
     func lineSpacing(forRenderedSize size: CGFloat) -> CGFloat {
         size * CGFloat(max(0, clamped.lineSpacingFactor - 1))
+    }
+}
+
+extension ReaderAppearance: Codable {
+    private enum CodingKeys: String, CodingKey {
+        case fontSize, lineSpacingFactor, fontDesign, theme, highlightMode, dimPlayedSentences
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        fontSize = try container.decodeIfPresent(Double.self, forKey: .fontSize) ?? 20
+        lineSpacingFactor = try container.decodeIfPresent(Double.self, forKey: .lineSpacingFactor) ?? 1.32
+        fontDesign = try container.decodeIfPresent(FontDesign.self, forKey: .fontDesign) ?? .serif
+        theme = try container.decodeIfPresent(ReaderTheme.self, forKey: .theme) ?? .system
+        highlightMode = try container.decodeIfPresent(HighlightMode.self, forKey: .highlightMode) ?? .word
+        dimPlayedSentences = try container.decodeIfPresent(Bool.self, forKey: .dimPlayedSentences) ?? true
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(fontSize, forKey: .fontSize)
+        try container.encode(lineSpacingFactor, forKey: .lineSpacingFactor)
+        try container.encode(fontDesign, forKey: .fontDesign)
+        try container.encode(theme, forKey: .theme)
+        try container.encode(highlightMode, forKey: .highlightMode)
+        try container.encode(dimPlayedSentences, forKey: .dimPlayedSentences)
     }
 }
 
