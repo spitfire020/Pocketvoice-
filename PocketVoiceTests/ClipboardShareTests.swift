@@ -154,6 +154,34 @@ final class ClipboardShareTests: XCTestCase {
         )
     }
 
+    // MARK: - Live Activity progress state
+
+    func testNowPlayingProgressClampsAndRejectsNonFinite() {
+        let over = NowPlayingAttributes.ContentState(
+            title: "T", isPlaying: true, elapsed: 90, duration: 60)
+        XCTAssertEqual(over.safeElapsed, 60)
+        XCTAssertEqual(over.progressFraction, 1)
+        XCTAssertNil(over.progressInterval(), "finished clip has no ticking interval")
+
+        let nan = NowPlayingAttributes.ContentState(
+            title: "T", isPlaying: true, elapsed: .nan, duration: .infinity)
+        XCTAssertEqual(nan.safeDuration, 0)
+        XCTAssertEqual(nan.safeElapsed, 0)
+        XCTAssertEqual(nan.progressFraction, 0)
+        XCTAssertNil(nan.progressInterval())
+
+        let paused = NowPlayingAttributes.ContentState(
+            title: "T", isPlaying: false, elapsed: 10, duration: 60)
+        XCTAssertNil(paused.progressInterval(), "paused bar stays static")
+
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let playing = NowPlayingAttributes.ContentState(
+            title: "T", isPlaying: true, elapsed: 10, duration: 60)
+        let interval = playing.progressInterval(now: now)
+        XCTAssertEqual(interval?.lowerBound, now.addingTimeInterval(-10))
+        XCTAssertEqual(interval?.upperBound, now.addingTimeInterval(50))
+    }
+
     func testGateReadsOnlySharePayload() {
         XCTAssertEqual(
             ClipboardGate.decision(

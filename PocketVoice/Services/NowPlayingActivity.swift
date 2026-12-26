@@ -33,7 +33,9 @@ final class NowPlayingActivity {
         let safeElapsed = elapsed.isFinite ? min(max(0, elapsed), safeDuration) : 0
         let state = NowPlayingAttributes.ContentState(
             title: title, isPlaying: isPlaying, elapsed: safeElapsed, duration: safeDuration)
-        let content = ActivityContent(state: state, staleDate: nil)
+        let staleDate = (isPlaying && safeDuration > safeElapsed)
+            ? Date().addingTimeInterval(safeDuration - safeElapsed) : nil
+        let content = ActivityContent(state: state, staleDate: staleDate)
 
         Task { [weak self] in
             guard let self, self.generation == currentGeneration else { return }
@@ -45,6 +47,9 @@ final class NowPlayingActivity {
                 guard self.generation == currentGeneration else { return }
                 self.activity = match
                 await match.update(content)
+                // A newer update/end may have landed during the await;
+                // do not keep pointing at a superseded activity.
+                if self.generation != currentGeneration { self.activity = nil }
             } else {
                 for other in existing {
                     await other.end(nil, dismissalPolicy: .immediate)
@@ -62,6 +67,15 @@ final class NowPlayingActivity {
         generation += 1
         let currentGeneration = generation
         activity = nil
+        // Clear the widget snapshot too, or the home-screen widget
+        // keeps showing a finished clip as "Now playing".
+        lastWidgetTitle = nil
+        lastWidgetIsPlaying = nil
+        if let defaults = AppGroupResolver.defaults {
+            defaults.removeObject(forKey: "widgetNowPlayingTitle")
+            defaults.set(false, forKey: "widgetNowPlayingIsPlaying")
+            WidgetCenter.shared.reloadTimelines(ofKind: "PocketVoiceNowPlaying")
+        }
         Task { [weak self] in
             guard let self, self.generation == currentGeneration else { return }
             for existing in Activity<NowPlayingAttributes>.activities {
