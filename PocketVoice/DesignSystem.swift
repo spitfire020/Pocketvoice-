@@ -201,7 +201,9 @@ enum Theme {
     static var accentSecondary: Color { textSecondary }
     static var accentTertiary: Color { accentColor }
 
-    static func adaptiveAccent(for scheme: ColorScheme) -> Color { accentColor }
+    /// Text/icon accent: accentText meets WCAG AA in both modes;
+    /// bright accentColor is fills/playing state only.
+    static func adaptiveAccent(for scheme: ColorScheme) -> Color { accentText }
     static func success(for scheme: ColorScheme) -> Color { successColor }
     static func secondaryText(for scheme: ColorScheme) -> Color { textSecondary }
     static func hintText(for scheme: ColorScheme) -> Color { textHint }
@@ -214,7 +216,7 @@ enum Theme {
     /// Ambient cover colour: a muted, book-cloth tone derived from the
     /// document or voice name. It tints covers/orbs only — amber stays
     /// the interactive/playing signal.
-    static func coverColor(seed: String) -> Color {
+    static func coverColor(seed: String, scale: Double = 1) -> Color {
         let palette: [(Double, Double, Double)] = [
             (0.45, 0.32, 0.22), // terracotta cloth
             (0.32, 0.42, 0.34), // sage
@@ -227,14 +229,16 @@ enum Theme {
         ]
         let index = abs(seed.unicodeScalars.reduce(0) { $0 + Int($1.value) * 31 }) % palette.count
         let (r, g, b) = palette[index]
-        return Color(red: r, green: g, blue: b)
+        return Color(red: r * scale, green: g * scale, blue: b * scale)
     }
 
     static func coverGradient(seed: String) -> LinearGradient {
         // Both stops opaque: a faded stop dropped onCover text to
-        // ~2.6:1 over cream. Second stop is the same cloth darkened.
+        // ~2.6:1 over cream. Second stop is the same cloth darkened
+        // (palette scaled 0.78), so onCover stays AA at both ends.
         let base = coverColor(seed: seed)
-        return LinearGradient(colors: [base, base],
+        let dark = coverColor(seed: seed, scale: 0.78)
+        return LinearGradient(colors: [base, dark],
                               startPoint: .topLeading, endPoint: .bottomTrailing)
     }
 
@@ -670,7 +674,7 @@ struct EmptyStateView: View {
                 .fixedSize(horizontal: false, vertical: true)
             if let actionTitle, let action {
                 PrimaryButton(title: actionTitle, action: action)
-                    .frame(maxWidth: 240)
+                    .frame(maxWidth: 280)
                     .padding(.top, 4)
             }
         }
