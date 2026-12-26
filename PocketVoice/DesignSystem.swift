@@ -172,7 +172,14 @@ enum Theme {
     /// Fixed cream for text sitting on book-cloth cover tiles (both modes).
     static let onCover = Color(red: 245 / 255, green: 239 / 255, blue: 230 / 255)
     /// Semantic only (errors / recording), never decorative.
-    static let danger = Color(red: 0.85, green: 0.25, blue: 0.20)
+    /// Adaptive so small danger text meets WCAG AA (4.5:1) on cream,
+    /// white, elevated, charcoal, card and elevated-dark surfaces.
+    /// Light #B91C1C (6.0/6.5/5.6:1), dark #F87171 (6.6/5.9/5.4:1).
+    static let danger = dynamic(light: (185, 28, 28), dark: (248, 113, 113))
+    /// Distinct semantic success green (not amber, which means
+    /// interactive/playing). AA on every surface above:
+    /// light #156534 (6.6/7.1/6.1:1), dark #4ADE80 (10.5/9.4/8.6:1).
+    static let successColor = dynamic(light: (21, 101, 52), dark: (74, 222, 128))
     /// Sepia reader paper (light-only theme, forces .light scheme).
     static let sepiaBackground = Color(red: 0.96, green: 0.91, blue: 0.82)
 
@@ -194,8 +201,10 @@ enum Theme {
     static var accentSecondary: Color { textSecondary }
     static var accentTertiary: Color { accentColor }
 
-    static func adaptiveAccent(for scheme: ColorScheme) -> Color { accentColor }
-    static func success(for scheme: ColorScheme) -> Color { accentColor }
+    /// Text/icon accent: accentText meets WCAG AA in both modes;
+    /// bright accentColor is fills/playing state only.
+    static func adaptiveAccent(for scheme: ColorScheme) -> Color { accentText }
+    static func success(for scheme: ColorScheme) -> Color { successColor }
     static func secondaryText(for scheme: ColorScheme) -> Color { textSecondary }
     static func hintText(for scheme: ColorScheme) -> Color { textHint }
 
@@ -207,25 +216,29 @@ enum Theme {
     /// Ambient cover colour: a muted, book-cloth tone derived from the
     /// document or voice name. It tints covers/orbs only — amber stays
     /// the interactive/playing signal.
-    static func coverColor(seed: String) -> Color {
+    static func coverColor(seed: String, scale: Double = 1) -> Color {
         let palette: [(Double, Double, Double)] = [
             (0.45, 0.32, 0.22), // terracotta cloth
             (0.32, 0.42, 0.34), // sage
             (0.30, 0.38, 0.52), // dusty blue
             (0.44, 0.34, 0.48), // plum
-            (0.52, 0.42, 0.24), // ochre
+            (0.47, 0.38, 0.20), // ochre (darkened: onCover text AA)
             (0.28, 0.44, 0.46), // deep teal
             (0.50, 0.30, 0.34), // burgundy
             (0.36, 0.36, 0.30), // olive stone
         ]
         let index = abs(seed.unicodeScalars.reduce(0) { $0 + Int($1.value) * 31 }) % palette.count
         let (r, g, b) = palette[index]
-        return Color(red: r, green: g, blue: b)
+        return Color(red: r * scale, green: g * scale, blue: b * scale)
     }
 
     static func coverGradient(seed: String) -> LinearGradient {
+        // Both stops opaque: a faded stop dropped onCover text to
+        // ~2.6:1 over cream. Second stop is the same cloth darkened
+        // (palette scaled 0.78), so onCover stays AA at both ends.
         let base = coverColor(seed: seed)
-        return LinearGradient(colors: [base, base.opacity(0.72)],
+        let dark = coverColor(seed: seed, scale: 0.78)
+        return LinearGradient(colors: [base, dark],
                               startPoint: .topLeading, endPoint: .bottomTrailing)
     }
 
@@ -314,6 +327,8 @@ struct PageHeader: View {
     var actionLabel: String? = nil
     var action: (() -> Void)? = nil
     var showAppearanceToggle = false
+    /// Serif title scales with Dynamic Type instead of fixed 34pt.
+    @ScaledMetric(relativeTo: .largeTitle) private var titleSize: CGFloat = 34
 
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
@@ -321,9 +336,13 @@ struct PageHeader: View {
                 Text(eyebrow.uppercased())
                     .font(.caption2.weight(.bold)).tracking(1.2)
                     .foregroundStyle(Theme.accentText)
-                Text(title).font(.system(size: 34, weight: .semibold, design: .serif))
-                    .foregroundStyle(Theme.textPrimary).lineLimit(1)
-                    .minimumScaleFactor(0.75)
+                    .lineLimit(1).truncationMode(.tail)
+                Text(title)
+                    .font(.system(size: titleSize, weight: .semibold, design: .serif))
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(2).minimumScaleFactor(0.7)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
             }
             Spacer(minLength: 0)
             if showAppearanceToggle {
@@ -391,8 +410,12 @@ struct PrimaryButton: View {
                     ProgressView().tint(isEnabled ? Theme.backgroundColor : Theme.textSecondary)
                 } else if let systemImage {
                     Image(systemName: systemImage).font(.subheadline.weight(.semibold))
+                        .accessibilityHidden(true)
                 }
-                Text(title).font(.headline.weight(.semibold)).lineLimit(1)
+                Text(title).font(.headline.weight(.semibold))
+                    .lineLimit(2).minimumScaleFactor(0.8)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .foregroundStyle(isEnabled ? Theme.backgroundColor : Theme.textSecondary)
             .frame(maxWidth: .infinity)
@@ -455,7 +478,7 @@ struct QuickActionChip: View {
                 }
                 Text(title).font(.subheadline.weight(.semibold)).lineLimit(1)
             }
-            .foregroundStyle(isActive ? Theme.accentColor : Theme.textPrimary)
+            .foregroundStyle(isActive ? Theme.accentText : Theme.textPrimary)
             .padding(.horizontal, 14)
             .frame(minHeight: Theme.minTouchTarget)
             .background(isActive ? Theme.accentColor.opacity(0.14) : Theme.elevatedColor,
@@ -642,13 +665,16 @@ struct EmptyStateView: View {
                 .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
                 .accessibilityHidden(true)
             Text(title).font(Theme.titleFont(.title3)).foregroundStyle(Theme.textPrimary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
             Text(message)
                 .font(.subheadline)
                 .foregroundStyle(Theme.textSecondary)
                 .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
             if let actionTitle, let action {
                 PrimaryButton(title: actionTitle, action: action)
-                    .frame(maxWidth: 240)
+                    .frame(maxWidth: 280)
                     .padding(.top, 4)
             }
         }
@@ -672,11 +698,13 @@ struct ErrorBanner: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 6) {
                 Text(message).font(.subheadline).foregroundStyle(Theme.textPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
                 if let actionTitle, let action {
                     Button(actionTitle, action: action)
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Theme.accentColor)
+                        .foregroundStyle(Theme.accentText)
                         .frame(minHeight: Theme.minTouchTarget)
+                        .contentShape(Rectangle())
                 }
             }
             Spacer()
@@ -684,7 +712,9 @@ struct ErrorBanner: View {
         .padding(14)
         .background(Theme.surfaceColor, in: shape)
         .overlay(shape.strokeBorder(Theme.danger.opacity(0.35), lineWidth: 0.75))
-        .accessibilityElement(children: .combine)
+        // .contain (not .combine): combining trapped the retry button
+        // inside one VoiceOver element so it could not be activated.
+        .accessibilityElement(children: .contain)
     }
 }
 
@@ -754,13 +784,15 @@ struct SectionHeaderRow: View {
             Text(title)
                 .font(.system(.title3, design: .serif).weight(.semibold))
                 .foregroundStyle(Theme.textPrimary)
+                .lineLimit(2).minimumScaleFactor(0.8)
+                .fixedSize(horizontal: false, vertical: true)
                 .accessibilityAddTraits(.isHeader)
             Spacer(minLength: 0)
             if let actionTitle, let action {
                 Button(action: action) {
                     Text("\(actionTitle) ›")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(Theme.accentColor)
+                        .foregroundStyle(Theme.accentText)
                         .frame(minHeight: Theme.minTouchTarget)
                         .contentShape(Rectangle())
                 }
@@ -788,7 +820,7 @@ struct SearchHighlightAttribute: TextAttribute {}
 /// accent wash. Radius scales slightly with run height so large
 /// Dynamic Type still looks like a marker stroke, not a capsule.
 struct RoundedHighlightRenderer: TextRenderer {
-    var sentenceColor: Color = Theme.highlightColor.opacity(0.5)
+    var sentenceColor: Color = Theme.highlightColor.opacity(0.85)
     var wordColor: Color = Theme.accentColor.opacity(0.28)
     var searchColor: Color = Theme.accentColor.opacity(0.22)
 
@@ -833,6 +865,8 @@ struct RoundedHighlightRenderer: TextRenderer {
 struct PaperSegmentedPicker<Value: Hashable>: View {
     let options: [(value: Value, title: String, systemImage: String?)]
     @Binding var selection: Value
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
 
     var body: some View {
         HStack(spacing: 4) {
@@ -840,7 +874,9 @@ struct PaperSegmentedPicker<Value: Hashable>: View {
                 let option = options[index]
                 let selected = option.value == selection
                 Button {
-                    withAnimation(.easeInOut(duration: 0.18)) { selection = option.value }
+                    if reduceMotion { selection = option.value } else {
+                        withAnimation(.easeInOut(duration: 0.18)) { selection = option.value }
+                    }
                 } label: {
                     HStack(spacing: 5) {
                         if let systemImage = option.systemImage {
@@ -848,10 +884,12 @@ struct PaperSegmentedPicker<Value: Hashable>: View {
                         }
                         Text(option.title)
                             .font(.subheadline.weight(selected ? .semibold : .regular))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.75)
+                            .lineLimit(2)
+                            .minimumScaleFactor(0.7)
+                            .multilineTextAlignment(.center)
                     }
                     .foregroundStyle(selected ? Theme.textPrimary : Theme.textSecondary)
+                    .padding(.horizontal, 8).padding(.vertical, 6)
                     .frame(maxWidth: .infinity, minHeight: Theme.minTouchTarget)
                     .background(selected ? Theme.surfaceColor : Color.clear,
                                 in: Capsule())
@@ -867,6 +905,7 @@ struct PaperSegmentedPicker<Value: Hashable>: View {
         .padding(4)
         .background(Theme.elevatedColor, in: Capsule())
         .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
+        .opacity(isEnabled ? 1 : 0.5)
         .sensoryFeedback(.selection, trigger: selection)
     }
 }
