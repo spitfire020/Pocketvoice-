@@ -119,6 +119,8 @@ struct LiveReaderView: View {
     var body: some View {
         GeometryReader { geo in
             readerRoot(height: geo.size.height)
+                .frame(width: geo.size.width, height: geo.size.height)
+                .clipped()
         }
         .preferredColorScheme(appearance.theme.forcedColorScheme)
         .accessibilityAction(.magicTap) {
@@ -215,6 +217,7 @@ struct LiveReaderView: View {
                 .opacity(chromeVisible ? 1 : 0)
                 .allowsHitTesting(chromeVisible)
         }
+        .frame(maxWidth: .infinity)
         .padding(.horizontal, 12)
         .padding(.bottom, 6)
         // Scoped to the pills they animate (hint / follow transitions);
@@ -291,7 +294,7 @@ struct LiveReaderView: View {
     }
 
     private var header: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 4) {
             Button { dismiss() } label: {
                 Image(systemName: "chevron.down")
                     .font(.body.weight(.semibold))
@@ -309,7 +312,7 @@ struct LiveReaderView: View {
             Text(String(title.prefix(1)).uppercased())
                 .font(.system(.headline, design: .serif).weight(.bold))
                 .foregroundStyle(.white)
-                .frame(width: 40, height: 40)
+                .frame(width: 36, height: 36)
                 .background(Theme.coverGradient(seed: title),
                             in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -320,6 +323,7 @@ struct LiveReaderView: View {
                     .font(Theme.headlineFont)
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1)
+                    .truncationMode(.tail)
                     .accessibilityAddTraits(.isHeader)
                 HStack(spacing: 5) {
                     if reader.isBuffering { ProgressView().controlSize(.mini) }
@@ -327,8 +331,11 @@ struct LiveReaderView: View {
                 }
                 .font(.caption)
                 .foregroundStyle(Theme.textSecondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
             }
-            Spacer(minLength: 4)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .layoutPriority(1)
             Button { followPlayback.toggle() } label: {
                 Image(systemName: followPlayback
                       ? "text.line.first.and.arrowtriangle.forward" : "hand.tap")
@@ -379,7 +386,7 @@ struct LiveReaderView: View {
             }
             .accessibilityLabel("Reader options")
         }
-        .padding(.horizontal, Theme.screenMargin)
+        .padding(.horizontal, 16)
         .padding(.top, 10)
         .padding(.bottom, 6)
     }
@@ -415,9 +422,10 @@ struct LiveReaderView: View {
                             .id(paragraph.index)
                     }
                 }
-                .padding(.horizontal, 20)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 24)
                 .padding(.vertical, 12)
-                .padding(.bottom, 120)
+                .padding(.bottom, 140)
             }
             .simultaneousGesture(TapGesture().onEnded {
                 if !chromeVisible { showChrome() }
@@ -476,13 +484,19 @@ struct LiveReaderView: View {
                 }
             }
             Text(paragraphAttributed(sentences))
-                .font(readerFont)
+                .font(sentences.first?.blockKind == .heading
+                      ? readerFont.weight(.bold) : readerFont)
                 .lineSpacing(appearance.lineSpacing(forRenderedSize: renderedFontSize))
                 .tracking(0.2)
                 .multilineTextAlignment(.leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
                 .tint(.primary)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.leading, sentences.first?.blockKind == .listItem
+                 || sentences.first?.blockKind == .quote ? 18 : 0)
+        .padding(.top, sentences.first?.blockKind == .heading ? 10 : 0)
         .contextMenu {
             if reader.sentences.indices.contains(reader.currentIndex) {
                 let current = reader.sentences[reader.currentIndex]
@@ -501,6 +515,9 @@ struct LiveReaderView: View {
     /// search-match highlighting.
     private func paragraphAttributed(_ sentences: [LiveReaderPlayer.Sentence]) -> AttributedString {
         var result = AttributedString()
+        if sentences.first?.blockKind == .listItem {
+            result += AttributedString("•  ")
+        }
         for (offset, sentence) in sentences.enumerated() {
             if offset > 0 { result += AttributedString(" ") }
             let isCurrent = sentence.id == reader.currentIndex && !reader.isFinished
@@ -510,7 +527,7 @@ struct LiveReaderView: View {
             piece[full].link = URL(string: "pocketvoice-sentence://\(sentence.id)")
             piece[full].foregroundColor = sentenceForeground(isCurrent: isCurrent, isPlayed: isPlayed)
             if isCurrent && appearance.highlightMode != .off {
-                piece[full].backgroundColor = Theme.highlightColor
+                piece[full].backgroundColor = Theme.highlightColor.opacity(0.5)
             }
             if bookmarkedIndices.contains(sentence.id) {
                 piece[full].underlineStyle = .single
@@ -536,7 +553,7 @@ struct LiveReaderView: View {
                        fraction < Double(end) / Double(totalChars) + 0.02,
                        let range = attributedRange(in: piece, text: sentence.text,
                                                    startOffset: start, endOffset: end) {
-                        piece[range].backgroundColor = accent.opacity(0.38)
+                        piece[range].backgroundColor = accent.opacity(0.28)
                         piece[range].font = readerFont.weight(.semibold)
                         if !reduceMotion {
                             // Karaoke bounce: the spoken word lifts as
@@ -620,10 +637,12 @@ struct LiveReaderView: View {
     private var followPill: some View {
         Button { haptic(); followPlayback = true } label: {
             Label("Return to playing sentence", systemImage: "arrow.down.to.line")
-                .font(.subheadline.weight(.semibold))
-                .padding(.horizontal, 14).padding(.vertical, 9)
-                .background(Theme.accentColor, in: Capsule()).foregroundStyle(Theme.onAccent)
-                .shadow(radius: 8, y: 3)
+                .font(.footnote.weight(.semibold))
+                .lineLimit(1)
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .background(Theme.textPrimary, in: Capsule())
+                .foregroundStyle(Theme.backgroundColor)
+                .shadow(color: .black.opacity(0.18), radius: 8, y: 3)
         }
         .transition(.move(edge: .bottom).combined(with: .opacity))
     }
@@ -703,12 +722,12 @@ struct LiveReaderView: View {
     private var dock: some View {
         VStack(spacing: 6) {
             scrubber
-            HStack(spacing: 10) {
+            HStack(spacing: 4) {
                 Button { haptic(); reader.previous() } label: {
                     Image(systemName: "backward.end.fill")
                         .font(.title3)
                         .foregroundStyle(Theme.textPrimary)
-                        .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
+                        .frame(width: 38, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -716,7 +735,7 @@ struct LiveReaderView: View {
 
                 Button { haptic(); reader.togglePlayPause() } label: {
                     ZStack {
-                        Circle().fill(Theme.textPrimary).frame(width: 56, height: 56)
+                        Circle().fill(Theme.textPrimary).frame(width: 52, height: 52)
                         if reader.isBuffering {
                             ProgressView().tint(Theme.backgroundColor)
                         } else {
@@ -742,7 +761,7 @@ struct LiveReaderView: View {
                     Image(systemName: "forward.end.fill")
                         .font(.title3)
                         .foregroundStyle(Theme.textPrimary)
-                        .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
+                        .frame(width: 38, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -764,7 +783,7 @@ struct LiveReaderView: View {
                     Text(PocketFormatters.speed(reader.playbackRate))
                         .font(.subheadline.weight(.semibold).monospacedDigit())
                         .foregroundStyle(Theme.textPrimary)
-                        .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
+                        .frame(minWidth: 38, minHeight: 44)
                         .contentShape(Rectangle())
                 }
                 .accessibilityLabel("Playback speed, applies immediately")
@@ -772,13 +791,14 @@ struct LiveReaderView: View {
 
                 Button { haptic(); showSettings = true } label: {
                     HStack(spacing: 6) {
-                        VoiceAvatar(name: settings.voice.name, size: 28,
+                        VoiceAvatar(name: settings.voice.name, size: 24,
                                     isCloned: settings.voice.isCloned)
                         Text(settings.voice.name)
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(Theme.textPrimary)
                             .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
+                            .truncationMode(.tail)
+                            .frame(maxWidth: 56)
                         Image(systemName: "chevron.up")
                             .font(.caption2.weight(.bold))
                             .foregroundStyle(Theme.textSecondary)
@@ -796,7 +816,8 @@ struct LiveReaderView: View {
                 overflowMenu
             }
         }
-        .padding(.horizontal, 12)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 10)
         .padding(.vertical, 10)
         .background(Theme.elevatedColor,
                     in: RoundedRectangle(cornerRadius: 28, style: .continuous))
@@ -856,7 +877,7 @@ struct LiveReaderView: View {
             Image(systemName: "ellipsis.circle")
                 .font(.title3)
                 .foregroundStyle(reader.isSleepTimerActive ? Theme.accentColor : Theme.textPrimary)
-                .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
+                .frame(width: 38, height: 44)
                 .contentShape(Rectangle())
         }
         .accessibilityLabel("More reader options")
@@ -1118,19 +1139,22 @@ struct LiveReaderView: View {
                 )
             }
             .frame(height: 8)
-            HStack {
+            HStack(spacing: 8) {
                 Text(PocketFormatters.time(reader.elapsedDuration))
-                Spacer()
+                    .lineLimit(1).fixedSize()
+                Spacer(minLength: 0)
                 if let preview = scrubPreviewIndex {
                     Text("Sentence \(preview + 1)")
                         .lineLimit(1)
                         .foregroundStyle(accent)
                 } else if !reader.allGenerated {
-                    Text("\(reader.generatedCount)/\(reader.sentences.count) generated")
+                    Text("\(reader.generatedCount)/\(reader.sentences.count) generated").lineLimit(1).truncationMode(.tail)
                 }
-                Spacer()
+                Spacer(minLength: 0)
                 Text("−\(PocketFormatters.time(max(0, reader.totalDuration - reader.elapsedDuration)))")
+                    .lineLimit(1).fixedSize()
             }
+            .padding(.horizontal, 2)
             .font(.caption2.monospacedDigit())
             .foregroundStyle(Theme.secondaryText(for: colorScheme))
         }

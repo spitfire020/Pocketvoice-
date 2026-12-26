@@ -113,4 +113,14 @@ final class SentenceTimingTests: XCTestCase {
         XCTAssertEqual(String(withCache.characters), span.text)
         XCTAssertEqual(withCache, withoutCache)
     }
+
+    func testParagraphBreaksAndBlockKindsPreserved() {
+        let text = "First para one. First para two.\n\n## A Heading\n\nSecond para here.\n\n• List item one.\n\n• List item two.\n\n> A quote here."
+        let spans = SentenceTiming.spans(for: text)
+        XCTAssertEqual(spans.map(\.paragraphIndex), [0, 0, 1, 2, 3, 4, 5])
+        XCTAssertEqual(spans[2].blockKind, .heading)
+        XCTAssertEqual(spans[2].text, "A Heading")
+        XCTAssertEqual(spans[4].blockKind, .listItem)
+        XCTAssertEqual(spans[6].blockKind, .quote)
+    }
 }

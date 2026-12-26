@@ -384,9 +384,20 @@ enum ArticleExtractor {
                 }
                 continue
             }
-            let text = plainText(fromHTMLFragment: inner)
+            let rawText = plainText(fromHTMLFragment: inner)
+            // Keep original structure as markdown-style markers the
+            // reader renders (heading/list/quote) and speech strips.
+            let text: String
+            switch tag {
+            case "h1": text = "# " + rawText
+            case "h2": text = "## " + rawText
+            case "h3", "h4", "h5", "h6": text = "### " + rawText
+            case "li": text = "• " + rawText
+            case "blockquote": text = "> " + rawText
+            default: text = rawText
+            }
             guard !text.isEmpty, !isBoilerplateLine(text) else { continue }
-            if let title, text.caseInsensitiveCompare(title) == .orderedSame { continue }
+            if let title, rawText.caseInsensitiveCompare(title) == .orderedSame { continue }
 
             let density = linkDensity(of: inner, totalText: text)
             let length = text.count

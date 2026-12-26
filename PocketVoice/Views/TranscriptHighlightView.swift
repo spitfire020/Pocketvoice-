@@ -9,6 +9,12 @@ struct SentenceSpan: Identifiable, Equatable {
     /// Original paragraph (line) this sentence belongs to, so the reader
     /// can flow sentences inside their paragraph instead of chunk blocks.
     var paragraphIndex: Int = 0
+    var blockKind: BlockKind = .paragraph
+}
+
+/// Original block structure, preserved from extraction to the reader.
+enum BlockKind: Equatable {
+    case paragraph, heading, listItem, quote
 }
 
 /// Persisted reading scale for the full transcript reader.
@@ -87,7 +93,7 @@ enum SentenceTiming {
                             text: sub.text,
                             start: blockStart + sub.start * blockDuration,
                             end: blockStart + sub.end * blockDuration,
-                            paragraphIndex: blockIndex
+                            paragraphIndex: blockIndex, blockKind: sub.blockKind
                         ))
                         nextID += 1
                     }
@@ -98,15 +104,32 @@ enum SentenceTiming {
             }
         }
 
-        var pieces: [(text: String, endsParagraph: Bool, paragraphIndex: Int)] = []
+        var pieces: [(text: String, endsParagraph: Bool, paragraphIndex: Int, kind: BlockKind)] = []
         let paragraphs = normalized.components(separatedBy: "\n")
         var paragraphIndex = 0
         for paragraph in paragraphs {
-            let line = paragraph.trimmingCharacters(in: .whitespaces)
+            var line = paragraph.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty else { continue }
+            // Preserve original structure: markdown-style markers from
+            // extraction become block kinds, never spoken/displayed raw.
+            var kind: BlockKind = .paragraph
+            if line.hasPrefix("#") {
+                let stripped = line.drop(while: { $0 == "#" })
+                if stripped.first?.isWhitespace == true {
+                    kind = .heading
+                    line = stripped.trimmingCharacters(in: .whitespaces)
+                }
+            } else if line.hasPrefix("• ") || line.hasPrefix("- ") || line.hasPrefix("* ") {
+                kind = .listItem
+                line = String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+            } else if line.hasPrefix("> ") {
+                kind = .quote
+                line = String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+            }
             guard !line.isEmpty else { continue }
             let split = splitSentences(line)
             for (index, sentence) in split.enumerated() {
-                pieces.append((sentence, index == split.count - 1, paragraphIndex))
+                pieces.append((sentence, index == split.count - 1, paragraphIndex, kind))
             }
             paragraphIndex += 1
         }
@@ -145,7 +168,8 @@ enum SentenceTiming {
             let start = cursor / total
             cursor += weights[index]
             let end = index == pieces.count - 1 ? 1.0 : cursor / total
-            result.append(SentenceSpan(id: index, text: piece.text, start: start, end: end))
+            result.append(SentenceSpan(id: index, text: piece.text, start: start, end: end,
+                                       paragraphIndex: piece.paragraphIndex, blockKind: piece.kind))
         }
         return result
     }

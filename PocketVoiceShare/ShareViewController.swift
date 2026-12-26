@@ -378,6 +378,11 @@ final class ShareViewController: UIViewController {
             working = replacing(#"<\s*"# + tag + #"\b[^>]*>[\s\S]*?</\s*"# + tag + #"\s*>"#,
                                 in: working, with: "\n\n")
         }
+        working = replacing(#"(?i)<h1\b[^>]*>"#, in: working, with: "\n\n# ")
+        working = replacing(#"(?i)<h2\b[^>]*>"#, in: working, with: "\n\n## ")
+        working = replacing(#"(?i)<h[3-6]\b[^>]*>"#, in: working, with: "\n\n### ")
+        working = replacing(#"(?i)<li\b[^>]*>"#, in: working, with: "\n\n• ")
+        working = replacing(#"(?i)<blockquote\b[^>]*>"#, in: working, with: "\n\n> ")
         working = replacing(#"(?i)<br\s*/?>"#, in: working, with: "\n")
         working = replacing(#"(?i)</(p|h[1-6]|li|blockquote|pre|tr|div|section)>"#,
                             in: working, with: "\n\n")

@@ -34,6 +34,7 @@ final class LiveReaderPlayer {
         let id: Int
         let text: String
         var paragraphIndex: Int = 0
+        var blockKind: BlockKind = .paragraph
         /// Rough duration before generation (chars / speaking rate).
         let estimatedDuration: Double
     }
@@ -195,7 +196,7 @@ final class LiveReaderPlayer {
         settingsVersion = 0
         let spans = SentenceTiming.spans(for: text)
         sentences = spans.map {
-            Sentence(id: $0.id, text: $0.text, paragraphIndex: $0.paragraphIndex,
+            Sentence(id: $0.id, text: $0.text, paragraphIndex: $0.paragraphIndex, blockKind: $0.blockKind,
                      estimatedDuration: max(0.6, Double($0.text.count) / 14.0))
         }
         states = Dictionary(uniqueKeysWithValues: sentences.map { ($0.id, SentenceState.pending) })
