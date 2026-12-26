@@ -78,8 +78,8 @@ struct PlayerView: View {
                     VStack(spacing: showTranscript ? 14 : 18) {
                         if activeTranscript != nil {
                             PaperSegmentedPicker(
-                                options: [(value: false, title: "Controls", systemImage: nil),
-                                          (value: true, title: "Transcript", systemImage: nil)],
+                                options: [(value: false, title: "Controls", systemImage: String?.none),
+                                          (value: true, title: "Transcript", systemImage: String?.none)],
                                 selection: $showTranscript)
                             .accessibilityLabel("Switch between controls and live transcript")
                         }

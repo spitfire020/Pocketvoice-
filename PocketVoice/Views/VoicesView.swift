@@ -23,7 +23,7 @@ struct VoicesView: View {
                                    showAppearanceToggle: true)
                         PaperSegmentedPicker(
                             options: Segment.allCases.map {
-                                (value: $0, title: $0.rawValue, systemImage: nil)
+                                (value: $0, title: $0.rawValue, systemImage: String?.none)
                             },
                             selection: $segment)
                         .accessibilityLabel("Switch between voices and phrase board")

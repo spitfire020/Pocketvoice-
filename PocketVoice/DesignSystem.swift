@@ -825,3 +825,72 @@ struct RoundedHighlightRenderer: TextRenderer {
         context.fill(shape, with: .color(color))
     }
 }
+
+// MARK: - Paper segmented control & field
+
+/// Paper replacement for the system segmented picker (whose grey-lavender
+/// track breaks the cream/charcoal palette in both modes).
+struct PaperSegmentedPicker<Value: Hashable>: View {
+    let options: [(value: Value, title: String, systemImage: String?)]
+    @Binding var selection: Value
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(options, id: \.value) { option in
+                let selected = option.value == selection
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) { selection = option.value }
+                } label: {
+                    HStack(spacing: 5) {
+                        if let systemImage = option.systemImage {
+                            Image(systemName: systemImage).font(.caption.weight(.semibold))
+                        }
+                        Text(option.title)
+                            .font(.subheadline.weight(selected ? .semibold : .regular))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                    }
+                    .foregroundStyle(selected ? Theme.textPrimary : Theme.textSecondary)
+                    .frame(maxWidth: .infinity, minHeight: Theme.minTouchTarget)
+                    .background(selected ? Theme.surfaceColor : Color.clear,
+                                in: Capsule())
+                    .overlay(Capsule().strokeBorder(
+                        selected ? Theme.hairline : Color.clear, lineWidth: 0.75))
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(option.title)
+                .accessibilityAddTraits(selected ? [.isSelected] : [])
+            }
+        }
+        .padding(4)
+        .background(Theme.elevatedColor, in: Capsule())
+        .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
+        .sensoryFeedback(.selection, trigger: selection)
+    }
+}
+
+extension View {
+    /// One Paper text-field recipe: surface fill, hairline, 14pt radius
+    /// (capsule for search fields).
+    func paperField(capsule: Bool = false) -> some View {
+        self
+            .font(.body)
+            .foregroundStyle(Theme.textPrimary)
+            .padding(.horizontal, 14)
+            .frame(minHeight: Theme.minTouchTarget)
+            .background(Theme.surfaceColor,
+                        in: RoundedRectangle(cornerRadius: capsule ? 22 : Theme.controlRadius,
+                                             style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: capsule ? 22 : Theme.controlRadius,
+                                      style: .continuous)
+                .strokeBorder(Theme.hairline, lineWidth: 0.75))
+    }
+
+    /// Paper sheet container: cream/charcoal instead of system grey.
+    func paperSheet() -> some View {
+        self
+            .presentationBackground(Theme.backgroundColor)
+            .presentationCornerRadius(28)
+    }
+}

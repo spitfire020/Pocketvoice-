@@ -1166,8 +1166,8 @@ struct OnboardingView: View {
             VStack(alignment: .leading, spacing: 10) {
                 if !appState.engine.isReady {
                     PaperSegmentedPicker(
-                        options: [(value: TTSEngine.ModelPrecision.compact, title: "Compact ~550 MB", systemImage: nil),
-                                  (value: TTSEngine.ModelPrecision.full, title: "Full ~767 MB", systemImage: nil)],
+                        options: [(value: TTSEngine.ModelPrecision.compact, title: "Compact ~550 MB", systemImage: String?.none),
+                                  (value: TTSEngine.ModelPrecision.full, title: "Full ~767 MB", systemImage: String?.none)],
                         selection: Binding(
                             get: { appState.engine.precision },
                             set: { newValue in Task { await appState.engine.setPrecision(newValue) } }))

@@ -291,7 +291,7 @@ struct AboutView: View {
                         .foregroundStyle(Theme.textSecondary)
                     PaperSegmentedPicker(
                         options: TTSEngine.ModelPrecision.allCases.map {
-                            (value: $0, title: $0.shortTitle, systemImage: nil)
+                            (value: $0, title: $0.shortTitle, systemImage: String?.none)
                         },
                         selection: Binding(
                             get: { appState.engine.precision },
@@ -327,7 +327,7 @@ struct AboutView: View {
                         .foregroundStyle(Theme.textSecondary)
                     PaperSegmentedPicker(
                         options: TTSEngine.Expressiveness.allCases.map {
-                            (value: $0, title: $0.title, systemImage: nil)
+                            (value: $0, title: $0.title, systemImage: String?.none)
                         },
                         selection: Binding(
                             get: { appState.engine.expressiveness },
@@ -343,7 +343,7 @@ struct AboutView: View {
                         .foregroundStyle(Theme.textSecondary)
                     PaperSegmentedPicker(
                         options: VoicePolishPreset.allCases.map {
-                            (value: $0, title: $0.title, systemImage: nil)
+                            (value: $0, title: $0.title, systemImage: String?.none)
                         },
                         selection: Binding(
                             get: { VoicePolishPreset(rawValue: voicePolishRaw) ?? .natural },
@@ -356,7 +356,7 @@ struct AboutView: View {
                         .foregroundStyle(Theme.textSecondary)
                     PaperSegmentedPicker(
                         options: LibraryAudioFormat.allCases.map {
-                            (value: $0, title: $0.title, systemImage: nil)
+                            (value: $0, title: $0.title, systemImage: String?.none)
                         },
                         selection: Binding(
                             get: { LibraryAudioFormat(rawValue: libraryAudioFormatRaw) ?? .wav },

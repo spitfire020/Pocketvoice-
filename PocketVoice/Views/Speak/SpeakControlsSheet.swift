@@ -47,7 +47,7 @@ struct SpeakControlsSheet: View {
                                         .foregroundStyle(Theme.secondaryText(for: colorScheme))
                                     PaperSegmentedPicker(
                                         options: TTSEngine.Expressiveness.allCases.map {
-                                            (value: $0, title: $0.title, systemImage: nil)
+                                            (value: $0, title: $0.title, systemImage: String?.none)
                                         },
                                         selection: Binding(
                                             get: { appState.engine.expressiveness },
@@ -59,7 +59,7 @@ struct SpeakControlsSheet: View {
                                         .foregroundStyle(Theme.secondaryText(for: colorScheme))
                                     PaperSegmentedPicker(
                                         options: VoicePolishPreset.allCases.map {
-                                            (value: $0, title: $0.title, systemImage: nil)
+                                            (value: $0, title: $0.title, systemImage: String?.none)
                                         },
                                         selection: Binding(
                                             get: { VoicePolishPreset(rawValue: voicePolishRaw) ?? .natural },

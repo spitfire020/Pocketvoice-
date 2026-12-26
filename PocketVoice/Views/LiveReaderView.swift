@@ -1331,7 +1331,7 @@ struct LiveReaderView: View {
                 Section("Delivery") {
                     PaperSegmentedPicker(
                         options: TTSEngine.Expressiveness.allCases.map {
-                            (value: $0, title: $0.title, systemImage: nil)
+                            (value: $0, title: $0.title, systemImage: String?.none)
                         },
                         selection: Binding(
                             get: { settings.expressiveness },
@@ -1534,7 +1534,7 @@ struct LiveReaderView: View {
                     }
                     PaperSegmentedPicker(
                         options: ReaderAppearance.FontDesign.allCases.map {
-                            (value: $0, title: $0.title, systemImage: nil)
+                            (value: $0, title: $0.title, systemImage: String?.none)
                         },
                         selection: $appearance.fontDesign)
                     .listRowBackground(Color.clear)
@@ -1543,14 +1543,14 @@ struct LiveReaderView: View {
                 Section("Theme & highlighting") {
                     PaperSegmentedPicker(
                         options: ReaderAppearance.ReaderTheme.allCases.map {
-                            (value: $0, title: $0.title, systemImage: nil)
+                            (value: $0, title: $0.title, systemImage: String?.none)
                         },
                         selection: $appearance.theme)
                     .listRowBackground(Color.clear)
                     .accessibilityLabel("Reader theme")
                     PaperSegmentedPicker(
                         options: ReaderAppearance.HighlightMode.allCases.map {
-                            (value: $0, title: $0.title, systemImage: nil)
+                            (value: $0, title: $0.title, systemImage: String?.none)
                         },
                         selection: $appearance.highlightMode)
                     .listRowBackground(Color.clear)
@@ -1585,7 +1585,7 @@ struct LiveReaderView: View {
             VStack(spacing: 0) {
                 PaperSegmentedPicker(
                     options: ContentsTab.allCases.map {
-                        (value: $0, title: $0.rawValue, systemImage: nil)
+                        (value: $0, title: $0.rawValue, systemImage: String?.none)
                     },
                     selection: $contentsTab)
                 .padding(.horizontal, 16)
