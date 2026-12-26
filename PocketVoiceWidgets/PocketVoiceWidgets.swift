@@ -60,6 +60,10 @@ struct NowPlayingWidgetView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(entry.title.map {
+            "\($0), \(entry.isPlaying ? "now playing" : "paused")"
+        } ?? "PocketVoice, tap to open")
         .widgetURL(URL(string: "pocketvoice://speak"))
     }
 }
@@ -89,22 +93,28 @@ struct PocketVoiceLiveActivity: Widget {
                         .font(.headline)
                         .foregroundStyle(.white)
                         .lineLimit(1)
-                    if context.state.duration.isFinite, context.state.duration > 0 {
-                        let safeElapsed = context.state.elapsed.isFinite
-                            ? min(max(0, context.state.elapsed), context.state.duration)
-                            : 0
-                        ProgressView(value: safeElapsed, total: context.state.duration)
-                            .tint(accent)
+                    if context.state.safeDuration > 0 {
+                        // Self-ticking while playing; static when paused.
+                        if let interval = context.state.progressInterval() {
+                            ProgressView(timerInterval: interval, countsDown: false)
+                                .tint(accent)
+                        } else {
+                            ProgressView(value: context.state.safeElapsed,
+                                         total: context.state.safeDuration)
+                                .tint(accent)
+                        }
                     }
                 }
                 Button(intent: TogglePlaybackIntent()) {
                     Image(systemName: context.state.isPlaying ? "pause.fill" : "play.fill")
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(.black)
-                        .frame(width: 34, height: 34)
+                        .frame(width: 44, height: 44)
                         .background(accent, in: Circle())
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(context.state.isPlaying ? "Pause" : "Play")
             }
             .padding()
             .widgetURL(URL(string: "pocketvoice://speak"))
@@ -113,7 +123,7 @@ struct PocketVoiceLiveActivity: Widget {
         } dynamicIsland: { context in
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    Image(systemName: "waveform")
+                    Image(systemName: context.state.isPlaying ? "waveform" : "pause.circle.fill")
                         .foregroundStyle(WidgetPalette.accentColor(for: .dark))
                 }
                 DynamicIslandExpandedRegion(.center) {
@@ -125,17 +135,20 @@ struct PocketVoiceLiveActivity: Widget {
                     Button(intent: TogglePlaybackIntent()) {
                         Image(systemName: context.state.isPlaying ? "pause.fill" : "play.fill")
                             .foregroundStyle(WidgetPalette.accentColor(for: .dark))
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(context.state.isPlaying ? "Pause" : "Play")
                 }
             } compactLeading: {
-                Image(systemName: "waveform")
+                Image(systemName: context.state.isPlaying ? "waveform" : "pause.fill")
                     .foregroundStyle(WidgetPalette.accentColor(for: .dark))
             } compactTrailing: {
                 Image(systemName: context.state.isPlaying ? "pause.fill" : "play.fill")
                     .foregroundStyle(WidgetPalette.accentColor(for: .dark))
             } minimal: {
-                Image(systemName: "waveform")
+                Image(systemName: context.state.isPlaying ? "waveform" : "pause.fill")
                     .foregroundStyle(WidgetPalette.accentColor(for: .dark))
             }
             .widgetURL(URL(string: "pocketvoice://speak"))

@@ -10,6 +10,23 @@ struct NowPlayingAttributes: ActivityAttributes {
         var isPlaying: Bool
         var elapsed: Double
         var duration: Double
+
+        /// Finite, clamped values: a NaN/infinite duration or an
+        /// elapsed past the end must never reach ProgressView.
+        var safeDuration: Double { duration.isFinite ? max(0, duration) : 0 }
+        var safeElapsed: Double {
+            elapsed.isFinite ? min(max(0, elapsed), safeDuration) : 0
+        }
+        var progressFraction: Double {
+            safeDuration > 0 ? safeElapsed / safeDuration : 0
+        }
+        /// Wall-clock interval for a self-ticking progress bar while
+        /// playing; nil when paused/finished (static bar instead).
+        func progressInterval(now: Date = .now) -> ClosedRange<Date>? {
+            guard isPlaying, safeDuration > 0, safeElapsed < safeDuration else { return nil }
+            let start = now.addingTimeInterval(-safeElapsed)
+            return start...start.addingTimeInterval(safeDuration)
+        }
     }
     var clipKey: String
 }

@@ -34,6 +34,8 @@ final class ShareViewController: UIViewController {
     private let copyButton = UIButton(type: .system)
     private let doneButton = UIButton(type: .system)
     private var fallbackCopyValue: String?
+    private var didFinish = false
+    private var didHandleInput = false
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -85,12 +87,18 @@ final class ShareViewController: UIViewController {
     }
 
     @objc private func finish() {
+        // Done tap, open() completion and notification paths can race;
+        // completing the request twice is undefined.
+        guard !didFinish else { return }
+        didFinish = true
         extensionContext?.completeRequest(returningItems: nil)
     }
 
     // MARK: - Attachment handling
 
     private func handleInputItems() async {
+        guard !didHandleInput else { return }
+        didHandleInput = true
         let items = (extensionContext?.inputItems as? [NSExtensionItem]) ?? []
         let providers = items.flatMap { $0.attachments ?? [] }
 
@@ -412,13 +420,38 @@ final class ShareViewController: UIViewController {
         return markers.contains { lower.contains($0) }
     }
 
+    /// Balanced-tag extraction: a non-greedy regex stops at the first
+    /// nested `</article>`/`</main>`, truncating wrapped articles.
     private static func firstInnerHTML(tag: String, in html: String) -> String? {
-        guard let regex = try? NSRegularExpression(
-            pattern: #"<\s*"# + tag + #"\b[^>]*>([\s\S]*?)</\s*"# + tag + #"\s*>"#,
-            options: [.caseInsensitive]),
-              let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
-              let range = Range(match.range(at: 1), in: html) else { return nil }
-        return String(html[range])
+        guard let openRegex = try? NSRegularExpression(
+            pattern: #"<\s*"# + tag + #"\b[^>]*>"#, options: [.caseInsensitive]),
+              let tagRegex = try? NSRegularExpression(
+                pattern: #"<\s*(/?)\s*"# + tag + #"\b[^>]*?(/?)>"#,
+                options: [.caseInsensitive]),
+              let open = openRegex.firstMatch(
+                in: html, range: NSRange(html.startIndex..., in: html)),
+              let openRange = Range(open.range, in: html) else { return nil }
+        if html[openRange].hasSuffix("/>") { return nil }
+        var depth = 1
+        var searchStart = openRange.upperBound
+        while searchStart < html.endIndex,
+              let match = tagRegex.firstMatch(
+                in: html,
+                range: NSRange(searchStart..., in: html)),
+              let matchRange = Range(match.range, in: html) {
+            let isClosing = match.range(at: 1).length > 0
+            let isSelfClosing = match.range(at: 2).length > 0
+            if isClosing {
+                depth -= 1
+                if depth == 0 {
+                    return String(html[openRange.upperBound..<matchRange.lowerBound])
+                }
+            } else if !isSelfClosing {
+                depth += 1
+            }
+            searchStart = matchRange.upperBound
+        }
+        return nil
     }
 
     private static func replacing(_ pattern: String, in string: String, with template: String) -> String {
@@ -495,7 +528,16 @@ final class ShareViewController: UIViewController {
         // expiring, so the app can recognise it without reading — and
         // prompting on — unrelated clipboard content.
         var payloadString: String?
-        if let storedText {
+        // Double-import race: writing BOTH the App Group inbox and a
+        // clipboard payload made the app import the same share twice.
+        // The payload is only the fallback when no inbox exists;
+        // auto-copy plain text (below) is not a payload, so it cannot
+        // trigger a second import.
+        if storedInAppGroup, let storedText,
+           AppGroupResolver.defaults?.bool(forKey: Self.autoCopyKey) == true {
+            UIPasteboard.general.string = storedText
+            didAutoCopy = true
+        } else if !storedInAppGroup, let storedText {
             let payload = ClipboardSharePayload(
                 title: title, sourceURL: sourceURL, body: storedText, expiresAt: nil
             )
@@ -507,7 +549,7 @@ final class ShareViewController: UIViewController {
             )
             payloadString = payload.encodedString()
             didAutoCopy = true
-        } else if let urlString {
+        } else if !storedInAppGroup, let urlString {
             let payload = ClipboardSharePayload(
                 title: nil, sourceURL: nil, body: urlString, expiresAt: nil
             )

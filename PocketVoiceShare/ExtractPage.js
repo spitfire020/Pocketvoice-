@@ -31,14 +31,14 @@ PocketVoiceExtractPage.prototype = {
                 return;
             }
 
+            // Largest candidate wins: the first <article> is often a
+            // teaser/card, not the story body.
             var root = null;
-            var candidates = ["article", "[role='main']", "main"];
+            var rootLength = 199;
+            var candidates = document.querySelectorAll("article, [role='main'], main");
             for (var i = 0; i < candidates.length; i++) {
-                var el = document.querySelector(candidates[i]);
-                if (el && (el.innerText || "").trim().length >= 200) {
-                    root = el;
-                    break;
-                }
+                var len = (candidates[i].innerText || "").trim().length;
+                if (len > rootLength) { root = candidates[i]; rootLength = len; }
             }
             if (!root) {
                 root = document.body || document.documentElement;
@@ -66,30 +66,63 @@ PocketVoiceExtractPage.prototype = {
             }
 
             // Strip obvious ad/cookie/newsletter widgets when short.
-            var noiseRegex = /cookie|consent|gdpr|advert|adsbygoogle|promo|newsletter|subscribe|paywall|social|share|related|recommend|sidebar|breadcrumb|pagination|comment|popup|modal|toolbar|signup|sign-up|outbrain|taboola/i;
+            // Token match, not substring: "shared"/"unrelated"/
+            // "commentary" in a class name must not delete article text.
+            var noiseTokens = {cookie:1, consent:1, gdpr:1, advert:1, adsbygoogle:1,
+                promo:1, newsletter:1, subscribe:1, paywall:1, social:1, share:1,
+                related:1, recommend:1, sidebar:1, breadcrumb:1, pagination:1,
+                comment:1, comments:1, popup:1, modal:1, toolbar:1, signup:1,
+                outbrain:1, taboola:1};
+            function isNoise(marker) {
+                var tokens = marker.toLowerCase().split(/[^a-z0-9]+/);
+                for (var t = 0; t < tokens.length; t++) {
+                    if (noiseTokens[tokens[t]]) { return true; }
+                }
+                return false;
+            }
             var boxes = clone.querySelectorAll("div, section, ul, ol");
             for (var b = boxes.length - 1; b >= 0; b--) {
                 var box = boxes[b];
                 if (!box || !box.parentNode) { continue; }
                 var marker = ((box.className && typeof box.className === "string" ? box.className : "") + " " + (box.id || "") + " " + (box.getAttribute("aria-label") || ""));
-                if (noiseRegex.test(marker) && (box.textContent || "").trim().length < 2000) {
+                if (isNoise(marker) && (box.textContent || "").trim().length < 2000) {
                     box.parentNode.removeChild(box);
                 }
             }
 
             var blocks = clone.querySelectorAll("h1, h2, h3, h4, h5, h6, p, li, blockquote, pre");
             var lines = [];
-            var seen = Object.create(null);
+            var previousKey = null;
             for (var k = 0; k < blocks.length; k++) {
                 var block = blocks[k];
                 if (block.tagName === "BLOCKQUOTE" && block.querySelector("p")) {
                     continue;
                 }
-                var raw = (block.textContent || "").replace(/\s+/g, " ").trim();
+                // Nested lists: a parent <li> textContent includes its
+                // children, duplicating them. Read the parent without
+                // nested lists; children are visited as their own blocks.
+                var source = block;
+                if (block.tagName === "LI" && block.querySelector("ul, ol")) {
+                    source = block.cloneNode(true);
+                    var nested = source.querySelectorAll("ul, ol");
+                    for (var q = nested.length - 1; q >= 0; q--) {
+                        nested[q].parentNode.removeChild(nested[q]);
+                    }
+                }
+                var raw = (source.textContent || "").replace(/\s+/g, " ").trim();
                 if (raw.length < 2) { continue; }
+                // Preserve original structure for the reader.
+                var tag = block.tagName;
+                if (tag === "H1") { raw = "# " + raw; }
+                else if (tag === "H2") { raw = "## " + raw; }
+                else if (tag === "H3" || tag === "H4" || tag === "H5" || tag === "H6") { raw = "### " + raw; }
+                else if (tag === "LI") { raw = "\u2022 " + raw; }
+                else if (tag === "BLOCKQUOTE") { raw = "> " + raw; }
+                // Only collapse consecutive duplicates; repeated lines
+                // later in the piece (refrains, headings) are content.
                 var key = raw.toLowerCase();
-                if (seen[key]) { continue; }
-                seen[key] = true;
+                if (key === previousKey) { continue; }
+                previousKey = key;
                 lines.push(raw);
             }
 
