@@ -135,6 +135,26 @@ final class LiveReaderPlayer {
     /// (pronunciation edits) so stale in-flight audio is discarded only
     /// for the sentences that actually contain the changed word.
     @ObservationIgnored private var sentenceGenerationTokens: [Int: Int] = [:]
+    @ObservationIgnored private var sessionObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private var wasPlayingBeforeInterruption = false
+
+    var activeCacheDirectoryURL: URL? {
+        sentences.isEmpty ? nil : cacheDirectory
+    }
+
+    init() {
+        observeAudioSession()
+    }
+
+    deinit {
+        positionTimer?.invalidate()
+        sleepTimer?.invalidate()
+        playerNode?.stop()
+        audioEngine?.stop()
+        for observer in sessionObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
 
     // MARK: - Derived progress (three-zone scrubber)
 
@@ -193,7 +213,7 @@ final class LiveReaderPlayer {
     // MARK: - Lifecycle
 
     func start(text: String, title: String, settings: LiveReaderSettings, engine: TTSEngine) {
-        stop()
+        stop(deactivateSession: false)
         self.engine = engine
         self.sessionText = text
         self.title = title
@@ -219,13 +239,15 @@ final class LiveReaderPlayer {
         playCurrentIfReady()
     }
 
-    func stop() {
+    func stop(deactivateSession: Bool = true) {
+        let hadActiveSession = !sentences.isEmpty || audioEngine != nil
         sessionToken += 1
         generationTask?.cancel()
         generationTask = nil
         generatingIndex = nil
         priorityIndex = nil
         wantsPlayback = false
+        wasPlayingBeforeInterruption = false
         isPlaying = false
         isBuffering = false
         scheduledIndex = nil
@@ -255,7 +277,12 @@ final class LiveReaderPlayer {
         currentIndex = 0
         positionInSentence = 0
         isFinished = false
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        if hadActiveSession {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            if deactivateSession {
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            }
+        }
         onStop?()
     }
 
@@ -270,6 +297,9 @@ final class LiveReaderPlayer {
         updatePositionFromNode()
         wantsPlayback = false
         isPlaying = false
+        isBuffering = false
+        positionTimer?.invalidate()
+        positionTimer = nil
         playerNode?.pause()
         positionAnchorSeconds = positionInSentence
         positionAnchorDate = nil
@@ -279,7 +309,7 @@ final class LiveReaderPlayer {
     func resume() {
         wantsPlayback = true
         if scheduledIndex == currentIndex, let playerNode {
-            activateSession()
+            guard activateSession() else { return }
             playerNode.play()
             isPlaying = true
             positionAnchorSeconds = positionInSentence
@@ -307,9 +337,13 @@ final class LiveReaderPlayer {
         currentIndex = index
         positionInSentence = 0
         baseOffsetSeconds = 0
+        positionTimer?.invalidate()
+        positionTimer = nil
+        positionAnchorDate = nil
+        positionAnchorSeconds = 0
         isFinished = false
         isPlaying = false
-        if autoplay { wantsPlayback = true }
+        wantsPlayback = autoplay
         if !wantsPlayback { isBuffering = false }
         priorityIndex = index
         kickGeneration()
@@ -456,7 +490,7 @@ final class LiveReaderPlayer {
         // sentence (scheduled/playing) and already-played sentences keep
         // their audio, so playback is never interrupted.
         for i in sentences.indices where i > currentIndex {
-            if case .ready = states[i] {
+            if isReady(i) || states[i] == .failed {
                 states[i] = .pending
                 if let file = sentenceFiles[i] {
                     try? FileManager.default.removeItem(at: file)
@@ -465,6 +499,10 @@ final class LiveReaderPlayer {
                 sampleCounts[i] = nil
                 sentenceVersions[i] = nil
             }
+        }
+        if sentences.indices.contains(currentIndex), states[currentIndex] == .failed {
+            states[currentIndex] = .pending
+            errorMessage = nil
         }
         // If we are generating an unplayed sentence with old settings, restart
         // generation so the new settings take effect as early as possible.
@@ -481,6 +519,21 @@ final class LiveReaderPlayer {
     }
 
     // MARK: - Generation queue
+
+    static func silenceDurationIfUnspeakable(
+        sentenceText: String,
+        pronunciationTransform: ((String) -> String)? = nil
+    ) -> Double? {
+        let (spokenText, pauseSeconds) = stripMarkup(sentenceText)
+        let normalized = SpeechTextNormalizer.normalize(spokenText)
+        let prepared = (pronunciationTransform?(normalized) ?? normalized)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasSpeakable = prepared.unicodeScalars.contains {
+            CharacterSet.alphanumerics.contains($0)
+        }
+        guard !hasSpeakable else { return nil }
+        return pauseSeconds > 0 ? pauseSeconds : 0.25
+    }
 
     private func nextGenerationTarget() -> Int? {
         // Bounded lookahead only: current sentence plus the next few.
@@ -550,61 +603,81 @@ final class LiveReaderPlayer {
         let voice = (settings.dialogue && index % 2 == 1) ? settings.secondVoice : settings.voice
         let (spokenText, pauseSeconds) = Self.stripMarkup(sentence.text)
         do {
-            engine.expressiveness = settings.expressiveness
-            let wav: Data
-            if spokenText.count > 400 {
-                let result = try await engine.synthesizeLong(
-                    text: spokenText, voice: voice, progress: { _, _ in }
-                )
-                wav = try Data(contentsOf: result.url)
-                if !result.fromCache { try? FileManager.default.removeItem(at: result.url) }
+            let sentenceSamples: [Float]
+            if let silenceDuration = Self.silenceDurationIfUnspeakable(
+                sentenceText: sentence.text,
+                pronunciationTransform: engine.pronunciationTransform
+            ) {
+                sentenceSamples = [Float](repeating: 0, count: max(1, Int(silenceDuration * sampleRate)))
             } else {
-                wav = try await engine.synthesize(text: spokenText, voice: voice)
+                engine.expressiveness = settings.expressiveness
+                let wav: Data
+                if spokenText.count > 400 {
+                    let result = try await engine.synthesizeLong(
+                        text: spokenText, voice: voice, progress: { _, _ in }
+                    )
+                    wav = try Data(contentsOf: result.url)
+                    if !result.fromCache { try? FileManager.default.removeItem(at: result.url) }
+                } else {
+                    wav = try await engine.synthesize(text: spokenText, voice: voice)
+                }
+                try Task.checkCancellation()
+                guard sessionToken == token else { return }
+                // Settings changed while generating an unplayed sentence: discard
+                // stale audio; the loop will regenerate it with new settings.
+                if versionAtStart != settingsVersion, index > currentIndex {
+                    states[index] = .pending
+                    return
+                }
+                // Pronunciation edit invalidated this sentence mid-generation.
+                if tokenAtStart != sentenceGenerationTokens[index, default: 0],
+                   index > currentIndex {
+                    states[index] = .pending
+                    return
+                }
+                guard let decoded = VoiceAudioProcessor.decodeWAV(wav) else {
+                    throw TTSEngine.EngineError.generationFailed("Could not decode generated audio.")
+                }
+                var processedSamples = decoded.samples
+                if decoded.sampleRate != Int(sampleRate), decoded.sampleRate > 0 {
+                    processedSamples = VoiceAudioProcessor.resample(
+                        processedSamples, factor: Double(decoded.sampleRate) / sampleRate
+                    )
+                }
+                if !settings.controls.isDefault {
+                    let speed = settings.controls.speed
+                    let pitch = settings.controls.pitchSemitones
+                    let input = processedSamples
+                    processedSamples = await Task.detached(priority: .userInitiated) {
+                        VoiceAudioProcessor.apply(
+                            VoiceControls(speed: speed, pitchSemitones: pitch),
+                            to: input, sampleRate: 24_000
+                        )
+                    }.value
+                }
+                if pauseSeconds > 0 {
+                    processedSamples += [Float](repeating: 0, count: Int(pauseSeconds * sampleRate))
+                }
+                // Short breath between sentences.
+                processedSamples += [Float](repeating: 0, count: Int(0.18 * sampleRate))
+                sentenceSamples = processedSamples
             }
             try Task.checkCancellation()
             guard sessionToken == token else { return }
-            // Settings changed while generating an unplayed sentence: discard
-            // stale audio; the loop will regenerate it with new settings.
             if versionAtStart != settingsVersion, index > currentIndex {
                 states[index] = .pending
                 return
             }
-            // Pronunciation edit invalidated this sentence mid-generation.
             if tokenAtStart != sentenceGenerationTokens[index, default: 0],
                index > currentIndex {
                 states[index] = .pending
                 return
             }
-            guard let decoded = VoiceAudioProcessor.decodeWAV(wav) else {
-                throw TTSEngine.EngineError.generationFailed("Could not decode generated audio.")
-            }
-            var sentenceSamples = decoded.samples
-            if decoded.sampleRate != Int(sampleRate), decoded.sampleRate > 0 {
-                sentenceSamples = VoiceAudioProcessor.resample(
-                    sentenceSamples, factor: Double(decoded.sampleRate) / sampleRate
-                )
-            }
-            if !settings.controls.isDefault {
-                let speed = settings.controls.speed
-                let pitch = settings.controls.pitchSemitones
-                let input = sentenceSamples
-                sentenceSamples = await Task.detached(priority: .userInitiated) {
-                    VoiceAudioProcessor.apply(
-                        VoiceControls(speed: speed, pitchSemitones: pitch),
-                        to: input, sampleRate: 24_000
-                    )
-                }.value
-            }
-            if pauseSeconds > 0 {
-                sentenceSamples += [Float](repeating: 0, count: Int(pauseSeconds * sampleRate))
-            }
-            // Short breath between sentences.
-            sentenceSamples += [Float](repeating: 0, count: Int(0.18 * sampleRate))
-            guard sessionToken == token else { return }
             // Disk-backed cache: write this sentence and drop its samples.
             guard let cacheDirectory else {
                 throw TTSEngine.EngineError.generationFailed("Audio cache unavailable.")
             }
+            try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
             let fileURL = cacheDirectory
                 .appendingPathComponent("sentence-\(index).wav")
             try VoiceAudioProcessor.encodeWAV(
@@ -756,14 +829,106 @@ final class LiveReaderPlayer {
         self.timePitchNode = timePitch
     }
 
-    private func activateSession() {
+    private func observeAudioSession() {
+        let center = NotificationCenter.default
+        let interruption = center.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] notification in
+            let info = notification.userInfo
+            let rawType = info?[AVAudioSessionInterruptionTypeKey] as? UInt
+            let rawOptions = info?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            Task { @MainActor in
+                guard let self, let rawType,
+                      let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
+                switch type {
+                case .began:
+                    guard !self.sentences.isEmpty else { return }
+                    if !self.wasPlayingBeforeInterruption {
+                        self.wasPlayingBeforeInterruption = self.isPlaying || (self.wantsPlayback && self.isBuffering)
+                    }
+                    if self.isPlaying || self.wantsPlayback {
+                        self.pause()
+                    }
+                case .ended:
+                    let options = AVAudioSession.InterruptionOptions(rawValue: rawOptions)
+                    if self.wasPlayingBeforeInterruption && options.contains(.shouldResume) && !self.sentences.isEmpty {
+                        self.resume()
+                    }
+                    self.wasPlayingBeforeInterruption = false
+                @unknown default:
+                    break
+                }
+            }
+        }
+        let routeChange = center.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] notification in
+            let rawReason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            Task { @MainActor in
+                guard let self, let rawReason,
+                      let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason) else { return }
+                if reason == .oldDeviceUnavailable && !self.sentences.isEmpty && (self.isPlaying || self.wantsPlayback) {
+                    self.pause()
+                }
+            }
+        }
+        let engineConfigChange = center.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let senderID = notification.object.map { ObjectIdentifier($0 as AnyObject) }
+            Task { @MainActor in
+                guard let self, let senderID, let engine = self.audioEngine,
+                      senderID == ObjectIdentifier(engine) else { return }
+                self.updatePositionFromNode()
+                self.playerNode?.stop()
+                self.audioEngine?.stop()
+                self.playerNode = nil
+                self.audioEngine = nil
+                self.timePitchNode = nil
+                self.format = nil
+                self.scheduledIndex = nil
+                self.wantsPlayback = false
+                self.isPlaying = false
+                self.isBuffering = false
+                self.positionAnchorSeconds = self.positionInSentence
+                self.positionAnchorDate = nil
+                self.positionTimer?.invalidate()
+                self.positionTimer = nil
+                self.updateNowPlaying()
+            }
+        }
+        sessionObservers = [interruption, routeChange, engineConfigChange]
+    }
+
+    @discardableResult
+    private func activateSession() -> Bool {
         ensureAudioEngine()
         updateSleepFade()
-        let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .spokenAudio)
-        try? session.setActive(true)
-        if audioEngine?.isRunning != true {
-            try? audioEngine?.start()
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .spokenAudio)
+            try session.setActive(true)
+            if audioEngine?.isRunning != true {
+                try audioEngine?.start()
+            }
+            guard audioEngine?.isRunning == true else {
+                throw TTSEngine.EngineError.generationFailed("Audio engine is not running.")
+            }
+            return true
+        } catch {
+            wantsPlayback = false
+            isPlaying = false
+            isBuffering = false
+            positionTimer?.invalidate()
+            positionTimer = nil
+            errorMessage = "Audio playback could not start: \(error.localizedDescription)"
+            return false
         }
     }
 
@@ -801,7 +966,7 @@ final class LiveReaderPlayer {
         guard scheduledIndex != currentIndex else { return }
         ensureAudioEngine()
         guard let format, let playerNode else { return }
-        activateSession()
+        guard activateSession() else { return }
         let frameCount = AVAudioFrameCount(sentenceSamples.count)
         guard frameCount > 0,
               let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount),

@@ -94,4 +94,118 @@ final class AudioProcessingTests: XCTestCase {
         }
         XCTAssertTrue(chunks.first?.contains("Dr. Smith paused.") ?? false)
     }
+
+    @MainActor
+    func testInferenceGateSerializesAndRespectsCancellation() async throws {
+        let engine = TTSEngine()
+        var order: [String] = []
+        let firstStarted = expectation(description: "first started")
+        var releaseFirst: CheckedContinuation<Void, Never>?
+
+        let first = Task { @MainActor in
+            try await engine.withInferenceGate {
+                order.append("first-start")
+                firstStarted.fulfill()
+                await withCheckedContinuation { continuation in
+                    releaseFirst = continuation
+                }
+                order.append("first-end")
+                return 1
+            }
+        }
+
+        await fulfillment(of: [firstStarted], timeout: 2.0)
+
+        let second = Task { @MainActor in
+            try await engine.withInferenceGate {
+                order.append("second")
+                return 2
+            }
+        }
+        let third = Task { @MainActor in
+            try await engine.withInferenceGate {
+                order.append("third")
+                return 3
+            }
+        }
+
+        await Task.yield()
+        await Task.yield()
+        second.cancel()
+        releaseFirst?.resume()
+
+        let firstValue = try await first.value
+        let thirdValue = try await third.value
+        XCTAssertEqual(firstValue, 1)
+        XCTAssertEqual(thirdValue, 3)
+        do {
+            _ = try await second.value
+            XCTFail("Expected cancelled task to throw CancellationError")
+        } catch is CancellationError {
+            // Expected
+        }
+        XCTAssertEqual(order, ["first-start", "first-end", "third"])
+    }
+
+    func testStallClockUsesMonotonicTime() {
+        let clock = StallClock()
+        let initial = clock.snapshot()
+        XCTAssertFalse(initial.sawFrame)
+        XCTAssertTrue(initial.idleSeconds.isFinite)
+        XCTAssertGreaterThanOrEqual(initial.idleSeconds, 0)
+        XCTAssertFalse(clock.wasTripped)
+
+        clock.recordFrame()
+        let afterFrame = clock.snapshot()
+        XCTAssertTrue(afterFrame.sawFrame)
+        XCTAssertTrue(afterFrame.idleSeconds.isFinite)
+        XCTAssertGreaterThanOrEqual(afterFrame.idleSeconds, 0)
+
+        clock.markTripped()
+        XCTAssertTrue(clock.wasTripped)
+    }
+
+    @MainActor
+    func testLiveReaderUnspeakableSentencesProduceSilence() {
+        XCTAssertEqual(LiveReaderPlayer.silenceDurationIfUnspeakable(sentenceText: "[pause 2s]"), 2.0)
+        XCTAssertEqual(LiveReaderPlayer.silenceDurationIfUnspeakable(sentenceText: "..."), 0.25)
+        XCTAssertEqual(LiveReaderPlayer.silenceDurationIfUnspeakable(sentenceText: "***"), 0.25)
+        XCTAssertNil(LiveReaderPlayer.silenceDurationIfUnspeakable(sentenceText: "Hello world."))
+        XCTAssertNil(LiveReaderPlayer.silenceDurationIfUnspeakable(sentenceText: "$50"))
+    }
+
+    @MainActor
+    func testLiveReaderPauseAndStopResetState() {
+        let reader = LiveReaderPlayer()
+        XCTAssertNil(reader.activeCacheDirectoryURL)
+        reader.pause()
+        XCTAssertFalse(reader.isPlaying)
+        XCTAssertFalse(reader.isBuffering)
+        reader.stop()
+        XCTAssertNil(reader.activeCacheDirectoryURL)
+        XCTAssertTrue(reader.sentences.isEmpty)
+        XCTAssertFalse(reader.isPlaying)
+        XCTAssertFalse(reader.isBuffering)
+    }
+
+    func testExportM4AWithTmpM4AStagingSuffix() async throws {
+        let rate = 24_000
+        let tone = (0..<(rate / 2)).map { idx -> Int16 in
+            let s = sin(2.0 * Double.pi * 440.0 * Double(idx) / Double(rate))
+            return Int16(s * 10_000.0)
+        }
+        let wav = makePCM16WAV(samples: tone, sampleRate: rate)
+        let dir = FileManager.default.temporaryDirectory
+        let source = dir.appendingPathComponent("export-src-\(UUID().uuidString).wav")
+        let destination = dir.appendingPathComponent(".\(UUID().uuidString).tmp.m4a")
+        defer {
+            try? FileManager.default.removeItem(at: source)
+            try? FileManager.default.removeItem(at: destination)
+        }
+        try wav.write(to: source)
+        try await AudioProcessing.exportM4A(from: source, to: destination)
+        let attrs = try FileManager.default.attributesOfItem(atPath: destination.path)
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        XCTAssertGreaterThan(size, 0)
+    }
 }

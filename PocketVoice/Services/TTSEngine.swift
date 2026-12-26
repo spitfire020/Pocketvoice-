@@ -193,6 +193,7 @@ final class TTSEngine {
             prepareTask.cancel()
             await prepareTask.value
         }
+        await inferenceTail?.value
         guard generation == switchGeneration else { return }
         manager = nil
         downloadProgress = nil
@@ -212,6 +213,7 @@ final class TTSEngine {
             prepareTask.cancel()
             await prepareTask.value
         }
+        await inferenceTail?.value
         guard generation == switchGeneration else { return }
         manager = nil
         downloadProgress = nil
@@ -236,6 +238,7 @@ final class TTSEngine {
             await prepareTask.value
             return
         }
+        let generation = switchGeneration
         let selectedPrecision = precision
         let useCompat = useCompatibilityComputeUnits
         modelState = .preparing
@@ -243,7 +246,11 @@ final class TTSEngine {
         downloadPhaseText = "Checking model files…"
 
         let task = Task { @MainActor in
-            defer { self.prepareTask = nil }
+            defer {
+                if generation == self.switchGeneration {
+                    self.prepareTask = nil
+                }
+            }
             let throttle = DownloadProgressThrottle()
             do {
                 if !Self.isModelCached(for: selectedPrecision), let freeBytes = Self.freeStorageBytes() {
@@ -263,6 +270,7 @@ final class TTSEngine {
                 var languageRoot: URL?
                 for attempt in 0..<3 {
                     try Task.checkCancellation()
+                    guard generation == self.switchGeneration else { throw CancellationError() }
                     do {
                         languageRoot = try await PocketTtsResourceDownloader.ensureModels(
                             language: .english,
@@ -270,7 +278,7 @@ final class TTSEngine {
                         ) { [weak self] progress in
                             guard let update = throttle.nextUpdate(from: progress) else { return }
                             Task { @MainActor in
-                                guard let self, self.modelState == .preparing else { return }
+                                guard let self, generation == self.switchGeneration, self.modelState == .preparing else { return }
                                 self.downloadProgress = update.fraction
                                 self.downloadPhaseText = update.label
                             }
@@ -291,13 +299,15 @@ final class TTSEngine {
                     UserDefaults.standard.set(languageRoot.path, forKey: "cachedModelRoot_\(selectedPrecision.rawValue)")
                 }
                 try Task.checkCancellation()
+                guard generation == self.switchGeneration else { throw CancellationError() }
                 self.downloadProgress = nil
                 self.downloadPhaseText = "Loading CoreML models…"
                 self.modelState = .loading
                 UserDefaults.standard.set(true, forKey: "ttsLoadAttemptPending")
                 try await manager.initialize()
-                UserDefaults.standard.set(false, forKey: "ttsLoadAttemptPending")
                 try Task.checkCancellation()
+                guard generation == self.switchGeneration else { throw CancellationError() }
+                UserDefaults.standard.set(false, forKey: "ttsLoadAttemptPending")
                 self.manager = manager
                 self.downloadPhaseText = ""
                 self.modelState = .ready
@@ -305,6 +315,7 @@ final class TTSEngine {
                 // No warm-up inference: a background synthesize racing
                 // the first user generation aborts in CoreML/E5RT.
             } catch is CancellationError {
+                guard generation == self.switchGeneration else { return }
                 UserDefaults.standard.set(false, forKey: "ttsLoadAttemptPending")
                 self.downloadProgress = nil
                 self.downloadPhaseText = ""
@@ -312,6 +323,7 @@ final class TTSEngine {
                     self.modelState = .notPrepared
                 }
             } catch {
+                guard generation == self.switchGeneration else { return }
                 UserDefaults.standard.set(false, forKey: "ttsLoadAttemptPending")
                 self.downloadProgress = nil
                 self.downloadPhaseText = ""
@@ -453,14 +465,20 @@ final class TTSEngine {
         }
     }
 
-    private func withInferenceGate<T>(_ operation: @escaping () async throws -> T) async throws -> T {
+    func withInferenceGate<T>(_ operation: @escaping () async throws -> T) async throws -> T {
+        try Task.checkCancellation()
         let previous = inferenceTail
         let task = Task { @MainActor in
             await previous?.value
+            try Task.checkCancellation()
             return try await operation()
         }
         inferenceTail = Task { _ = try? await task.value }
-        return try await task.value
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     private func requireManager() async throws -> PocketTtsManager {
@@ -1119,7 +1137,7 @@ private final class DownloadProgressThrottle: @unchecked Sendable {
     private let lock = NSLock()
     private var lastFraction: Double = -1
     private var lastLabel: String = ""
-    private var lastTime: CFAbsoluteTime = 0
+    private var lastTime: TimeInterval = 0
 
     func nextUpdate(from progress: DownloadProgress) -> Update? {
         let rawFraction = progress.fractionCompleted.isFinite ? progress.fractionCompleted : 0
@@ -1138,7 +1156,7 @@ private final class DownloadProgressThrottle: @unchecked Sendable {
             label = "Preparing \(modelName)…"
         }
 
-        let now = CFAbsoluteTimeGetCurrent()
+        let now = ProcessInfo.processInfo.systemUptime
         lock.lock()
         defer { lock.unlock() }
         let phaseChanged = label != lastLabel
@@ -1155,22 +1173,22 @@ private final class DownloadProgressThrottle: @unchecked Sendable {
     }
 }
 
-private final class StallClock: @unchecked Sendable {
+final class StallClock: @unchecked Sendable {
     private let lock = NSLock()
-    private var lastEventTime: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+    private var lastEventTime: TimeInterval = ProcessInfo.processInfo.systemUptime
     private var sawFrame = false
     private var tripped = false
 
     func recordFrame() {
         lock.lock()
-        lastEventTime = CFAbsoluteTimeGetCurrent()
+        lastEventTime = ProcessInfo.processInfo.systemUptime
         sawFrame = true
         lock.unlock()
     }
 
     func snapshot() -> (idleSeconds: Double, sawFrame: Bool) {
         lock.lock()
-        let idle = CFAbsoluteTimeGetCurrent() - lastEventTime
+        let idle = ProcessInfo.processInfo.systemUptime - lastEventTime
         let frame = sawFrame
         lock.unlock()
         return (idle, frame)

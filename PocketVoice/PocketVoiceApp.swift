@@ -239,6 +239,7 @@ final class AppState {
         if let activeSpeakURL { urls.insert(activeSpeakURL.standardizedFileURL) }
         if let activeCloneURL { urls.insert(activeCloneURL.standardizedFileURL) }
         if let activeRecordingURL { urls.insert(activeRecordingURL.standardizedFileURL) }
+        if let readerCache = liveReader.activeCacheDirectoryURL { urls.insert(readerCache.standardizedFileURL) }
         if let playingURL = player.currentURL { urls.insert(playingURL.standardizedFileURL) }
         for item in player.queue {
             urls.insert(item.url.standardizedFileURL)
@@ -276,7 +277,7 @@ final class AppState {
             // one exception — it plays through `player` while the
             // reader is paused for it.
             if !self.isReaderVoicePreviewActive {
-                self.liveReader.stop()
+                self.liveReader.stop(deactivateSession: false)
             }
             self.recordListeningDay()
         }
