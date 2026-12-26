@@ -264,6 +264,150 @@ final class LibraryStore {
         return clip
     }
 
+    /// Ensures imported/extracted/pasted text is present in the library immediately
+    /// without duplicating identical items. Text-only entries start with
+    /// `isDownloaded == false` and `durationSeconds == nil` so Library can open
+    /// them straight into LiveReader or generate offline audio later.
+    @discardableResult
+    func addOrFindText(
+        text: String,
+        voice: VoiceProfile,
+        sourceURL: String? = nil,
+        sourceTitle: String? = nil
+    ) -> (clip: LibraryClip, isNew: Bool)? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let normalizedSource = sourceURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSource = (normalizedSource?.isEmpty == false) ? normalizedSource : nil
+        let normalizedTitle = sourceTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTitle = (normalizedTitle?.isEmpty == false) ? normalizedTitle : nil
+
+        if let index = clips.firstIndex(where: { existing in
+            let existingText = existing.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard existingText == trimmed else { return false }
+            if let cleanSource, let existingSource = existing.sourceURL, !existingSource.isEmpty {
+                return existingSource == cleanSource
+            }
+            return true
+        }) {
+            var changed = false
+            if clips[index].sourceTitle == nil, let cleanTitle {
+                clips[index].sourceTitle = cleanTitle
+                changed = true
+            }
+            if clips[index].sourceURL == nil, let cleanSource {
+                clips[index].sourceURL = cleanSource
+                changed = true
+            }
+            if changed { save() }
+            return (clips[index], false)
+        }
+
+        let id = UUID()
+        let clip = LibraryClip(
+            id: id,
+            text: trimmed,
+            voiceName: voice.name,
+            voiceID: voice.isCloned ? voice.id : nil,
+            voicePresetID: voice.presetID,
+            filename: "\(id.uuidString).wav",
+            createdAt: Date(),
+            sourceURL: cleanSource,
+            sourceTitle: cleanTitle,
+            isFavourite: false,
+            isDownloaded: false,
+            durationSeconds: nil,
+            lastPosition: 0
+        )
+        clips.insert(clip, at: 0)
+        guard save() else {
+            clips.removeAll { $0.id == id }
+            return nil
+        }
+        return (clip, true)
+    }
+
+    /// Attaches generated WAV audio to an existing library entry (e.g. an
+    /// auto-added import or LiveReader item) without creating a duplicate row.
+    @discardableResult
+    func attachAudioAsync(
+        to clipID: UUID,
+        wavFileURL: URL,
+        voice: VoiceProfile,
+        paragraphTimings: [ParagraphTiming]? = nil
+    ) async throws -> LibraryClip? {
+        guard let current = clips.first(where: { $0.id == clipID }) else {
+            return nil
+        }
+        let filename = "\(current.id.uuidString).wav"
+        let destination = AppDirectories.library.appendingPathComponent(filename)
+        let previousURL = url(for: current)
+        let staging = AppDirectories.library.appendingPathComponent(".\(current.id.uuidString)-\(UUID().uuidString).wav.tmp")
+        let polish = VoicePolishPreset.preferred
+        let isCloned = voice.isCloned
+        let voiceName = voice.name
+        let (size, duration) = try await Task.detached(priority: .userInitiated) { () -> (Int64, TimeInterval?) in
+            do {
+                if Self.fileSize(at: wavFileURL) <= 25_000_000,
+                   let raw = try? Data(contentsOf: wavFileURL) {
+                    var processed = AudioProcessing.processedWAV(raw, polish: polish)
+                    if isCloned {
+                        processed = CloneSafety.addingDisclosure(to: processed, voiceName: voiceName)
+                    }
+                    try processed.write(to: staging, options: .atomic)
+                } else {
+                    try FileManager.default.copyItem(at: wavFileURL, to: staging)
+                }
+                let size = Self.fileSize(at: staging)
+                guard size > 0 else {
+                    throw NSError(domain: "PocketVoice", code: 5,
+                                  userInfo: [NSLocalizedDescriptionKey: "Generated audio file was empty."])
+                }
+                if FileManager.default.fileExists(atPath: destination.path) {
+                    _ = try FileManager.default.replaceItemAt(destination, withItemAt: staging)
+                } else {
+                    try FileManager.default.moveItem(at: staging, to: destination)
+                }
+                return (size, WAVStitcher.duration(ofFileAt: destination))
+            } catch {
+                try? FileManager.default.removeItem(at: staging)
+                throw error
+            }
+        }.value
+
+        guard let idx = clips.firstIndex(where: { $0.id == clipID }) else {
+            try? FileManager.default.removeItem(at: destination)
+            return nil
+        }
+        let previousClip = clips[idx]
+        let previousSize = fileSizes[clipID]
+        clips[idx].filename = filename
+        clips[idx].isDownloaded = true
+        clips[idx].durationSeconds = duration
+        clips[idx].voiceName = voice.name
+        clips[idx].voiceID = voice.isCloned ? voice.id : nil
+        clips[idx].voicePresetID = voice.presetID
+        if let paragraphTimings {
+            clips[idx].paragraphTimings = paragraphTimings
+        }
+        fileSizes[clipID] = size
+        recomputeDownloadedBytes()
+        guard save() else {
+            if !previousClip.isDownloaded {
+                try? FileManager.default.removeItem(at: destination)
+            }
+            clips[idx] = previousClip
+            fileSizes[clipID] = previousSize
+            recomputeDownloadedBytes()
+            throw NSError(domain: "PocketVoice", code: 6,
+                          userInfo: [NSLocalizedDescriptionKey: errorMessage ?? "Could not update clip metadata."])
+        }
+        if previousURL.standardizedFileURL != destination.standardizedFileURL {
+            try? FileManager.default.removeItem(at: previousURL)
+        }
+        return clips[idx]
+    }
+
     /// Deletes the clip and its audio file entirely.
     func delete(_ clip: LibraryClip) {
         try? FileManager.default.removeItem(at: url(for: clip))

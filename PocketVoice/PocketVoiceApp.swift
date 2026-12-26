@@ -614,32 +614,40 @@ struct PocketVoiceApp: App {
     @State private var appState = AppState()
     @Environment(\.scenePhase) private var scenePhase
 
+    private static var isRunningUnitTests: Bool {
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+    }
+
     var body: some Scene {
         WindowGroup {
-            ContentView()
-                .environment(appState)
-                .onOpenURL { url in
-                    appState.handleIncomingURL(url)
-                }
-                .onChange(of: scenePhase) { _, phase in
-                    if phase == .active {
-                        appState.player.setUIUpdatesPaused(false)
+            if Self.isRunningUnitTests {
+                Color.clear
+            } else {
+                ContentView()
+                    .environment(appState)
+                    .onOpenURL { url in
+                        appState.handleIncomingURL(url)
+                    }
+                    .onChange(of: scenePhase) { _, phase in
+                        if phase == .active {
+                            appState.player.setUIUpdatesPaused(false)
+                            appState.consumeSharedInbox()
+                            appState.consumeClipboardShare()
+                        } else if phase == .background {
+                            appState.player.setUIUpdatesPaused(true)
+                            appState.player.persistCurrentPosition()
+                        } else if phase == .inactive {
+                            appState.player.persistCurrentPosition()
+                        }
+                    }
+                    .task {
                         appState.consumeSharedInbox()
                         appState.consumeClipboardShare()
-                    } else if phase == .background {
-                        appState.player.setUIUpdatesPaused(true)
-                        appState.player.persistCurrentPosition()
-                    } else if phase == .inactive {
-                        appState.player.persistCurrentPosition()
+                        // Model load is deferred until Speak appears / Generate is
+                        // tapped (requireManager), so Library-only launches are fast
+                        // and don't hold the resident model in memory.
                     }
-                }
-                .task {
-                    appState.consumeSharedInbox()
-                    appState.consumeClipboardShare()
-                    // Model load is deferred until Speak appears / Generate is
-                    // tapped (requireManager), so Library-only launches are fast
-                    // and don't hold the resident model in memory.
-                }
+            }
         }
     }
 }

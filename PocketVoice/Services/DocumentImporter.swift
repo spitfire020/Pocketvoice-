@@ -5,8 +5,9 @@ import UniformTypeIdentifiers
 
 /// On-device text extraction for imported documents: PDF (delegated
 /// to `AdvancedImporter` for text-layer + OCR handling), images
-/// (Vision OCR via `OCRService`), and EPUB (minimal ZIP reader +
-/// XHTML stripping).
+/// (Vision OCR via `OCRService`), and EPUB (random-access ZIP / ZIP64
+/// + directory-bundle reader, OPF spine ordering, and structured XHTML
+/// extraction).
 ///
 /// Returns `ImportedText` so skipped chapters, budget limits, and
 /// OCR confidence are reported instead of silent; `extractText` is a
@@ -21,7 +22,7 @@ enum DocumentImporter {
         var errorDescription: String? {
             switch self {
             case .unsupported: return "That file type isn't supported for import."
-            case .tooLarge: return "That file is too large to import (maximum 25 MB)."
+            case .tooLarge: return "That file is too large to import."
             case .noTextFound: return "No readable text was found in that file."
             case .unreadable(let detail): return "Couldn't read that file: \(detail)"
             }
@@ -29,33 +30,92 @@ enum DocumentImporter {
     }
 
     static let maxBytes = 25_000_000
+    /// EPUBs frequently carry large embedded cover art and fonts even
+    /// when the chapter text is tiny; reading via random-access
+    /// `FileHandle` keeps memory low while supporting illustrated books.
+    static let maxEPUBBytes = 150_000_000
     static let maxCharacters = ArticleExtractor.maxCharacters
 
     static var epubType: UTType {
-        UTType(filenameExtension: "epub") ?? .data
+        .epub
+    }
+
+    /// All UTTypes Files.app / third-party cloud providers may assign
+    /// to `.epub` books (standard container, legacy iBooks, extension).
+    static var epubContentTypes: [UTType] {
+        var result: [UTType] = [.epub]
+        for candidate in [
+            UTType("org.idpf.epub-container"),
+            UTType("com.apple.ibooks.epub"),
+            UTType(filenameExtension: "epub"),
+        ].compactMap({ $0 }) where !result.contains(candidate) {
+            result.append(candidate)
+        }
+        return result
     }
 
     static func isDocument(_ url: URL) -> Bool {
-        ["pdf", "epub", "png", "jpg", "jpeg", "heic", "heif", "webp", "tiff"]
+        if isEPUB(url) { return true }
+        return ["pdf", "png", "jpg", "jpeg", "heic", "heif", "webp", "tiff"]
             .contains(url.pathExtension.lowercased())
     }
 
-    static func extractImportedText(from url: URL) async throws -> ImportedText {
-        if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize),
-           size > maxBytes {
-            throw ImportError.tooLarge
+    static func isEPUB(_ url: URL) -> Bool {
+        if url.pathExtension.lowercased() == "epub" { return true }
+        if let contentType = (try? url.resourceValues(forKeys: [.contentTypeKey]))?.contentType {
+            if epubContentTypes.contains(where: { contentType.conforms(to: $0) }) {
+                return true
+            }
         }
+        return false
+    }
+
+    /// Checks whether a file without an `.epub` extension is actually an
+    /// EPUB archive (ZIP containing `mimetype` = `application/epub+zip`
+    /// or `META-INF/container.xml`).
+    static func looksLikeEPUBContainer(at url: URL) -> Bool {
+        if isEPUB(url) { return true }
+        guard let archive = try? EPUBFileReader.open(url: url, maxBytes: maxEPUBBytes) else {
+            return false
+        }
+        defer { archive.close() }
+        if archive.entry(matching: "META-INF/container.xml") != nil {
+            return true
+        }
+        if let mimeEntry = archive.entry(matching: "mimetype"),
+           let mimeData = try? archive.extract(mimeEntry, maxOutputBytes: 256),
+           let mime = String(data: mimeData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) {
+            return mime.lowercased() == "application/epub+zip"
+        }
+        return false
+    }
+
+    static func extractImportedText(from url: URL) async throws -> ImportedText {
+        let ext = url.pathExtension.lowercased()
         let imported: ImportedText
-        switch url.pathExtension.lowercased() {
-        case "pdf":
+        if isEPUB(url) {
+            imported = try await Task.detached(priority: .userInitiated) {
+                try withCoordinatedAccess(to: url) { coordinatedURL in
+                    try extractEPUB(from: coordinatedURL)
+                }
+            }.value
+        } else if ext == "pdf" {
             // One PDF path for the whole app: embedded text plus
             // OCR for scanned/mixed pages, with page warnings.
             imported = try await AdvancedImporter.extractPDFImportedText(from: url)
-        case "epub":
-            imported = try extractEPUB(url)
-        case "png", "jpg", "jpeg", "heic", "heif", "webp", "tiff":
+        } else if ["png", "jpg", "jpeg", "heic", "heif", "webp", "tiff"].contains(ext) {
             imported = try await extractImageOCR(url)
-        default:
+        } else if ext.isEmpty || ext == "zip" {
+            // Last-resort check for extensionless / mis-typed EPUBs.
+            imported = try await Task.detached(priority: .userInitiated) {
+                try withCoordinatedAccess(to: url) { coordinatedURL in
+                    guard looksLikeEPUBContainer(at: coordinatedURL) else {
+                        throw ImportError.unsupported
+                    }
+                    return try extractEPUB(from: coordinatedURL)
+                }
+            }.value
+        } else {
             throw ImportError.unsupported
         }
         let cleaned = imported.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -69,16 +129,34 @@ enum DocumentImporter {
         try await extractImportedText(from: url).text
     }
 
-    private static func readCapped(_ url: URL) throws -> Data {
+    /// Coordinates reads so iCloud Drive and FileProvider documents are
+    /// materialized locally before `FileHandle` / `PDFDocument` opens them.
+    static func withCoordinatedAccess<T>(to url: URL, _ body: (URL) throws -> T) throws -> T {
+        var coordinationError: NSError?
+        var bodyResult: Result<T, Error>?
+        let coordinator = NSFileCoordinator()
+        coordinator.coordinate(readingItemAt: url, options: [], error: &coordinationError) { coordinatedURL in
+            bodyResult = Result { try body(coordinatedURL) }
+        }
+        if let coordinationError {
+            throw ImportError.unreadable(coordinationError.localizedDescription)
+        }
+        guard let bodyResult else {
+            throw ImportError.unreadable("file provider did not return the document")
+        }
+        return try bodyResult.get()
+    }
+
+    private static func readCapped(_ url: URL, limit: Int = maxBytes) throws -> Data {
         if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize),
-           size > maxBytes {
+           size > limit {
             throw ImportError.tooLarge
         }
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         var data = Data()
         while let chunk = try handle.read(upToCount: 262_144), !chunk.isEmpty {
-            if data.count + chunk.count > maxBytes {
+            if data.count + chunk.count > limit {
                 throw ImportError.tooLarge
             }
             data.append(chunk)
@@ -89,7 +167,7 @@ enum DocumentImporter {
     // MARK: - OCR
 
     private static func extractImageOCR(_ url: URL) async throws -> ImportedText {
-        let data = try readCapped(url)
+        let data = try withCoordinatedAccess(to: url) { try readCapped($0, limit: maxBytes) }
         guard let image = UIImage(data: data) else {
             throw ImportError.unreadable("not a valid image")
         }
@@ -110,34 +188,101 @@ enum DocumentImporter {
 
     // MARK: - EPUB
 
-    private static func extractEPUB(_ url: URL) throws -> ImportedText {
-        let data = try readCapped(url)
-        let entries = try EPUBZipReader.entries(in: data)
-        let skipNames: Set<String> = ["nav", "cover", "toc", "titlepage"]
-        // Spine order is approximated by sorted chapter filenames, which
-        // matches most EPUB generators; skip nav/cover/front-matter files.
+    static func epubImportedText(from data: Data, title fallbackTitle: String? = nil) throws -> ImportedText {
+        let reader = try EPUBDataReader(data: data)
+        return try extractEPUB(using: reader, fallbackTitle: fallbackTitle)
+    }
+
+    static func epubImportedText(fromDirectory url: URL, title fallbackTitle: String? = nil) throws -> ImportedText {
+        let reader = try EPUBDirectoryReader(rootURL: url)
+        return try extractEPUB(using: reader, fallbackTitle: fallbackTitle)
+    }
+
+    private static func extractEPUB(from url: URL) throws -> ImportedText {
+        var isDir: ObjCBool = false
+        let exists = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
+        guard exists else {
+            throw ImportError.unreadable("EPUB file could not be found")
+        }
+        let fallbackTitle = ImportedText.title(fromFileURL: url)
+        if isDir.boolValue {
+            return try epubImportedText(fromDirectory: url, title: fallbackTitle)
+        }
+        let reader = try EPUBFileReader.open(url: url, maxBytes: maxEPUBBytes)
+        defer { reader.close() }
+        return try extractEPUB(using: reader, fallbackTitle: fallbackTitle)
+    }
+
+    private static func extractEPUB(using reader: EPUBReadable, fallbackTitle: String?) throws -> ImportedText {
+        let allEntries = reader.allEntryNames
+        guard !allEntries.isEmpty else {
+            throw ImportError.unreadable("not a valid EPUB archive")
+        }
+        let lowerLookup = Dictionary(
+            allEntries.map { (normalizeArchivePath($0).lowercased(), $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        func readTextEntry(_ path: String, maxBytes: Int) -> String? {
+            let normalized = normalizeArchivePath(path)
+            guard let actualName = lowerLookup[normalized.lowercased()],
+                  let data = try? reader.readEntry(named: actualName, maxOutputBytes: maxBytes)
+            else { return nil }
+            return decodeText(data)
+        }
+
+        // 1. Parse META-INF/container.xml -> OPF package -> <dc:title>, <manifest>, <spine>.
+        var resolvedTitle: String?
+        var chapterNames: [String] = []
         var skippedFrontMatter = 0
-        let chapters = entries
-            .filter { entry in
-                let name = entry.name.lowercased()
-                guard name.hasSuffix(".xhtml") || name.hasSuffix(".html") || name.hasSuffix(".htm")
-                else { return false }
-                let base = (name as NSString).lastPathComponent
-                let stem = (base as NSString).deletingPathExtension
-                if skipNames.contains(stem) {
-                    skippedFrontMatter += 1
-                    return false
+
+        if let containerXML = readTextEntry("META-INF/container.xml", maxBytes: 1_000_000),
+           let opfPath = parseOPFPath(fromContainerXML: containerXML),
+           let opfXML = readTextEntry(opfPath, maxBytes: 5_000_000) {
+            let opf = parseOPF(opfXML, opfPath: opfPath)
+            resolvedTitle = opf.title
+
+            let spineEntries = resolveSpineEntries(
+                opf: opf,
+                lowerLookup: lowerLookup
+            )
+            chapterNames = spineEntries.chapters
+            skippedFrontMatter = spineEntries.skipped
+        }
+
+        // 2. Fallback: sorted HTML/XHTML files when container.xml / OPF is absent or empty.
+        if chapterNames.isEmpty {
+            let skipNames: Set<String> = ["nav", "cover", "toc", "titlepage"]
+            let htmlEntries = allEntries
+                .filter { name in
+                    let lower = name.lowercased()
+                    return lower.hasSuffix(".xhtml") || lower.hasSuffix(".html") || lower.hasSuffix(".htm")
                 }
-                return true
+                .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+            let filtered = htmlEntries.filter { name in
+                let base = (name.lowercased() as NSString).lastPathComponent
+                let stem = (base as NSString).deletingPathExtension
+                return !skipNames.contains(stem)
             }
-            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        guard !chapters.isEmpty else { throw ImportError.noTextFound }
+            if !filtered.isEmpty {
+                chapterNames = filtered
+                skippedFrontMatter = htmlEntries.count - filtered.count
+            } else {
+                // Single-file books sometimes name their sole file titlepage.xhtml or cover.xhtml.
+                chapterNames = htmlEntries
+                skippedFrontMatter = 0
+            }
+        }
+
+        guard !chapterNames.isEmpty else { throw ImportError.noTextFound }
+
         var warnings: [String] = []
         if skippedFrontMatter > 0 {
             warnings.append(
                 "Skipped \(skippedFrontMatter) cover/navigation file\(skippedFrontMatter == 1 ? "" : "s") in the EPUB."
             )
         }
+
         var parts: [String] = []
         var total = 0
         var totalDecompressed = 0
@@ -145,8 +290,9 @@ enum DocumentImporter {
         var emptyChapters = 0
         var stoppedForBudget = false
         var stoppedAtCharacterLimit = false
-        let maxDecompressed = maxBytes * 2
-        for (index, chapter) in chapters.enumerated() {
+        let maxDecompressed = 50_000_000
+
+        for (index, chapterName) in chapterNames.enumerated() {
             try Task.checkCancellation()
             let remainingBudget = maxDecompressed - totalDecompressed
             guard remainingBudget > 0 else {
@@ -155,20 +301,14 @@ enum DocumentImporter {
             }
             let chapterData: Data
             do {
-                chapterData = try EPUBZipReader.extract(
-                    chapter,
-                    from: data,
-                    maxOutputBytes: remainingBudget
-                )
+                chapterData = try reader.readEntry(named: chapterName, maxOutputBytes: remainingBudget)
             } catch {
-                // One corrupt chapter shouldn't lose the whole book.
-                failedChapters.append((chapter.name as NSString).lastPathComponent)
+                failedChapters.append((chapterName as NSString).lastPathComponent)
                 continue
             }
             totalDecompressed += chapterData.count
-            guard let html = String(data: chapterData, encoding: .utf8)
-                ?? String(data: chapterData, encoding: .isoLatin1) else {
-                failedChapters.append((chapter.name as NSString).lastPathComponent)
+            guard let html = decodeText(chapterData) else {
+                failedChapters.append((chapterName as NSString).lastPathComponent)
                 continue
             }
             let text = stripHTML(html)
@@ -178,16 +318,15 @@ enum DocumentImporter {
                 parts.append(text)
                 total += text.count
                 if total >= maxCharacters {
-                    stoppedAtCharacterLimit = index + 1 < chapters.count
+                    stoppedAtCharacterLimit = index + 1 < chapterNames.count
                     break
                 }
             }
         }
+
         if !failedChapters.isEmpty {
             let shown = failedChapters.prefix(3).joined(separator: ", ")
-            let extra = failedChapters.count > 3
-                ? " and \(failedChapters.count - 3) more"
-                : ""
+            let extra = failedChapters.count > 3 ? " and \(failedChapters.count - 3) more" : ""
             warnings.append(
                 "Skipped \(failedChapters.count) unreadable EPUB chapter\(failedChapters.count == 1 ? "" : "s") (\(shown)\(extra))."
             )
@@ -207,12 +346,182 @@ enum DocumentImporter {
                 "Import stopped at the \(maxCharacters.formatted())-character limit; the remaining chapters were not imported."
             )
         }
-        return ImportedText(
-            title: ImportedText.title(fromFileURL: url),
-            text: parts.joined(separator: "\n\n"),
-            warnings: warnings
-        )
+
+        let combined = parts.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !combined.isEmpty else { throw ImportError.noTextFound }
+
+        let finalTitle = (resolvedTitle?.isEmpty == false ? resolvedTitle : nil) ?? fallbackTitle
+        return ImportedText(title: finalTitle, text: combined, warnings: warnings)
     }
+
+    // MARK: - OPF Parsing
+
+    private struct OPFDocument {
+        struct ManifestItem {
+            let id: String
+            let resolvedPath: String
+            let mediaType: String
+            let properties: Set<String>
+        }
+        struct SpineRef {
+            let idref: String
+            let linear: Bool
+        }
+        var title: String?
+        var manifestByID: [String: ManifestItem] = [:]
+        var spine: [SpineRef] = []
+    }
+
+    private static func parseOPFPath(fromContainerXML xml: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: #"(?is)<rootfile\b[^>]*>"#) else {
+            return nil
+        }
+        let ns = xml as NSString
+        for match in regex.matches(in: xml, range: NSRange(location: 0, length: ns.length)) {
+            let tag = ns.substring(with: match.range)
+            if let path = xmlAttribute("full-path", in: tag) {
+                let decoded = path.removingPercentEncoding ?? path
+                let normalized = normalizeArchivePath(decoded)
+                if !normalized.isEmpty { return normalized }
+            }
+        }
+        return nil
+    }
+
+    private static func parseOPF(_ xml: String, opfPath: String) -> OPFDocument {
+        var doc = OPFDocument()
+        let opfDir: String
+        if let slash = opfPath.lastIndex(of: "/") {
+            opfDir = String(opfPath[..<slash])
+        } else {
+            opfDir = ""
+        }
+
+        // Extract <dc:title> (handles optional namespace prefix).
+        if let titleRegex = try? NSRegularExpression(pattern: #"(?is)<(?:[a-z0-9_-]+:)?title\b[^>]*>(.*?)</(?:[a-z0-9_-]+:)?title>"#),
+           let match = titleRegex.firstMatch(in: xml, range: NSRange(xml.startIndex..., in: xml)),
+           let innerRange = Range(match.range(at: 1), in: xml) {
+            let raw = String(xml[innerRange]).replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+            let cleaned = decodeEntities(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleaned.isEmpty { doc.title = cleaned }
+        }
+
+        // Extract <manifest><item .../></manifest>
+        if let itemRegex = try? NSRegularExpression(pattern: #"(?is)<(?:[a-z0-9_-]+:)?item\b[^>]*>"#) {
+            let ns = xml as NSString
+            for match in itemRegex.matches(in: xml, range: NSRange(location: 0, length: ns.length)) {
+                let tag = ns.substring(with: match.range)
+                guard let id = xmlAttribute("id", in: tag),
+                      let rawHref = xmlAttribute("href", in: tag) else { continue }
+                let hrefNoFrag = rawHref.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? rawHref
+                let decodedHref = hrefNoFrag.removingPercentEncoding ?? hrefNoFrag
+                let resolved = resolveRelativePath(decodedHref, baseDirectory: opfDir)
+                let mediaType = (xmlAttribute("media-type", in: tag) ?? "").lowercased()
+                let propsRaw = (xmlAttribute("properties", in: tag) ?? "").lowercased()
+                let props = Set(propsRaw.split(whereSeparator: { $0.isWhitespace }).map(String.init))
+                doc.manifestByID[id] = OPFDocument.ManifestItem(
+                    id: id,
+                    resolvedPath: resolved,
+                    mediaType: mediaType,
+                    properties: props
+                )
+            }
+        }
+
+        // Extract <spine><itemref .../></spine>
+        if let refRegex = try? NSRegularExpression(pattern: #"(?is)<(?:[a-z0-9_-]+:)?itemref\b[^>]*>"#) {
+            let ns = xml as NSString
+            for match in refRegex.matches(in: xml, range: NSRange(location: 0, length: ns.length)) {
+                let tag = ns.substring(with: match.range)
+                guard let idref = xmlAttribute("idref", in: tag) else { continue }
+                let linearAttr = xmlAttribute("linear", in: tag)?.lowercased()
+                doc.spine.append(OPFDocument.SpineRef(idref: idref, linear: linearAttr != "no"))
+            }
+        }
+        return doc
+    }
+
+    private static func resolveSpineEntries(
+        opf: OPFDocument,
+        lowerLookup: [String: String]
+    ) -> (chapters: [String], skipped: Int) {
+        let readableItems: [(actualName: String, item: OPFDocument.ManifestItem, linear: Bool)] = opf.spine.compactMap { ref in
+            guard let item = opf.manifestByID[ref.idref] else { return nil }
+            let lowerPath = item.resolvedPath.lowercased()
+            let isHTML = item.mediaType.contains("xhtml")
+                || item.mediaType.contains("html")
+                || lowerPath.hasSuffix(".xhtml")
+                || lowerPath.hasSuffix(".html")
+                || lowerPath.hasSuffix(".htm")
+                || (item.mediaType.contains("xml") && lowerPath.hasSuffix(".xml"))
+            guard isHTML, let actual = lowerLookup[lowerPath] else { return nil }
+            return (actual, item, ref.linear)
+        }
+        guard !readableItems.isEmpty else { return ([], 0) }
+
+        let primary = readableItems.filter { $0.linear && !$0.item.properties.contains("nav") }
+        if !primary.isEmpty {
+            return (primary.map(\.actualName), readableItems.count - primary.count)
+        }
+        let nonNav = readableItems.filter { !$0.item.properties.contains("nav") }
+        if !nonNav.isEmpty {
+            return (nonNav.map(\.actualName), readableItems.count - nonNav.count)
+        }
+        return (readableItems.map(\.actualName), 0)
+    }
+
+    private static func xmlAttribute(_ name: String, in tag: String) -> String? {
+        let escaped = NSRegularExpression.escapedPattern(for: name)
+        let pattern = "(?is)\\b\(escaped)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')"
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: tag, range: NSRange(tag.startIndex..., in: tag))
+        else { return nil }
+        if let doubleRange = Range(match.range(at: 1), in: tag) {
+            return decodeEntities(String(tag[doubleRange]))
+        }
+        if let singleRange = Range(match.range(at: 2), in: tag) {
+            return decodeEntities(String(tag[singleRange]))
+        }
+        return nil
+    }
+
+    private static func normalizeArchivePath(_ raw: String) -> String {
+        let forward = raw.replacingOccurrences(of: "\\", with: "/")
+        var parts: [String] = []
+        for component in forward.split(separator: "/") {
+            let token = String(component)
+            if token.isEmpty || token == "." { continue }
+            if token == ".." {
+                if !parts.isEmpty { parts.removeLast() }
+            } else {
+                parts.append(token)
+            }
+        }
+        return parts.joined(separator: "/")
+    }
+
+    private static func resolveRelativePath(_ href: String, baseDirectory: String) -> String {
+        if href.hasPrefix("/") || baseDirectory.isEmpty {
+            return normalizeArchivePath(href)
+        }
+        return normalizeArchivePath("\(baseDirectory)/\(href)")
+    }
+
+    private static func decodeText(_ data: Data) -> String? {
+        if data.count >= 2 && ((data[0] == 0xFF && data[1] == 0xFE) || (data[0] == 0xFE && data[1] == 0xFF)) {
+            return String(data: data, encoding: .utf16)
+        }
+        var slice = data
+        // Strip UTF-8 BOM if present.
+        if slice.count >= 3 && slice[slice.startIndex] == 0xEF
+            && slice[slice.index(slice.startIndex, offsetBy: 1)] == 0xBB
+            && slice[slice.index(slice.startIndex, offsetBy: 2)] == 0xBF {
+            slice = slice.dropFirst(3)
+        }
+        return String(data: slice, encoding: .utf8) ?? String(data: slice, encoding: .isoLatin1)
+    }
+
+    // MARK: - Structured HTML -> Markdown-style Reader Text
 
     private static func stripHTML(_ html: String) -> String {
         var text = html.replacingOccurrences(
@@ -220,15 +529,29 @@ enum DocumentImporter {
             with: " ",
             options: .regularExpression
         )
-        for tag in ["script", "style", "head", "svg"] {
+        for tag in ["script", "style", "head", "svg", "title", "noscript"] {
             text = text.replacingOccurrences(
                 of: "(?is)<\(tag)\\b[^>]*>.*?</\(tag)>",
                 with: " ",
                 options: .regularExpression
             )
         }
+        // Preserve heading, list, and quote structure matching ArticleExtractor / LiveReaderView.
+        text = text.replacingOccurrences(of: "(?is)<h1\\b[^>]*>", with: "\n\n# ", options: .regularExpression)
+        text = text.replacingOccurrences(of: "(?is)<h2\\b[^>]*>", with: "\n\n## ", options: .regularExpression)
+        text = text.replacingOccurrences(of: "(?is)<h[3-6]\\b[^>]*>", with: "\n\n### ", options: .regularExpression)
+        text = text.replacingOccurrences(of: "(?is)</h[1-6]\\s*>", with: "\n\n", options: .regularExpression)
+        text = text.replacingOccurrences(of: "(?is)<li\\b[^>]*>", with: "\n• ", options: .regularExpression)
+        text = text.replacingOccurrences(of: "(?is)</li\\s*>", with: "\n", options: .regularExpression)
+        text = text.replacingOccurrences(of: "(?is)<blockquote\\b[^>]*>", with: "\n\n> ", options: .regularExpression)
+        text = text.replacingOccurrences(of: "(?is)</blockquote\\s*>", with: "\n\n", options: .regularExpression)
         text = text.replacingOccurrences(
-            of: "(?i)</(p|div|h[1-6]|li|blockquote|section|article)>|<br[^>]*>",
+            of: "(?is)</?(p|div|section|article|tr)\\b[^>]*>",
+            with: "\n\n",
+            options: .regularExpression
+        )
+        text = text.replacingOccurrences(
+            of: "(?i)<br\\s*/?>",
             with: "\n",
             options: .regularExpression
         )
@@ -238,12 +561,27 @@ enum DocumentImporter {
             options: .regularExpression
         )
         text = decodeEntities(text)
-        let lines = text
-            .components(separatedBy: .newlines)
-            .map { $0.replacingOccurrences(of: "[ \\t]+", with: " ", options: .regularExpression)
-                .trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-        return lines.joined(separator: "\n")
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+
+        // Normalize whitespace within lines and keep blank-line paragraph separators
+        // (while keeping consecutive bullet list items tight on single newlines).
+        let rawParagraphs = text.components(separatedBy: "\n\n")
+        var blocks: [String] = []
+        for rawBlock in rawParagraphs {
+            let lines = rawBlock
+                .components(separatedBy: .newlines)
+                .map {
+                    $0.replacingOccurrences(of: "[ \\t]+", with: " ", options: .regularExpression)
+                        .trimmingCharacters(in: .whitespaces)
+                }
+                .filter { line in
+                    !line.isEmpty && !["#", "##", "###", "•", ">"].contains(line)
+                }
+            guard !lines.isEmpty else { continue }
+            blocks.append(lines.joined(separator: "\n"))
+        }
+        return blocks.joined(separator: "\n\n")
     }
 
     private static func decodeEntities(_ text: String) -> String {
@@ -254,6 +592,9 @@ enum DocumentImporter {
             "nbsp": " ", "amp": "&", "lt": "<", "gt": ">", "quot": "\"", "apos": "'",
             "mdash": "—", "ndash": "–", "hellip": "…",
             "rsquo": "’", "lsquo": "‘", "rdquo": "”", "ldquo": "“",
+            "copy": "©", "reg": "®", "trade": "™",
+            "euro": "€", "pound": "£", "yen": "¥",
+            "sect": "§", "para": "¶", "middot": "·", "bull": "•",
         ]
         var result = text
         let matches = regex.matches(in: result, range: NSRange(result.startIndex..., in: result))
@@ -279,98 +620,390 @@ enum DocumentImporter {
     }
 }
 
+// MARK: - EPUB Container Readers (random-access FileHandle ZIP/ZIP64, Data ZIP/ZIP64, Directory)
 
-/// Minimal read-only ZIP parser (stored + deflate entries), enough for EPUB.
-private enum EPUBZipReader {
-    struct Entry {
-        let name: String
-        let method: UInt16
-        let compressedSize: Int
-        let uncompressedSize: Int
-        let localHeaderOffset: Int
+private protocol EPUBReadable {
+    var allEntryNames: [String] { get }
+    func readEntry(named name: String, maxOutputBytes: Int) throws -> Data
+}
+
+private struct EPUBZipEntry {
+    let name: String
+    let method: UInt16
+    let compressedSize: UInt64
+    let uncompressedSize: UInt64
+    let localHeaderOffset: UInt64
+}
+
+/// Byte source abstraction so `FileHandle` (low-RAM disk reading) and
+/// in-memory `Data` (unit tests) share one ZIP/ZIP64 implementation.
+private protocol EPUBByteSource {
+    var length: UInt64 { get }
+    func read(at offset: UInt64, count: Int) throws -> Data
+}
+
+private final class EPUBFileByteSource: EPUBByteSource {
+    private let handle: FileHandle
+    let length: UInt64
+
+    init(url: URL, maxBytes: Int) throws {
+        let sizeAttr = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(UInt64.init)
+        let handle = try FileHandle(forReadingFrom: url)
+        do {
+            let eof = try handle.seekToEnd()
+            let total = sizeAttr ?? eof
+            guard total <= UInt64(maxBytes) else {
+                throw DocumentImporter.ImportError.tooLarge
+            }
+            self.handle = handle
+            self.length = eof
+        } catch {
+            try? handle.close()
+            throw error
+        }
     }
 
-    static func entries(in rawData: Data) throws -> [Entry] {
-        let data = rawData.startIndex == 0 ? rawData : Data(rawData)
-        // Find End Of Central Directory record (scan last 64 KB).
-        guard data.count >= 22 else {
+    func read(at offset: UInt64, count: Int) throws -> Data {
+        guard count > 0, offset <= length else { return Data() }
+        let available = min(UInt64(count), length - offset)
+        try handle.seek(toOffset: offset)
+        return try handle.read(upToCount: Int(available)) ?? Data()
+    }
+
+    func close() {
+        try? handle.close()
+    }
+}
+
+private struct EPUBDataByteSource: EPUBByteSource {
+    private let data: Data
+    var length: UInt64 { UInt64(data.count) }
+
+    init(_ rawData: Data) {
+        self.data = rawData.startIndex == 0 ? rawData : Data(rawData)
+    }
+
+    func read(at offset: UInt64, count: Int) throws -> Data {
+        guard count > 0, offset <= length else { return Data() }
+        let start = Int(offset)
+        let end = min(data.count, start + count)
+        return data.subdata(in: start..<end)
+    }
+}
+
+private final class EPUBFileReader: EPUBReadable {
+    private let byteSource: EPUBFileByteSource
+    private let entries: [EPUBZipEntry]
+    private let entryByName: [String: EPUBZipEntry]
+
+    static func open(url: URL, maxBytes: Int) throws -> EPUBFileReader {
+        let source = try EPUBFileByteSource(url: url, maxBytes: maxBytes)
+        do {
+            let entries = try EPUBZipParser.entries(in: source)
+            return EPUBFileReader(byteSource: source, entries: entries)
+        } catch {
+            source.close()
+            throw error
+        }
+    }
+
+    private init(byteSource: EPUBFileByteSource, entries: [EPUBZipEntry]) {
+        self.byteSource = byteSource
+        self.entries = entries
+        self.entryByName = Dictionary(entries.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    var allEntryNames: [String] { entries.map(\.name) }
+
+    func entry(matching path: String) -> EPUBZipEntry? {
+        let target = path.lowercased()
+        return entries.first { $0.name.lowercased() == target }
+    }
+
+    func extract(_ entry: EPUBZipEntry, maxOutputBytes: Int) throws -> Data {
+        try EPUBZipParser.extract(entry, from: byteSource, maxOutputBytes: maxOutputBytes)
+    }
+
+    func readEntry(named name: String, maxOutputBytes: Int) throws -> Data {
+        guard let entry = entryByName[name] else {
+            throw DocumentImporter.ImportError.unreadable("missing EPUB entry \(name)")
+        }
+        return try EPUBZipParser.extract(entry, from: byteSource, maxOutputBytes: maxOutputBytes)
+    }
+
+    func close() {
+        byteSource.close()
+    }
+}
+
+private struct EPUBDataReader: EPUBReadable {
+    private let byteSource: EPUBDataByteSource
+    private let entries: [EPUBZipEntry]
+    private let entryByName: [String: EPUBZipEntry]
+
+    init(data: Data) throws {
+        let source = EPUBDataByteSource(data)
+        let entries = try EPUBZipParser.entries(in: source)
+        self.byteSource = source
+        self.entries = entries
+        self.entryByName = Dictionary(entries.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    var allEntryNames: [String] { entries.map(\.name) }
+
+    func readEntry(named name: String, maxOutputBytes: Int) throws -> Data {
+        guard let entry = entryByName[name] else {
+            throw DocumentImporter.ImportError.unreadable("missing EPUB entry \(name)")
+        }
+        return try EPUBZipParser.extract(entry, from: byteSource, maxOutputBytes: maxOutputBytes)
+    }
+}
+
+/// Supports exploded directory-bundle `.epub` packages exported by
+/// Apple Books / macOS tools.
+private struct EPUBDirectoryReader: EPUBReadable {
+    private let rootURL: URL
+    private let fileMap: [String: URL]
+    let allEntryNames: [String]
+
+    init(rootURL: URL) throws {
+        let fm = FileManager.default
+        let standardizedRoot = rootURL.standardizedFileURL.path
+        guard let enumerator = fm.enumerator(
+            at: rootURL,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            throw DocumentImporter.ImportError.unreadable("couldn't open EPUB folder")
+        }
+        var map: [String: URL] = [:]
+        var names: [String] = []
+        for case let fileURL as URL in enumerator {
+            let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey])
+            guard values?.isRegularFile == true else { continue }
+            let path = fileURL.standardizedFileURL.path
+            guard path.hasPrefix(standardizedRoot + "/") else { continue }
+            let rel = String(path.dropFirst(standardizedRoot.count + 1))
+            map[rel] = fileURL
+            names.append(rel)
+        }
+        self.rootURL = rootURL
+        self.fileMap = map
+        self.allEntryNames = names
+    }
+
+    func readEntry(named name: String, maxOutputBytes: Int) throws -> Data {
+        guard let url = fileMap[name] else {
+            throw DocumentImporter.ImportError.unreadable("missing EPUB file \(name)")
+        }
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var data = Data()
+        while let chunk = try handle.read(upToCount: 65_536), !chunk.isEmpty {
+            if data.count + chunk.count > maxOutputBytes {
+                throw DocumentImporter.ImportError.unreadable("EPUB entry too large")
+            }
+            data.append(chunk)
+        }
+        return data
+    }
+}
+
+private enum EPUBZipParser {
+    static func entries(in source: EPUBByteSource) throws -> [EPUBZipEntry] {
+        let totalLength = source.length
+        guard totalLength >= 22 else {
             throw DocumentImporter.ImportError.unreadable("not a valid EPUB/ZIP file")
         }
-        let searchStart = max(0, data.count - 65_557)
-        var eocdOffset: Int?
-        var index = data.count - 22
-        while index >= searchStart {
-            if data.u32(at: index) == 0x0605_4B50,
-               let commentLen = data.u16(at: index + 20).map(Int.init),
-               index + 22 + commentLen == data.count {
-                eocdOffset = index
-                break
+        let tailLen = Int(min(totalLength, 65_557))
+        let tailStart = totalLength - UInt64(tailLen)
+        let tail = try source.read(at: tailStart, count: tailLen)
+
+        // Prefer exact EOCD match (`index + 22 + commentLen == tail.count`), then allow trailing padding.
+        var exactEOCD: Int?
+        var paddedEOCD: Int?
+        var idx = tail.count - 22
+        while idx >= 0 {
+            if tail.u32(at: idx) == 0x0605_4B50,
+               let commentLen = tail.u16(at: idx + 20).map(Int.init) {
+                if idx + 22 + commentLen == tail.count {
+                    exactEOCD = idx
+                    break
+                } else if paddedEOCD == nil, idx + 22 + commentLen <= tail.count {
+                    paddedEOCD = idx
+                }
             }
-            index -= 1
+            idx -= 1
         }
-        guard let eocd = eocdOffset,
-              let centralOffsetRaw = data.u32(at: eocd + 16),
-              let countRaw = data.u16(at: eocd + 10),
-              centralOffsetRaw != 0xFFFF_FFFF, countRaw != 0xFFFF
+        guard let eocdInTail = exactEOCD ?? paddedEOCD else {
+            throw DocumentImporter.ImportError.unreadable("not a valid EPUB/ZIP file")
+        }
+        let eocdFileOffset = tailStart + UInt64(eocdInTail)
+        guard let countRaw = tail.u16(at: eocdInTail + 10),
+              let cdSizeRaw = tail.u32(at: eocdInTail + 12),
+              let cdOffsetRaw = tail.u32(at: eocdInTail + 16)
         else {
             throw DocumentImporter.ImportError.unreadable("not a valid EPUB/ZIP file")
         }
-        var entries: [Entry] = []
-        var offset = Int(centralOffsetRaw)
-        for _ in 0..<Int(countRaw) {
-            guard data.u32(at: offset) == 0x0201_4B50,
-                  let flags = data.u16(at: offset + 8),
-                  let method = data.u16(at: offset + 10),
-                  let compressedRaw = data.u32(at: offset + 20),
-                  let uncompressedRaw = data.u32(at: offset + 24),
-                  let nameLength = data.u16(at: offset + 28).map(Int.init),
-                  let extraLength = data.u16(at: offset + 30).map(Int.init),
-                  let commentLength = data.u16(at: offset + 32).map(Int.init),
-                  let localOffsetRaw = data.u32(at: offset + 42),
-                  offset + 46 + nameLength <= data.count
+
+        var entryCount = UInt64(countRaw)
+        var cdSize = UInt64(cdSizeRaw)
+        var cdOffset = UInt64(cdOffsetRaw)
+
+        // ZIP64 EOCD locator (20 bytes immediately preceding classic EOCD).
+        if entryCount == 0xFFFF || cdSize == 0xFFFF_FFFF || cdOffset == 0xFFFF_FFFF {
+            guard eocdFileOffset >= 20 else {
+                throw DocumentImporter.ImportError.unreadable("corrupt ZIP64 EPUB directory")
+            }
+            let locator = try source.read(at: eocdFileOffset - 20, count: 20)
+            guard locator.u32(at: 0) == 0x0706_4B50,
+                  let zip64Offset = locator.u64(at: 8),
+                  zip64Offset + 56 <= totalLength
+            else {
+                throw DocumentImporter.ImportError.unreadable("corrupt ZIP64 EPUB directory")
+            }
+            let z64 = try source.read(at: zip64Offset, count: 56)
+            guard z64.u32(at: 0) == 0x0606_4B50,
+                  let zCount = z64.u64(at: 32),
+                  let zSize = z64.u64(at: 40),
+                  let zOffset = z64.u64(at: 48)
+            else {
+                throw DocumentImporter.ImportError.unreadable("corrupt ZIP64 EPUB directory")
+            }
+            entryCount = zCount
+            cdSize = zSize
+            cdOffset = zOffset
+        }
+
+        guard entryCount <= 200_000,
+              cdOffset <= totalLength,
+              cdSize <= totalLength - cdOffset,
+              let cdLengthInt = Int(exactly: cdSize)
+        else {
+            throw DocumentImporter.ImportError.unreadable("corrupt EPUB directory")
+        }
+
+        let cdData = try source.read(at: cdOffset, count: cdLengthInt)
+        var entries: [EPUBZipEntry] = []
+        entries.reserveCapacity(Int(min(entryCount, 2048)))
+        var offset = 0
+        for _ in 0..<entryCount {
+            guard cdData.u32(at: offset) == 0x0201_4B50,
+                  let flags = cdData.u16(at: offset + 8),
+                  let method = cdData.u16(at: offset + 10),
+                  let compressedRaw = cdData.u32(at: offset + 20),
+                  let uncompressedRaw = cdData.u32(at: offset + 24),
+                  let nameLength = cdData.u16(at: offset + 28).map(Int.init),
+                  let extraLength = cdData.u16(at: offset + 30).map(Int.init),
+                  let commentLength = cdData.u16(at: offset + 32).map(Int.init),
+                  let localOffsetRaw = cdData.u32(at: offset + 42),
+                  offset + 46 + nameLength + extraLength + commentLength <= cdData.count
             else {
                 throw DocumentImporter.ImportError.unreadable("corrupt EPUB directory")
             }
-            guard (flags & 0x0001) == 0,
-                  compressedRaw != 0xFFFF_FFFF,
-                  uncompressedRaw != 0xFFFF_FFFF,
-                  localOffsetRaw != 0xFFFF_FFFF
-            else {
-                throw DocumentImporter.ImportError.unreadable("encrypted or ZIP64 EPUB isn't supported")
+            // Skip encrypted entries gracefully (DRM books often still expose metadata or fail clearly).
+            guard (flags & 0x0001) == 0 else {
+                throw DocumentImporter.ImportError.unreadable("DRM-encrypted EPUB files aren't supported")
             }
-            let nameData = data.subdata(in: (offset + 46)..<(offset + 46 + nameLength))
+            let nameStart = offset + 46
+            let nameData = cdData.subdata(in: nameStart..<(nameStart + nameLength))
             let name = String(decoding: nameData, as: UTF8.self)
-            entries.append(Entry(
+
+            var compressed = UInt64(compressedRaw)
+            var uncompressed = UInt64(uncompressedRaw)
+            var localOffset = UInt64(localOffsetRaw)
+
+            if compressedRaw == 0xFFFF_FFFF || uncompressedRaw == 0xFFFF_FFFF || localOffsetRaw == 0xFFFF_FFFF {
+                let extraStart = nameStart + nameLength
+                let extraEnd = extraStart + extraLength
+                parseZIP64Extra(
+                    cdData,
+                    start: extraStart,
+                    end: extraEnd,
+                    uncompressed: &uncompressed,
+                    compressed: &compressed,
+                    localOffset: &localOffset,
+                    needUncompressed: uncompressedRaw == 0xFFFF_FFFF,
+                    needCompressed: compressedRaw == 0xFFFF_FFFF,
+                    needLocalOffset: localOffsetRaw == 0xFFFF_FFFF
+                )
+            }
+
+            entries.append(EPUBZipEntry(
                 name: name,
                 method: method,
-                compressedSize: Int(compressedRaw),
-                uncompressedSize: Int(uncompressedRaw),
-                localHeaderOffset: Int(localOffsetRaw)
+                compressedSize: compressed,
+                uncompressedSize: uncompressed,
+                localHeaderOffset: localOffset
             ))
-            offset += 46 + nameLength + extraLength + commentLength
+            let nextOffset = nameStart + nameLength + extraLength + commentLength
+            guard nextOffset > offset else {
+                throw DocumentImporter.ImportError.unreadable("corrupt EPUB directory")
+            }
+            offset = nextOffset
         }
         return entries
     }
 
-    static func extract(_ entry: Entry, from rawData: Data, maxOutputBytes: Int) throws -> Data {
-        let data = rawData.startIndex == 0 ? rawData : Data(rawData)
-        let offset = entry.localHeaderOffset
-        guard data.u32(at: offset) == 0x0403_4B50,
-              let nameLength = data.u16(at: offset + 26).map(Int.init),
-              let extraLength = data.u16(at: offset + 28).map(Int.init)
+    private static func parseZIP64Extra(
+        _ data: Data,
+        start: Int,
+        end: Int,
+        uncompressed: inout UInt64,
+        compressed: inout UInt64,
+        localOffset: inout UInt64,
+        needUncompressed: Bool,
+        needCompressed: Bool,
+        needLocalOffset: Bool
+    ) {
+        var pos = start
+        while pos + 4 <= end {
+            guard let headerID = data.u16(at: pos),
+                  let fieldSize = data.u16(at: pos + 2).map(Int.init),
+                  pos + 4 + fieldSize <= end
+            else { return }
+            if headerID == 0x0001 {
+                var cursor = pos + 4
+                let fieldEnd = cursor + fieldSize
+                if needUncompressed, cursor + 8 <= fieldEnd, let value = data.u64(at: cursor) {
+                    uncompressed = value
+                    cursor += 8
+                }
+                if needCompressed, cursor + 8 <= fieldEnd, let value = data.u64(at: cursor) {
+                    compressed = value
+                    cursor += 8
+                }
+                if needLocalOffset, cursor + 8 <= fieldEnd, let value = data.u64(at: cursor) {
+                    localOffset = value
+                }
+                return
+            }
+            pos += 4 + fieldSize
+        }
+    }
+
+    static func extract(_ entry: EPUBZipEntry, from source: EPUBByteSource, maxOutputBytes: Int) throws -> Data {
+        guard entry.localHeaderOffset + 30 <= source.length else {
+            throw DocumentImporter.ImportError.unreadable("corrupt EPUB entry \(entry.name)")
+        }
+        let header = try source.read(at: entry.localHeaderOffset, count: 30)
+        guard header.u32(at: 0) == 0x0403_4B50,
+              let nameLength = header.u16(at: 26).map(UInt64.init),
+              let extraLength = header.u16(at: 28).map(UInt64.init)
         else {
             throw DocumentImporter.ImportError.unreadable("corrupt EPUB entry \(entry.name)")
         }
-        let start = offset + 30 + nameLength + extraLength
-        let end = start + entry.compressedSize
-        guard start >= 0, entry.compressedSize >= 0, end <= data.count else {
+        let dataStart = entry.localHeaderOffset + 30 + nameLength + extraLength
+        guard dataStart <= source.length,
+              entry.compressedSize <= source.length - dataStart,
+              let compressedCount = Int(exactly: entry.compressedSize)
+        else {
             throw DocumentImporter.ImportError.unreadable("corrupt EPUB entry \(entry.name)")
         }
-        if entry.compressedSize == 0 {
-            if entry.method == 0 { return Data() }
-            throw DocumentImporter.ImportError.unreadable("corrupt EPUB entry \(entry.name)")
+        if compressedCount == 0 {
+            return Data()
         }
-        let compressed = data.subdata(in: start..<end)
+        let compressed = try source.read(at: dataStart, count: compressedCount)
         switch entry.method {
         case 0:
             guard compressed.count <= maxOutputBytes else {
@@ -397,12 +1030,16 @@ private enum EPUBZipReader {
                 dst_ptr: dummy,
                 dst_size: 0,
                 src_ptr: sourceBase,
-                src_size: rawSource.count,
+                src_size: 0,
                 state: nil
             )
             let initStatus = compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB)
             guard initStatus != COMPRESSION_STATUS_ERROR else { return false }
             defer { compression_stream_destroy(&stream) }
+
+            // compression_stream_init zeroes src_ptr/src_size, so assign input after init.
+            stream.src_ptr = sourceBase
+            stream.src_size = rawSource.count
 
             let dstBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
             defer { dstBuffer.deallocate() }
@@ -422,7 +1059,9 @@ private enum EPUBZipReader {
                 }
                 switch status {
                 case COMPRESSION_STATUS_OK:
-                    if produced == 0 && stream.src_size == prevSrcSize { return false }
+                    if produced == 0 && stream.src_size == prevSrcSize {
+                        return false
+                    }
                 case COMPRESSION_STATUS_END:
                     return true
                 default:
@@ -439,15 +1078,23 @@ private enum EPUBZipReader {
 
 private extension Data {
     func u16(at offset: Int) -> UInt16? {
-        guard startIndex == 0, offset >= 0, offset + 2 <= count else { return nil }
-        return UInt16(self[offset]) | (UInt16(self[offset + 1]) << 8)
+        let base = startIndex
+        guard offset >= 0, offset + 2 <= count else { return nil }
+        return UInt16(self[base + offset])
+            | (UInt16(self[base + offset + 1]) << 8)
     }
 
     func u32(at offset: Int) -> UInt32? {
-        guard startIndex == 0, offset >= 0, offset + 4 <= count else { return nil }
-        return UInt32(self[offset])
-            | (UInt32(self[offset + 1]) << 8)
-            | (UInt32(self[offset + 2]) << 16)
-            | (UInt32(self[offset + 3]) << 24)
+        let base = startIndex
+        guard offset >= 0, offset + 4 <= count else { return nil }
+        return UInt32(self[base + offset])
+            | (UInt32(self[base + offset + 1]) << 8)
+            | (UInt32(self[base + offset + 2]) << 16)
+            | (UInt32(self[base + offset + 3]) << 24)
+    }
+
+    func u64(at offset: Int) -> UInt64? {
+        guard let low = u32(at: offset), let high = u32(at: offset + 4) else { return nil }
+        return UInt64(low) | (UInt64(high) << 32)
     }
 }

@@ -1,3 +1,4 @@
+import Compression
 import XCTest
 @testable import PocketVoice
 
@@ -340,5 +341,202 @@ final class ImporterTests: XCTestCase {
             AdvancedImporter.mergedPDFPageText(embedded: "Embedded only", ocr: ""),
             "Embedded only"
         )
+    }
+
+    // MARK: - EPUB fixtures & tests
+
+    private func deflateRaw(_ input: Data) -> Data {
+        guard !input.isEmpty else { return Data() }
+        let capacity = max(64, input.count + 128)
+        let dst = UnsafeMutablePointer<UInt8>.allocate(capacity: capacity)
+        defer { dst.deallocate() }
+        let encodedCount = input.withUnsafeBytes { rawSrc -> Int in
+            guard let srcBase = rawSrc.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+            return compression_encode_buffer(dst, capacity, srcBase, rawSrc.count, nil, COMPRESSION_ZLIB)
+        }
+        return encodedCount > 0 ? Data(bytes: dst, count: encodedCount) : input
+    }
+
+    private func makeEPUB(entries: [(name: String, contents: String, deflate: Bool)]) -> Data {
+        var data = Data()
+        var central = Data()
+        func appendU16(_ value: UInt16, to target: inout Data) {
+            target.append(UInt8(value & 0xFF))
+            target.append(UInt8((value >> 8) & 0xFF))
+        }
+        func appendU32(_ value: UInt32, to target: inout Data) {
+            for shift in [0, 8, 16, 24] {
+                target.append(UInt8((value >> shift) & 0xFF))
+            }
+        }
+        for entry in entries {
+            let name = Data(entry.name.utf8)
+            let raw = Data(entry.contents.utf8)
+            let compressed = entry.deflate ? deflateRaw(raw) : raw
+            let method: UInt16 = entry.deflate ? 8 : 0
+            let crc = crc32(raw)
+            let localOffset = UInt32(data.count)
+
+            appendU32(0x0403_4B50, to: &data)
+            appendU16(20, to: &data)
+            appendU16(0, to: &data)
+            appendU16(method, to: &data)
+            appendU16(0, to: &data)
+            appendU16(0, to: &data)
+            appendU32(crc, to: &data)
+            appendU32(UInt32(compressed.count), to: &data)
+            appendU32(UInt32(raw.count), to: &data)
+            appendU16(UInt16(name.count), to: &data)
+            appendU16(0, to: &data)
+            data.append(name)
+            data.append(compressed)
+
+            appendU32(0x0201_4B50, to: &central)
+            appendU16(20, to: &central)
+            appendU16(20, to: &central)
+            appendU16(0, to: &central)
+            appendU16(method, to: &central)
+            appendU16(0, to: &central)
+            appendU16(0, to: &central)
+            appendU32(crc, to: &central)
+            appendU32(UInt32(compressed.count), to: &central)
+            appendU32(UInt32(raw.count), to: &central)
+            appendU16(UInt16(name.count), to: &central)
+            appendU16(0, to: &central)
+            appendU16(0, to: &central)
+            appendU16(0, to: &central)
+            appendU16(0, to: &central)
+            appendU32(0, to: &central)
+            appendU32(localOffset, to: &central)
+            central.append(name)
+        }
+        let centralOffset = UInt32(data.count)
+        data.append(central)
+        appendU32(0x0605_4B50, to: &data)
+        appendU16(0, to: &data)
+        appendU16(0, to: &data)
+        appendU16(UInt16(entries.count), to: &data)
+        appendU16(UInt16(entries.count), to: &data)
+        appendU32(UInt32(central.count), to: &data)
+        appendU32(centralOffset, to: &data)
+        appendU16(0, to: &data)
+        return data
+    }
+
+    func testEPUBFollowsOPFSpineOrderReadsTitleAndPreservesStructure() throws {
+        let container = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+          <rootfiles>
+            <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+          </rootfiles>
+        </container>
+        """
+        let opf = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <package version="3.0" xmlns="http://www.idpf.org/2007/opf">
+          <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+            <dc:title>Harbor Stories &amp; Notes</dc:title>
+          </metadata>
+          <manifest>
+            <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+            <item id="ch1" href="Text/z%20opening.xhtml" media-type="application/xhtml+xml"/>
+            <item id="ch2" href="Text/a_closing.xml" media-type="application/xhtml+xml"/>
+            <item id="notes" href="Text/backmatter.xhtml" media-type="application/xhtml+xml"/>
+          </manifest>
+          <spine>
+            <itemref idref="nav"/>
+            <itemref idref="ch1"/>
+            <itemref idref="ch2"/>
+            <itemref idref="notes" linear="no"/>
+          </spine>
+        </package>
+        """
+        let ch1 = """
+        <html><head><title>Ignored</title></head><body>
+          <h1>Chapter One</h1>
+          <p>First paragraph of the opening chapter.</p>
+          <p>Second paragraph with &ldquo;smart quotes&rdquo;.</p>
+          <ul><li>Item alpha</li><li>Item beta</li></ul>
+          <blockquote>A remembered quote.</blockquote>
+        </body></html>
+        """
+        let ch2 = "<html><body><h2>Chapter Two</h2><p>The closing chapter follows spine order.</p></body></html>"
+        let nav = "<html><body><nav>Table of Contents noise</nav></body></html>"
+        let back = "<html><body><p>Non-linear footnote appendix.</p></body></html>"
+
+        let epub = makeEPUB(entries: [
+            (name: "mimetype", contents: "application/epub+zip", deflate: false),
+            (name: "META-INF/container.xml", contents: container, deflate: true),
+            (name: "OEBPS/content.opf", contents: opf, deflate: true),
+            (name: "OEBPS/nav.xhtml", contents: nav, deflate: true),
+            (name: "OEBPS/Text/z opening.xhtml", contents: ch1, deflate: true),
+            (name: "OEBPS/Text/a_closing.xml", contents: ch2, deflate: true),
+            (name: "OEBPS/Text/backmatter.xhtml", contents: back, deflate: true),
+        ])
+
+        let imported = try DocumentImporter.epubImportedText(from: epub, title: "fallback-name")
+        XCTAssertEqual(imported.title, "Harbor Stories & Notes")
+        XCTAssertFalse(imported.text.contains("Table of Contents noise"))
+        XCTAssertFalse(imported.text.contains("Non-linear footnote appendix"))
+        XCTAssertFalse(imported.text.contains("Ignored"))
+        XCTAssertTrue(imported.text.contains("# Chapter One"))
+        XCTAssertTrue(imported.text.contains("## Chapter Two"))
+        XCTAssertTrue(imported.text.contains("• Item alpha"))
+        XCTAssertTrue(imported.text.contains("> A remembered quote."))
+        XCTAssertTrue(imported.text.contains("First paragraph of the opening chapter.\n\nSecond paragraph"))
+        let ch1Range = try XCTUnwrap(imported.text.range(of: "Chapter One"))
+        let ch2Range = try XCTUnwrap(imported.text.range(of: "Chapter Two"))
+        XCTAssertLessThan(ch1Range.lowerBound, ch2Range.lowerBound)
+        XCTAssertFalse(imported.warnings.isEmpty)
+    }
+
+    func testEPUBFallbackKeepsSingleTitlepageAndSupportsDirectoryBundle() throws {
+        let single = makeEPUB(entries: [
+            (name: "titlepage.xhtml", contents: "<html><body><p>Sole readable page.</p></body></html>", deflate: true),
+        ])
+        let fromData = try DocumentImporter.epubImportedText(from: single, title: "Single Page")
+        XCTAssertEqual(fromData.title, "Single Page")
+        XCTAssertTrue(fromData.text.contains("Sole readable page."))
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TestBook-\(UUID().uuidString).epub", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: tempDir.appendingPathComponent("OEBPS", isDirectory: true),
+            withIntermediateDirectories: true
+        )
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try "<html><body><p>Exploded EPUB text.</p></body></html>"
+            .write(to: tempDir.appendingPathComponent("OEBPS/ch1.xhtml"), atomically: true, encoding: .utf8)
+
+        let fromDir = try DocumentImporter.epubImportedText(fromDirectory: tempDir, title: "Exploded")
+        XCTAssertEqual(fromDir.title, "Exploded")
+        XCTAssertTrue(fromDir.text.contains("Exploded EPUB text."))
+    }
+
+    @MainActor
+    func testLibraryStoreAddOrFindTextDeduplicatesAndBackfillsTitle() {
+        let store = LibraryStore()
+        let uniqueText = "Auto-add test entry \(UUID().uuidString)"
+        let first = store.addOrFindText(text: uniqueText, voice: PresetVoices.defaultVoice, sourceURL: nil, sourceTitle: nil)
+        XCTAssertNotNil(first)
+        XCTAssertEqual(first?.isNew, true)
+        XCTAssertEqual(first?.clip.isDownloaded, false)
+        XCTAssertNil(first?.clip.durationSeconds)
+
+        let second = store.addOrFindText(
+            text: "  \(uniqueText)  ",
+            voice: PresetVoices.defaultVoice,
+            sourceURL: "https://example.com/post",
+            sourceTitle: "Recovered Title"
+        )
+        XCTAssertEqual(second?.isNew, false)
+        XCTAssertEqual(second?.clip.id, first?.clip.id)
+        XCTAssertEqual(second?.clip.sourceTitle, "Recovered Title")
+        XCTAssertEqual(second?.clip.sourceURL, "https://example.com/post")
+
+        if let clip = first?.clip {
+            store.delete(clip)
+        }
     }
 }
