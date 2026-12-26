@@ -713,7 +713,8 @@ struct SpeakView: View {
             guard let url = generatedURL else { return nil }
             return await saveToLibraryAsync(url: url)
         }
-        if appState.engine.modelState == .notPrepared {
+        if UserDefaults.standard.bool(forKey: "hasSeenOnboarding"),
+           appState.engine.modelState == .notPrepared {
             Task { await appState.engine.prepare() }
         }
         consumePendingAddAction()
