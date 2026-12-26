@@ -259,7 +259,7 @@ enum SentenceTiming {
         let timing = (cachedTiming?.sentenceID == span.id) ? cachedTiming! : wordTiming(for: span)
         guard !timing.ranges.isEmpty else {
             return segment(span.text).font(font)
-                .foregroundStyle(Theme.textPrimary)
+                .foregroundColor(Theme.textPrimary)
                 .customAttribute(SentenceHighlightAttribute())
         }
         var activeWordIndex = timing.ranges.count - 1
@@ -274,22 +274,22 @@ enum SentenceTiming {
         for (idx, range) in timing.ranges.enumerated() {
             if cursor < range.lowerBound {
                 result = result + segment(String(span.text[cursor..<range.lowerBound]))
-                    .font(font).foregroundStyle(Theme.textPrimary)
+                    .font(font).foregroundColor(Theme.textPrimary)
                     .customAttribute(SentenceHighlightAttribute())
             }
             var piece = segment(String(span.text[range])).font(font)
             if timing.isMarkup[idx] {
-                piece = piece.foregroundStyle(Theme.textSecondary)
+                piece = piece.foregroundColor(Theme.textSecondary)
                     .customAttribute(SentenceHighlightAttribute())
             } else if idx < activeWordIndex {
-                piece = piece.foregroundStyle(Theme.textPrimary)
+                piece = piece.foregroundColor(Theme.textPrimary)
                     .customAttribute(SentenceHighlightAttribute())
             } else if idx == activeWordIndex {
-                piece = piece.foregroundStyle(Theme.textPrimary)
+                piece = piece.foregroundColor(Theme.textPrimary)
                     .customAttribute(SentenceHighlightAttribute())
                     .customAttribute(WordHighlightAttribute())
             } else {
-                piece = piece.foregroundStyle(Theme.textPrimary.opacity(0.68))
+                piece = piece.foregroundColor(Theme.textPrimary.opacity(0.68))
                     .customAttribute(SentenceHighlightAttribute())
             }
             result = result + piece
@@ -297,7 +297,7 @@ enum SentenceTiming {
         }
         if cursor < span.text.endIndex {
             result = result + segment(String(span.text[cursor...]))
-                .font(font).foregroundStyle(Theme.textPrimary)
+                .font(font).foregroundColor(Theme.textPrimary)
                 .customAttribute(SentenceHighlightAttribute())
         }
         return result
@@ -783,7 +783,7 @@ struct TranscriptHighlightView: View {
         if kind == .listItem {
             text = text + Text("•  ")
                 .font(.system(size: effectiveFontSize, design: .serif))
-                .foregroundStyle(Theme.accentText)
+                .foregroundColor(Theme.accentText)
         }
         for (index, span) in spans.enumerated() {
             if index > 0 { text = text + Text(" ") }
@@ -820,7 +820,7 @@ struct TranscriptHighlightView: View {
                 .font(.system(size: size,
                               weight: kind == .heading ? .semibold : .regular,
                               design: .serif))
-                .foregroundStyle(currentID == nil
+                .foregroundColor(currentID == nil
                     ? Theme.textPrimary
                     : isPast ? Theme.textSecondary
                     : Theme.textPrimary.opacity(0.82))
@@ -834,7 +834,7 @@ struct TranscriptHighlightView: View {
                     .font(.system(size: size,
                                   weight: kind == .heading ? .semibold : .regular,
                                   design: .serif))
-                    .foregroundStyle(currentID == nil
+                    .foregroundColor(currentID == nil
                         ? Theme.textPrimary
                         : isPast ? Theme.textSecondary
                         : Theme.textPrimary.opacity(0.82))

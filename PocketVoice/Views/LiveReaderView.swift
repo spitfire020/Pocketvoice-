@@ -1505,10 +1505,10 @@ struct LiveReaderView: View {
                          ? reader.sentences[reader.currentIndex].text
                          : "The quick brown fox jumps over the lazy dog.")
                         .font(readerFont)
-                        .lineSpacing(appearance.lineSpacing(forRenderedSize: renderedFontSize))
-                        .foregroundStyle(isSepia ? sepiaText : Theme.textPrimary)
+                        .foregroundColor(isSepia ? sepiaText : Theme.textPrimary)
                         .customAttribute(SentenceHighlightAttribute())
                         .textRenderer(RoundedHighlightRenderer())
+                        .lineSpacing(appearance.lineSpacing(forRenderedSize: renderedFontSize))
                         .listRowBackground(isSepia
                             ? Theme.sepiaBackground
                             : Color.clear)
