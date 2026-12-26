@@ -435,4 +435,54 @@ final class ArticleExtractorTests: XCTestCase {
             "warnings: \(article.warnings)"
         )
     }
+
+    func testOGTitlePreservesApostrophe() throws {
+        let html = """
+        <!doctype html><html><head>
+        <meta property="og:title" content="Apple's New Chip | TechNews">
+        </head><body><article>\(paragraph("silicon", repeats: 4))</article></body></html>
+        """
+        let article = try ArticleExtractor.parse(html: html, sourceURL: sourceURL)
+        XCTAssertEqual(article.title, "Apple's New Chip")
+    }
+
+    func testValidatedURLRejectsEmailsAndAcceptsUppercaseTLD() async {
+        XCTAssertFalse(ArticleExtractor.looksLikeSingleURL("alice@example.com"))
+        XCTAssertFalse(ArticleExtractor.looksLikeSingleURL("mailto:alice@example.com"))
+        XCTAssertFalse(ArticleExtractor.looksLikeSingleURL("javascript:alert(1)"))
+        XCTAssertTrue(ArticleExtractor.looksLikeSingleURL("Example.COM"))
+        XCTAssertTrue(ArticleExtractor.looksLikeSingleURL("BBC.CO.UK/news"))
+        do {
+            _ = try await ArticleExtractor.extract(from: "http://example.com/article")
+            XCTFail("Expected insecureURL error")
+        } catch let error as ArticleExtractionError {
+            if case .insecureURL = error {
+                // Expected.
+            } else {
+                XCTFail("Expected insecureURL, got \(error)")
+            }
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+    }
+
+    func testScriptPaywallPhraseAndCommentsDoNotTriggerSignal() {
+        let html = """
+        <html><head>
+        <script>const msg = "Subscribe to continue reading"; const html = '<div class="paywall">';</script>
+        <!-- already a subscriber -->
+        </head><body><article><p>Free public article content.</p></article></body></html>
+        """
+        XCTAssertTrue(ArticleExtractor.paywallSignals(in: html).isEmpty)
+    }
+
+    func testEmptyHeadingWithImageIsNotEmitted() throws {
+        let html = page(
+            title: "Clean Story",
+            body: "<article><h2><img src=\"hero.png\" alt=\"\"/></h2>\(paragraph("harbour", repeats: 5))</article>"
+        )
+        let article = try ArticleExtractor.parse(html: html, sourceURL: sourceURL)
+        XCTAssertFalse(article.text.contains("## \n"), article.text)
+        XCTAssertFalse(article.text.hasPrefix("## "), article.text)
+    }
 }

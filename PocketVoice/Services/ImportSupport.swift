@@ -222,7 +222,7 @@ enum OCRTextProcessor {
     /// vertical centres) left-to-right.
     static func sortedTopToBottom(_ lines: [OCRLineObservation]) -> [OCRLineObservation] {
         let byTop = lines.sorted {
-            if abs($0.boundingBox.midY - $1.boundingBox.midY) > 0.001 {
+            if $0.boundingBox.midY != $1.boundingBox.midY {
                 return $0.boundingBox.midY > $1.boundingBox.midY
             }
             return $0.boundingBox.minX < $1.boundingBox.minX
@@ -300,6 +300,7 @@ enum OCRService {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = true
+        request.automaticallyDetectsLanguage = true
         let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation)
         let observations: [OCRLineObservation] = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -318,7 +319,11 @@ enum OCRService {
                         }
                         continuation.resume(returning: lines)
                     } catch {
-                        continuation.resume(throwing: error)
+                        if Task.isCancelled || (error as? VNError)?.code == .requestCancelled {
+                            continuation.resume(throwing: CancellationError())
+                        } else {
+                            continuation.resume(throwing: error)
+                        }
                     }
                 }
             }

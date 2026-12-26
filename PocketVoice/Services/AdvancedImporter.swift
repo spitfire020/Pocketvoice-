@@ -412,8 +412,15 @@ enum AdvancedImporter {
     // MARK: - PDF (text layer + scanned/mixed-page OCR)
 
     static func extractPDFImportedText(from url: URL) async throws -> ImportedText {
+        if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize),
+           size > maxDocumentBytes {
+            throw ImportError.unreadable("file is larger than 25 MB")
+        }
         guard let document = PDFDocument(url: url) else {
             throw ImportError.unreadable("not a valid PDF")
+        }
+        if document.isLocked {
+            throw ImportError.unreadable("this PDF is password-protected")
         }
         var warnings: [String] = []
         if document.pageCount > maxPDFPages {
@@ -567,14 +574,17 @@ enum AdvancedImporter {
         // next page instead of accumulating across a long document.
         return autoreleasepool {
             let bounds = page.bounds(for: .cropBox)
-            let maxDimension = max(bounds.width, bounds.height)
-            guard bounds.width > 0, bounds.height > 0, maxDimension.isFinite else { return nil }
+            let rotated = (abs(page.rotation) % 180) != 0
+            let boxWidth = rotated ? bounds.height : bounds.width
+            let boxHeight = rotated ? bounds.width : bounds.height
+            let maxDimension = max(boxWidth, boxHeight)
+            guard boxWidth > 0, boxHeight > 0, maxDimension.isFinite else { return nil }
             let targetScale: CGFloat = 300.0 / 72.0
             let maxPixelEdge: CGFloat = 3508
             let scale = min(targetScale, maxPixelEdge / maxDimension)
             let size = CGSize(
-                width: max(1, (bounds.width * scale).rounded()),
-                height: max(1, (bounds.height * scale).rounded())
+                width: max(1, (boxWidth * scale).rounded()),
+                height: max(1, (boxHeight * scale).rounded())
             )
             // `size` is already in pixels (300 DPI, capped). Without
             // scale = 1 the renderer multiplies it by the screen
@@ -588,7 +598,8 @@ enum AdvancedImporter {
                 context.fill(CGRect(origin: .zero, size: size))
                 context.cgContext.translateBy(x: 0, y: size.height)
                 context.cgContext.scaleBy(x: scale, y: -scale)
-                context.cgContext.translateBy(x: -bounds.origin.x, y: -bounds.origin.y)
+                // PDFPage.draw(with:to:) already applies transform(for: .cropBox)
+                // (rotation and non-zero cropBox origin).
                 page.draw(with: .cropBox, to: context.cgContext)
             }
         }
@@ -718,12 +729,16 @@ enum ZipReader {
                 dst_ptr: dummy,
                 dst_size: 0,
                 src_ptr: sourceBase,
-                src_size: rawSource.count,
+                src_size: 0,
                 state: nil
             )
             let initStatus = compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB)
             guard initStatus != COMPRESSION_STATUS_ERROR else { return false }
             defer { compression_stream_destroy(&stream) }
+
+            // compression_stream_init zeroes src_ptr/src_size, so assign input after init.
+            stream.src_ptr = sourceBase
+            stream.src_size = rawSource.count
 
             let dstBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
             defer { dstBuffer.deallocate() }

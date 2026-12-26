@@ -57,4 +57,19 @@ final class SpeechTextNormalizerTests: XCTestCase {
         XCTAssertFalse(normalized.contains("—"))
         XCTAssertTrue(normalized.contains(","))
     }
+
+    func testExclamationLineDoesNotAppendPeriod() {
+        let normalized = SpeechTextNormalizer.normalize("Hello!\nWorld")
+        XCTAssertFalse(normalized.contains("!."), normalized)
+        XCTAssertTrue(normalized.contains("Hello! World"), normalized)
+    }
+
+    func testRupeeSpacingAndThreeDecimals() {
+        let spaced = SpeechTextNormalizer.normalize("Price is ₹ 500 only.")
+        XCTAssertTrue(spaced.lowercased().contains("500 rupees"), spaced)
+        XCTAssertFalse(spaced.contains("₹"), spaced)
+
+        let threeDecimals = SpeechTextNormalizer.normalize("Rate is ₹100.500 per unit.")
+        XCTAssertFalse(threeDecimals.lowercased().contains("100 rupees.500"), threeDecimals)
+    }
 }

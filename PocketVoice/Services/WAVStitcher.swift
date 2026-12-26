@@ -33,13 +33,13 @@ enum TextChunker {
             // A single over-long sentence is hard-split on word boundaries.
             while current.count > maxChunkCharacters {
                 let cut = current.index(current.startIndex, offsetBy: maxChunkCharacters)
-                let head = String(current[..<cut])
+                let head = current[..<cut]
                 if let lastSpace = head.lastIndex(of: " "), lastSpace > head.startIndex {
                     let piece = String(head[..<lastSpace]).trimmingCharacters(in: .whitespaces)
                     if !piece.isEmpty { result.append(piece) }
                     current = String(current[current.index(after: lastSpace)...]).trimmingCharacters(in: .whitespaces)
                 } else {
-                    result.append(head)
+                    result.append(String(head))
                     current = String(current[cut...]).trimmingCharacters(in: .whitespaces)
                 }
             }
