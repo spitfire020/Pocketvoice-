@@ -373,7 +373,7 @@ struct LibraryView: View {
 
     private func remainingText(of clip: LibraryClip) -> String {
         guard let duration = clip.durationSeconds, duration > 0 else {
-            return clip.isDownloaded ? "Ready to listen" : "Not downloaded"
+            return clip.isDownloaded ? "Ready to listen" : "Ready to read"
         }
         let remaining = max(0, duration - clip.lastPosition)
         if remaining < 60 { return "Less than a minute left" }
@@ -384,10 +384,39 @@ struct LibraryView: View {
 
     private func openClip(_ clip: LibraryClip) {
         guard clip.isDownloaded else {
-            // Same as the list row: regenerate, never a silent mode flip.
-            guard regeneratingID == nil else { return }
-            noticeMessage = "Regenerating “\(clip.displayTitle)” for offline listening…"
-            Task { await regenerate(clip) }
+            // Text-only imports and deleted downloads open instantly in
+            // LiveReaderView (~1s start) instead of blocking on a full
+            // batch synthesis; saving inside the reader attaches audio
+            // back to this same library entry.
+            let resolved = resolveVoice(for: clip)
+            let second = PresetVoices.all.first { $0.presetID != resolved.voice.presetID }
+                ?? PresetVoices.defaultVoice
+            appState.openLiveReader(
+                text: clip.text,
+                title: clip.displayTitle,
+                settings: LiveReaderSettings(
+                    voice: resolved.voice,
+                    secondVoice: second,
+                    controls: VoiceControls(speed: Double(clip.preferredRate ?? 1.0), pitchSemitones: 0),
+                    expressiveness: appState.engine.expressiveness,
+                    dialogue: false
+                ),
+                onSave: { fileURL in
+                    Task { @MainActor in
+                        defer { try? FileManager.default.removeItem(at: fileURL) }
+                        do {
+                            try await appState.libraryStore.attachAudioAsync(
+                                to: clip.id,
+                                wavFileURL: fileURL,
+                                voice: resolved.voice
+                            )
+                            noticeMessage = "Saved offline audio for “\(clip.displayTitle)”."
+                        } catch {
+                            errorMessage = "Couldn't save audio: \(error.localizedDescription)"
+                        }
+                    }
+                }
+            )
             return
         }
         let url = appState.libraryStore.url(for: clip)
@@ -415,7 +444,9 @@ struct LibraryView: View {
     }
 
     private func heroLabel(_ clip: LibraryClip) -> String {
-        if !clip.isDownloaded { return "NOT DOWNLOADED" }
+        if !clip.isDownloaded {
+            return clip.durationSeconds == nil ? "READY TO READ" : "NOT DOWNLOADED"
+        }
         let f = fraction(of: clip)
         if f >= 0.97 { return "LISTEN AGAIN" }
         if clip.lastPosition > 5 { return "CONTINUE READING" }
@@ -652,28 +683,11 @@ struct LibraryView: View {
                     .disabled(isConverting || (!clip.isDownloaded && regeneratingID != nil))
                     .accessibilityLabel(clip.isDownloaded ? (isPlayingThis ? "Pause \(clip.displayTitle)" : "Play \(clip.displayTitle)") : "Download \(clip.displayTitle)")
 
-                    // Whole row: downloaded opens the player; not
-                    // downloaded regenerates (no hunting for the icon).
+                    // Whole row: downloaded opens the player; text-only /
+                    // undownloaded opens instantly in LiveReaderView.
                     Button {
                         guard !isConverting else { return }
-                        if !clip.isDownloaded {
-                            Task { await regenerate(clip) }
-                            return
-                        }
-                        if !isCurrent {
-                            appState.player.play(
-                                url: url,
-                                key: clip.id.uuidString,
-                                title: clip.displayTitle,
-                                subtitle: clip.voiceName,
-                                startAt: clip.lastPosition,
-                                text: clip.text,
-                                preferredRate: clip.preferredRate,
-                                paragraphTimings: clip.paragraphTimings
-                            )
-                            Task { await fillDurationIfNeeded(clip) }
-                        }
-                        appState.presentPlayer = true
+                        openClip(clip)
                     } label: {
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 5) {
@@ -695,6 +709,8 @@ struct LibraryView: View {
                             HStack(spacing: 6) {
                                 if clip.isDownloaded {
                                     StatusPill(title: isM4A ? "M4A" : "Offline", systemImage: "arrow.down.circle.fill", tint: Theme.success(for: colorScheme))
+                                } else if clip.durationSeconds == nil {
+                                    StatusPill(title: "Ready to read", systemImage: "book.fill", tint: accent)
                                 } else {
                                     StatusPill(title: "Not downloaded", systemImage: "icloud.slash", tint: Theme.secondaryText(for: colorScheme))
                                 }
@@ -717,10 +733,10 @@ struct LibraryView: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel(clip.isDownloaded
                         ? "\(clip.displayTitle), \(clipMeta(clip))"
-                        : "\(clip.displayTitle), not downloaded")
+                        : "\(clip.displayTitle), \(clip.durationSeconds == nil ? "ready to read" : "not downloaded")")
                     .accessibilityHint(clip.isDownloaded
                         ? "Opens the full player"
-                        : "Regenerates this clip for offline listening")
+                        : "Opens the live reader to listen right away")
 
                     Menu {
                         clipMenuContent(clip: clip, url: url, isBusy: isBusy, isConverting: isConverting)

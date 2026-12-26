@@ -629,11 +629,11 @@ struct SpeakView: View {
                 .plainText,
             ]
             : [
-                .plainText, .text, .pdf, .image, DocumentImporter.epubType,
+                .plainText, .text, .pdf, .image,
                 UTType(filenameExtension: "docx") ?? .data,
                 UTType(filenameExtension: "srt") ?? .plainText,
                 UTType(filenameExtension: "vtt") ?? .plainText,
-            ]
+            ] + DocumentImporter.epubContentTypes
     }
 
     private var feedImportSheet: some View {
@@ -1162,12 +1162,21 @@ struct SpeakView: View {
             cancelExtraction()
             clearGeneratedResult()
             let wasTruncated = pasted.count > maxCharacters
+            let finalText = String(pasted.prefix(maxCharacters))
+            let added = autoAddToLibrary(text: finalText, title: nil, sourceURL: nil)
+            var notices: [String] = []
+            if wasTruncated {
+                notices.append("Pasted text was shortened to \(maxCharacters.formatted()) characters.")
+            }
+            if added?.isNew == true {
+                notices.append("Added to Library.")
+            }
             withAnimation {
-                text = String(pasted.prefix(maxCharacters))
+                text = finalText
                 extractedSource = nil
                 importedTitle = nil
                 importedSourceURL = nil
-                noticeMessage = wasTruncated ? "Pasted text was shortened to \(maxCharacters.formatted()) characters." : nil
+                noticeMessage = notices.isEmpty ? nil : notices.joined(separator: " ")
             }
         }
     }
@@ -1182,7 +1191,7 @@ struct SpeakView: View {
             cancelExtraction()
             let accessed = picked.startAccessingSecurityScopedResource()
             let ext = picked.pathExtension.lowercased()
-            if ext == "docx" || ext == "pdf" || DocumentImporter.isDocument(picked) {
+            if ext == "docx" || ext == "pdf" || ext == "zip" || DocumentImporter.isDocument(picked) {
                 importDocument(picked, accessed: accessed)
                 return
             }
@@ -1193,32 +1202,44 @@ struct SpeakView: View {
                 return
             }
             do {
-                if let size = (try? picked.resourceValues(forKeys: [.fileSizeKey]).fileSize),
-                   size > Self.maxImportBytes {
-                    errorMessage = "That file is too large to import (maximum 2 MB)."
+                let maybeEPUBData: Result<String?, Error> = try DocumentImporter.withCoordinatedAccess(to: picked) { coordinatedURL in
+                    if ext.isEmpty && DocumentImporter.looksLikeEPUBContainer(at: coordinatedURL) {
+                        return .success(nil)
+                    }
+                    if let size = (try? coordinatedURL.resourceValues(forKeys: [.fileSizeKey]).fileSize),
+                       size > Self.maxImportBytes {
+                        throw NSError(domain: "PocketVoice", code: 10,
+                                      userInfo: [NSLocalizedDescriptionKey: "That file is too large to import (maximum 2 MB)."])
+                    }
+                    let handle = try FileHandle(forReadingFrom: coordinatedURL)
+                    defer { try? handle.close() }
+                    let data = try handle.read(upToCount: Self.maxImportBytes + 1) ?? Data()
+                    guard data.count <= Self.maxImportBytes else {
+                        throw NSError(domain: "PocketVoice", code: 10,
+                                      userInfo: [NSLocalizedDescriptionKey: "That file is too large to import (maximum 2 MB)."])
+                    }
+                    let decoded: String?
+                    if data.count >= 2 && ((data[0] == 0xFF && data[1] == 0xFE) || (data[0] == 0xFE && data[1] == 0xFF)) {
+                        decoded = String(data: data, encoding: .utf16)
+                    } else if let utf8 = String(data: data, encoding: .utf8) {
+                        decoded = utf8
+                    } else if data.contains(0) {
+                        decoded = nil
+                    } else {
+                        decoded = String(data: data, encoding: .isoLatin1)
+                    }
+                    guard let content = decoded else {
+                        throw NSError(domain: "PocketVoice", code: 11,
+                                      userInfo: [NSLocalizedDescriptionKey: "Couldn't decode that file as text."])
+                    }
+                    return .success(content)
+                }
+                if case .success(let maybeContent) = maybeEPUBData, maybeContent == nil {
+                    let reAccessed = picked.startAccessingSecurityScopedResource()
+                    importDocument(picked, accessed: reAccessed)
                     return
                 }
-                let handle = try FileHandle(forReadingFrom: picked)
-                defer { try? handle.close() }
-                let data = try handle.read(upToCount: Self.maxImportBytes + 1) ?? Data()
-                guard data.count <= Self.maxImportBytes else {
-                    errorMessage = "That file is too large to import (maximum 2 MB)."
-                    return
-                }
-                let decoded: String?
-                if data.count >= 2 && ((data[0] == 0xFF && data[1] == 0xFE) || (data[0] == 0xFE && data[1] == 0xFF)) {
-                    decoded = String(data: data, encoding: .utf16)
-                } else if let utf8 = String(data: data, encoding: .utf8) {
-                    decoded = utf8
-                } else if data.contains(0) {
-                    decoded = nil
-                } else {
-                    decoded = String(data: data, encoding: .isoLatin1)
-                }
-                guard let content = decoded else {
-                    errorMessage = "Couldn't decode that file as text."
-                    return
-                }
+                guard case .success(let content?) = maybeEPUBData else { return }
                 let subtitleFormat: SubtitleFormat? = ext == "srt" ? .srt
                     : ext == "vtt" ? .vtt
                     : SubtitleParser.detectFormat(in: content)
@@ -1249,6 +1270,25 @@ struct SpeakView: View {
         }
     }
 
+    @discardableResult
+    private func autoAddToLibrary(
+        text: String,
+        title: String?,
+        sourceURL: String?
+    ) -> (clip: LibraryClip, isNew: Bool)? {
+        guard let result = appState.libraryStore.addOrFindText(
+            text: text,
+            voice: appState.selectedVoice,
+            sourceURL: sourceURL,
+            sourceTitle: title
+        ) else {
+            return nil
+        }
+        savedClipID = result.clip.id
+        savedToLibrary = result.clip.isDownloaded
+        return result
+    }
+
     private func applyImportedText(_ imported: String) {
         applyImportedText(ImportedText(text: imported))
     }
@@ -1259,6 +1299,15 @@ struct SpeakView: View {
         undoDraft = nil
         undoClearTask?.cancel()
         let capped = imported.capped(at: maxCharacters)
+        let added = autoAddToLibrary(
+            text: capped.text,
+            title: capped.title,
+            sourceURL: capped.sourceURL?.absoluteString
+        )
+        var notices = capped.warnings
+        if added?.isNew == true {
+            notices.append("Added to Library.")
+        }
         withAnimation {
             text = capped.text
             extractedSource = nil
@@ -1266,9 +1315,7 @@ struct SpeakView: View {
             importedSourceURL = capped.sourceURL?.absoluteString
             errorMessage = nil
             retryAction = nil
-            noticeMessage = capped.warnings.isEmpty
-                ? nil
-                : capped.warnings.joined(separator: " ")
+            noticeMessage = notices.isEmpty ? nil : notices.joined(separator: " ")
         }
     }
 
@@ -1365,6 +1412,15 @@ struct SpeakView: View {
                 guard activeExtractID == extractID else { return }
                 clearGeneratedResult()
                 let imported = article.importedText
+                let added = autoAddToLibrary(
+                    text: imported.text,
+                    title: article.title,
+                    sourceURL: article.sourceURL.absoluteString
+                )
+                var notices = imported.warnings
+                if added?.isNew == true {
+                    notices.append("Added to Library.")
+                }
                 withAnimation {
                     text = imported.text
                     extractedSource = article
@@ -1374,9 +1430,7 @@ struct SpeakView: View {
                     // Truncation / partial-paywall / low-content
                     // warnings surface in the notice banner, like
                     // document imports.
-                    noticeMessage = imported.warnings.isEmpty
-                        ? nil
-                        : imported.warnings.joined(separator: " ")
+                    noticeMessage = notices.isEmpty ? nil : notices.joined(separator: " ")
                 }
             } catch is CancellationError {
                 return
@@ -1451,6 +1505,11 @@ struct SpeakView: View {
             appState.liveStream.stop()
             errorMessage = nil
             retryAction = nil
+            autoAddToLibrary(
+                text: trimmedText,
+                title: activeSourceTitle,
+                sourceURL: activeSourceURLString
+            )
             appState.openLiveReader(
                 text: trimmedText,
                 title: activeSourceTitle ?? "Generated speech",
@@ -1590,12 +1649,24 @@ struct SpeakView: View {
             let capped = wasTruncated
                 ? String(pendingText.prefix(maxCharacters))
                 : pendingText
+            let added = autoAddToLibrary(
+                text: capped,
+                title: pendingTitle,
+                sourceURL: pendingSourceURL
+            )
+            var notices: [String] = []
+            if wasTruncated {
+                notices.append("Shared text was shortened to \(maxCharacters.formatted()) characters.")
+            }
+            if added?.isNew == true {
+                notices.append("Added to Library.")
+            }
             withAnimation {
                 text = capped
                 extractedSource = nil
                 importedTitle = pendingTitle
                 importedSourceURL = pendingSourceURL
-                noticeMessage = wasTruncated ? "Shared text was shortened to \(maxCharacters.formatted()) characters." : nil
+                noticeMessage = notices.isEmpty ? nil : notices.joined(separator: " ")
             }
             undoDraft = previousDraft
             shareAutoListen = true
@@ -1732,6 +1803,7 @@ struct SpeakView: View {
             if didStartStream {
                 appState.liveStream.finishScheduling()
             }
+            let existingClipID = savedClipID
             clearGeneratedResult(stopLiveStream: !didStartStream)
             generatedURL = url
             BackgroundGeneration.shared.finish(success: true)
@@ -1745,6 +1817,10 @@ struct SpeakView: View {
             generatedSourceTitle = sourceTitle
             generatedSourceDomain = sourceDomain
             generatedParagraphTimings = measuredParagraphTimings
+            savedClipID = existingClipID
+            // Automatically save generated audio to Library (upgrading any
+            // text-only entry created on import/paste/extract).
+            await saveToLibraryAsync(url: url)
         } catch is CancellationError {
             if activeGenerationID == runID {
                 appState.liveStream.stop()
@@ -1777,6 +1853,7 @@ struct SpeakView: View {
                 try FileManager.default.copyItem(at: fileURL, to: url)
                 try? FileManager.default.removeItem(at: fileURL)
             }
+            let existingClipID = savedClipID
             clearGeneratedResult()
             generatedURL = url
             appState.activeSpeakURL = url
@@ -1789,7 +1866,8 @@ struct SpeakView: View {
             generatedSourceTitle = activeSourceTitle
             generatedSourceDomain = activeSourceDomain
             savedToLibrary = false
-            savedClipID = nil
+            savedClipID = existingClipID
+            saveToLibrary(url: url)
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -1802,32 +1880,75 @@ struct SpeakView: View {
     }
 
     private func saveToLibraryAsync(url: URL) async -> LibraryClip? {
-        if let savedClipID,
-           let existing = appState.libraryStore.clips.first(where: { $0.id == savedClipID }) {
-            return existing
-        }
-        guard !savedToLibrary && !isSavingToLibrary else { return nil }
-        isSavingToLibrary = true
-        defer { isSavingToLibrary = false }
         let textSnapshot = generatedText
+        let trimmedSnapshot = textSnapshot.trimmingCharacters(in: .whitespacesAndNewlines)
         let voiceNameSnapshot = generatedVoiceName
         let voiceIDSnapshot = generatedVoiceID
         let voicePresetIDSnapshot = generatedVoicePresetID
+        if let savedClipID,
+           let existing = appState.libraryStore.clips.first(where: { $0.id == savedClipID }),
+           existing.text.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedSnapshot,
+           existing.isDownloaded,
+           existing.voiceName == voiceNameSnapshot,
+           existing.voiceID == voiceIDSnapshot,
+           existing.voicePresetID == voicePresetIDSnapshot {
+            savedToLibrary = true
+            return existing
+        }
+        guard !isSavingToLibrary else { return nil }
+        isSavingToLibrary = true
+        defer { isSavingToLibrary = false }
         let sourceURLSnapshot = generatedSourceURL
         let sourceTitleSnapshot = generatedSourceTitle
         let timingsSnapshot = generatedParagraphTimings
+        let voiceSnapshot: VoiceProfile
+        if let voicePresetIDSnapshot,
+           let preset = PresetVoices.all.first(where: { $0.presetID == voicePresetIDSnapshot }) {
+            voiceSnapshot = preset
+        } else if let voiceIDSnapshot,
+                  let cloned = appState.voiceStore.clonedVoices.first(where: { $0.id == voiceIDSnapshot }) {
+            voiceSnapshot = cloned
+        } else {
+            voiceSnapshot = appState.selectedVoice
+        }
         do {
-            let clip = try await appState.libraryStore.addAsync(
+            let clip: LibraryClip
+            // Match an auto-added text-only entry (by savedClipID when text still matches,
+            // or deduplicated text/source) and attach the generated WAV instead of duplicating.
+            let targetID: UUID?
+            if let savedClipID,
+               let existing = appState.libraryStore.clips.first(where: { $0.id == savedClipID }),
+               existing.text.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedSnapshot {
+                targetID = savedClipID
+            } else {
+                targetID = appState.libraryStore.addOrFindText(
+                    text: textSnapshot,
+                    voice: voiceSnapshot,
+                    sourceURL: sourceURLSnapshot,
+                    sourceTitle: sourceTitleSnapshot
+                )?.clip.id
+            }
+            if let targetID,
+               let updated = try await appState.libraryStore.attachAudioAsync(
+                to: targetID,
                 wavFileURL: url,
-                text: textSnapshot,
-                voiceName: voiceNameSnapshot,
-                voiceID: voiceIDSnapshot,
-                voicePresetID: voicePresetIDSnapshot,
-                sourceURL: sourceURLSnapshot,
-                sourceTitle: sourceTitleSnapshot,
-                preferredRate: nil,
+                voice: voiceSnapshot,
                 paragraphTimings: timingsSnapshot
-            )
+            ) {
+                clip = updated
+            } else {
+                clip = try await appState.libraryStore.addAsync(
+                    wavFileURL: url,
+                    text: textSnapshot,
+                    voiceName: voiceNameSnapshot,
+                    voiceID: voiceIDSnapshot,
+                    voicePresetID: voicePresetIDSnapshot,
+                    sourceURL: sourceURLSnapshot,
+                    sourceTitle: sourceTitleSnapshot,
+                    preferredRate: nil,
+                    paragraphTimings: timingsSnapshot
+                )
+            }
             savedToLibrary = true
             savedClipID = clip.id
             if appState.player.playingKey == "speak-preview" && appState.player.currentURL == url {
