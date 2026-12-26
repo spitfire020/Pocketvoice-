@@ -232,6 +232,7 @@ final class AppState {
     /// Lets PlayerView trigger saving the currently generated Speak preview and receive the new LibraryClip.
     @ObservationIgnored var onSaveActiveSpeak: (@MainActor () async -> LibraryClip?)?
     @ObservationIgnored private var togglePlaybackObserver: NSObjectProtocol?
+    @ObservationIgnored private var sharedInboxObserver: NSObjectProtocol?
     @ObservationIgnored private var isCheckingClipboardShare = false
 
     var protectedTempURLs: Set<URL> {
@@ -338,11 +339,23 @@ final class AppState {
                 }
             }
         }
+        sharedInboxObserver = NotificationCenter.default.addObserver(
+            forName: .pocketVoiceSharedInboxDidUpdate,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.consumeSharedInbox()
+            }
+        }
     }
 
     deinit {
         if let togglePlaybackObserver {
             NotificationCenter.default.removeObserver(togglePlaybackObserver)
+        }
+        if let sharedInboxObserver {
+            NotificationCenter.default.removeObserver(sharedInboxObserver)
         }
     }
 

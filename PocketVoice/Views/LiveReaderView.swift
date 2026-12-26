@@ -48,18 +48,22 @@ struct LiveReaderView: View {
     @State private var chromeTask: Task<Void, Never>?
     @AppStorage("listeningMode") private var listeningModeRaw = ListeningMode.focus.rawValue
     @AppStorage("hapticTicks") private var hapticTicks = true
-    @State private var showShareSentence = false
     private var listeningMode: ListeningMode {
         ListeningMode(rawValue: listeningModeRaw) ?? .focus
     }
+    private enum ActiveSheet: Identifiable {
+        case settings, appearance, shareSentence, contents
+        var id: Self { self }
+    }
     @State private var settings: LiveReaderSettings
-    @State private var showSettings = false
-    @State private var showAppearance = false
-    @State private var showContents = false
+    @State private var activeSheet: ActiveSheet?
     @State private var contentsTab: ContentsTab = .contents
     @State private var followPlayback = true
     @State private var scrubPreviewIndex: Int?
+    @GestureState private var isScrubbing = false
     @State private var saved = false
+    @State private var cachedParagraphs: [(index: Int, sentences: [LiveReaderPlayer.Sentence])] = []
+    @State private var cachedParagraphStarts: [Int] = []
 
     // Search in text
     @State private var showSearch = false
@@ -130,12 +134,18 @@ struct LiveReaderView: View {
         .accessibilityAction(.escape) { dismiss() }
         .onAppear { handleAppear() }
         .onDisappear {
-            // Minimise, not stop: playback continues in the mini-player
-            // and lock-screen commands stay routed to this reader.
+            chromeTask?.cancel()
+            chromeTask = nil
         }
         .onChange(of: searchQuery) { _, _ in recomputeSearchMatches() }
         .onChange(of: reader.currentIndex) { _, index in
             handleCurrentIndexChange(index)
+        }
+        .onChange(of: reader.sentences.count) { _, _ in
+            rebuildCachedParagraphs()
+        }
+        .onChange(of: reader.sessionText) { _, _ in
+            rebuildCachedParagraphs()
         }
         .onChange(of: reader.isFinished) { _, finished in
             if finished { appState.clearLastDocument() }
@@ -143,33 +153,44 @@ struct LiveReaderView: View {
         .onChange(of: reader.isPlaying) { _, playing in
             if playing { scheduleChromeFade() } else { showChrome() }
         }
-        .sheet(isPresented: $showSettings, onDismiss: {
+        .onChange(of: isScrubbing) { _, active in
+            if !active && scrubPreviewIndex != nil {
+                scrubPreviewIndex = nil
+            }
+        }
+        .sheet(item: $activeSheet, onDismiss: {
             // Swipe-dismiss included: never leave a voice preview
             // playing over the resumed reader. No-op when Done /
             // onSelect already ended the preview.
             endVoicePreview(resumeReader: true)
-        }) {
+        }) { sheet in
+            sheetContent(for: sheet)
+                .preferredColorScheme(appearance.theme.forcedColorScheme)
+        }
+    }
+
+    @ViewBuilder
+    private func sheetContent(for sheet: ActiveSheet) -> some View {
+        switch sheet {
+        case .settings:
             settingsSheet
                 .presentationBackground(Theme.backgroundColor)
                 .presentationCornerRadius(28)
                 .presentationDetents([.large, .medium])
                 .presentationDragIndicator(.visible)
-        }
-        .sheet(isPresented: $showAppearance) {
+        case .appearance:
             appearanceSheet
                 .presentationBackground(Theme.backgroundColor)
                 .presentationCornerRadius(28)
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
-        }
-        .sheet(isPresented: $showShareSentence) {
+        case .shareSentence:
             shareSentenceSheet
                 .presentationBackground(Theme.backgroundColor)
                 .presentationCornerRadius(28)
-                .presentationDetents([.medium])
+                .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
-        }
-        .sheet(isPresented: $showContents) {
+        case .contents:
             contentsSheet
                 .presentationBackground(Theme.backgroundColor)
                 .presentationCornerRadius(28)
@@ -208,18 +229,17 @@ struct LiveReaderView: View {
                 .opacity(chromeVisible ? 1 : 0)
                 .allowsHitTesting(chromeVisible)
                 .accessibilityHidden(!chromeVisible)
-            // Text gets 82-88% of the height; dock floats over the rest.
             readerText(height: height)
-            Spacer(minLength: 0)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
     @ViewBuilder
     private func readerText(height: CGFloat) -> some View {
         if reader.sentences.isEmpty {
-            emptyState.frame(height: max(200, height - 210))
+            emptyState
         } else {
-            sentenceList.frame(height: max(200, height - 210))
+            sentenceList
         }
     }
 
@@ -265,6 +285,28 @@ struct LiveReaderView: View {
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: chromeVisible)
     }
 
+    private func rebuildCachedParagraphs() {
+        var groups: [(index: Int, sentences: [LiveReaderPlayer.Sentence])] = []
+        var starts: [Int] = []
+        for sentence in reader.sentences {
+            if let lastIdx = groups.indices.last,
+               groups[lastIdx].index == sentence.paragraphIndex {
+                groups[lastIdx].sentences.append(sentence)
+            } else {
+                groups.append((index: sentence.paragraphIndex, sentences: [sentence]))
+                starts.append(sentence.id)
+            }
+        }
+        cachedParagraphs = groups
+        cachedParagraphStarts = starts
+    }
+
+    private func applyReaderSettings(_ updated: LiveReaderSettings) {
+        settings = updated
+        appState.liveReaderSettings = updated
+        reader.applySettings(updated)
+    }
+
     private func handleAppear() {
         let isNewSession = reader.sentences.isEmpty || reader.isFinished
             || reader.sessionText != text
@@ -282,7 +324,11 @@ struct LiveReaderView: View {
             }
             appState.liveReaderResumeSentence = 0
             appState.liveReaderResumePaused = false
+        } else if let liveSettings = reader.settings {
+            settings = liveSettings
+            appState.liveReaderSettings = liveSettings
         }
+        rebuildCachedParagraphs()
         chapters = ReaderContents.chapters(
             text: text, sentences: reader.sentences.map(\.text))
         recomputeSearchMatches()
@@ -400,12 +446,12 @@ struct LiveReaderView: View {
                 .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
             }
             Menu {
-                Button { showAppearance = true } label: {
+                Button { activeSheet = .appearance } label: {
                     Label("Appearance", systemImage: "textformat.size")
                 }
                 Button {
                     contentsTab = .contents
-                    showContents = true
+                    activeSheet = .contents
                 } label: {
                     Label("Contents & bookmarks", systemImage: "list.bullet")
                 }
@@ -444,20 +490,11 @@ struct LiveReaderView: View {
         return line
     }
 
-    /// Original paragraphs, preserved: sentences flow inline inside their
-    /// paragraph (no per-sentence chunk blocks); the spoken sentence is
-    /// highlighted inline and each sentence is a tappable link.
-    private var paragraphs: [(index: Int, sentences: [LiveReaderPlayer.Sentence])] {
-        Dictionary(grouping: reader.sentences, by: \.paragraphIndex)
-            .sorted { $0.key < $1.key }
-            .map { (index: $0.key, sentences: $0.value) }
-    }
-
     private var sentenceList: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 18) {
-                    ForEach(paragraphs, id: \.index) { paragraph in
+                    ForEach(cachedParagraphs, id: \.index) { paragraph in
                         paragraphView(paragraph.sentences)
                             .id(paragraph.index)
                     }
@@ -467,16 +504,33 @@ struct LiveReaderView: View {
                 .padding(.vertical, 12)
                 .padding(.bottom, 140)
             }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 14).onChanged { _ in
+                    if followPlayback {
+                        followPlayback = false
+                    }
+                }
+            )
             .simultaneousGesture(TapGesture().onEnded {
                 if !chromeVisible { showChrome() }
             })
             .environment(\.openURL, OpenURLAction { url in
                 guard url.scheme == "pocketvoice-sentence",
                       let id = Int(url.host ?? "") else { return .systemAction }
+                if !chromeVisible {
+                    showChrome()
+                    return .handled
+                }
                 haptic(); hintSeen = true; showHint = false
                 reader.seek(toSentence: id)
                 return .handled
             })
+            .onAppear {
+                if followPlayback, reader.currentIndex > 0,
+                   reader.sentences.indices.contains(reader.currentIndex) {
+                    proxy.scrollTo(reader.sentences[reader.currentIndex].paragraphIndex, anchor: .center)
+                }
+            }
             .onChange(of: reader.currentIndex) { _, index in
                 guard followPlayback,
                       reader.sentences.indices.contains(index) else { return }
@@ -513,9 +567,15 @@ struct LiveReaderView: View {
     }
 
     private func paragraphView(_ sentences: [LiveReaderPlayer.Sentence]) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        let chapterID = sentences.first(where: { chapterBySentence[$0.id] != nil })?.id
+        let bookmarkID = sentences.first(where: { bookmarkedIndices.contains($0.id) })?.id
+        return VStack(alignment: .leading, spacing: 4) {
             ForEach(sentences) { sentence in
-                if let chapter = chapterBySentence[sentence.id], sentence.blockKind != .heading {
+                if let chapter = chapterBySentence[sentence.id],
+                   sentence.blockKind != .heading,
+                   !sentence.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                    .hasPrefix(chapter.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) {
                     Text(chapter.title)
                         .font(.caption.weight(.bold))
                         .textCase(.uppercase)
@@ -541,20 +601,24 @@ struct LiveReaderView: View {
         .padding(.leading, sentences.first?.blockKind == .listItem
                  || sentences.first?.blockKind == .quote ? 18 : 0)
         .padding(.top, sentences.first?.blockKind == .heading ? 10 : 0)
-        .accessibilityRotorEntry(
-            id: sentences.first(where: { chapterBySentence[$0.id] != nil })?.id ?? -1,
-            in: rotorNamespace)
-        .accessibilityRotorEntry(
-            id: sentences.first(where: { bookmarkedIndices.contains($0.id) })?.id ?? -2,
-            in: rotorNamespace)
+        .modifier(OptionalRotorEntryModifier(id: chapterID, namespace: rotorNamespace))
+        .modifier(OptionalRotorEntryModifier(id: bookmarkID, namespace: rotorNamespace))
         .contextMenu {
-            if reader.sentences.indices.contains(reader.currentIndex) {
-                let current = reader.sentences[reader.currentIndex]
+            if let target = sentences.first {
+                if target.id != reader.currentIndex {
+                    Button {
+                        haptic()
+                        followPlayback = true
+                        reader.seek(toSentence: target.id)
+                    } label: {
+                        Label("Play from here", systemImage: "play.fill")
+                    }
+                }
                 Button {
-                    toggleBookmark(current)
+                    toggleBookmark(target)
                 } label: {
-                    Label(bookmarkedIndices.contains(current.id) ? "Remove bookmark" : "Bookmark current sentence",
-                          systemImage: bookmarkedIndices.contains(current.id) ? "bookmark.slash" : "bookmark")
+                    Label(bookmarkedIndices.contains(target.id) ? "Remove bookmark" : "Bookmark this paragraph",
+                          systemImage: bookmarkedIndices.contains(target.id) ? "bookmark.slash" : "bookmark")
                 }
             }
         }
@@ -582,22 +646,30 @@ struct LiveReaderView: View {
         let chars = Array(sentence.text)
         let length = chars.count
 
-        // Current word range (character offsets), if word mode is on.
+        // Current word range (character offsets), keeping the active word
+        // highlighted smoothly across inter-word whitespace.
         var wordRange: Range<Int>?
-        if isCurrent && appearance.highlightMode == .word {
-            var cursor = 0
-            for word in sentence.text.split(separator: " ", omittingEmptySubsequences: false) {
-                let start = cursor
-                let end = cursor + word.count
-                cursor = end + 1
-                let fraction = reader.currentSentenceFraction
-                let total = Double(max(1, length))
-                if fraction >= Double(start) / total,
-                   fraction < Double(end) / total + 0.02 {
-                    wordRange = start..<min(end, length)
+        if isCurrent && appearance.highlightMode == .word && length > 0 {
+            let targetChar = min(max(0, Int(reader.currentSentenceFraction * Double(length))), length - 1)
+            var i = 0
+            var lastWord: Range<Int>?
+            while i < length {
+                while i < length && chars[i].isWhitespace { i += 1 }
+                guard i < length else { break }
+                let start = i
+                while i < length && !chars[i].isWhitespace { i += 1 }
+                let span = start..<i
+                if span.contains(targetChar) {
+                    wordRange = span
+                    break
+                }
+                if start <= targetChar {
+                    lastWord = span
+                } else {
                     break
                 }
             }
+            if wordRange == nil { wordRange = lastWord }
         }
         let matches = searchMatches.filter { $0.sentenceIndex == sentence.id }
 
@@ -672,7 +744,11 @@ struct LiveReaderView: View {
         .transition(.move(edge: .bottom).combined(with: .opacity))
     }
     private var followPill: some View {
-        Button { haptic(); followPlayback = true } label: {
+        Button {
+            haptic()
+            followPlayback = true
+            scrollRequest = reader.currentIndex
+        } label: {
             Label("Return to playing sentence", systemImage: "arrow.down.to.line")
                 .font(.footnote.weight(.semibold))
                 .lineLimit(1)
@@ -702,7 +778,7 @@ struct LiveReaderView: View {
         chromeTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 4_000_000_000)
             guard !Task.isCancelled, reader.isPlaying,
-                  !showSettings, !showAppearance, !showContents, !showSearch,
+                  activeSheet == nil, !showSearch,
                   scrubPreviewIndex == nil else { return }
             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.4)) {
                 chromeVisible = false
@@ -711,8 +787,12 @@ struct LiveReaderView: View {
     }
 
     private func applyListeningMode(_ mode: ListeningMode, announce: Bool = true) {
+        let previousMode = listeningMode
         listeningModeRaw = mode.rawValue
         followPlayback = true
+        if previousMode == .sleep && mode != .sleep {
+            reader.cancelSleepTimer()
+        }
         switch mode {
         case .focus:
             appearance.highlightMode = .word
@@ -826,7 +906,7 @@ struct LiveReaderView: View {
                 .accessibilityLabel("Playback speed, applies immediately")
                 .accessibilityValue(PocketFormatters.speed(reader.playbackRate))
 
-                Button { haptic(); showSettings = true } label: {
+                Button { haptic(); activeSheet = .settings } label: {
                     HStack(spacing: 6) {
                         VoiceAvatar(name: settings.voice.name, size: 24,
                                     isCloned: settings.voice.isCloned)
@@ -875,7 +955,7 @@ struct LiveReaderView: View {
                     }
             }
             Divider()
-            Button { showShareSentence = true } label: {
+            Button { activeSheet = .shareSentence } label: {
                 Label("Share current sentence", systemImage: "square.and.arrow.up")
             }
             Button {
@@ -887,7 +967,7 @@ struct LiveReaderView: View {
             Divider()
             Button {
                 contentsTab = .contents
-                showContents = true
+                activeSheet = .contents
             } label: { Label("Contents & bookmarks", systemImage: "list.bullet") }
             Button {
                 showSearch.toggle()
@@ -895,7 +975,7 @@ struct LiveReaderView: View {
             } label: {
                 Label(showSearch ? "Hide search" : "Search in text", systemImage: "magnifyingglass")
             }
-            Button { showAppearance = true } label: {
+            Button { activeSheet = .appearance } label: {
                 Label("Appearance", systemImage: "textformat.size")
             }
             Button {
@@ -1078,32 +1158,34 @@ struct LiveReaderView: View {
     /// Three zones: played (accent), generated-but-unplayed (accent 35%),
     /// ungenerated (grey). Dragging snaps to sentence boundaries; seeking
     /// beyond the frontier prioritises generation there.
-    /// Fraction of total duration at a sentence boundary (document map).
-    private func fraction(atSentence index: Int) -> Double {
-        guard reader.totalDuration > 0, index > 0 else { return 0 }
-        let elapsed = reader.sentences.indices.prefix(index)
-            .reduce(0) { $0 + reader.duration(of: $1) }
-        return min(1, elapsed / reader.totalDuration)
-    }
-
-    private var paragraphStartIndices: [Int] {
-        var seen = Set<Int>()
-        return reader.sentences.compactMap { sentence in
-            seen.insert(sentence.paragraphIndex).inserted ? sentence.id : nil
+    private func cumulativeSentenceStartFractions() -> [Double] {
+        let count = reader.sentences.count
+        guard count > 0 else { return [] }
+        let total = reader.totalDuration
+        guard total > 0 else { return Array(repeating: 0, count: count) }
+        var fractions: [Double] = []
+        fractions.reserveCapacity(count)
+        var elapsed = 0.0
+        for i in 0..<count {
+            fractions.append(min(1, elapsed / total))
+            elapsed += reader.duration(of: i)
         }
+        return fractions
     }
 
     @ViewBuilder
-    private func scrubberTicks(width: CGFloat) -> some View {
-        ForEach(paragraphStartIndices, id: \.self) { index in
-            let x: CGFloat = tickOffset(width: width, sentence: index, tickWidth: 1.5)
+    private func scrubberTicks(width: CGFloat, fractions: [Double]) -> some View {
+        let step = max(1, cachedParagraphStarts.count / 80)
+        ForEach(Array(stride(from: 0, to: cachedParagraphStarts.count, by: step)), id: \.self) { offset in
+            let index = cachedParagraphStarts[offset]
+            let x: CGFloat = tickOffset(width: width, sentence: index, fractions: fractions, tickWidth: 1.5)
             Rectangle()
                 .fill(Theme.textHint.opacity(0.7))
                 .frame(width: 1.5, height: 8)
                 .offset(x: x)
         }
         ForEach(chapters) { chapter in
-            let x: CGFloat = tickOffset(width: width, sentence: chapter.sentenceIndex, tickWidth: 2)
+            let x: CGFloat = tickOffset(width: width, sentence: chapter.sentenceIndex, fractions: fractions, tickWidth: 2)
             Rectangle()
                 .fill(Theme.textPrimary)
                 .frame(width: 2, height: 12)
@@ -1111,21 +1193,23 @@ struct LiveReaderView: View {
         }
     }
 
-    private func tickOffset(width: CGFloat, sentence: Int, tickWidth: CGFloat) -> CGFloat {
-        let raw: CGFloat = width * CGFloat(fraction(atSentence: sentence)) - tickWidth / 2
+    private func tickOffset(width: CGFloat, sentence: Int, fractions: [Double], tickWidth: CGFloat) -> CGFloat {
+        let frac = fractions.indices.contains(sentence) ? fractions[sentence] : 0
+        let raw: CGFloat = width * CGFloat(frac) - tickWidth / 2
         let upper: CGFloat = max(0, width - tickWidth)
         return min(max(0, raw), upper)
     }
 
     private var scrubber: some View {
-        VStack(spacing: 4) {
+        let fractions = cumulativeSentenceStartFractions()
+        return VStack(spacing: 4) {
             if let preview = scrubPreviewIndex, reader.sentences.indices.contains(preview) {
                 // Document-map preview: where you will land.
                 VStack(alignment: .leading, spacing: 1) {
                     Text(chapters.last(where: { $0.sentenceIndex <= preview })?.title
                          ?? "Sentence \(preview + 1) of \(reader.sentences.count)")
                         .font(.caption.weight(.bold))
-                        .foregroundStyle(Theme.accentColor)
+                        .foregroundStyle(Theme.accentText)
                         .lineLimit(1)
                     Text(reader.sentences[preview].text)
                         .font(.system(.caption, design: .serif))
@@ -1144,14 +1228,12 @@ struct LiveReaderView: View {
                 let width = geo.size.width
                 let played = min(1, max(0, reader.playedFraction))
                 let generated = min(1, max(played, reader.generatedFraction))
-                let previewFraction = scrubPreviewIndex.map { idx in
-                    reader.totalDuration > 0
-                        ? reader.sentences.indices.prefix(idx).reduce(0) { $0 + reader.duration(of: $1) } / reader.totalDuration
-                        : 0
+                let previewFraction = scrubPreviewIndex.flatMap { idx in
+                    fractions.indices.contains(idx) ? fractions[idx] : nil
                 }
                 ZStack(alignment: .leading) {
                     Capsule().fill(Theme.hairline)
-                    scrubberTicks(width: width)
+                    scrubberTicks(width: width, fractions: fractions)
                     Capsule().fill(accent.opacity(0.35))
                         .frame(width: width * generated)
                     Capsule().fill(accent)
@@ -1168,6 +1250,7 @@ struct LiveReaderView: View {
                 .contentShape(Rectangle().inset(by: -18))
                 .gesture(
                     DragGesture(minimumDistance: 0)
+                        .updating($isScrubbing) { _, state, _ in state = true }
                         .onChanged { value in
                             let fraction = min(1, max(0, value.location.x / max(1, width)))
                             let target = reader.sentenceIndex(forFraction: fraction)
@@ -1228,64 +1311,64 @@ struct LiveReaderView: View {
             ? reader.sentences[reader.currentIndex].text : ""
         let cardText = "\u{201C}\(sentence)\u{201D}\n— \(title), via PocketVoice"
         return NavigationStack {
-            VStack(alignment: .leading, spacing: 16) {
-                Card(style: .hero, padding: 18) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack(spacing: 10) {
-                            Text(String(title.prefix(1)).uppercased())
-                                .font(.system(.headline, design: .serif).weight(.bold))
-                                .foregroundStyle(.white)
-                                .frame(width: 40, height: 40)
-                                .background(Theme.coverGradient(seed: title),
-                                            in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(title).font(Theme.headlineFont)
-                                    .foregroundStyle(Theme.textPrimary).lineLimit(1)
-                                Text("Sentence \(reader.currentIndex + 1) of \(reader.sentences.count) · \(settings.voice.name)")
-                                    .font(.caption).foregroundStyle(Theme.textSecondary)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    Card(style: .hero, padding: 18) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(spacing: 10) {
+                                Text(String(title.prefix(1)).uppercased())
+                                    .font(.system(.headline, design: .serif).weight(.bold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 40, height: 40)
+                                    .background(Theme.coverGradient(seed: title),
+                                                in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(title).font(Theme.headlineFont)
+                                        .foregroundStyle(Theme.textPrimary).lineLimit(1)
+                                    Text("Sentence \(reader.currentIndex + 1) of \(reader.sentences.count) · \(settings.voice.name)")
+                                        .font(.caption).foregroundStyle(Theme.textSecondary)
+                                }
                             }
+                            Text(sentence)
+                                .font(.system(.title3, design: .serif))
+                                .foregroundStyle(Theme.textPrimary)
                         }
-                        Text(sentence)
-                            .font(.system(.title3, design: .serif))
-                            .foregroundStyle(Theme.textPrimary)
                     }
-                }
-                ShareLink(item: cardText) {
-                    Label("Share text card", systemImage: "text.quote")
-                        .font(.headline.weight(.semibold))
-                        .foregroundStyle(Theme.onAccent)
-                        .frame(maxWidth: .infinity, minHeight: 52)
-                        .background(Theme.accentColor,
-                                    in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
-                }
-                .accessibilityLabel("Share current sentence as text")
-                if let audioURL = reader.currentSentenceAudioURL() {
-                    ShareLink(item: audioURL) {
-                        Label("Share sentence audio", systemImage: "waveform")
+                    ShareLink(item: cardText) {
+                        Label("Share text card", systemImage: "text.quote")
                             .font(.headline.weight(.semibold))
-                            .foregroundStyle(Theme.textPrimary)
+                            .foregroundStyle(Theme.onAccent)
                             .frame(maxWidth: .infinity, minHeight: 52)
-                            .background(Theme.elevatedColor,
+                            .background(Theme.accentColor,
                                         in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
-                                .strokeBorder(Theme.hairline, lineWidth: 0.75))
                     }
-                    .accessibilityLabel("Share current sentence audio file")
-                } else {
-                    Text("Sentence audio is still generating — text card is ready now.")
-                        .font(.caption).foregroundStyle(Theme.textSecondary)
+                    .accessibilityLabel("Share current sentence as text")
+                    if let audioURL = reader.currentSentenceAudioURL() {
+                        ShareLink(item: audioURL) {
+                            Label("Share sentence audio", systemImage: "waveform")
+                                .font(.headline.weight(.semibold))
+                                .foregroundStyle(Theme.textPrimary)
+                                .frame(maxWidth: .infinity, minHeight: 52)
+                                .background(Theme.elevatedColor,
+                                            in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
+                                    .strokeBorder(Theme.hairline, lineWidth: 0.75))
+                        }
+                        .accessibilityLabel("Share current sentence audio file")
+                    } else {
+                        Text("Sentence audio is still generating — text card is ready now.")
+                            .font(.caption).foregroundStyle(Theme.textSecondary)
+                    }
                 }
-                Spacer()
+                .padding(Theme.screenMargin)
             }
-            .padding(Theme.screenMargin)
             .background(Theme.backgroundColor)
             .scrollContentBackground(.hidden)
-            .background(Theme.backgroundColor)
             .navigationTitle("Share sentence")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { showShareSentence = false }
+                    Button("Done") { activeSheet = nil }
                 }
             }
         }
@@ -1319,11 +1402,11 @@ struct LiveReaderView: View {
                                     "Playback speed \(PocketFormatters.speed(coachedRate))")
                             }
                             .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Theme.accentColor)
+                            .foregroundStyle(Theme.accentText)
                             .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
                         } else {
                             Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(Theme.accentColor)
+                                .foregroundStyle(Theme.accentText)
                                 .accessibilityLabel("Suggested speed applied")
                         }
                     }
@@ -1342,17 +1425,18 @@ struct LiveReaderView: View {
                         onSelect: { voice in
                             // Second tap (after preview): applies from the
                             // next unplayed sentence, sheet closes.
-                            settings.voice = voice
+                            var updated = settings
+                            updated.voice = voice
                             appState.select(voice)
-                            reader.applySettings(settings)
-                            showSettings = false
+                            applyReaderSettings(updated)
+                            activeSheet = nil
                             // Stop the preview before resuming, or both
                             // play at once.
                             endVoicePreview(resumeReader: true)
                         },
                         onAddCustom: {
                             endVoicePreview(resumeReader: false)
-                            showSettings = false
+                            activeSheet = nil
                             dismiss()
                             appState.selectedTab = .clone
                         },
@@ -1379,11 +1463,19 @@ struct LiveReaderView: View {
                         },
                         selection: Binding(
                             get: { settings.expressiveness },
-                            set: { settings.expressiveness = $0; reader.applySettings(settings) }))
+                            set: {
+                                var updated = settings
+                                updated.expressiveness = $0
+                                applyReaderSettings(updated)
+                            }))
                     .listRowBackground(Color.clear)
                     Toggle("Dialogue mode (two voices)", isOn: Binding(
                         get: { settings.dialogue },
-                        set: { settings.dialogue = $0; reader.applySettings(settings) }
+                        set: {
+                            var updated = settings
+                            updated.dialogue = $0
+                            applyReaderSettings(updated)
+                        }
                     ))
                 }
                 Section("Generation speed & pitch") {
@@ -1393,7 +1485,7 @@ struct LiveReaderView: View {
                             get: { settings.controls.speed },
                             set: { settings.controls.speed = $0 }
                         ), in: 0.5...2, step: 0.05) { editing in
-                            if !editing { reader.applySettings(settings) }
+                            if !editing { applyReaderSettings(settings) }
                         }
                         Text(PocketFormatters.speed(Float(settings.controls.speed)))
                             .font(.caption.monospacedDigit())
@@ -1405,7 +1497,7 @@ struct LiveReaderView: View {
                             get: { settings.controls.pitchSemitones },
                             set: { settings.controls.pitchSemitones = $0 }
                         ), in: -6...6, step: 1) { editing in
-                            if !editing { reader.applySettings(settings) }
+                            if !editing { applyReaderSettings(settings) }
                         }
                         Text(settings.controls.pitchSemitones == 0
                              ? "Normal"
@@ -1457,7 +1549,7 @@ struct LiveReaderView: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") {
-                        showSettings = false
+                        activeSheet = nil
                         endVoicePreview(resumeReader: true)
                     }
                 }
@@ -1612,7 +1704,7 @@ struct LiveReaderView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { showAppearance = false }
+                    Button("Done") { activeSheet = nil }
                 }
             }
         }
@@ -1648,7 +1740,7 @@ struct LiveReaderView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { showContents = false }
+                    Button("Done") { activeSheet = nil }
                 }
             }
         }
@@ -1659,14 +1751,20 @@ struct LiveReaderView: View {
         followPlayback = true
         reader.seekPreservingPlayState(toSentence: index)
         scrollRequest = index
-        showContents = false
+        activeSheet = nil
         AccessibilityAnnouncer.announce(announcement)
     }
 
     private var contentsList: some View {
         ScrollView {
             LazyVStack(spacing: 10) {
-                chapterCard(title: "Beginning", sentenceIndex: 0, isFirst: true)
+                if chapters.first?.sentenceIndex != 0 {
+                    chapterCard(
+                        title: "Beginning",
+                        sentenceIndex: 0,
+                        endSentence: max(0, (chapters.first?.sentenceIndex ?? reader.sentences.count) - 1),
+                        isFirst: true)
+                }
                 if chapters.isEmpty {
                     EmptyStateView(
                         systemImage: "list.bullet",
@@ -1721,7 +1819,7 @@ struct LiveReaderView: View {
                         .font(.caption).foregroundStyle(Theme.textSecondary)
                     if isCurrent {
                         Text("Now reading")
-                            .font(.caption.weight(.bold)).foregroundStyle(Theme.accentColor)
+                            .font(.caption.weight(.bold)).foregroundStyle(Theme.accentText)
                     } else if isPlayed {
                         Text("Finished")
                             .font(.caption.weight(.semibold)).foregroundStyle(Theme.textSecondary)
@@ -1730,7 +1828,7 @@ struct LiveReaderView: View {
                 Spacer(minLength: 0)
                 Image(systemName: isPlayed ? "checkmark.circle.fill" : "play.circle")
                     .font(.title3)
-                    .foregroundStyle(isCurrent ? Theme.accentColor : Theme.textSecondary)
+                    .foregroundStyle(isCurrent ? Theme.accentText : Theme.textSecondary)
             }
             .padding(14)
             .frame(minHeight: 80)
@@ -1826,13 +1924,13 @@ struct LiveReaderView: View {
                     ForEach(searchMatches) { match in
                         Button {
                             selectMatch(ordinal: match.id)
-                            showContents = false
+                            activeSheet = nil
                         } label: {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("Match \(match.id + 1) · Sentence \(match.sentenceIndex + 1)")
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(currentMatchOrdinal == match.id
-                                                     ? Theme.accentColor : accent)
+                                                     ? Theme.accentText : accent)
                                 if reader.sentences.indices.contains(match.sentenceIndex) {
                                     Text(reader.sentences[match.sentenceIndex].text)
                                         .font(.subheadline)
@@ -1890,5 +1988,21 @@ private struct ZeroChromeOverlay: View {
             .padding(.bottom, 14)
         }
         .transition(.opacity)
+    }
+}
+
+/// Attaches an accessibility rotor entry only when a paragraph owns one,
+/// keeping rotor IDs optional without branching view identities unnecessarily.
+private struct OptionalRotorEntryModifier: ViewModifier {
+    let id: Int?
+    let namespace: Namespace.ID
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let id {
+            content.accessibilityRotorEntry(id: id, in: namespace)
+        } else {
+            content
+        }
     }
 }

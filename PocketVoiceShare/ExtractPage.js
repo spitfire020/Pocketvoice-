@@ -98,6 +98,9 @@ PocketVoiceExtractPage.prototype = {
                 if (block.tagName === "BLOCKQUOTE" && block.querySelector("p")) {
                     continue;
                 }
+                if (block.tagName === "LI" && block.querySelector("p")) {
+                    continue;
+                }
                 // Nested lists: a parent <li> textContent includes its
                 // children, duplicating them. Read the parent without
                 // nested lists; children are visited as their own blocks.

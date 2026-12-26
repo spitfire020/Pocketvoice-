@@ -201,6 +201,7 @@ enum ReaderContents {
         let normalizedSentences = sentences.map(normalize)
         var chapters: [ReaderChapter] = []
         var seenSentenceIndices = Set<Int>()
+        var searchStart = 0
         var charOffset = 0
         let totalChars = max(1, text.count)
 
@@ -209,16 +210,21 @@ enum ReaderContents {
             guard let title = headingTitle(in: rawLine) else { continue }
             let normalizedTitle = normalize(title)
             guard !normalizedTitle.isEmpty else { continue }
-            let sentenceIndex: Int
-            if let exact = normalizedSentences.firstIndex(where: {
+            let exactPredicate: (String) -> Bool = {
                 $0 == normalizedTitle || $0.hasPrefix(normalizedTitle + " ")
                     || $0.hasPrefix(normalizedTitle + ".")
                     || $0.hasPrefix(normalizedTitle + ":")
-            }) {
+            }
+            let sentenceIndex: Int
+            if searchStart < normalizedSentences.count,
+               let exact = normalizedSentences[searchStart...].firstIndex(where: exactPredicate) {
                 sentenceIndex = exact
-            } else if let containing = normalizedSentences.firstIndex(where: {
-                $0.contains(normalizedTitle)
-            }) {
+            } else if searchStart < normalizedSentences.count,
+                      let containing = normalizedSentences[searchStart...].firstIndex(where: { $0.contains(normalizedTitle) }) {
+                sentenceIndex = containing
+            } else if let exact = normalizedSentences.firstIndex(where: exactPredicate) {
+                sentenceIndex = exact
+            } else if let containing = normalizedSentences.firstIndex(where: { $0.contains(normalizedTitle) }) {
                 sentenceIndex = containing
             } else {
                 let fraction = Double(charOffset) / Double(totalChars)
@@ -229,6 +235,7 @@ enum ReaderContents {
             }
             guard !seenSentenceIndices.contains(sentenceIndex) else { continue }
             seenSentenceIndices.insert(sentenceIndex)
+            searchStart = max(searchStart, sentenceIndex + 1)
             chapters.append(ReaderChapter(
                 id: chapters.count, title: title, sentenceIndex: sentenceIndex))
         }
@@ -254,11 +261,11 @@ enum ReaderContents {
         let lower = line.lowercased()
         // Chapter 2, Part IV: …, Section 3 — …, Book One
         for keyword in ["chapter", "part", "section", "book"] {
-            if lower == keyword || lower.hasPrefix(keyword + " ")
-                || lower.hasPrefix(keyword + ":") {
-                // Require something after the keyword ("Chapter" alone in
-                // body text is not a heading) unless the line is short.
-                if line.count > keyword.count + 1 || line.count <= 12 {
+            if (lower.hasPrefix(keyword + " ") || lower.hasPrefix(keyword + ":")),
+               line.count > keyword.count + 1 {
+                let remainder = line.dropFirst(keyword.count + 1).trimmingCharacters(in: .whitespaces)
+                if !remainder.isEmpty,
+                   !(line.hasSuffix(".") && line.split(separator: " ").count > 6) {
                     return line
                 }
             }
@@ -366,6 +373,20 @@ final class ReaderBookmarkStore {
         var list = bookmarksByDocument[documentID] ?? []
         list.removeAll { $0.id == bookmarkID }
         bookmarksByDocument[documentID] = list.isEmpty ? nil : list
+        save()
+    }
+
+    var hasLoadError: Bool { loadFailed }
+
+    func recoverFromCorruptFile() {
+        guard loadFailed else { return }
+        if FileManager.default.fileExists(atPath: fileURL.path) {
+            let backup = fileURL.appendingPathExtension("corrupt-\(Int(Date().timeIntervalSince1970))")
+            try? FileManager.default.moveItem(at: fileURL, to: backup)
+        }
+        bookmarksByDocument = [:]
+        loadFailed = false
+        errorMessage = nil
         save()
     }
 
