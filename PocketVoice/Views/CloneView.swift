@@ -59,6 +59,15 @@ struct CloneView: View {
                             .font(.system(.title3, design: .serif))
                             .foregroundStyle(Theme.textSecondary)
 
+                        if let lastCreatedVoiceName {
+                            successCard(voiceName: lastCreatedVoiceName)
+                        }
+                        if let errorMessage {
+                            ErrorBanner(message: errorMessage)
+                        }
+                        if let recorderError = recorder.errorMessage {
+                            ErrorBanner(message: recorderError)
+                        }
                         ModelStatusView()
                         captureCard
                         transportRow
@@ -70,15 +79,6 @@ struct CloneView: View {
                             continueButton
                         }
 
-                        if let lastCreatedVoiceName {
-                            successCard(voiceName: lastCreatedVoiceName)
-                        }
-                        if let errorMessage {
-                            ErrorBanner(message: errorMessage)
-                        }
-                        if let recorderError = recorder.errorMessage {
-                            ErrorBanner(message: recorderError)
-                        }
                     }
                     .padding(.horizontal, Theme.screenMargin)
                     .padding(.top, 8)
@@ -132,20 +132,24 @@ struct CloneView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("“\(voiceName)” is ready")
                     .font(.subheadline.weight(.bold))
-                Text("Selected privately on-device in Speak.")
+                    .foregroundStyle(Theme.textPrimary)
+                Text("Selected privately on-device, ready on Home.")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Theme.textSecondary)
             }
             Spacer()
             Button {
                 appState.selectedTab = .speak
             } label: {
-                Text("Speak")
-                    .foregroundStyle(Theme.palette.primaryButtonForeground(for: colorScheme))
+                Text("Go to Home")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.backgroundColor)
+                    .padding(.horizontal, 14)
+                    .frame(minHeight: Theme.minTouchTarget)
+                    .background(Theme.textPrimary, in: Capsule())
+                    .contentShape(Capsule())
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-            .tint(Theme.adaptiveAccent(for: colorScheme))
+            .buttonStyle(.plain)
         }
         .padding(14)
         .background(success.opacity(colorScheme == .dark ? 0.14 : 0.09), in: shape)
@@ -164,24 +168,24 @@ struct CloneView: View {
                 HStack {
                     Text(recorder.isRecording ? "RECORDING" : sampleURL != nil ? "SAMPLE READY" : "READY")
                         .font(.caption2.weight(.bold)).tracking(1.1)
-                        .foregroundStyle(Theme.accentColor)
+                        .foregroundStyle(Theme.accentText)
                     Spacer()
                     Text("\(PocketFormatters.time(displayedTime)) / \(PocketFormatters.time(AudioRecorder.maxDuration))")
                         .font(.caption.monospacedDigit().weight(.semibold))
                         .foregroundStyle(Theme.textPrimary)
                 }
                 cloneWaveform(fraction: fraction)
-                Text("“The quick brown fox…”")
-                    .font(.caption)
+                Text("Read this aloud:")
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(Theme.textSecondary)
-                Text("Read: “\(suggestedScript)”")
-                    .font(.system(.caption, design: .serif).italic())
-                    .foregroundStyle(Theme.textSecondary)
+                Text("“\(suggestedScript)”")
+                    .font(.system(.body, design: .serif).italic())
+                    .foregroundStyle(Theme.textPrimary)
                     .fixedSize(horizontal: false, vertical: true)
                 if recorder.isRecording {
                     Text(recorder.elapsed < 5 ? "Keep going…" : "Great length — tap stop when ready.")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(recorder.elapsed < 5 ? Theme.textSecondary : Theme.accentColor)
+                        .foregroundStyle(recorder.elapsed < 5 ? Theme.textSecondary : Theme.accentText)
                 }
             }
         }
@@ -198,8 +202,8 @@ struct CloneView: View {
         return HStack(alignment: .center, spacing: 3) {
             ForEach(Array(heights.enumerated()), id: \.offset) { index, height in
                 Capsule()
-                    .fill(Double(index) / Double(heights.count) <= fraction
-                          ? Theme.accentColor : Theme.elevatedColor)
+                    .fill(fraction > 0 && Double(index) / Double(heights.count) < fraction
+                          ? Theme.accentColor : Theme.textSecondary.opacity(0.35))
                     .frame(width: 3.5, height: height)
             }
         }
@@ -224,8 +228,10 @@ struct CloneView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(PressableButtonStyle())
-            .disabled(isCloning)
+            .disabled(isCloning || (sampleURL == nil && !recorder.isRecording))
+            .opacity(sampleURL == nil && !recorder.isRecording ? 0.4 : 1)
             .accessibilityLabel("Redo recording")
+            .accessibilityHint("Discards the current take and starts recording again")
 
             Spacer()
 
@@ -234,16 +240,16 @@ struct CloneView: View {
             } label: {
                 ZStack {
                     Circle()
-                        .fill(Color(red: 0.78, green: 0.32, blue: 0.10))
+                        .fill(Theme.recordColor)
                         .frame(width: 72, height: 72)
                     if recorder.isRecording {
                         RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            .fill(Color.white)
+                            .fill(Theme.onCover)
                             .frame(width: 24, height: 24)
                     } else {
                         Image(systemName: "mic.fill")
                             .font(.title2.weight(.semibold))
-                            .foregroundStyle(Color.white)
+                            .foregroundStyle(Theme.onCover)
                     }
                 }
                 .contentShape(Circle())
@@ -312,7 +318,7 @@ struct CloneView: View {
                 } label: {
                     Label("Import audio file (WAV, MP3, M4A)", systemImage: "square.and.arrow.down")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(Theme.accentColor)
+                        .foregroundStyle(Theme.accentText)
                         .frame(minHeight: Theme.minTouchTarget)
                         .contentShape(Rectangle())
                 }
@@ -377,7 +383,7 @@ struct CloneView: View {
                         if let sampleDuration {
                             Text(durationDescription(for: sampleDuration))
                                 .font(.caption)
-                                .foregroundStyle(sampleDuration >= 5 && sampleDuration <= 10.5 ? Color.secondary : Theme.textSecondary)
+                                .foregroundStyle(sampleDuration >= 5 && sampleDuration <= 10.5 ? Theme.accentText : Theme.textSecondary)
                         }
                     }
                     Spacer()
@@ -401,9 +407,7 @@ struct CloneView: View {
                     .focused($isKeyboardFocused)
                     .submitLabel(.done)
                     .onSubmit { isKeyboardFocused = false }
-                    .padding(12)
-                    .background(Theme.palette.surface(for: .subtle, scheme: colorScheme), in: shape)
-                    .overlay(shape.strokeBorder(Theme.hairlineBorder(for: .subtle, scheme: colorScheme), lineWidth: 0.6))
+                    .paperField()
                     .accessibilityLabel("Voice name")
 
                 if isAnalysing {
@@ -411,7 +415,7 @@ struct CloneView: View {
                         ProgressView().controlSize(.small)
                         Text("Checking sample quality…")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Theme.textSecondary)
                     }
                 } else if let quality {
                     Label(quality.summary, systemImage: quality.isUsable ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
@@ -426,7 +430,7 @@ struct CloneView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Please confirm: “\(CloneSafety.consentPhrase)”")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Theme.textSecondary)
                     Toggle(isOn: $hasConsent) {
                         Text("I confirm the consent statement above")
                             .font(.subheadline.weight(.medium))
@@ -447,7 +451,7 @@ struct CloneView: View {
                 )
 
                 PrimaryButton(
-                    title: isCloning ? "Cloning on-device…" : "Continue  →",
+                    title: isCloning ? "Cloning on-device…" : "Create voice",
                     systemImage: "person.wave.2.fill",
                     isLoading: isCloning,
                     isEnabled: canSave
@@ -459,11 +463,11 @@ struct CloneView: View {
                 if isCloning {
                     Text("First clone downloads the voice encoder on-device — keep PocketVoice open.")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Theme.textSecondary)
                 } else if let reason = disabledReason {
                     Text(reason)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Theme.textSecondary)
                 }
             }
         }

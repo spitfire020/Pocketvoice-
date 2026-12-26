@@ -2,7 +2,7 @@ import AVFoundation
 import AVKit
 import SwiftUI
 
-/// Redesigned studio audio player opening at full height so artwork/live caption,
+/// Paper Reader audio player opening at full height so artwork/live caption,
 /// scrubber, all 5 transport buttons, and the 4-item utility dock sit cleanly above the fold.
 struct PlayerView: View {
     @Environment(AppState.self) private var appState
@@ -77,12 +77,10 @@ struct PlayerView: View {
                 ScrollView {
                     VStack(spacing: showTranscript ? 14 : 18) {
                         if activeTranscript != nil {
-                            Picker("Player view", selection: $showTranscript) {
-                                Text("Controls").tag(false)
-                                Text("Transcript").tag(true)
-                            }
-                            .pickerStyle(.segmented)
-                            .sensoryFeedback(.selection, trigger: showTranscript)
+                            PaperSegmentedPicker(
+                                options: [(value: false, title: "Controls", systemImage: String?.none),
+                                          (value: true, title: "Transcript", systemImage: String?.none)],
+                                selection: $showTranscript)
                             .accessibilityLabel("Switch between controls and live transcript")
                         }
 
@@ -97,11 +95,8 @@ struct PlayerView: View {
                                     maxHeight: 370,
                                     showsFontControls: true,
                                     onTapSentence: { fraction in
-                                        let target = fraction * appState.player.duration
-                                        appState.player.seek(to: target)
-                                        if !appState.player.isPlaying {
-                                            appState.player.resume()
-                                        }
+                                        // Preserve play state, like the reader.
+                                        appState.player.seek(to: fraction * appState.player.duration)
                                     }
                                 )
                             }
@@ -197,7 +192,8 @@ struct PlayerView: View {
                 bookmarkNoticeTask?.cancel()
             }
         }
-        .presentationDetents([.medium, .large], selection: $selectedDetent)
+        .presentationDetents([.large], selection: $selectedDetent)
+        .paperSheet()
         .presentationDragIndicator(.visible)
         .presentationCornerRadius(28)
     }
@@ -269,7 +265,7 @@ struct PlayerView: View {
                     }
                 }
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Theme.textSecondary)
             }
             Spacer(minLength: 4)
             WaveformView(isActive: appState.player.isPlaying, barCount: 8, maxHeight: 24)
@@ -313,7 +309,7 @@ struct PlayerView: View {
             VStack(spacing: 10) {
                 Text(initials.isEmpty ? "PV" : initials)
                     .font(.system(size: size * 0.28, weight: .bold, design: .serif))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(Theme.onCover)
                 WaveformView(isActive: isPlaying, barCount: 14, maxHeight: 28)
                     .frame(width: 81, height: 28)
                     .clipped()
@@ -327,6 +323,7 @@ struct PlayerView: View {
         VStack(spacing: 6) {
             Text(appState.player.nowPlayingTitle ?? "Nothing playing")
                 .font(.system(.title3, design: .serif).weight(.bold))
+                .foregroundStyle(Theme.textPrimary)
                 .multilineTextAlignment(.center)
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
@@ -334,7 +331,7 @@ struct PlayerView: View {
                 if let subtitle = appState.player.nowPlayingSubtitle {
                     Text(subtitle)
                         .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Theme.textSecondary)
                 }
                 if abs(appState.player.playbackRate - 1.0) > 0.01 {
                     StatusPill(title: PocketFormatters.speed(appState.player.playbackRate))
@@ -349,8 +346,8 @@ struct PlayerView: View {
     // MARK: - Scrubber & Transport
 
     private func scrubber(accent: Color) -> some View {
-        let shownTime = scrubPosition ?? appState.player.currentTime
-        let total = max(appState.player.duration, 0)
+        let total = max(appState.player.duration.isFinite ? appState.player.duration : 0, 0)
+        let shownTime = min(max(scrubPosition ?? appState.player.currentTime, 0), max(total, 0))
         let remaining = max(0, total - shownTime)
         return VStack(spacing: 4) {
             Slider(
@@ -371,7 +368,7 @@ struct PlayerView: View {
                 }
             }
             .tint(accent)
-            .frame(minHeight: 32)
+            .frame(minHeight: Theme.minTouchTarget)
             .accessibilityLabel("Playback position")
             .accessibilityValue("\(PocketFormatters.time(shownTime)) of \(PocketFormatters.time(total)), \(PocketFormatters.time(remaining)) remaining")
             .accessibilityAdjustableAction { direction in
@@ -388,6 +385,7 @@ struct PlayerView: View {
                     showRemainingTime.toggle()
                 } label: {
                     Text(showRemainingTime ? "-\(PocketFormatters.time(remaining))" : PocketFormatters.time(total))
+                        .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget, alignment: .trailing)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -395,7 +393,7 @@ struct PlayerView: View {
                 .accessibilityHint("Tap to toggle between remaining and total time")
             }
             .font(.caption.monospacedDigit())
-            .foregroundStyle(.secondary)
+            .foregroundStyle(Theme.textSecondary)
         }
     }
 
@@ -465,7 +463,7 @@ struct PlayerView: View {
             }
             .accessibilityLabel("Next sentence")
         }
-        .foregroundStyle(.primary)
+        .foregroundStyle(Theme.textPrimary)
     }
 
     // MARK: - Equal-Weight 4-Item Utility Dock
@@ -473,7 +471,7 @@ struct PlayerView: View {
     private func utilityDock(accent: Color) -> some View {
         let speedActive = abs(appState.player.playbackRate - 1.0) > 0.01
         let sleepActive = appState.player.sleepTimerEndsAt != nil
-        let tileShape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        let tileShape = RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
 
         return HStack(spacing: 8) {
             Menu {
@@ -539,7 +537,7 @@ struct PlayerView: View {
                             .font(.caption2.weight(.semibold))
                             .lineLimit(1)
                     }
-                    .foregroundStyle(accent)
+                    .foregroundStyle(Theme.accentText)
                     .frame(maxWidth: .infinity, minHeight: 54)
                     .background(Theme.palette.surface(for: .standard, scheme: colorScheme), in: tileShape)
                     .overlay(tileShape.strokeBorder(Theme.hairlineBorder(for: .standard, scheme: colorScheme), lineWidth: 0.7))
@@ -563,18 +561,19 @@ struct PlayerView: View {
             )
 
             VStack(spacing: 3) {
-                AirPlayButton(accentColor: UIColor(accent))
-                    .frame(width: 24, height: 20)
+                AirPlayButton(accentColor: UIColor(Theme.accentText))
+                    .frame(width: Theme.minTouchTarget, height: 28)
                 Text("AirPlay")
                     .font(.caption2.weight(.semibold))
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(Theme.textPrimary)
+                    .accessibilityHidden(true)
             }
             .frame(maxWidth: .infinity, minHeight: 54)
-            .background(Theme.palette.surface(for: .standard, scheme: colorScheme), in: tileShape)
-            .overlay(tileShape.strokeBorder(Theme.hairlineBorder(for: .standard, scheme: colorScheme), lineWidth: 0.7))
-            .accessibilityElement(children: .combine)
+            .background(Theme.surfaceColor, in: tileShape)
+            .overlay(tileShape.strokeBorder(Theme.hairline, lineWidth: 0.75))
+            .accessibilityElement(children: .contain)
             .accessibilityLabel("AirPlay audio output")
         }
     }
@@ -644,7 +643,7 @@ struct PlayerView: View {
                                     } label: {
                                         Label("\(mark.label) · \(PocketFormatters.time(mark.positionSeconds))", systemImage: "bookmark.fill")
                                             .font(.subheadline)
-                                            .foregroundStyle(.primary)
+                                            .foregroundStyle(Theme.textPrimary)
                                     }
                                     Spacer()
                                     Button {
@@ -652,8 +651,8 @@ struct PlayerView: View {
                                     } label: {
                                         Image(systemName: "trash")
                                             .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .frame(minWidth: 36, minHeight: 36)
+                                            .foregroundStyle(Theme.textSecondary)
+                                            .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
                                             .contentShape(Rectangle())
                                     }
                                     .accessibilityLabel("Delete bookmark")
@@ -674,7 +673,7 @@ struct PlayerView: View {
                                 } label: {
                                     Label(chapter.title, systemImage: "list.bullet.rectangle")
                                         .font(.subheadline)
-                                        .foregroundStyle(.primary)
+                                        .foregroundStyle(Theme.textPrimary)
                                         .lineLimit(1)
                                 }
                             }
@@ -688,15 +687,15 @@ struct PlayerView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         TextField("Find word or phrase", text: $docSearch)
                             .focused($isSearchFocused)
-                            .padding(10)
-                            .background(Theme.palette.surface(for: .subtle, scheme: colorScheme), in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
+                            .accessibilityLabel("Find word or phrase")
+                            .paperField()
                         ForEach(Array(cachedSearchHits.enumerated()), id: \.offset) { _, hit in
                             Button {
                                 appState.player.seek(to: hit.fraction * appState.player.duration)
                             } label: {
                                 Text(hit.snippet)
                                     .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(Theme.textSecondary)
                                     .lineLimit(2)
                                     .multilineTextAlignment(.leading)
                             }
@@ -729,7 +728,7 @@ struct PlayerView: View {
                     HStack(spacing: 10) {
                         Text("\(index + 1)")
                             .font(.caption.monospacedDigit().weight(.semibold))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Theme.textSecondary)
                             .frame(width: 18, alignment: .leading)
                         Text(item.title)
                             .font(.subheadline)
@@ -739,8 +738,8 @@ struct PlayerView: View {
                             appState.player.removeFromQueue(item)
                         } label: {
                             Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
-                                .frame(minWidth: 36, minHeight: 36)
+                                .foregroundStyle(Theme.textSecondary)
+                                .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
                                 .contentShape(Rectangle())
                         }
                         .accessibilityLabel("Remove \(item.title) from queue")
@@ -754,9 +753,8 @@ struct PlayerView: View {
     private var sleepLabel: String {
         if let ends = appState.player.sleepTimerEndsAt {
             let seconds = ends.timeIntervalSinceNow
-            if seconds <= 0 { return "<1m" }
-            let remaining = Int(ceil(seconds / 60))
-            return "\(remaining)m"
+            if seconds <= 0 { return "0:00" }
+            return PocketFormatters.time(seconds)
         }
         return "Sleep"
     }

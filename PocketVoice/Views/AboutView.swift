@@ -18,7 +18,8 @@ struct AboutView: View {
     @State private var previewingID: UUID?
     @State private var previewTask: Task<Void, Never>?
     @State private var previewError: String?
-    @FocusState private var isDictFocused: Bool
+    private enum DictField { case word, spoken }
+    @FocusState private var dictFocus: DictField?
     @AppStorage(AppearanceMode.storageKey) private var appearanceModeRaw = AppearanceMode.system.rawValue
     @AppStorage("iCloudSyncEnabled") private var iCloudSyncEnabled = false
     @AppStorage("iCloudLastSync") private var iCloudLastSync: Double = 0
@@ -33,7 +34,8 @@ struct AboutView: View {
                 AppBackground()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        PageHeader(eyebrow: "PocketVoice", title: "Settings")
+                        PageHeader(eyebrow: "PocketVoice · Preferences", title: "Settings",
+                                   showAppearanceToggle: true)
                         appCard
                         ModelStatusView()
                         appearanceCard
@@ -56,7 +58,7 @@ struct AboutView: View {
             .toolbar {
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
-                    Button("Done") { isDictFocused = false }
+                    Button("Done") { dictFocus = nil }
                 }
             }
             .onAppear {
@@ -100,7 +102,7 @@ struct AboutView: View {
             HStack(spacing: 14) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(Theme.elevatedColor)
+                        .fill(Theme.surfaceColor)
                         .frame(width: 56, height: 56)
                         .overlay(
                             RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -118,7 +120,7 @@ struct AboutView: View {
                     }
                     Text("On-device English speech & voice cloning with Pocket TTS.")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Theme.textSecondary)
                 }
                 Spacer()
             }
@@ -132,9 +134,12 @@ struct AboutView: View {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 14) {
                     HStack(spacing: 6) {
-                        Circle().fill(Theme.backgroundColor).frame(width: 30, height: 30)
+                        // Fixed swatches so light vs dark actually preview.
+                        Circle().fill(Color(red: 250/255, green: 246/255, blue: 239/255))
+                            .frame(width: 30, height: 30)
                             .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
-                        Circle().fill(Theme.surfaceColor).frame(width: 30, height: 30)
+                        Circle().fill(Color(red: 23/255, green: 21/255, blue: 18/255))
+                            .frame(width: 30, height: 30)
                             .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
                         Circle().fill(Theme.accentColor).frame(width: 30, height: 30)
                     }
@@ -147,12 +152,11 @@ struct AboutView: View {
                     }
                     Spacer(minLength: 0)
                 }
-                Picker("Appearance", selection: $appearanceModeRaw) {
-                    ForEach(AppearanceMode.allCases) { mode in
-                        Label(mode.title, systemImage: mode.systemImage).tag(mode.rawValue)
-                    }
-                }
-                .pickerStyle(.segmented)
+                PaperSegmentedPicker(
+                    options: AppearanceMode.allCases.map {
+                        (value: $0.rawValue, title: $0.title, systemImage: $0.systemImage)
+                    },
+                    selection: $appearanceModeRaw)
                 .accessibilityLabel("Appearance")
                 .accessibilityHint("Light, dark, or follow the system setting")
             }
@@ -181,6 +185,8 @@ struct AboutView: View {
                     subtitle: "Sync library, cloned voices, bookmarks, and dictionary across your devices."
                 )
                 Toggle("Sync with iCloud", isOn: $iCloudSyncEnabled)
+                    .disabled(iCloudContainer == nil)
+                    .tint(Theme.accentColor)
                     .onChange(of: iCloudSyncEnabled) { _, enabled in
                         if enabled { Task { await runICloudSync() } }
                     }
@@ -188,7 +194,7 @@ struct AboutView: View {
                     Label("iCloud isn't available in this build. It needs the paid Apple Developer Program iCloud entitlement; free sideload signing can't provision it. Your data stays on this iPhone.",
                           systemImage: "icloud.slash")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Theme.textSecondary)
                 } else {
                     HStack {
                         Button {
@@ -206,14 +212,14 @@ struct AboutView: View {
                         if iCloudLastSync > 0 {
                             Text("Last synced \(Date(timeIntervalSince1970: iCloudLastSync).formatted(date: .abbreviated, time: .shortened))")
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(Theme.textSecondary)
                         }
                     }
                 }
                 if let iCloudStatus {
                     Text(iCloudStatus)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Theme.textSecondary)
                 }
             }
         }
@@ -282,22 +288,17 @@ struct AboutView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Model size & precision")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Picker(
-                        "Model precision",
+                        .foregroundStyle(Theme.textSecondary)
+                    PaperSegmentedPicker(
+                        options: TTSEngine.ModelPrecision.allCases.map {
+                            (value: $0, title: $0.shortTitle, systemImage: String?.none)
+                        },
                         selection: Binding(
                             get: { appState.engine.precision },
                             set: { newValue in
                                 Self.clearVoicePreviewsCache()
                                 Task { await appState.engine.setPrecision(newValue) }
-                            }
-                        )
-                    ) {
-                        ForEach(TTSEngine.ModelPrecision.allCases) { option in
-                            Text(option.shortTitle).tag(option)
-                        }
-                    }
-                    .pickerStyle(.segmented)
+                            }))
                     .disabled(appState.engine.modelState == .loading || appState.engine.modelState == .preparing)
                 }
 
@@ -312,67 +313,57 @@ struct AboutView: View {
                             .font(.subheadline)
                         Text("Skips Neural Engine if generation stalls or fails.")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Theme.textSecondary)
                     }
                 }
                 .tint(accent)
                 .disabled(appState.engine.modelState == .loading || appState.engine.modelState == .preparing)
 
-                Divider().opacity(0.4)
+                Divider().overlay(Theme.hairline)
 
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Voice expressiveness")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Picker(
-                        "Voice expressiveness",
+                        .foregroundStyle(Theme.textSecondary)
+                    PaperSegmentedPicker(
+                        options: TTSEngine.Expressiveness.allCases.map {
+                            (value: $0, title: $0.title, systemImage: String?.none)
+                        },
                         selection: Binding(
                             get: { appState.engine.expressiveness },
                             set: { newValue in
                                 appState.engine.expressiveness = newValue
                                 Self.clearVoicePreviewsCache()
-                            }
-                        )
-                    ) {
-                        ForEach(TTSEngine.Expressiveness.allCases) { option in
-                            Text(option.title).tag(option)
-                        }
-                    }
-                    .pickerStyle(.segmented)
+                            }))
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Studio voice polish (on save)")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Picker(
-                        "Studio voice polish",
+                        .foregroundStyle(Theme.textSecondary)
+                    PaperSegmentedPicker(
+                        options: VoicePolishPreset.allCases.map {
+                            (value: $0, title: $0.title, systemImage: String?.none)
+                        },
                         selection: Binding(
                             get: { VoicePolishPreset(rawValue: voicePolishRaw) ?? .natural },
-                            set: { voicePolishRaw = $0.rawValue }
-                        )
-                    ) {
-                        ForEach(VoicePolishPreset.allCases) { option in
-                            Text(option.title).tag(option)
-                        }
-                    }
-                    .pickerStyle(.segmented)
+                            set: { voicePolishRaw = $0.rawValue }))
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Library audio format")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Picker("Library audio format", selection: Binding(
-                        get: { LibraryAudioFormat(rawValue: libraryAudioFormatRaw) ?? .wav },
-                        set: { libraryAudioFormatRaw = $0.rawValue }
-                    )) {
-                        ForEach(LibraryAudioFormat.allCases) { Text($0.title).tag($0) }
-                    }
-                    .pickerStyle(.segmented)
+                        .foregroundStyle(Theme.textSecondary)
+                    PaperSegmentedPicker(
+                        options: LibraryAudioFormat.allCases.map {
+                            (value: $0, title: $0.title, systemImage: String?.none)
+                        },
+                        selection: Binding(
+                            get: { LibraryAudioFormat(rawValue: libraryAudioFormatRaw) ?? .wav },
+                            set: { libraryAudioFormatRaw = $0.rawValue }))
                 }
 
-                Divider().opacity(0.4)
+                Divider().overlay(Theme.hairline)
 
                 storageRow(
                     icon: "arrow.down.circle.fill",
@@ -431,7 +422,7 @@ struct AboutView: View {
                 .tint(accent)
                 Text("On iOS 18+, Share Extensions cannot force-open their app. PocketVoice posts a tappable notification when allowed. For 1-tap Safari launch, build a Shortcut: Get Details of Safari Web Page (Body) → PocketVoice: Read Text.")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Theme.textSecondary)
             }
         }
     }
@@ -455,15 +446,16 @@ struct AboutView: View {
                             withAnimation { showAddPronunciation.toggle() }
                         }
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(accent)
+                        .foregroundStyle(Theme.accentText)
+                        .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
                     }
                 }
 
                 ForEach(entries) { entry in
                     HStack {
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(entry.word).font(.subheadline.weight(.semibold))
-                            Text("sounds like “\(entry.spoken)”").font(.caption).foregroundStyle(.secondary)
+                            Text(entry.word).font(.subheadline.weight(.semibold)).foregroundStyle(Theme.textPrimary).lineLimit(2)
+                            Text("sounds like “\(entry.spoken)”").font(.caption).foregroundStyle(Theme.textSecondary)
                         }
                         Spacer()
                         Button { preview(entry) } label: {
@@ -471,15 +463,15 @@ struct AboutView: View {
                                 if previewingID == entry.id { ProgressView().controlSize(.small) } else { Image(systemName: "play.circle.fill") }
                             }
                             .foregroundStyle(accent)
-                            .frame(minWidth: 38, minHeight: 38)
+                            .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Preview \(entry.word)")
                         Button(role: .destructive) { deletePronunciation(entry) } label: {
                             Image(systemName: "trash")
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .frame(minWidth: 36, minHeight: 38)
+                                .foregroundStyle(Theme.danger)
+                                .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Delete \(entry.word)")
@@ -490,15 +482,22 @@ struct AboutView: View {
                     ErrorBanner(message: previewError)
                 }
 
+                if entries.isEmpty {
+                    Text("No pronunciations yet. Add a word below and PocketVoice will say it your way.")
+                        .font(.caption)
+                        .foregroundStyle(Theme.textSecondary)
+                }
                 if entries.isEmpty || showAddPronunciation {
                     VStack(spacing: 8) {
                         TextField("Word or name", text: $newWord)
-                            .focused($isDictFocused)
+                            .focused($dictFocus, equals: .word)
                             .submitLabel(.next)
-                            .padding(10)
-                            .background(Theme.palette.surface(for: .subtle, scheme: colorScheme), in: shape)
+                            .onSubmit { dictFocus = .spoken }
+                            .accessibilityLabel("Word or name")
+                            .paperField()
                         TextField("Sounds like", text: $newSpoken)
-                            .focused($isDictFocused)
+                            .focused($dictFocus, equals: .spoken)
+                            .accessibilityLabel("Sounds like")
                             .submitLabel(.done)
                             .onSubmit {
                                 if !newWord.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !newSpoken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -507,11 +506,10 @@ struct AboutView: View {
                                     newWord = ""
                                     newSpoken = ""
                                     showAddPronunciation = false
-                                    isDictFocused = false
+                                    dictFocus = nil
                                 }
                             }
-                            .padding(10)
-                            .background(Theme.palette.surface(for: .subtle, scheme: colorScheme), in: shape)
+                            .paperField()
                         PrimaryButton(
                             title: "Add pronunciation",
                             systemImage: "plus.circle.fill",
@@ -522,7 +520,7 @@ struct AboutView: View {
                             newWord = ""
                             newSpoken = ""
                             showAddPronunciation = false
-                            isDictFocused = false
+                            dictFocus = nil
                         }
                     }
                 }
@@ -540,7 +538,7 @@ struct AboutView: View {
                     .foregroundStyle(Theme.success(for: colorScheme))
                 Text("No account, no backend, no analytics. Only the one-time model download and URLs you explicitly extract touch the network. Only clone voices you own or have permission to use.")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Theme.textSecondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -552,7 +550,7 @@ struct AboutView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     Text(diagnosticsText)
                         .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Theme.textSecondary)
                         .textSelection(.enabled)
                         .padding(.top, 6)
                     ShareLink(item: diagnosticsText) {
@@ -592,7 +590,7 @@ struct AboutView: View {
     private func attributionRow(title: String, detail: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(title).font(.subheadline.weight(.semibold))
-            Text(detail).font(.caption).foregroundStyle(.secondary)
+            Text(detail).font(.caption).foregroundStyle(Theme.textSecondary)
         }
     }
 
@@ -669,7 +667,7 @@ struct AboutView: View {
                 .frame(width: 24)
             VStack(alignment: .leading, spacing: 1) {
                 Text(title).font(.subheadline.weight(.medium))
-                Text(detail).font(.caption).foregroundStyle(.secondary)
+                Text(detail).font(.caption).foregroundStyle(Theme.textSecondary)
             }
             Spacer()
         }

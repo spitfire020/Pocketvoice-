@@ -34,9 +34,11 @@ struct SpeakGenerationCard: View {
                             StatusPill(title: "Live", systemImage: "dot.radiowaves.left.and.right", tint: accent)
                         }
                         Spacer()
-                        Text("\(Int(((generationProgress?.fraction ?? 0) * 100).rounded()))%")
-                            .font(.subheadline.weight(.bold).monospacedDigit())
-                            .foregroundStyle(accent)
+                        if let generationProgress {
+                            Text("\(Int((generationProgress.fraction * 100).rounded()))%")
+                                .font(.subheadline.weight(.bold).monospacedDigit())
+                                .foregroundStyle(Theme.accentText)
+                        }
                     }
 
                     ProgressView(value: min(1, max(0, generationProgress?.fraction ?? 0)), total: 1)
@@ -81,7 +83,8 @@ struct SpeakGenerationCard: View {
                                 .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.borderedProminent)
-                            .tint(accent)
+                            .tint(Theme.accentColor)
+                            .frame(minHeight: Theme.minTouchTarget)
                         }
                         Button(role: .destructive) {
                             appState.liveStream.stop()
@@ -91,6 +94,8 @@ struct SpeakGenerationCard: View {
                                 .frame(maxWidth: appState.liveStream.isActive ? .infinity : nil)
                         }
                         .buttonStyle(.bordered)
+                        .tint(Theme.accentText)
+                        .frame(minHeight: Theme.minTouchTarget)
                     }
 
                     if appState.liveStream.isActive && !activeGenerationText.isEmpty {
@@ -126,13 +131,15 @@ struct SpeakGenerationCard: View {
                                 .foregroundStyle(Theme.palette.primaryButtonForeground(for: colorScheme))
                         }
                         .buttonStyle(.borderedProminent)
-                        .tint(accent)
+                        .tint(Theme.accentColor)
+                        .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
                         .accessibilityLabel(appState.liveStream.isPaused ? "Resume live playback" : "Pause live playback")
                         Button("Stop") {
                             appState.liveStream.stop()
                         }
                         .buttonStyle(.bordered)
-                        .tint(accent)
+                        .tint(Theme.accentText)
+                        .frame(minHeight: Theme.minTouchTarget)
                     }
                     if !activeGenerationText.isEmpty {
                         TranscriptHighlightView(
@@ -164,9 +171,9 @@ struct SpeakGenerationCard: View {
         } label: {
             Text(PocketFormatters.speed(appState.liveStream.playbackRate))
                 .font(.caption.weight(.bold).monospacedDigit())
-                .foregroundStyle(accent)
+                .foregroundStyle(Theme.accentText)
                 .padding(.horizontal, 10)
-                .padding(.vertical, 7)
+                .frame(minHeight: Theme.minTouchTarget)
                 .background(accent.opacity(colorScheme == .dark ? 0.16 : 0.10), in: Capsule())
         }
         .accessibilityLabel("Live playback speed \(PocketFormatters.speed(appState.liveStream.playbackRate))")
@@ -192,7 +199,6 @@ struct SpeakStickyGenerateBar: View {
         let accent = Theme.adaptiveAccent(for: colorScheme)
         if isVisible {
             VStack(spacing: 0) {
-                Divider().opacity(0.4)
                 HStack(spacing: 12) {
                     VoiceAvatar(name: appState.selectedVoice.name, size: 32, isCloned: appState.selectedVoice.isCloned)
                     VStack(alignment: .leading, spacing: 1) {
@@ -221,6 +227,7 @@ struct SpeakStickyGenerateBar: View {
                             onCancel()
                         }
                         .buttonStyle(.bordered)
+                        .frame(minHeight: Theme.minTouchTarget)
                     } else {
                         PrimaryButton(
                             title: streamWhileGenerating && !usesVoiceControls ? "Listen" : "Generate",
@@ -233,10 +240,16 @@ struct SpeakStickyGenerateBar: View {
                         .accessibilityLabel(streamWhileGenerating && !usesVoiceControls ? "Listen now" : "Generate speech")
                     }
                 }
-                .padding(.horizontal, Theme.screenMargin)
+                .padding(.horizontal, 16)
                 .padding(.vertical, 10)
             }
-            .background(Theme.surfaceColor)
+            .background(Theme.surfaceColor,
+                        in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                .strokeBorder(Theme.hairline, lineWidth: 0.75))
+            .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
+            .padding(.horizontal, 12)
+            .padding(.bottom, 8)
             .transition(.move(edge: .bottom).combined(with: .opacity))
         }
     }

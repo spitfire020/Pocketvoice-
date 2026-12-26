@@ -54,18 +54,22 @@ struct DocumentScanView: View {
         Group {
             switch model.phase {
             case .scanning:
-                // Placeholder behind the full-screen camera cover.
-                Color.clear
+                // Placeholder behind the full-screen camera cover; if the
+                // cover is dismissed by any other path this is not a
+                // blank dead end.
+                placeholderView
             case .processing:
                 processingView
             case .finished:
-                Color.clear
+                placeholderView
             }
         }
         .fullScreenCover(
             isPresented: Binding(
                 get: { model.phase == .scanning },
-                set: { _ in }
+                set: { presented in
+                    if !presented { model.cameraDidCancel() }
+                }
             )
         ) {
             DocumentCameraRepresentable(model: model)
@@ -80,36 +84,76 @@ struct DocumentScanView: View {
         }
     }
 
-    private var processingView: some View {
-        VStack(spacing: 20) {
-            Image(systemName: "doc.viewfinder")
-                .font(.system(size: 44))
-                .foregroundStyle(.secondary)
-                .accessibilityHidden(true)
-            Text("Reading scanned pages")
-                .font(.headline)
-            if model.totalPages > 0 {
-                ProgressView(
-                    value: Double(model.currentPage),
-                    total: Double(model.totalPages)
-                )
-                .progressViewStyle(.linear)
-                Text("Page \(model.currentPage) of \(model.totalPages)")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-            } else {
+    private var placeholderView: some View {
+        ZStack {
+            AppBackground()
+            VStack(spacing: 16) {
                 ProgressView()
+                Text("Opening scanner…")
+                    .font(Theme.titleFont(.title3))
+                    .foregroundStyle(Theme.textPrimary)
+                Button("Cancel") { model.cameraDidCancel() }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.accentText)
+                    .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
             }
-            Button(role: .destructive) {
-                model.cancelProcessing()
-            } label: {
-                Text(model.isCancelling ? "Cancelling…" : "Cancel and keep text so far")
-            }
-            .disabled(model.isCancelling)
+            .padding(Theme.screenMargin)
         }
-        .padding(32)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .paperSheet()
+    }
+
+    private var processingView: some View {
+        ZStack {
+            AppBackground()
+            VStack(spacing: 20) {
+                Image(systemName: "doc.viewfinder")
+                    .font(.largeTitle)
+                    .foregroundStyle(Theme.textSecondary)
+                    .accessibilityHidden(true)
+                Text("Reading scanned pages")
+                    .font(Theme.titleFont(.title3))
+                    .foregroundStyle(Theme.textPrimary)
+                if model.totalPages > 0 {
+                    ProgressView(
+                        value: Double(model.currentPage),
+                        total: Double(model.totalPages)
+                    )
+                    .progressViewStyle(.linear)
+                    .tint(Theme.accentColor)
+                    .accessibilityHidden(true)
+                    Text("Page \(model.currentPage) of \(model.totalPages)")
+                        .font(.subheadline)
+                        .foregroundStyle(Theme.textSecondary)
+                        .monospacedDigit()
+                } else {
+                    ProgressView()
+                    Text("Preparing pages…")
+                        .font(.subheadline)
+                        .foregroundStyle(Theme.textSecondary)
+                }
+                Button(role: .destructive) {
+                    model.cancelProcessing()
+                } label: {
+                    Text(model.isCancelling ? "Cancelling…" : "Cancel and keep text so far")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.danger)
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: Theme.minTouchTarget)
+                        .background(Theme.surfaceColor, in: Capsule())
+                        .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(model.isCancelling)
+            }
+            .padding(Theme.screenMargin)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel(model.totalPages > 0
+                ? "Reading scanned pages, page \(model.currentPage) of \(model.totalPages)"
+                : "Reading scanned pages")
+        }
+        .paperSheet()
     }
 }
 

@@ -61,6 +61,7 @@ struct PhraseBoardView: View {
     @State private var speakingID: UUID?
     @State private var speakTask: Task<Void, Never>?
     @State private var errorMessage: String?
+    @State private var phraseToDelete: SavedPhrase?
 
     private var visiblePhrases: [SavedPhrase] {
         guard let selectedCategory else { return store.phrases }
@@ -80,11 +81,12 @@ struct PhraseBoardView: View {
             HStack(spacing: 10) {
                 VoiceAvatar(name: appState.selectedVoice.name, size: 32, isCloned: appState.selectedVoice.isCloned)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("Quick phrases")
-                        .font(.system(.headline, design: .serif).weight(.bold))
                     Text("Speaking as \(appState.selectedVoice.name)")
+                        .font(.system(.headline, design: .serif).weight(.bold))
+                        .foregroundStyle(Theme.textPrimary)
+                    Text("Tap a phrase to speak it, offline.")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Theme.textSecondary)
                 }
                 Spacer()
                 Button {
@@ -92,11 +94,14 @@ struct PhraseBoardView: View {
                 } label: {
                     Label("Add", systemImage: "plus")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Theme.palette.primaryButtonForeground(for: colorScheme))
+                        .foregroundStyle(Theme.backgroundColor)
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: Theme.minTouchTarget)
+                        .background(Theme.textPrimary, in: Capsule())
+                        .contentShape(Capsule())
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .tint(accent)
+                .buttonStyle(.plain)
+                .accessibilityLabel("Add a phrase")
             }
 
             if !store.categories.isEmpty {
@@ -114,15 +119,19 @@ struct PhraseBoardView: View {
                 }
             }
 
+            if let errorMessage {
+                ErrorBanner(message: errorMessage)
+            }
             if visiblePhrases.isEmpty {
                 Card(style: .standard) {
                     EmptyStateView(
                         systemImage: "text.bubble",
                         title: "No phrases here",
                         message: "Save phrases you can speak with a single tap, offline.",
-                        actionTitle: "Add a phrase"
+                        actionTitle: selectedCategory == nil ? "Add a phrase" : "Show all phrases"
                     ) {
-                        showAddSheet = true
+                        if selectedCategory == nil { showAddSheet = true }
+                        else { selectedCategory = nil }
                     }
                 }
             } else {
@@ -133,15 +142,28 @@ struct PhraseBoardView: View {
                 }
             }
 
-            if let errorMessage {
-                ErrorBanner(message: errorMessage)
-            }
         }
         .sensoryFeedback(.selection, trigger: speakingID)
         .sheet(isPresented: $showAddSheet) {
             addPhraseSheet(accent: accent)
-                .presentationDetents([.fraction(0.42), .medium])
+                .presentationDetents([.medium, .large])
+                .paperSheet()
                 .presentationDragIndicator(.visible)
+        }
+        .confirmationDialog(
+            "Delete this phrase?",
+            isPresented: Binding(
+                get: { phraseToDelete != nil },
+                set: { if !$0 { phraseToDelete = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button("Delete phrase", role: .destructive) {
+                if let phraseToDelete { deletePhrase(phraseToDelete) }
+                phraseToDelete = nil
+            }
+            Button("Cancel", role: .cancel) { phraseToDelete = nil }
+        } message: {
+            Text(phraseToDelete?.text ?? "")
         }
         .onDisappear {
             speakTask?.cancel()
@@ -166,7 +188,7 @@ struct PhraseBoardView: View {
                                 .fill(isPlayingThis ? accent : accent.opacity(colorScheme == .dark ? 0.18 : 0.11))
                                 .frame(width: 40, height: 40)
                             if isLoading {
-                                ProgressView().controlSize(.small).tint(isPlayingThis ? .white : accent)
+                                ProgressView().controlSize(.small).tint(isPlayingThis ? Theme.onAccent : Theme.accentText)
                             } else {
                                 Image(systemName: isPlayingThis ? "stop.fill" : "play.fill")
                                     .font(.caption.weight(.bold))
@@ -176,11 +198,11 @@ struct PhraseBoardView: View {
                         VStack(alignment: .leading, spacing: 3) {
                             Text(phrase.text)
                                 .font(.body.weight(.medium))
-                                .foregroundStyle(.primary)
+                                .foregroundStyle(Theme.textPrimary)
                                 .multilineTextAlignment(.leading)
                             Text(phrase.category)
                                 .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(Theme.textSecondary)
                         }
                         Spacer(minLength: 4)
                     }
@@ -191,11 +213,11 @@ struct PhraseBoardView: View {
                 .accessibilityLabel(isLoading ? "Generating \(phrase.text)" : (isPlayingThis ? "Stop \(phrase.text)" : "Speak \(phrase.text)"))
 
                 Button(role: .destructive) {
-                    deletePhrase(phrase)
+                    phraseToDelete = phrase
                 } label: {
                     Image(systemName: "trash")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Theme.textSecondary)
                         .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
                         .contentShape(Rectangle())
                 }
@@ -213,29 +235,30 @@ struct PhraseBoardView: View {
         NavigationStack {
             ZStack {
                 AppBackground()
+                ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     TextField("Phrase to speak", text: $newText, axis: .vertical)
                         .lineLimit(2...4)
-                        .padding(12)
-                        .background(Theme.palette.surface(for: .standard, scheme: colorScheme), in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
+                        .accessibilityLabel("Phrase to speak")
+                        .paperField()
                     TextField("Category (e.g. Greetings, Work)", text: $newCategory)
-                        .padding(12)
-                        .background(Theme.palette.surface(for: .standard, scheme: colorScheme), in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
+                        .accessibilityLabel("Category")
+                        .paperField()
                     PrimaryButton(
                         title: "Save phrase",
                         systemImage: "plus.circle.fill",
                         isEnabled: !newText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     ) {
                         store.add(text: newText, category: newCategory)
-                        if !newCategory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            selectedCategory = nil
-                        }
+                        selectedCategory = nil
                         newText = ""
+                        newCategory = "Everyday"
                         showAddSheet = false
                     }
                     Spacer()
                 }
                 .padding(20)
+                }
             }
             .navigationTitle("New phrase")
             .navigationBarTitleDisplayMode(.inline)
@@ -261,10 +284,19 @@ struct PhraseBoardView: View {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("phrase-\(phrase.id.uuidString).wav")
         try? FileManager.default.removeItem(at: url)
         store.delete(phrase)
+        if let selectedCategory, !store.categories.contains(selectedCategory) {
+            self.selectedCategory = nil
+        }
     }
 
     private func speak(_ phrase: SavedPhrase) {
         let key = "phrase-\(phrase.id.uuidString)"
+        if speakingID == phrase.id {
+            speakTask?.cancel()
+            speakTask = nil
+            speakingID = nil
+            return
+        }
         if appState.player.playingKey == key && appState.player.isPlaying {
             appState.player.stop(persistPosition: false)
             return

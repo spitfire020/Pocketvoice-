@@ -35,6 +35,9 @@ final class AppState {
     }
     var pendingAddAction: PendingAddAction?
 
+    /// Filter chosen from Home Browse chips; Library consumes it.
+    var pendingLibraryFilter: String?
+
     /// Hoisted live reader: minimising the reader keeps playback going
     /// in the mini-player instead of stopping it. The session text/title
     /// identify the current document so reopening resumes in place and
@@ -178,6 +181,12 @@ final class AppState {
 
     /// Real listened minutes for a yyyy-MM-dd day key (clip playback;
     /// reader sessions record the day but not yet the minutes).
+    /// Accumulated listened minutes across all recorded days.
+    var totalListeningMinutes: Double {
+        let dict = UserDefaults.standard.dictionary(forKey: Self.listeningSecondsKey) as? [String: Double] ?? [:]
+        return dict.values.reduce(0, +) / 60
+    }
+
     func listeningMinutes(onDayKey key: String) -> Double {
         let dict = UserDefaults.standard.dictionary(forKey: Self.listeningSecondsKey) as? [String: Double] ?? [:]
         return (dict[key] ?? 0) / 60
@@ -425,7 +434,20 @@ final class AppState {
             return
         }
         let host = url.host?.lowercased() ?? ""
-        if host == "inbox" {
+        if host == "tab" {
+            // pocketvoice://tab/<speak|library|add|stats|about|clone|voices>
+            // (CI screenshots, Shortcuts, widgets).
+            switch url.pathComponents.dropFirst().first?.lowercased() {
+            case "speak", "home": selectedTab = .speak
+            case "library": selectedTab = .library
+            case "add": selectedTab = .add
+            case "stats": selectedTab = .stats
+            case "about", "settings": selectedTab = .about
+            case "clone": selectedTab = .clone
+            case "voices": selectedTab = .voices
+            default: break
+            }
+        } else if host == "inbox" {
             consumeSharedInbox()
             selectedTab = .speak
         } else if host == "extract",

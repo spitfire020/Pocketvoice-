@@ -483,10 +483,9 @@ struct AddHubView: View {
                                 recentRow(clip)
                             }
                         }
-                        HStack(spacing: 18) {
-                            secondaryLink("Feed / Podcast", icon: "antenna.radiowaves.left.and.right") { go(.feed) }
-                            secondaryLink("Clone a voice", icon: "person.wave.2.fill") { appState.selectedTab = .clone }
-                            secondaryLink("Voices", icon: "person.2.wave.2.fill") { appState.selectedTab = .voices }
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 18) { secondaryLinks }
+                            VStack(alignment: .leading, spacing: 2) { secondaryLinks }
                         }
                         .padding(.top, 4)
                     }
@@ -506,6 +505,14 @@ struct AddHubView: View {
         }
     }
 
+    @ViewBuilder private var secondaryLinks: some View {
+        secondaryLink("Feed / Podcast", icon: "antenna.radiowaves.left.and.right") { go(.feed) }
+        secondaryLink("Clone a voice", icon: "person.wave.2.fill") { appState.selectedTab = .clone }
+        secondaryLink("Voices", icon: "person.2.wave.2.fill") { appState.selectedTab = .voices }
+    }
+
+    @State private var addNotice: String?
+
     private var pasteLinkCard: some View {
         Card(style: .standard, padding: 16) {
             VStack(alignment: .leading, spacing: 12) {
@@ -523,14 +530,18 @@ struct AddHubView: View {
                         .font(.subheadline)
                         .foregroundStyle(Theme.textPrimary)
                     Button("Paste") {
-                        if let pasted = UIPasteboard.general.string {
+                        if let pasted = UIPasteboard.general.string,
+                           !pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             linkText = pasted.trimmingCharacters(in: .whitespacesAndNewlines)
+                            addNotice = nil
+                        } else {
+                            addNotice = "Clipboard is empty — copy a link first."
                         }
                     }
                     .font(.caption.weight(.bold))
                     .foregroundStyle(Theme.textPrimary)
                     .padding(.horizontal, 14)
-                    .frame(minHeight: 32)
+                    .frame(minHeight: Theme.minTouchTarget)
                     .background(Theme.surfaceColor, in: Capsule())
                     .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
                     .accessibilityLabel("Paste link from clipboard")
@@ -541,7 +552,7 @@ struct AddHubView: View {
                             in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
 
                 Button { submitLink() } label: {
-                    Text("Add to Library  →")
+                    Text("Extract article  →")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(Theme.backgroundColor)
                         .frame(maxWidth: .infinity)
@@ -550,19 +561,33 @@ struct AddHubView: View {
                         .contentShape(Capsule())
                 }
                 .buttonStyle(PressableButtonStyle())
-                .accessibilityLabel("Add link to library")
+                .accessibilityLabel("Extract article from link")
+                if let addNotice {
+                    Text(addNotice)
+                        .font(.caption)
+                        .foregroundStyle(Theme.danger)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
         }
     }
 
     private func submitLink() {
         let trimmed = linkText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            go(.url)
-        } else {
-            appState.pendingAddAction = .link(trimmed)
-            appState.selectedTab = .speak
+        guard !trimmed.isEmpty else {
+            addNotice = "Paste a link first, then tap Extract article."
+            linkFocused = true
+            return
         }
+        let candidate = trimmed.contains("://") ? trimmed : "https://" + trimmed
+        guard let url = URL(string: candidate), url.host != nil else {
+            addNotice = "That doesn't look like a link. Check it and try again."
+            linkFocused = true
+            return
+        }
+        addNotice = nil
+        appState.pendingAddAction = .link(candidate)
+        appState.selectedTab = .speak
     }
 
     private var tileGrid: some View {
@@ -570,8 +595,6 @@ struct AddHubView: View {
                   spacing: 12) {
             tile(icon: "pencil", title: "Paste text", subtitle: "Type or paste") { go(.paste) }
             if DocumentScanView.isAvailable {
-                tile(icon: "doc.viewfinder", title: "Scan page", subtitle: "Camera OCR") { go(.scan) }
-            } else {
                 tile(icon: "doc.viewfinder", title: "Scan page", subtitle: "Camera OCR") { go(.scan) }
             }
             tile(icon: "doc.text", title: "Import file", subtitle: "PDF · EPUB · TXT") { go(.file) }
@@ -597,8 +620,8 @@ struct AddHubView: View {
                     .font(.caption)
                     .foregroundStyle(Theme.textSecondary)
             }
-            .frame(maxWidth: .infinity, minHeight: 92, alignment: .leading)
             .padding(14)
+            .frame(maxWidth: .infinity, minHeight: 92, alignment: .leading)
             .background(Theme.surfaceColor,
                         in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
@@ -638,9 +661,9 @@ struct AddHubView: View {
                         .lineLimit(1)
                 }
                 Spacer(minLength: 0)
-                Image(systemName: "play.fill")
+                Image(systemName: clip.isDownloaded ? "play.fill" : "arrow.down.circle")
                     .font(.caption.weight(.bold))
-                    .foregroundStyle(Theme.accentColor)
+                    .foregroundStyle(Theme.accentText)
                     .accessibilityHidden(true)
             }
             .padding(.horizontal, 16)
@@ -653,6 +676,7 @@ struct AddHubView: View {
         }
         .buttonStyle(PressableButtonStyle())
         .accessibilityLabel("\(clip.displayTitle), \(recentMeta(clip))")
+        .accessibilityHint(clip.isDownloaded ? "Plays this clip" : "Opens Library to regenerate this clip")
     }
 
     private func recentMeta(_ clip: LibraryClip) -> String {
@@ -718,6 +742,7 @@ struct StatsView: View {
     private struct WeekDay: Identifiable {
         let id: Int
         let label: String
+        let fullLabel: String
         let listened: Bool
         let isToday: Bool
         let minutes: Double
@@ -730,12 +755,14 @@ struct StatsView: View {
         let mondayOffset = (weekday + 5) % 7
         let monday = calendar.date(byAdding: .day, value: -mondayOffset, to: today) ?? today
         let labels = ["M", "T", "W", "T", "F", "S", "S"]
+        let fullLabels = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
         return (0..<7).map { offset in
             let date = calendar.date(byAdding: .day, value: offset, to: monday) ?? monday
             let key = Self.dayFormatter.string(from: date)
             return WeekDay(
                 id: offset,
                 label: labels[offset],
+                fullLabel: fullLabels[offset],
                 listened: appState.listeningDays.contains(key),
                 isToday: calendar.isDate(date, inSameDayAs: today),
                 minutes: appState.listeningMinutes(onDayKey: key))
@@ -746,9 +773,7 @@ struct StatsView: View {
     private var totalWords: Int {
         clips.reduce(0) { $0 + $1.text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).count }
     }
-    private var listenedSeconds: Double {
-        clips.reduce(0) { $0 + min($1.lastPosition, $1.durationSeconds ?? $1.lastPosition) }
-    }
+    private var listenedMinutes: Double { appState.totalListeningMinutes }
     private var todayMinutes: Double {
         appState.listeningMinutes(onDayKey: Self.dayFormatter.string(from: Date()))
     }
@@ -769,9 +794,9 @@ struct StatsView: View {
                         streakCard
                         HStack(spacing: 12) {
                             metricCard(label: "Minutes",
-                                       value: "\(Int(listenedSeconds / 60)) min",
+                                       value: "\(Int(listenedMinutes.rounded())) min",
                                        detail: "listened in total")
-                            metricCard(label: "Words",
+                            metricCard(label: "Words in library",
                                        value: totalWords.formatted(),
                                        detail: "\(clips.count) saved \(clips.count == 1 ? "clip" : "clips")")
                         }
@@ -807,7 +832,7 @@ struct StatsView: View {
                     Circle()
                         .stroke(Theme.elevatedColor, lineWidth: 7)
                     Circle()
-                        .trim(from: 0, to: streak == 0 ? 0.02 : min(1, Double(streak) / 14))
+                        .trim(from: 0, to: streak == 0 ? 0 : min(1, Double(streak) / 14))
                         .stroke(Theme.accentColor, style: StrokeStyle(lineWidth: 7, lineCap: .round))
                         .rotationEffect(.degrees(-90))
                     VStack(spacing: 0) {
@@ -832,12 +857,12 @@ struct StatsView: View {
                          : "Listen to anything today to start your streak.")
                         .font(.caption)
                         .foregroundStyle(Theme.textSecondary)
-                    HStack(spacing: 5) {
+                    HStack(spacing: 4) {
                         ForEach(weekDays) { day in
                             ZStack {
                                 Circle()
                                     .fill(day.listened ? Theme.accentColor : Theme.elevatedColor)
-                                    .frame(width: 22, height: 22)
+                                    .frame(width: 20, height: 20)
                                 if day.listened {
                                     Image(systemName: "checkmark")
                                         .font(.system(size: 9, weight: .bold))
@@ -850,7 +875,7 @@ struct StatsView: View {
                             }
                             .overlay(Circle().strokeBorder(
                                 day.isToday ? Theme.textPrimary : Color.clear, lineWidth: 1.25))
-                            .accessibilityLabel("\(day.label)\(day.isToday ? ", today" : "")\(day.listened ? ", listened" : "")")
+                            .accessibilityLabel("\(day.fullLabel)\(day.isToday ? ", today" : "")\(day.listened ? ", listened" : "")")
                         }
                     }
                     .padding(.top, 4)
@@ -872,7 +897,7 @@ struct StatsView: View {
                 .minimumScaleFactor(0.7)
             Text(detail)
                 .font(.caption2.weight(.semibold))
-                .foregroundStyle(Theme.accentColor)
+                .foregroundStyle(Theme.accentText)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)
@@ -894,7 +919,7 @@ struct StatsView: View {
                     Spacer()
                     Text("\(Int((goalFraction * 100).rounded()))%")
                         .font(.subheadline.weight(.bold).monospacedDigit())
-                        .foregroundStyle(Theme.accentColor)
+                        .foregroundStyle(Theme.accentText)
                 }
                 PaperProgressBar(fraction: goalFraction, height: 5)
                 Text(goalText)
@@ -934,16 +959,18 @@ struct StatsView: View {
                     ForEach(weekDays) { day in
                         VStack(spacing: 6) {
                             RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .fill(day.isToday && day.minutes > 0
-                                      ? Theme.accentColor
-                                      : Theme.elevatedColor)
-                                .frame(height: max(10, 64 * CGFloat(day.minutes / maxMinutes)))
+                                .fill(day.minutes > 0 ? Theme.accentColor : Theme.elevatedColor)
+                                .frame(height: day.minutes > 0
+                                       ? max(10, 64 * CGFloat(day.minutes / maxMinutes)) : 4)
+                                .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .strokeBorder(day.isToday ? Theme.textPrimary : Color.clear,
+                                                  lineWidth: 1))
                             Text(day.label)
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(day.isToday ? Theme.textPrimary : Theme.textSecondary)
                         }
                         .frame(maxWidth: .infinity)
-                        .accessibilityLabel("\(day.label): \(Int(day.minutes.rounded())) minutes")
+                        .accessibilityLabel("\(day.fullLabel)\(day.isToday ? ", today" : ""): \(Int(day.minutes.rounded())) minutes")
                     }
                 }
                 .frame(height: 92, alignment: .bottom)
@@ -981,7 +1008,11 @@ struct OnboardingView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     Spacer(minLength: 12)
-                    VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .top) {
+                        VStack(alignment: .leading, spacing: 6) {
+                        Text("POCKETVOICE · WELCOME")
+                            .font(.caption2.weight(.bold)).tracking(1.2)
+                            .foregroundStyle(Theme.accentText)
                         Text("PocketVoice")
                             .font(Theme.titleFont(.largeTitle))
                             .foregroundStyle(Theme.textPrimary)
@@ -989,6 +1020,9 @@ struct OnboardingView: View {
                              + "Share an article, tap Listen, done.")
                             .font(.subheadline)
                             .foregroundStyle(Theme.textSecondary)
+                        }
+                        Spacer()
+                        AppearanceToggleButton()
                     }
 
                     sampleCard
@@ -1072,10 +1106,10 @@ struct OnboardingView: View {
                     notificationsAsked = true
                 }
                 .font(.subheadline.weight(.semibold))
-                .foregroundStyle(notificationsAsked ? Theme.textSecondary : Theme.accentColor)
+                .foregroundStyle(notificationsAsked ? Theme.textSecondary : Theme.accentText)
                 .frame(minWidth: 64, minHeight: Theme.minTouchTarget)
                 .disabled(notificationsAsked)
-                .accessibilityLabel("Allow notifications when speech is ready")
+                .accessibilityLabel(notificationsAsked ? "Notifications choice saved" : "Allow notifications when speech is ready")
             }
         }
     }
@@ -1131,14 +1165,12 @@ struct OnboardingView: View {
         Card(style: .standard) {
             VStack(alignment: .leading, spacing: 10) {
                 if !appState.engine.isReady {
-                    Picker("Model size", selection: Binding(
-                        get: { appState.engine.precision },
-                        set: { newValue in Task { await appState.engine.setPrecision(newValue) } }
-                    )) {
-                        Text("Compact ~550 MB").tag(TTSEngine.ModelPrecision.compact)
-                        Text("Full ~767 MB").tag(TTSEngine.ModelPrecision.full)
-                    }
-                    .pickerStyle(.segmented)
+                    PaperSegmentedPicker(
+                        options: [(value: TTSEngine.ModelPrecision.compact, title: "Compact ~550 MB", systemImage: String?.none),
+                                  (value: TTSEngine.ModelPrecision.full, title: "Full ~767 MB", systemImage: String?.none)],
+                        selection: Binding(
+                            get: { appState.engine.precision },
+                            set: { newValue in Task { await appState.engine.setPrecision(newValue) } }))
                     .disabled(appState.engine.modelState == .loading)
                     Text("Compact (int8) is recommended — smaller download, less RAM.")
                         .font(.caption).foregroundStyle(Theme.textSecondary)
@@ -1246,7 +1278,7 @@ struct ModelStatusView: View {
                     Spacer()
                     Button("Load") { Task { await appState.engine.prepare() } }
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Theme.accentColor)
+                        .foregroundStyle(Theme.accentText)
                         .frame(minWidth: 44, minHeight: Theme.minTouchTarget)
                 }
             }
@@ -1275,7 +1307,7 @@ struct ModelStatusView: View {
                     }
                 }
             }
-            .accessibilityElement(children: .combine)
+            .accessibilityElement(children: .contain)
         case .loading:
             Card(style: .standard, padding: 14) {
                 HStack(spacing: 12) {
@@ -1292,8 +1324,7 @@ struct ModelStatusView: View {
                         .frame(minHeight: Theme.minTouchTarget)
                 }
             }
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel("Loading on-device model.")
+            .accessibilityElement(children: .contain)
         case .failed(let message):
             Card(style: .standard, padding: 14) {
                 HStack(spacing: 12) {

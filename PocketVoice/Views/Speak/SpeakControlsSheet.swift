@@ -27,14 +27,12 @@ struct SpeakControlsSheet: View {
                         Card {
                             VStack(alignment: .leading, spacing: 12) {
                                 SectionTitle(title: "Listening mode",
-                                             subtitle: "Retunes the reader: chrome, highlight, pace and sleep.")
-                                Picker("Listening mode", selection: $listeningModeRaw) {
-                                    ForEach(ListeningMode.allCases) { mode in
-                                        Label(mode.title, systemImage: mode.systemImage)
-                                            .tag(mode.rawValue)
-                                    }
-                                }
-                                .pickerStyle(.segmented)
+                                             subtitle: "Applies next time you open the reader: chrome, highlight, pace and sleep.")
+                                PaperSegmentedPicker(
+                                    options: ListeningMode.allCases.map {
+                                        (value: $0.rawValue, title: $0.title, systemImage: $0.systemImage)
+                                    },
+                                    selection: $listeningModeRaw)
                                 Text((ListeningMode(rawValue: listeningModeRaw) ?? .focus).detail)
                                     .font(.caption)
                                     .foregroundStyle(Theme.textSecondary)
@@ -47,35 +45,25 @@ struct SpeakControlsSheet: View {
                                     Text("Expressiveness")
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(Theme.secondaryText(for: colorScheme))
-                                    Picker(
-                                        "Expressiveness",
+                                    PaperSegmentedPicker(
+                                        options: TTSEngine.Expressiveness.allCases.map {
+                                            (value: $0, title: $0.title, systemImage: String?.none)
+                                        },
                                         selection: Binding(
                                             get: { appState.engine.expressiveness },
-                                            set: { appState.engine.expressiveness = $0 }
-                                        )
-                                    ) {
-                                        ForEach(TTSEngine.Expressiveness.allCases) { option in
-                                            Text(option.title).tag(option)
-                                        }
-                                    }
-                                    .pickerStyle(.segmented)
+                                            set: { appState.engine.expressiveness = $0 }))
                                 }
                                 VStack(alignment: .leading, spacing: 6) {
                                     Text("Studio voice polish (on save)")
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(Theme.secondaryText(for: colorScheme))
-                                    Picker(
-                                        "Voice polish",
+                                    PaperSegmentedPicker(
+                                        options: VoicePolishPreset.allCases.map {
+                                            (value: $0, title: $0.title, systemImage: String?.none)
+                                        },
                                         selection: Binding(
                                             get: { VoicePolishPreset(rawValue: voicePolishRaw) ?? .natural },
-                                            set: { voicePolishRaw = $0.rawValue }
-                                        )
-                                    ) {
-                                        ForEach(VoicePolishPreset.allCases) { option in
-                                            Text(option.title).tag(option)
-                                        }
-                                    }
-                                    .pickerStyle(.segmented)
+                                            set: { voicePolishRaw = $0.rawValue }))
                                 }
                                 Toggle(isOn: $streamWhileGenerating) {
                                     Label("Stream live while generating", systemImage: "dot.radiowaves.left.and.right")
@@ -96,13 +84,16 @@ struct SpeakControlsSheet: View {
                                             voicePitch = 0.0
                                         }
                                         .font(.caption.weight(.semibold))
-                                        .foregroundStyle(accent)
+                                        .foregroundStyle(Theme.accentText)
+                                        .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
                                     }
                                 }
                                 HStack {
-                                    Text("Speed").font(.subheadline)
+                                    Text("Generation speed").font(.subheadline).foregroundStyle(Theme.textPrimary)
                                     Slider(value: $voiceSpeed, in: 0.5...2, step: 0.05)
                                         .tint(accent)
+                                        .accessibilityLabel("Generation speed")
+                                        .accessibilityValue(PocketFormatters.speed(Float(voiceSpeed)))
                                     Text(PocketFormatters.speed(Float(voiceSpeed)))
                                         .font(.caption.monospacedDigit().weight(.semibold))
                                         .frame(width: 52, alignment: .trailing)
@@ -111,6 +102,8 @@ struct SpeakControlsSheet: View {
                                     Text("Pitch").font(.subheadline)
                                     Slider(value: $voicePitch, in: -6...6, step: 1)
                                         .tint(accent)
+                                        .accessibilityLabel("Pitch")
+                                        .accessibilityValue(voicePitch == 0 ? "Normal" : String(format: "%+.0f semitones", voicePitch))
                                     Text(voicePitch == 0 ? "Normal" : String(format: "%+.0f st", voicePitch))
                                         .font(.caption.monospacedDigit().weight(.semibold))
                                         .frame(width: 52, alignment: .trailing)
@@ -127,7 +120,7 @@ struct SpeakControlsSheet: View {
                                 .tint(accent)
                                 if dialogueMode {
                                     Menu {
-                                        ForEach(PresetVoices.all) { voice in
+                                        ForEach(PresetVoices.all.filter { voiceKeyProvider($0) != voiceKeyProvider(appState.selectedVoice) }) { voice in
                                             Button {
                                                 dialogueVoiceKey = voiceKeyProvider(voice)
                                             } label: {
@@ -140,7 +133,7 @@ struct SpeakControlsSheet: View {
                                         }
                                         if !appState.voiceStore.clonedVoices.isEmpty {
                                             Section("My cloned voices") {
-                                                ForEach(appState.voiceStore.clonedVoices) { voice in
+                                                ForEach(appState.voiceStore.clonedVoices.filter { voiceKeyProvider($0) != voiceKeyProvider(appState.selectedVoice) }) { voice in
                                                     Button {
                                                         dialogueVoiceKey = voiceKeyProvider(voice)
                                                     } label: {
@@ -165,6 +158,12 @@ struct SpeakControlsSheet: View {
                                                 .font(.caption2.weight(.semibold))
                                                 .foregroundStyle(Theme.secondaryText(for: colorScheme))
                                         }
+                                    }
+                                    .frame(minHeight: Theme.minTouchTarget)
+                                    if voiceKeyProvider(resolvedDialogueVoice) == voiceKeyProvider(appState.selectedVoice) {
+                                        Text("Choose a different second voice — dialogue needs two distinct voices.")
+                                            .font(.caption)
+                                            .foregroundStyle(Theme.danger)
                                     }
                                     Text("Label lines “A: …” and “B: …”, or paragraphs alternate automatically.")
                                         .font(.caption)
@@ -196,10 +195,11 @@ struct SpeakControlsSheet: View {
                             }
                         }
                     }
-                    .padding(18)
+                    .padding(.horizontal, Theme.screenMargin)
+                    .padding(.vertical, 18)
                 }
             }
-            .navigationTitle("Voice & Audio")
+            .navigationTitle("Controls")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
