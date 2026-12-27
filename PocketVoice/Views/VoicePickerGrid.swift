@@ -160,48 +160,32 @@ struct VoicePickerGrid: View {
     // MARK: - Search + language
 
     private var searchRow: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(Theme.textSecondary)
-                TextField("Search voices", text: $searchText)
-                    .font(.body)
-                    .foregroundStyle(Theme.textPrimary)
-                    .accessibilityLabel("Search voices")
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .submitLabel(.search)
-                if !searchText.isEmpty {
-                    Button {
-                        searchText = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(Theme.textSecondary)
-                            .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("Clear search")
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(Theme.textSecondary)
+            TextField("Search voices", text: $searchText)
+                .font(.body)
+                .foregroundStyle(Theme.textPrimary)
+                .accessibilityLabel("Search voices")
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.search)
+            if !searchText.isEmpty {
+                Button {
+                    searchText = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(Theme.textSecondary)
+                        .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
+                        .contentShape(Rectangle())
                 }
+                .accessibilityLabel("Clear search")
             }
-            .padding(.horizontal, 14)
-            .frame(minHeight: 46)
-            .background(Theme.surfaceColor, in: Capsule())
-            .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
-
-            // English-only today: a label, not a dead menu.
-            HStack(spacing: 6) {
-                Image(systemName: "globe")
-                Text("English")
-                    .font(.body.weight(.semibold))
-            }
-            .padding(.horizontal, 14)
-            .frame(minHeight: 46)
-            .background(Theme.elevatedColor, in: Capsule())
-            .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
-            .foregroundStyle(Theme.textPrimary)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("Language, English. Only English voices are available")
         }
+        .padding(.horizontal, 14)
+        .frame(minHeight: 46)
+        .background(Theme.surfaceColor, in: Capsule())
+        .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
     }
 
     // MARK: - Header
@@ -215,8 +199,18 @@ struct VoicePickerGrid: View {
                     .accessibilityAddTraits(.isHeader)
             }
             Spacer()
-            Button {
-                favouritesOnly.toggle()
+            Menu {
+                Button {
+                    favouritesOnly.toggle()
+                } label: {
+                    if favouritesOnly {
+                        Label("Favourites only", systemImage: "checkmark")
+                    } else {
+                        Label("Favourites only", systemImage: "heart")
+                    }
+                }
+                Divider()
+                Text("Language: English only")
             } label: {
                 Image(systemName: favouritesOnly ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
                     .font(.title3)
@@ -224,8 +218,8 @@ struct VoicePickerGrid: View {
                     .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
                     .contentShape(Rectangle())
             }
-            .accessibilityLabel("Favourites only")
-            .accessibilityValue(favouritesOnly ? "On" : "Off")
+            .accessibilityLabel("Filter voices")
+            .accessibilityValue(favouritesOnly ? "Favourites only" : "All English voices")
 
             HStack(spacing: 2) {
                 layoutButton(.carousel, systemImage: "circle.circle", label: "Orb carousel layout")
@@ -301,6 +295,17 @@ struct VoicePickerGrid: View {
                 previewBadge(voice, state: state, size: 36)
                     .offset(x: 6, y: 6)
             }
+            .overlay(alignment: .topLeading) {
+                if appState.voiceStore.isFavourite(voice) {
+                    Image(systemName: "heart.fill")
+                        .font(.caption)
+                        .foregroundStyle(Theme.accentText)
+                        .padding(5)
+                        .background(Theme.surfaceColor, in: Circle())
+                        .offset(x: -4, y: -4)
+                        .accessibilityHidden(true)
+                }
+            }
             Button { handleSelect(voice) } label: {
                 VStack(spacing: 2) {
                     Text(voice.name)
@@ -337,12 +342,12 @@ struct VoicePickerGrid: View {
                         .foregroundStyle(Theme.accentColor)
                 }
                 VStack(spacing: 2) {
-                    Text("Add custom voice")
+                    Text("Add voice")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(Theme.textPrimary)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.center)
-                    Text("Clone your voice")
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                    Text("Clone or import")
                         .font(.caption)
                         .foregroundStyle(Theme.textSecondary)
                         .lineLimit(1)
@@ -716,20 +721,36 @@ struct VoicePickerGrid: View {
                 Spacer(minLength: 0)
             }
             HStack(spacing: 8) {
+                let key = voice.map { previewKey(for: $0) }
+                let isLoading = key != nil && synthesizingKey == key
+                let isPlaying = key != nil && appState.player.playingKey == key && appState.player.isPlaying
                 Button {
-                    if let voice { startPreview(voice, key: previewKey(for: voice)) }
+                    guard let voice else { return }
+                    if isLoading || isPlaying {
+                        stopPreview()
+                    } else if let key {
+                        startPreview(voice, key: key)
+                    }
                 } label: {
-                    Label("Play \(label)", systemImage: "play.fill")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Theme.textPrimary)
-                        .frame(maxWidth: .infinity, minHeight: Theme.minTouchTarget)
-                        .background(Theme.elevatedColor, in: Capsule())
-                        .contentShape(Capsule())
+                    HStack(spacing: 5) {
+                        if isLoading {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: isPlaying ? "stop.fill" : "play.fill")
+                        }
+                        Text(isPlaying ? "Stop \(label)" : (isLoading ? "Loading…" : "Play \(label)"))
+                            .lineLimit(1)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(isPlaying ? Theme.onAccent : Theme.textPrimary)
+                    .frame(maxWidth: .infinity, minHeight: Theme.minTouchTarget)
+                    .background(isPlaying ? Theme.accentColor : Theme.elevatedColor, in: Capsule())
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .disabled(voice == nil)
                 .opacity(voice == nil ? 0.45 : 1)
-                .accessibilityLabel(voice == nil ? "Play voice \(label)" : "Play voice \(label), \(voice!.name)")
+                .accessibilityLabel(voice == nil ? "Play voice \(label)" : (isPlaying ? "Stop voice \(label), \(voice!.name)" : "Play voice \(label), \(voice!.name)"))
                 Button {
                     if let voice {
                         compareMode = false

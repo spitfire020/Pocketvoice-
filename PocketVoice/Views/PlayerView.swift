@@ -384,7 +384,7 @@ struct PlayerView: View {
                 if abs(appState.player.playbackRate - 1.0) > 0.01 {
                     StatusPill(title: PocketFormatters.speed(appState.player.playbackRate))
                 }
-                if appState.player.sleepTimerEndsAt != nil {
+                if appState.player.isSleepTimerActive {
                     StatusPill(title: sleepLabel, systemImage: "moon.zzz.fill")
                 }
             }
@@ -518,7 +518,7 @@ struct PlayerView: View {
 
     private func utilityDock(accent: Color) -> some View {
         let speedActive = abs(appState.player.playbackRate - 1.0) > 0.01
-        let sleepActive = appState.player.sleepTimerEndsAt != nil || !appState.player.queue.isEmpty
+        let sleepActive = appState.player.isSleepTimerActive || !appState.player.queue.isEmpty
         let tileShape = RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
 
         return HStack(spacing: 8) {
@@ -548,8 +548,8 @@ struct PlayerView: View {
                 showQueueAndSleepSheet = true
             } label: {
                 dockTileLabel(
-                    title: appState.player.sleepTimerEndsAt != nil ? sleepLabel : "Queue",
-                    systemImage: appState.player.sleepTimerEndsAt != nil ? "moon.zzz.fill" : "list.bullet",
+                    title: appState.player.isSleepTimerActive ? sleepLabel : "Queue",
+                    systemImage: appState.player.isSleepTimerActive ? "moon.zzz.fill" : "list.bullet",
                     isActive: sleepActive,
                     accent: accent,
                     shape: tileShape
@@ -684,30 +684,55 @@ struct PlayerView: View {
                                         .font(.system(.title3, design: .serif).weight(.semibold))
                                         .foregroundStyle(Theme.textPrimary)
                                     Spacer()
-                                    if appState.player.sleepTimerEndsAt != nil {
+                                    if appState.player.isSleepTimerActive {
                                         StatusPill(title: sleepLabel, systemImage: "timer", tint: accent)
                                     }
                                 }
                                 let options: [Int?] = [nil, 5, 10, 15, 30, 45, 60]
+                                let activeMinutes: Int? = {
+                                    guard let ends = appState.player.sleepTimerEndsAt else { return nil }
+                                    let remainingMins = ends.timeIntervalSinceNow / 60
+                                    return [5, 10, 15, 30, 45, 60].min(by: { abs(Double($0) - remainingMins) < abs(Double($1) - remainingMins) })
+                                }()
                                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 68), spacing: 8)], spacing: 8) {
                                     ForEach(Array(options.enumerated()), id: \.offset) { _, mins in
-                                        let isOff = mins == nil && appState.player.sleepTimerEndsAt == nil
+                                        let isSelected = (mins == nil && !appState.player.isSleepTimerActive)
+                                            || (mins != nil && !appState.player.sleepAtEndOfClip && activeMinutes == mins)
                                         Button {
                                             appState.player.setSleepTimer(minutes: mins)
                                             if let mins {
                                                 AccessibilityAnnouncer.announce("Sleep timer set for \(mins) minutes")
+                                            } else {
+                                                AccessibilityAnnouncer.announce("Sleep timer off")
                                             }
                                         } label: {
                                             Text(mins.map { "\($0)m" } ?? "Off")
                                                 .font(.caption.weight(.semibold).monospacedDigit())
-                                                .foregroundStyle(isOff ? Theme.onAccent : Theme.textPrimary)
+                                                .foregroundStyle(isSelected ? Theme.onAccent : Theme.textPrimary)
                                                 .frame(maxWidth: .infinity, minHeight: 38)
-                                                .background(isOff ? accent : Theme.elevatedColor, in: Capsule())
+                                                .background(isSelected ? accent : Theme.elevatedColor, in: Capsule())
                                                 .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
                                         }
                                         .buttonStyle(.plain)
                                     }
                                 }
+                                Button {
+                                    let nextState = !appState.player.sleepAtEndOfClip
+                                    appState.player.setSleepAtEndOfClip(nextState)
+                                    AccessibilityAnnouncer.announce(nextState ? "Sleep timer set for end of clip" : "Sleep timer off")
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: appState.player.sleepAtEndOfClip ? "checkmark.circle.fill" : "stop.circle")
+                                            .font(.caption.weight(.semibold))
+                                        Text("End of chapter / clip")
+                                            .font(.caption.weight(.semibold))
+                                    }
+                                    .foregroundStyle(appState.player.sleepAtEndOfClip ? Theme.onAccent : Theme.textPrimary)
+                                    .frame(maxWidth: .infinity, minHeight: 40)
+                                    .background(appState.player.sleepAtEndOfClip ? accent : Theme.elevatedColor, in: Capsule())
+                                    .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                                }
+                                .buttonStyle(.plain)
                             }
                         }
 
@@ -940,6 +965,9 @@ struct PlayerView: View {
     }
 
     private var sleepLabel: String {
+        if appState.player.sleepAtEndOfClip {
+            return "End of clip"
+        }
         if let ends = appState.player.sleepTimerEndsAt {
             let seconds = ends.timeIntervalSinceNow
             if seconds <= 0 { return "0:00" }

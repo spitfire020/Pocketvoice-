@@ -279,6 +279,12 @@ final class AppState {
         listeningDays = Set(UserDefaults.standard.stringArray(forKey: Self.listeningDaysKey) ?? [])
         listeningSecondsByDay = UserDefaults.standard.dictionary(forKey: Self.listeningSecondsKey) as? [String: Double] ?? [:]
 
+        let initialTuning = voiceStore.tuning(for: selectedVoice)
+        player.playbackRate = initialTuning.pace
+        if let exp = TTSEngine.Expressiveness(rawValue: initialTuning.stylePresetRaw) {
+            engine.expressiveness = exp
+        }
+
         engine.pronunciationTransform = { [weak self] raw in
             guard let self else { return raw }
             let perVoice = self.voiceStore.applyVoicePronunciations(to: raw, voiceKey: self.selectedVoiceKey)
@@ -633,8 +639,9 @@ final class AppState {
 
     func select(_ voice: VoiceProfile) {
         selectedVoiceKey = voice.presetID ?? voice.id.uuidString
-        let presetRaw = voiceStore.tuning(for: voice).stylePresetRaw
-        if let exp = TTSEngine.Expressiveness(rawValue: presetRaw) {
+        let tuning = voiceStore.tuning(for: voice)
+        player.playbackRate = tuning.pace
+        if let exp = TTSEngine.Expressiveness(rawValue: tuning.stylePresetRaw) {
             engine.expressiveness = exp
         }
     }

@@ -738,10 +738,26 @@ struct VoiceAvatar: View {
     var isCloned = false
     var isPlaceholder = false
 
+    private static let presetMonograms: [String: String] = [
+        "alba": "AL", "anna": "AN", "azelma": "AZ",
+        "charles": "CH", "eponine": "EP", "eve": "EV",
+        "fantine": "FA", "george": "GE", "jane": "JN",
+        "javert": "JV", "marius": "MR", "mary": "MY",
+        "michael": "MI", "paul": "PA", "vera": "VE",
+    ]
+
     private var initials: String {
         if isPlaceholder { return "" }
-        return name.split(separator: " ").prefix(2).compactMap { $0.first }
-            .map(String.init).joined().uppercased()
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let mapped = Self.presetMonograms[trimmed.lowercased()] {
+            return mapped
+        }
+        let words = trimmed.split(separator: " ")
+        if words.count >= 2 {
+            return words.prefix(2).compactMap { $0.first }
+                .map(String.init).joined().uppercased()
+        }
+        return String(trimmed.prefix(2)).uppercased()
     }
 
     var body: some View {
@@ -756,7 +772,7 @@ struct VoiceAvatar: View {
                     .foregroundStyle(Theme.textSecondary)
             } else {
                 Text(initials.isEmpty ? "?" : initials)
-                    .font(.system(size: size * 0.34, weight: .semibold, design: .serif))
+                    .font(.system(size: size * 0.32, weight: .semibold, design: .serif))
                     .foregroundStyle(Theme.onCover)
             }
             if isCloned && !isPlaceholder {

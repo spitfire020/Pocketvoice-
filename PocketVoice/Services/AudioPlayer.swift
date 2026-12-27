@@ -66,6 +66,8 @@ final class AudioPlayer: NSObject {
         }
     }
     private(set) var sleepTimerEndsAt: Date?
+    private(set) var sleepAtEndOfClip = false
+    var isSleepTimerActive: Bool { sleepTimerEndsAt != nil || sleepAtEndOfClip }
     /// Estimated sentence start times (weighted by sentence length and punctuation),
     /// set when the clip text is known; enables prev/next-sentence seek.
     private(set) var sentenceStartTimes: [TimeInterval] = []
@@ -491,7 +493,14 @@ final class AudioPlayer: NSObject {
             onPositionUpdate?(key, 0, true)
             onClipFinished?(key)
         }
-        if queue.isEmpty { stop(persistPosition: false) } else { playNextInQueue() }
+        if sleepAtEndOfClip {
+            sleepAtEndOfClip = false
+            stop(persistPosition: false)
+        } else if queue.isEmpty {
+            stop(persistPosition: false)
+        } else {
+            playNextInQueue()
+        }
     }
 
     func resume() {
@@ -725,6 +734,7 @@ final class AudioPlayer: NSObject {
         sleepTimer?.invalidate()
         sleepTimer = nil
         sleepTimerEndsAt = nil
+        sleepAtEndOfClip = false
         player?.volume = 1
         engine?.mainMixerNode.outputVolume = 1
         guard let minutes else { return }
@@ -737,6 +747,15 @@ final class AudioPlayer: NSObject {
                 self.pause()
                 self.setSleepTimer(minutes: nil)
             }
+        }
+    }
+
+    func setSleepAtEndOfClip(_ enabled: Bool) {
+        if enabled {
+            setSleepTimer(minutes: nil)
+            sleepAtEndOfClip = true
+        } else {
+            sleepAtEndOfClip = false
         }
     }
 
@@ -915,7 +934,7 @@ final class AudioPlayer: NSObject {
         center.pauseCommand.isEnabled = true
         center.togglePlayPauseCommand.isEnabled = true
         center.nextTrackCommand.isEnabled = readerActive || !queue.isEmpty
-        center.previousTrackCommand.isEnabled = readerActive
+        center.previousTrackCommand.isEnabled = readerActive || player != nil || engine != nil
         center.skipForwardCommand.isEnabled = readerActive || player != nil || engine != nil
         center.skipBackwardCommand.isEnabled = readerActive || player != nil || engine != nil
         center.changePlaybackPositionCommand.isEnabled =
@@ -923,7 +942,7 @@ final class AudioPlayer: NSObject {
         center.changePlaybackRateCommand.isEnabled =
             readerActive || player != nil || engine != nil
         center.changePlaybackRateCommand.supportedPlaybackRates =
-            [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0].map { NSNumber(value: $0) }
+            [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 3.5, 4.0].map { NSNumber(value: $0) }
     }
 
     private func updateNowPlayingInfo() {
@@ -1098,7 +1117,10 @@ extension AudioPlayer: AVAudioPlayerDelegate {
                 self.onPositionUpdate?(key, 0, true)
                 self.onClipFinished?(key)
             }
-            if self.queue.isEmpty {
+            if self.sleepAtEndOfClip {
+                self.sleepAtEndOfClip = false
+                self.stop(persistPosition: false)
+            } else if self.queue.isEmpty {
                 self.stop(persistPosition: false)
             } else {
                 self.playNextInQueue()
