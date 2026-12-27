@@ -127,7 +127,7 @@ struct ImportHostModifier: ViewModifier {
 /// Compact sheet for entering a web article / podcast URL to extract straight into Library.
 private struct URLImportSheet: View {
     @Environment(AppState.self) private var appState
-    @Environment(.dismiss) private var dismiss
+    @Environment(\.dismiss) private var dismiss
 
     @State private var urlText: String
     @FocusState private var focusedField: SpeakFocusField?

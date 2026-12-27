@@ -4,7 +4,7 @@ import SwiftUI
 /// import or add content into Library without routing through a Create tab.
 struct AddToLibrarySheet: View {
     @Environment(AppState.self) private var appState
-    @Environment(.dismiss) private var dismiss
+    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
