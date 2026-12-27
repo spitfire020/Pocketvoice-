@@ -282,6 +282,7 @@ final class LiveReaderPlayer {
         isFinished = false
         if hadActiveSession {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            NowPlayingActivity.shared.end()
             if deactivateSession {
                 try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             }
@@ -1083,6 +1084,23 @@ final class LiveReaderPlayer {
 
     private func updateNowPlaying() {
         guard !sentences.isEmpty else { return }
+        let currentChapterTitle: String?
+        if !sessionText.isEmpty, totalDuration.isFinite, totalDuration > 0 {
+            let fraction = min(1.0, max(0.0, elapsedDuration / totalDuration))
+            currentChapterTitle = DocumentNavigation.chapters(in: sessionText)
+                .last(where: { $0.fraction <= fraction })?.title
+        } else {
+            currentChapterTitle = nil
+        }
+        NowPlayingActivity.shared.update(
+            title: title,
+            isPlaying: isPlaying,
+            elapsed: elapsedDuration,
+            duration: totalDuration,
+            clipKey: "live-reader",
+            subtitle: settings?.voice.name ?? "Pocket Reader",
+            chapterTitle: currentChapterTitle
+        )
         MPNowPlayingInfoCenter.default().nowPlayingInfo = [
             MPMediaItemPropertyTitle: title,
             MPMediaItemPropertyArtist: settings?.voice.name ?? "Pocket Reader",

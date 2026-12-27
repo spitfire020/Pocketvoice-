@@ -11,6 +11,8 @@ struct VoicesView: View {
     @State private var segment: Segment = .voices
     @State private var voiceToDelete: VoiceProfile?
     @State private var studioVoice: VoiceProfile?
+    @State private var isPreviewingActive = false
+    @State private var activePreviewTask: Task<Void, Never>?
 
     var body: some View {
         NavigationStack {
@@ -63,6 +65,11 @@ struct VoicesView: View {
             }
             .navigationTitle(segment == .voices ? "Voices" : "Phrases")
             .toolbar(.hidden, for: .navigationBar)
+            .onDisappear {
+                activePreviewTask?.cancel()
+                activePreviewTask = nil
+                isPreviewingActive = false
+            }
             .sheet(item: $studioVoice) { voice in
                 VoiceStudioSheet(voice: voice) { updated in
                     studioVoice = updated
@@ -100,8 +107,11 @@ struct VoicesView: View {
         let active = appState.selectedVoice
         let tuning = appState.voiceStore.tuning(for: active)
         let styleTitle = TTSEngine.Expressiveness(rawValue: tuning.stylePresetRaw)?.title ?? "Natural"
+        let wordCount = tuning.pronunciations.count
+        let previewKey = "voice-preview-\(active.presetID ?? active.id.uuidString)"
+        let isPlayingActive = appState.player.playingKey == previewKey && appState.player.isPlaying
         return Card(style: .hero, padding: 14) {
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 VoiceAvatar(name: active.name, size: 46, isCloned: active.isCloned)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("ACTIVE NARRATOR")
@@ -111,12 +121,35 @@ struct VoicesView: View {
                         .font(.system(.headline, design: .serif).weight(.semibold))
                         .foregroundStyle(Theme.textPrimary)
                         .lineLimit(1)
-                    Text("\(styleTitle) · \(String(format: "%.2f×", tuning.pace)) · \(tuning.pronunciations.count) custom words")
+                    Text("\(styleTitle) · \(PocketFormatters.speed(tuning.pace)) · \(wordCount) \(wordCount == 1 ? "word" : "words")")
                         .font(.caption)
                         .foregroundStyle(Theme.textSecondary)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.88)
                 }
                 Spacer(minLength: 4)
+                Button {
+                    toggleActivePreview(for: active, key: previewKey)
+                } label: {
+                    ZStack {
+                        Circle()
+                            .fill(isPlayingActive ? Theme.accentColor : Theme.elevatedColor)
+                            .frame(width: 38, height: 38)
+                            .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                        if isPreviewingActive {
+                            ProgressView().controlSize(.small).tint(Theme.accentText)
+                        } else {
+                            Image(systemName: isPlayingActive ? "stop.fill" : "play.fill")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(isPlayingActive ? Theme.onAccent : Theme.accentText)
+                                .offset(x: isPlayingActive ? 0 : 1)
+                        }
+                    }
+                    .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
+                    .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isPlayingActive ? "Stop preview of \(active.name)" : "Play sample of \(active.name)")
                 Button {
                     studioVoice = active
                 } label: {
@@ -129,6 +162,42 @@ struct VoicesView: View {
                 }
                 .buttonStyle(PressableButtonStyle())
                 .accessibilityLabel("Open Voice Studio for \(active.name)")
+            }
+        }
+    }
+
+    private func toggleActivePreview(for voice: VoiceProfile, key: String) {
+        if isPreviewingActive || (appState.player.playingKey == key && appState.player.isPlaying) {
+            activePreviewTask?.cancel()
+            activePreviewTask = nil
+            isPreviewingActive = false
+            if appState.player.playingKey == key {
+                appState.player.stop()
+            }
+            return
+        }
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        let dir = caches.appendingPathComponent("VoicePreviews", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        AppDirectories.excludeFromBackup(dir)
+        let cacheURL = dir.appendingPathComponent("\(key).wav")
+        let sentence = "Hello! This is how I sound reading your text aloud."
+        if FileManager.default.fileExists(atPath: cacheURL.path) {
+            appState.player.play(url: cacheURL, key: key, title: "\(voice.name) preview", text: sentence)
+            if appState.player.playingKey == key && appState.player.isPlaying {
+                return
+            }
+        }
+        isPreviewingActive = true
+        activePreviewTask = Task { @MainActor in
+            defer { isPreviewingActive = false }
+            do {
+                let wav = try await appState.engine.synthesize(text: sentence, voice: voice)
+                try Task.checkCancellation()
+                try wav.write(to: cacheURL, options: .atomic)
+                appState.player.play(url: cacheURL, key: key, title: "\(voice.name) preview", text: sentence)
+            } catch {
+                return
             }
         }
     }
@@ -237,6 +306,9 @@ private struct VoiceStudioSheet: View {
                     VoiceStore.favouriteKey(for: $0) != VoiceStore.favouriteKey(for: voice)
                 }) ?? PresetVoices.defaultVoice
             }
+            .onDisappear {
+                commitNameIfChanged()
+            }
             .sheet(isPresented: $showReplaceSample) {
                 CloneView(replacingVoice: voice) { updated in
                     showReplaceSample = false
@@ -305,7 +377,7 @@ private struct VoiceStudioSheet: View {
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(Theme.textPrimary)
                         Spacer()
-                        Text(String(format: "%.2f×", tuning.pace))
+                        Text(PocketFormatters.speed(tuning.pace))
                             .font(.caption.monospacedDigit().weight(.bold))
                             .foregroundStyle(Theme.accentText)
                     }
@@ -315,6 +387,9 @@ private struct VoiceStudioSheet: View {
                             set: { newVal in
                                 tuning.pace = Float(newVal)
                                 appState.voiceStore.setTuning(tuning, for: voice)
+                                if appState.isSelected(voice) {
+                                    appState.player.playbackRate = tuning.pace
+                                }
                             }
                         ),
                         in: 0.7...1.5,
@@ -327,7 +402,13 @@ private struct VoiceStudioSheet: View {
     }
 
     private var abPreviewCard: some View {
-        Card(style: .standard, padding: 16) {
+        let isPlayingA = appState.player.playingKey == "studio-preview-a" && appState.player.isPlaying
+        let isPlayingB = appState.player.playingKey == "studio-preview-b" && appState.player.isPlaying
+        let voiceKey = VoiceStore.favouriteKey(for: voice)
+        let compareCandidates = appState.voiceStore.allVoices.filter {
+            VoiceStore.favouriteKey(for: $0) != voiceKey
+        }
+        return Card(style: .standard, padding: 16) {
             VStack(alignment: .leading, spacing: 10) {
                 SectionTitle(title: "A/B audition preview")
                 TextField("Test sentence…", text: $sampleText, axis: .vertical)
@@ -335,12 +416,16 @@ private struct VoiceStudioSheet: View {
                     .paperField()
                 HStack(spacing: 10) {
                     Button {
-                        Task { await preview(target: voice, isA: true) }
+                        if isPlayingA {
+                            appState.player.stop()
+                        } else {
+                            Task { await preview(target: voice, isA: true) }
+                        }
                     } label: {
                         HStack(spacing: 6) {
-                            if isPreviewingA { ProgressView().controlSize(.small) }
-                            else { Image(systemName: "play.fill") }
-                            Text("A · \(voice.name)")
+                            if isPreviewingA { ProgressView().controlSize(.small).tint(Theme.onAccent) }
+                            else { Image(systemName: isPlayingA ? "stop.fill" : "play.fill") }
+                            Text(isPlayingA ? "Stop A" : "A · \(voice.name)")
                                 .lineLimit(1)
                         }
                         .font(.caption.weight(.semibold))
@@ -350,35 +435,60 @@ private struct VoiceStudioSheet: View {
                     }
                     .buttonStyle(PressableButtonStyle())
                     .disabled(isPreviewingA || isPreviewingB)
+                    .accessibilityLabel(isPlayingA ? "Stop preview A" : "Play preview A, \(voice.name)")
 
                     Menu {
-                        ForEach(appState.voiceStore.allVoices) { candidate in
-                            Button(candidate.name) {
+                        ForEach(compareCandidates) { candidate in
+                            Button {
                                 compareVoice = candidate
+                            } label: {
+                                if VoiceStore.favouriteKey(for: candidate) == VoiceStore.favouriteKey(for: compareVoice) {
+                                    Label(candidate.name, systemImage: "checkmark")
+                                } else {
+                                    Text(candidate.name)
+                                }
                             }
                         }
                     } label: {
-                        Text("B: \(compareVoice.name)")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Theme.textPrimary)
-                            .padding(.horizontal, 10)
-                            .frame(minHeight: 42)
-                            .background(Theme.elevatedColor, in: Capsule())
+                        HStack(spacing: 4) {
+                            Text("B: \(compareVoice.name)")
+                                .lineLimit(1)
+                            Image(systemName: "chevron.down")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 42)
+                        .background(Theme.elevatedColor, in: Capsule())
+                        .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
                     }
 
                     Button {
-                        Task { await preview(target: compareVoice, isA: false) }
-                    } label: {
-                        Group {
-                            if isPreviewingB { ProgressView().controlSize(.small) }
-                            else { Image(systemName: "play.circle.fill").font(.title2) }
+                        if isPlayingB {
+                            appState.player.stop()
+                        } else {
+                            Task { await preview(target: compareVoice, isA: false) }
                         }
-                        .foregroundStyle(Theme.accentText)
-                        .frame(width: 42, height: 42)
+                    } label: {
+                        ZStack {
+                            Circle()
+                                .fill(isPlayingB ? Theme.accentColor : Theme.elevatedColor)
+                                .frame(width: 42, height: 42)
+                                .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                            if isPreviewingB {
+                                ProgressView().controlSize(.small).tint(Theme.accentText)
+                            } else {
+                                Image(systemName: isPlayingB ? "stop.fill" : "play.fill")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(isPlayingB ? Theme.onAccent : Theme.accentText)
+                                    .offset(x: isPlayingB ? 0 : 1)
+                            }
+                        }
                     }
                     .buttonStyle(.plain)
                     .disabled(isPreviewingA || isPreviewingB)
-                    .accessibilityLabel("Play comparison voice \(compareVoice.name)")
+                    .accessibilityLabel(isPlayingB ? "Stop comparison voice \(compareVoice.name)" : "Play comparison voice \(compareVoice.name)")
                 }
             }
         }
@@ -408,6 +518,7 @@ private struct VoiceStudioSheet: View {
                                 .frame(width: 36, height: 36)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("Remove pronunciation rule for \(entry.word)")
                     }
                 }
                 HStack(spacing: 8) {
@@ -473,14 +584,24 @@ private struct VoiceStudioSheet: View {
         let targetKey = VoiceStore.favouriteKey(for: target)
         let targetTuning = appState.voiceStore.tuning(for: target)
         let previousExp = appState.engine.expressiveness
+        let previousTransform = appState.engine.pronunciationTransform
         if let exp = TTSEngine.Expressiveness(rawValue: targetTuning.stylePresetRaw) {
             appState.engine.expressiveness = exp
         }
-        defer { appState.engine.expressiveness = previousExp }
+        let voiceStore = appState.voiceStore
+        let pronunciationStore = appState.pronunciationStore
+        // Apply target's per-voice overrides + global dictionary exactly once.
+        appState.engine.pronunciationTransform = { raw in
+            let perVoice = voiceStore.applyVoicePronunciations(to: raw, voiceKey: targetKey)
+            return pronunciationStore.apply(to: perVoice)
+        }
+        defer {
+            appState.engine.expressiveness = previousExp
+            appState.engine.pronunciationTransform = previousTransform
+        }
 
-        let tunedText = appState.voiceStore.applyVoicePronunciations(to: textToSpeak, voiceKey: targetKey)
         do {
-            let wav = try await appState.engine.synthesize(text: tunedText, voice: target)
+            let wav = try await appState.engine.synthesize(text: textToSpeak, voice: target)
             let url = FileManager.default.temporaryDirectory
                 .appendingPathComponent("studio-preview-\(isA ? "a" : "b")-\(target.id.uuidString).wav")
             try wav.write(to: url, options: .atomic)

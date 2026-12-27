@@ -121,7 +121,7 @@ struct LiveReaderView: View {
     private var chapterBySentence: [Int: ReaderChapter] {
         Dictionary(chapters.map { ($0.sentenceIndex, $0) }, uniquingKeysWith: { first, _ in first })
     }
-    private let rates: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0]
+    private let rates: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 3.5, 4.0]
 
     var body: some View {
         GeometryReader { geo in
@@ -154,7 +154,7 @@ struct LiveReaderView: View {
             if finished { appState.clearLastDocument() }
         }
         .onChange(of: reader.isPlaying) { _, playing in
-            if playing { scheduleChromeFade() } else { showChrome() }
+            if playing && listeningMode != .focus { scheduleChromeFade() } else { showChrome() }
         }
         .onChange(of: isScrubbing) { _, active in
             if !active && scrubPreviewIndex != nil {
@@ -969,15 +969,16 @@ struct LiveReaderView: View {
         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) {
             chromeVisible = true
         }
-        if reader.isPlaying { scheduleChromeFade() }
+        if listeningMode != .focus && reader.isPlaying { scheduleChromeFade() }
         appState.markResumeAppeared()
     }
 
     private func scheduleChromeFade() {
+        guard listeningMode != .focus else { return }
         chromeTask?.cancel()
         chromeTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 4_000_000_000)
-            guard !Task.isCancelled, reader.isPlaying,
+            guard !Task.isCancelled, listeningMode != .focus, reader.isPlaying,
                   activeSheet == nil, !showSearch,
                   scrubPreviewIndex == nil else { return }
             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.4)) {
@@ -1034,17 +1035,18 @@ struct LiveReaderView: View {
 
     // MARK: - Floating dock
 
-    /// Slim dock: scrubber + one transport row. Contents, search,
-    /// appearance, bookmark and sleep live in the overflow menu.
+    /// Slim dock: scrubber + one transport row with Bookmark right on deck.
+    /// Contents, search, appearance, and sleep live in the overflow menu.
     private var dock: some View {
-        VStack(spacing: 6) {
+        let isBookmarked = bookmarkedIndices.contains(reader.currentIndex)
+        return VStack(spacing: 6) {
             scrubber
-            HStack(spacing: 4) {
+            HStack(spacing: 2) {
                 Button { haptic(); reader.previous() } label: {
                     Image(systemName: "backward.end.fill")
                         .font(.title3)
                         .foregroundStyle(Theme.textPrimary)
-                        .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
+                        .frame(width: 40, height: Theme.minTouchTarget)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -1052,7 +1054,7 @@ struct LiveReaderView: View {
 
                 Button { haptic(); reader.togglePlayPause() } label: {
                     ZStack {
-                        Circle().fill(Theme.textPrimary).frame(width: 52, height: 52)
+                        Circle().fill(Theme.textPrimary).frame(width: 50, height: 50)
                         if reader.isBuffering {
                             ProgressView().tint(Theme.backgroundColor)
                         } else {
@@ -1078,7 +1080,7 @@ struct LiveReaderView: View {
                     Image(systemName: "forward.end.fill")
                         .font(.title3)
                         .foregroundStyle(Theme.textPrimary)
-                        .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
+                        .frame(width: 40, height: Theme.minTouchTarget)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -1100,34 +1102,43 @@ struct LiveReaderView: View {
                     Text(PocketFormatters.speed(reader.playbackRate))
                         .font(.subheadline.weight(.semibold).monospacedDigit())
                         .foregroundStyle(Theme.textPrimary)
-                        .frame(minWidth: 40, minHeight: Theme.minTouchTarget)
+                        .frame(minWidth: 38, minHeight: Theme.minTouchTarget)
                         .contentShape(Rectangle())
                 }
                 .accessibilityLabel("Playback speed, applies immediately")
                 .accessibilityValue(PocketFormatters.speed(reader.playbackRate))
 
+                Button {
+                    haptic()
+                    if reader.sentences.indices.contains(reader.currentIndex) {
+                        toggleBookmark(reader.sentences[reader.currentIndex])
+                    }
+                } label: {
+                    Image(systemName: isBookmarked ? "bookmark.fill" : "bookmark")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(isBookmarked ? Theme.accentText : Theme.textPrimary)
+                        .frame(width: 40, height: Theme.minTouchTarget)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isBookmarked ? "Remove bookmark" : "Bookmark sentence")
+
                 Button { haptic(); activeSheet = .settings } label: {
-                    HStack(spacing: 6) {
-                        VoiceAvatar(name: settings.voice.name, size: 24,
+                    HStack(spacing: 4) {
+                        VoiceAvatar(name: settings.voice.name, size: 26,
                                     isCloned: settings.voice.isCloned)
-                        Text(settings.voice.name)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Theme.textPrimary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .frame(maxWidth: 44)
                         Image(systemName: "chevron.up")
                             .font(.caption2.weight(.bold))
                             .foregroundStyle(Theme.textSecondary)
                     }
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, 8)
                     .frame(minHeight: Theme.minTouchTarget)
                     .background(Theme.elevatedColor, in: Capsule())
                     .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Voice and settings. Changes apply from sentence \(reader.appliesFromIndex + 1)")
+                .accessibilityLabel("Voice \(settings.voice.name) and settings. Changes apply from sentence \(reader.appliesFromIndex + 1)")
                 .accessibilityHint("Includes sleep timer and pronunciation dictionary")
 
                 overflowMenu
@@ -1906,6 +1917,7 @@ struct LiveReaderView: View {
                 Section {
                     Button("Reset appearance") {
                         appearance = ReaderAppearance()
+                        paperTextureModeRaw = PaperTextureMode.page.rawValue
                         AccessibilityAnnouncer.announce("Appearance reset")
                     }
                 }

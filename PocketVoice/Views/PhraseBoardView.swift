@@ -195,7 +195,7 @@ struct PhraseBoardView: View {
                             } else {
                                 Image(systemName: isPlayingThis ? "stop.fill" : "play.fill")
                                     .font(.caption.weight(.bold))
-                                    .foregroundStyle(isPlayingThis ? Theme.palette.primaryButtonForeground(for: colorScheme) : accent)
+                                    .foregroundStyle(isPlayingThis ? Theme.onAccent : accent)
                             }
                         }
                         VStack(alignment: .leading, spacing: 3) {
