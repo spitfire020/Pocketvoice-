@@ -1408,6 +1408,7 @@ struct OnboardingView: View {
     @State private var downloadStartProgress: Double = 0
     @State private var sampleState: SampleState = .idle
     @State private var sampleTask: Task<Void, Never>?
+    @State private var showSampleDownloadConfirm = false
     @State private var notificationsAsked = false
 
     private enum SampleState { case idle, preparing, failed }
@@ -1440,6 +1441,21 @@ struct OnboardingView: View {
         }
         .onDisappear {
             stopOnboardingSample()
+        }
+        .confirmationDialog(
+            "Download voice model?",
+            isPresented: $showSampleDownloadConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Download \(appState.engine.precision.shortTitle) & play sample") {
+                startSampleSynthesis()
+            }
+            Button("Choose model on step 3") {
+                withAnimation { page = 2 }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Hearing a sample requires the one-time \(appState.engine.precision.shortTitle) on-device voice model. Wi-Fi is recommended.")
         }
     }
 
@@ -1525,7 +1541,7 @@ struct OnboardingView: View {
                                    detail: "Use your camera for instant offline OCR into speech.")
                         promiseRow(icon: "dot.radiowaves.up.forward",
                                    title: "Podcasts & RSS feeds",
-                                   detail: "Follow feeds and import episode transcripts or show notes.")
+                                   detail: "Import podcast episodes, transcripts, or RSS show notes.")
                     }
                 }
 
@@ -1682,10 +1698,10 @@ struct OnboardingView: View {
                     Text("Hear it first")
                         .font(Theme.headlineFont).foregroundStyle(Theme.textPrimary)
                     Text(sampleState == .failed
-                         ? "Sample needs the offline model on step 3."
+                         ? "Requires the \(appState.engine.precision.shortTitle) offline model on step 3."
                          : appState.engine.isReady
                             ? "A few seconds of \(appState.selectedVoice.name), generated on this phone."
-                            : "Downloads the model, then plays a short sample.")
+                            : "Requires one-time \(appState.engine.precision.shortTitle) model · Wi-Fi recommended.")
                         .font(.subheadline).foregroundStyle(Theme.textSecondary)
                 }
                 Spacer(minLength: 0)
@@ -1732,6 +1748,14 @@ struct OnboardingView: View {
             appState.player.resume()
             return
         }
+        if !appState.engine.isReady {
+            showSampleDownloadConfirm = true
+            return
+        }
+        startSampleSynthesis()
+    }
+
+    private func startSampleSynthesis() {
         sampleTask?.cancel()
         sampleState = .preparing
         sampleTask = Task { @MainActor in
