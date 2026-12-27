@@ -66,6 +66,29 @@ final class VoiceStore {
         save()
     }
 
+    func rename(_ voice: VoiceProfile, to newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard voice.isCloned, !trimmed.isEmpty,
+              let index = clonedVoices.firstIndex(where: { $0.id == voice.id }) else { return }
+        clonedVoices[index].name = trimmed
+        save()
+    }
+
+    func replaceSample(for voiceID: UUID, referenceFilename: String, voiceDataFilename: String) {
+        guard let index = clonedVoices.firstIndex(where: { $0.id == voiceID }) else { return }
+        let oldRef = clonedVoices[index].referenceFilename
+        let oldData = clonedVoices[index].voiceDataFilename
+        if let oldRef, oldRef != referenceFilename {
+            try? FileManager.default.removeItem(at: AppDirectories.voices.appendingPathComponent(oldRef))
+        }
+        if let oldData, oldData != voiceDataFilename {
+            try? FileManager.default.removeItem(at: AppDirectories.voices.appendingPathComponent(oldData))
+        }
+        clonedVoices[index].referenceFilename = referenceFilename
+        clonedVoices[index].voiceDataFilename = voiceDataFilename
+        save()
+    }
+
     func delete(_ voice: VoiceProfile) {
         guard voice.isCloned else { return }
         for filename in [voice.referenceFilename, voice.voiceDataFilename].compactMap({ $0 }) {

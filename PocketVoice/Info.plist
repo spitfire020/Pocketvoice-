@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>CFBundleDisplayName</key>
+	<string>Pocket Reader</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
@@ -12,11 +14,14 @@
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>pocketvoice</string>
+				<string>pocketreader</string>
 			</array>
 		</dict>
 	</array>
 	<key>NSCameraUsageDescription</key>
-	<string>PocketVoice scans pages with the camera and reads them aloud on this device. Scans never leave your phone.</string>
+	<string>Pocket Reader scans pages with the camera and reads them aloud on this device. Scans never leave your phone.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Pocket Reader records a short sample of your voice so it can clone it on this device. Recordings never leave your phone.</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>UIBackgroundModes</key>

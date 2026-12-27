@@ -11,7 +11,7 @@ struct NowPlayingEntry: TimelineEntry {
 
 struct NowPlayingProvider: TimelineProvider {
     func placeholder(in context: Context) -> NowPlayingEntry {
-        NowPlayingEntry(date: .now, title: "PocketVoice", isPlaying: false)
+        NowPlayingEntry(date: .now, title: "Pocket Reader", isPlaying: false)
     }
     func getSnapshot(in context: Context, completion: @escaping (NowPlayingEntry) -> Void) {
         completion(entry())
@@ -42,7 +42,7 @@ struct NowPlayingWidgetView: View {
                 HStack(spacing: 6) {
                     Image(systemName: entry.isPlaying ? "waveform" : "text.bubble.fill")
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(entry.title ?? "PocketVoice")
+                        Text(entry.title ?? "Pocket Reader")
                             .font(.caption.weight(.semibold)).lineLimit(1)
                         Text(entry.isPlaying ? "Now playing" : "Tap to open")
                             .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
@@ -52,7 +52,7 @@ struct NowPlayingWidgetView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Image(systemName: entry.isPlaying ? "waveform" : "text.bubble.fill")
                         .foregroundStyle(accent)
-                    Text(entry.title ?? "Read with PocketVoice")
+                    Text(entry.title ?? "Read with Pocket Reader")
                         .font(.headline).lineLimit(2)
                     Text(entry.isPlaying ? "Now playing" : "Tap to open")
                         .font(.caption).foregroundStyle(.secondary)
@@ -63,8 +63,8 @@ struct NowPlayingWidgetView: View {
         .accessibilityElement(children: .combine)
         .accessibilityLabel(entry.title.map {
             "\($0), \(entry.isPlaying ? "now playing" : "paused")"
-        } ?? "PocketVoice, tap to open")
-        .widgetURL(URL(string: "pocketvoice://speak"))
+        } ?? "Pocket Reader, tap to open")
+        .widgetURL(URL(string: "pocketvoice://tab/home"))
     }
 }
 
@@ -75,7 +75,7 @@ struct PocketVoiceNowPlayingWidget: Widget {
                 .containerBackground(.background, for: .widget)
         }
         .configurationDisplayName("Now Playing")
-        .description("See what's playing in PocketVoice.")
+        .description("See what's playing in Pocket Reader.")
         .supportedFamilies([.systemSmall, .systemMedium, .accessoryRectangular])
     }
 }

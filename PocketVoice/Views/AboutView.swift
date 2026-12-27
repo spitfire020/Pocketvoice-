@@ -3,6 +3,7 @@ import SwiftUI
 struct AboutView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @AppStorage("libraryAudioFormat") private var libraryAudioFormatRaw = LibraryAudioFormat.wav.rawValue
     @AppStorage("voicePolishPreset") private var voicePolishRaw = VoicePolishPreset.natural.rawValue
     @State private var autoCopySharedText = false
@@ -21,6 +22,7 @@ struct AboutView: View {
     private enum DictField { case word, spoken }
     @FocusState private var dictFocus: DictField?
     @AppStorage(AppearanceMode.storageKey) private var appearanceModeRaw = AppearanceMode.system.rawValue
+    @AppStorage(PaperTextureMode.storageKey) private var paperTextureModeRaw = PaperTextureMode.page.rawValue
     @AppStorage("iCloudSyncEnabled") private var iCloudSyncEnabled = false
     @AppStorage("iCloudLastSync") private var iCloudLastSync: Double = 0
     @State private var iCloudStatus: String?
@@ -37,7 +39,20 @@ struct AboutView: View {
                 AppBackground()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        PageHeader(eyebrow: "PocketVoice · Preferences", title: "Settings",
+                        if horizontalSizeClass != .regular {
+                            Button {
+                                appState.selectedTab = .home
+                            } label: {
+                                Label("Home", systemImage: "chevron.left")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Theme.accentText)
+                                    .frame(minHeight: Theme.minTouchTarget)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Back to Home")
+                        }
+                        PageHeader(eyebrow: "Pocket Reader · Preferences", title: "Settings",
                                    showAppearanceToggle: true)
                         appCard
                         ModelStatusView()
@@ -154,7 +169,7 @@ struct AboutView: View {
                 }
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 8) {
-                        Text("PocketVoice")
+                        Text("Pocket Reader")
                             .font(.system(.title3, design: .serif).weight(.bold))
                         StatusPill(title: "v\(version)")
                     }
@@ -199,6 +214,19 @@ struct AboutView: View {
                     selection: $appearanceModeRaw)
                 .accessibilityLabel("Appearance")
                 .accessibilityHint("Light, dark, or follow the system setting")
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Page texture")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.textSecondary)
+                    PaperSegmentedPicker(
+                        options: PaperTextureMode.allCases.map {
+                            (value: $0.rawValue, title: $0.title, systemImage: String?.none)
+                        },
+                        selection: $paperTextureModeRaw)
+                    .accessibilityLabel("Page texture")
+                    .accessibilityHint("Choose subtle book-page grain, linen weave, lighter grain, or flat colour")
+                }
             }
         }
     }
@@ -503,7 +531,7 @@ struct AboutView: View {
                         .font(.caption)
                         .foregroundStyle(Theme.textSecondary)
                 }
-                Text("On iOS 18+, Share Extensions cannot force-open their app. PocketVoice posts a tappable notification when allowed. For 1-tap Safari launch, build a Shortcut: Get Details of Safari Web Page (Body) → PocketVoice: Read Text.")
+                Text("On iOS 18+, Share Extensions cannot force-open their app. Pocket Reader posts a tappable notification when allowed. For 1-tap Safari launch, build a Shortcut: Get Details of Safari Web Page (Body) → Pocket Reader: Read Text.")
                     .font(.caption)
                     .foregroundStyle(Theme.textSecondary)
             }
@@ -566,7 +594,7 @@ struct AboutView: View {
                 }
 
                 if entries.isEmpty {
-                    Text("No pronunciations yet. Add a word below and PocketVoice will say it your way.")
+                    Text("No pronunciations yet. Add a word below and Pocket Reader will say it your way.")
                         .font(.caption)
                         .foregroundStyle(Theme.textSecondary)
                 }
@@ -763,7 +791,7 @@ struct AboutView: View {
         let errors = UserDefaults.standard.stringArray(forKey: "recentErrors") ?? []
         let freeText = TTSEngine.freeStorageBytes().map { PocketFormatters.bytes($0) } ?? "Unknown"
         return [
-            "PocketVoice diagnostics",
+            "Pocket Reader diagnostics",
             "App: \(version) (\(build))",
             "Theme: \(ThemeManager.shared.palette.rawValue)",
             "App group: \(AppGroupResolver.diagnosticDescription)",

@@ -245,11 +245,9 @@ struct SpeakView: View {
 
     private var scrollSections: some View {
         VStack(alignment: .leading, spacing: 14) {
-            paperHomeHeader
+            createHeader
             ModelStatusView()
-            continueListeningCard
-            browseChips
-            libraryShelf
+            quickCreateGrid
             topVoiceAndControlsRow
             editorCard.id("editorCard")
             shareAutoListenSection
@@ -269,132 +267,75 @@ struct SpeakView: View {
         .animation(.easeInOut(duration: 0.2), value: undoDraft != nil)
     }
 
+    private var createHeader: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            PageHeader(
+                eyebrow: "Pocket Reader · Studio",
+                title: "Create",
+                showAppearanceToggle: true
+            )
+            Text("Paste text, import a book or link, scan a page, or clone a voice.")
+                .font(.subheadline)
+                .foregroundStyle(Theme.textSecondary)
+        }
+    }
 
-    private var greeting: String {
-        let h = Calendar.current.component(.hour, from: Date())
-        return h < 12 ? "Good morning," : (h < 18 ? "Good afternoon," : "Good evening,")
-    }
-    private var paperHomeHeader: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 10) {
-                Image(systemName: "book.fill").foregroundStyle(Theme.backgroundColor)
-                    .frame(width: 38, height: 38).background(Theme.textPrimary, in: Circle())
-                Text("PocketVoice").font(.system(size: 24, design: .serif))
-                    .foregroundStyle(Theme.textPrimary)
-                Spacer()
-                AppearanceToggleButton()
-                Button { appState.selectedTab = .voices } label: {
-                    VoiceAvatar(name: appState.selectedVoice.name, size: 38,
-                                isCloned: appState.selectedVoice.isCloned)
-                        .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
-                        .contentShape(Circle())
-                }.buttonStyle(.plain).accessibilityLabel("Voices")
+    private var quickCreateGrid: some View {
+        let columns = [
+            GridItem(.flexible(), spacing: 10),
+            GridItem(.flexible(), spacing: 10),
+            GridItem(.flexible(), spacing: 10)
+        ]
+        return LazyVGrid(columns: columns, spacing: 10) {
+            quickCreateTile(title: "Paste text", icon: "doc.on.clipboard") {
+                pasteFromClipboard()
+                scrollToEditorRequest += 1
             }
-            VStack(alignment: .leading, spacing: 2) {
-                Text(greeting).font(.system(size: 36, design: .serif)).lineLimit(1).minimumScaleFactor(0.8)
-                    .foregroundStyle(Theme.textPrimary)
-                Text("What are you reading today?")
-                    .font(.system(size: 29, design: .serif)).lineLimit(1).minimumScaleFactor(0.75)
-                    .foregroundStyle(Theme.textSecondary)
-                Text(Date().formatted(.dateTime.weekday(.wide).month(.wide).day()).uppercased())
-                    .font(.caption.weight(.semibold)).tracking(1.4)
-                    .foregroundStyle(Theme.accentText).padding(.top, 8)
+            quickCreateTile(title: "Web link", icon: "link") {
+                withAnimation { showURLField = true }
+                scrollToEditorRequest += 1
             }
-            Button { appState.selectedTab = .library } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(Theme.textSecondary)
-                    Text("Search books, articles, topics…")
-                        .foregroundStyle(Theme.textSecondary)
-                    Spacer()
-                    Image(systemName: "slider.horizontal.3").foregroundStyle(Theme.textPrimary)
-                }
-                .padding(.horizontal, 18).frame(height: 52)
-                .background(Theme.surfaceColor, in: Capsule())
-                .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
-            }.buttonStyle(.plain).accessibilityLabel("Search your library")
-                .accessibilityHint("Opens Library, where search lives")
-        }
-    }
-    private var browseChips: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack { Text("Browse").font(.system(size: 24, design: .serif))
-                .foregroundStyle(Theme.textPrimary); Spacer()
-                Button("See all ›") { appState.selectedTab = .library }
-                    .font(.subheadline).foregroundStyle(Theme.accentText)
-                    .frame(minHeight: Theme.minTouchTarget) }
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(["All", "In progress", "Finished", "Favourites"], id: \.self) { name in
-                        Button {
-                            appState.pendingLibraryFilter = name
-                            appState.selectedTab = .library
-                        } label: {
-                            Text(name).font(.subheadline.weight(name == "All" ? .semibold : .regular))
-                                .foregroundStyle(name == "All" ? Theme.backgroundColor : Theme.textPrimary)
-                                .padding(.horizontal, 16).frame(minHeight: Theme.minTouchTarget)
-                                .background(name == "All" ? Theme.textPrimary : Theme.surfaceColor, in: Capsule())
-                                .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
-                                .contentShape(Capsule())
-                        }.buttonStyle(.plain)
-                        .accessibilityLabel("Browse \(name) in Library")
-                    }
-                }
+            quickCreateTile(title: "Book / PDF", icon: "book.closed") {
+                subtitleImportOnly = false
+                isImportingText = true
             }
-        }
-    }
-    @ViewBuilder private var libraryShelf: some View {
-        let clips = Array(appState.libraryStore.clips.prefix(8))
-        if !clips.isEmpty {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack { Text("Your Library").font(.system(size: 24, design: .serif))
-                    .foregroundStyle(Theme.textPrimary); Spacer()
-                    Button("See all ›") { appState.selectedTab = .library }
-                        .font(.subheadline).foregroundStyle(Theme.accentText)
-                        .frame(minHeight: Theme.minTouchTarget) }
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(alignment: .top, spacing: 14) {
-                        ForEach(clips) { clip in
-                            Button { openShelfClip(clip) } label: {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        Text(clip.displayTitle.uppercased())
-                                            .font(.system(size: 11, weight: .semibold, design: .serif))
-                                            .foregroundStyle(Theme.onCover).lineLimit(4)
-                                        Spacer()
-                                        Image(systemName: "book.fill")
-                                            .foregroundStyle(Theme.onCover.opacity(0.8))
-                                    }.padding(10).frame(width: 104, height: 150, alignment: .topLeading)
-                                    .background(Theme.coverGradient(seed: clip.displayTitle),
-                                                in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                    Text(clip.displayTitle).font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(Theme.textPrimary).lineLimit(2)
-                                        .multilineTextAlignment(.leading)
-                                    Text(clip.voiceName).font(.caption)
-                                        .foregroundStyle(Theme.textSecondary).lineLimit(1)
-                                }.frame(width: 104, alignment: .leading)
-                            }.buttonStyle(.plain)
-                            .accessibilityLabel("\(clip.displayTitle), \(clip.voiceName)\(clip.isDownloaded ? "" : ", not downloaded")")
-                            .accessibilityHint(clip.isDownloaded ? "Opens the full player" : "Opens Library to regenerate this clip")
-                        }
-                    }
-                }
+            quickCreateTile(title: "Scan page", icon: "camera.viewfinder") {
+                activeSheet = .documentScan
+            }
+            quickCreateTile(title: "Podcast", icon: "dot.radiowaves.up.forward") {
+                activeSheet = .feedImport(initialURL: nil)
+            }
+            quickCreateTile(title: "Clone voice", icon: "waveform.badge.plus") {
+                appState.selectedTab = .clone
             }
         }
     }
 
-    private func openShelfClip(_ clip: LibraryClip) {
-        guard clip.isDownloaded else {
-            appState.selectedTab = .library
-            return
+    private func quickCreateTile(title: String, icon: String, action: @escaping () -> Void) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        return Button(action: action) {
+            VStack(spacing: 7) {
+                Image(systemName: icon)
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(Theme.accentText)
+                    .frame(width: 34, height: 34)
+                    .background(Theme.elevatedColor, in: Circle())
+                    .accessibilityHidden(true)
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 12)
+            .padding(.horizontal, 6)
+            .background(Theme.surfaceColor, in: shape)
+            .overlay(shape.strokeBorder(Theme.hairline, lineWidth: 0.75))
+            .contentShape(shape)
         }
-        if appState.player.playingKey != clip.id.uuidString {
-            appState.player.play(
-                url: appState.libraryStore.url(for: clip), key: clip.id.uuidString,
-                title: clip.displayTitle, subtitle: clip.voiceName,
-                startAt: clip.lastPosition, text: clip.text,
-                preferredRate: clip.preferredRate, paragraphTimings: clip.paragraphTimings)
-        }
-        appState.presentPlayer = true
+        .buttonStyle(PressableButtonStyle())
+        .accessibilityLabel(title)
     }
 
     // Each section below is a single (possibly conditional) card,
@@ -628,7 +569,7 @@ struct SpeakView: View {
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("YouTube doesn't offer video transcripts to other apps, so PocketVoice "
+                Text("YouTube doesn't offer video transcripts to other apps, so Pocket Reader "
                     + "can't fetch this one directly. Copy the transcript text (on YouTube: "
                     + "… → Open transcript) and paste it here, or import a subtitle "
                     + "(.srt/.vtt) file you already have.")
@@ -1436,7 +1377,7 @@ struct SpeakView: View {
             shareAutoListen = false
             retryAction = nil
             errorMessage = "Spotify doesn't publish podcast RSS feeds or transcripts for other apps, "
-                + "so PocketVoice can't read that link. Paste the podcast's RSS feed URL or its "
+                + "so Pocket Reader can't read that link. Paste the podcast's RSS feed URL or its "
                 + "Apple Podcasts link (Import → Feed / Podcast), or paste the episode text."
             return
         case .feed, .applePodcasts:
@@ -1635,14 +1576,14 @@ struct SpeakView: View {
             rawTitle = title
         } else {
             let words = text.split(whereSeparator: { $0.isWhitespace }).prefix(6).joined(separator: " ")
-            rawTitle = words.isEmpty ? "PocketVoice - \(voiceName)" : "\(words) - \(voiceName)"
+            rawTitle = words.isEmpty ? "Pocket Reader - \(voiceName)" : "\(words) - \(voiceName)"
         }
         let forbidden = CharacterSet(charactersIn: "/:\\?%*|\"<>")
         let cleaned = rawTitle
             .components(separatedBy: forbidden)
             .joined(separator: "-")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let baseName = cleaned.isEmpty ? "PocketVoice" : String(cleaned.prefix(64))
+        let baseName = cleaned.isEmpty ? "Pocket Reader" : String(cleaned.prefix(64))
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("share-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

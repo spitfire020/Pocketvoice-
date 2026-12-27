@@ -18,7 +18,7 @@ struct VoicesView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 14) {
                         PageHeader(eyebrow: segment == .voices
-                                       ? "PocketVoice · Your voices" : "PocketVoice · Quick phrases",
+                                       ? "Pocket Reader · Your voices" : "Pocket Reader · Quick phrases",
                                    title: segment == .voices ? "Voices" : "Phrases",
                                    showAppearanceToggle: true)
                         PaperSegmentedPicker(

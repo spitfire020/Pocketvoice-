@@ -80,20 +80,20 @@ enum ArticleExtractionError: LocalizedError {
         case .insecureURL: return "Only https:// links can be extracted."
         case .network(let message): return "Couldn't fetch that page: \(message)"
         case .httpStatus(let code): return "That page returned HTTP \(code)."
-        case .notHTML: return "That link isn't a web page PocketVoice can read."
+        case .notHTML: return "That link isn't a web page Pocket Reader can read."
         case .tooLarge: return "That page is too large to extract."
         case .tooLittleText:
-            return "Couldn't find readable article text on that page. It may need JavaScript — try opening it in Safari and using Share → Read with PocketVoice, or paste the text instead."
+            return "Couldn't find readable article text on that page. It may need JavaScript — try opening it in Safari and using Share → Read with Pocket Reader, or paste the text instead."
         case .paywall:
-            return "This article appears to be behind a paywall, so PocketVoice could only see a preview. "
-                + "Open it in Safari, sign in if you have a subscription, then use Share → Read with PocketVoice — "
-                + "or paste the article text here. PocketVoice doesn't bypass paywalls."
+            return "This article appears to be behind a paywall, so Pocket Reader could only see a preview. "
+                + "Open it in Safari, sign in if you have a subscription, then use Share → Read with Pocket Reader — "
+                + "or paste the article text here. Pocket Reader doesn't bypass paywalls."
         case .accessBlocked(let code):
             let reason = code == 401
                 ? "requires sign-in"
-                : (code == 402 ? "requires payment" : "blocked PocketVoice's request — it may be paywalled or bot-protected")
+                : (code == 402 ? "requires payment" : "blocked Pocket Reader's request — it may be paywalled or bot-protected")
             return "That site \(reason) (HTTP \(code)). "
-                + "Open it in Safari, sign in if needed, then use Share → Read with PocketVoice — "
+                + "Open it in Safari, sign in if needed, then use Share → Read with Pocket Reader — "
                 + "or paste the article text here."
         }
     }
@@ -317,7 +317,7 @@ enum ArticleExtractor {
         if decision == .partialWarning {
             warnings.append(
                 "This page appears to be paywalled, so this may only be part of the article. "
-                + "For the full text, open it in Safari and use Share → Read with PocketVoice, or paste the text."
+                + "For the full text, open it in Safari and use Share → Read with Pocket Reader, or paste the text."
             )
         }
         if joined.count > maxCharacters {

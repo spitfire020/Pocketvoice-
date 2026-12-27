@@ -75,7 +75,7 @@ final class BackgroundGeneration {
         endBackgroundTask()
         guard success, UIApplication.shared.applicationState != .active else { return }
         let content = UNMutableNotificationContent()
-        content.title = "PocketVoice"
+        content.title = "Pocket Reader"
         content.body = "\"\(title)\" is ready to play."
         content.sound = .default
         let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)

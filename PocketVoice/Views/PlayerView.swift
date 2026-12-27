@@ -51,7 +51,7 @@ struct PlayerView: View {
 
     /// Matches `VoiceAvatar(name:)` so the orb and avatar stay visually unified across the app.
     private var artworkSeed: String {
-        appState.player.nowPlayingSubtitle ?? appState.player.nowPlayingTitle ?? "PocketVoice"
+        appState.player.nowPlayingSubtitle ?? appState.player.nowPlayingTitle ?? "Pocket Reader"
     }
 
     private var currentClip: LibraryClip? {

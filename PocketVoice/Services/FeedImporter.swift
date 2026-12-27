@@ -518,7 +518,7 @@ enum FeedImportError: LocalizedError, Equatable {
         case .insecureURL:
             return "Only https:// feed links can be imported. If the podcast site offers an https version of the feed, use that."
         case .notFeed:
-            return "That link isn't an RSS or Atom feed PocketVoice can read. Paste the podcast's RSS feed URL, or an Apple Podcasts link."
+            return "That link isn't an RSS or Atom feed Pocket Reader can read. Paste the podcast's RSS feed URL, or an Apple Podcasts link."
         case .noEpisodes:
             return "That feed doesn't list any episodes."
         case .httpStatus(let code):
@@ -801,7 +801,7 @@ struct FeedImporter {
                 if episode.hasShowNotes {
                     return Self.makeImportedText(
                         episode: episode, feed: feed, transcript: nil, transcriptLink: nil,
-                        extraWarnings: ["The episode transcript couldn't be downloaded, so PocketVoice imported the show notes instead."])
+                        extraWarnings: ["The episode transcript couldn't be downloaded, so Pocket Reader imported the show notes instead."])
                 }
                 throw error
             }
@@ -831,7 +831,7 @@ struct FeedImporter {
             text = episode.showNotes
             if extraWarnings.isEmpty {
                 warnings.append(
-                    "No transcript was available for this episode, so PocketVoice imported "
+                    "No transcript was available for this episode, so Pocket Reader imported "
                         + "the show notes instead — they are usually much shorter than the episode itself."
                 )
             }

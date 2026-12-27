@@ -6,7 +6,7 @@ import Foundation
 /// Extension uses) and open the app, which consumes it on activation.
 struct SpeakTextIntent: AppIntent {
     static let title: LocalizedStringResource = "Read Text"
-    static let description = IntentDescription("Open PocketVoice and read the given text aloud on-device.")
+    static let description = IntentDescription("Open Pocket Reader and read the given text aloud on-device.")
     static let openAppWhenRun = true
 
     @Parameter(title: "Text")
@@ -25,13 +25,13 @@ struct SpeakTextIntent: AppIntent {
             title: pageTitle,
             sourceURL: sourceURL?.absoluteString
         )
-        return .result(dialog: "Opening PocketVoice to read that.")
+        return .result(dialog: "Opening Pocket Reader to read that.")
     }
 }
 
 struct ReadURLIntent: AppIntent {
     static let title: LocalizedStringResource = "Read Web Page"
-    static let description = IntentDescription("Open PocketVoice and extract readable text from a web page to listen to.")
+    static let description = IntentDescription("Open Pocket Reader and extract readable text from a web page to listen to.")
     static let openAppWhenRun = true
 
     @Parameter(title: "URL")
@@ -39,7 +39,7 @@ struct ReadURLIntent: AppIntent {
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
         PlatformIntentInbox.store(text: nil, url: url.absoluteString, title: nil, sourceURL: nil)
-        return .result(dialog: "Opening PocketVoice to read that page.")
+        return .result(dialog: "Opening Pocket Reader to read that page.")
     }
 }
 

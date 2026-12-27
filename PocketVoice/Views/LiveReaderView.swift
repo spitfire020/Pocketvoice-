@@ -29,6 +29,7 @@ struct LiveReaderView: View {
     @AppStorage("readerHintSeen") private var hintSeen = false
     /// Persisted reader appearance (JSON via RawRepresentable).
     @AppStorage("readerAppearance") private var appearance = ReaderAppearance()
+    @AppStorage(PaperTextureMode.storageKey) private var paperTextureModeRaw = PaperTextureMode.page.rawValue
     @State private var showHint = false
     @Namespace private var rotorNamespace
 
@@ -218,7 +219,7 @@ struct LiveReaderView: View {
     @ViewBuilder
     private var readerBackground: some View {
         if isSepia {
-            Theme.sepiaBackground.ignoresSafeArea()
+            AppBackground(baseColor: Theme.sepiaBackground)
         } else {
             AppBackground()
         }
@@ -1320,7 +1321,7 @@ struct LiveReaderView: View {
     private var shareSentenceSheet: some View {
         let sentence = reader.sentences.indices.contains(reader.currentIndex)
             ? reader.sentences[reader.currentIndex].text : ""
-        let cardText = "\u{201C}\(sentence)\u{201D}\n— \(title), via PocketVoice"
+        let cardText = "\u{201C}\(sentence)\u{201D}\n— \(title), via Pocket Reader"
         return NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
@@ -1701,6 +1702,18 @@ struct LiveReaderView: View {
                     .accessibilityLabel("Highlight mode")
                     Toggle("Dim played sentences", isOn: $appearance.dimPlayedSentences)
                         .accessibilityHint("Played sentences appear fainter than upcoming ones")
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Page texture")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.textSecondary)
+                        PaperSegmentedPicker(
+                            options: PaperTextureMode.allCases.map {
+                                (value: $0.rawValue, title: $0.title, systemImage: String?.none)
+                            },
+                            selection: $paperTextureModeRaw)
+                        .accessibilityLabel("Page texture")
+                    }
+                    .listRowBackground(Color.clear)
                 }
                 Section {
                     Button("Reset appearance") {

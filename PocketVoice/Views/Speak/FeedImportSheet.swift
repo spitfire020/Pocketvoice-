@@ -58,7 +58,7 @@ struct FeedImportSheet: View {
                 } footer: {
                     Text("Paste a podcast RSS feed URL or an Apple Podcasts link. "
                         + "Episodes with a published transcript import the full text; "
-                        + "others import their show notes, and PocketVoice will say so.")
+                        + "others import their show notes, and Pocket Reader will say so.")
                 }
 
                 if let errorMessage {

@@ -132,7 +132,7 @@ struct LibraryView: View {
                 AppBackground()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        PageHeader(eyebrow: "PocketVoice · Your shelf", title: "Library",
+                        PageHeader(eyebrow: "Pocket Reader · Your shelf", title: "Library",
                                    showAppearanceToggle: true)
                         searchField
                         filterChips
@@ -163,7 +163,7 @@ struct LibraryView: View {
                                         message: emptyMessage,
                                         actionTitle: "Add something to listen to"
                                     ) {
-                                        appState.selectedTab = .add
+                                        appState.selectedTab = .speak
                                     }
                                 }
                             }
@@ -244,7 +244,7 @@ struct LibraryView: View {
                 ),
                 document: clipToExport.map { WAVFileDocument(url: appState.libraryStore.url(for: $0)) },
                 contentType: clipToExport?.filename.lowercased().hasSuffix(".m4a") == true ? .mpeg4Audio : .wav,
-                defaultFilename: sanitizedFilename(clipToExport?.displayTitle ?? "PocketVoice clip")
+                defaultFilename: sanitizedFilename(clipToExport?.displayTitle ?? "Pocket Reader clip")
             ) { result in
                 if case .failure(let error) = result {
                     errorMessage = "Could not save file: \(error.localizedDescription)"
@@ -923,7 +923,7 @@ struct LibraryView: View {
             .components(separatedBy: forbidden)
             .joined(separator: "-")
             .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
-        if cleaned.isEmpty { return "PocketVoice clip" }
+        if cleaned.isEmpty { return "Pocket Reader clip" }
         return String(cleaned.prefix(80))
     }
 }

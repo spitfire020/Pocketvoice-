@@ -289,7 +289,7 @@ final class LiveStreamPlayer {
     }
 
     private func updateNowPlayingInfo() {
-        let title = nowPlayingTitle ?? "PocketVoice"
+        let title = nowPlayingTitle ?? "Pocket Reader"
         NowPlayingActivity.shared.update(
             title: title,
             isPlaying: !isPaused,
@@ -299,7 +299,7 @@ final class LiveStreamPlayer {
         )
         MPNowPlayingInfoCenter.default().nowPlayingInfo = [
             MPMediaItemPropertyTitle: title,
-            MPMediaItemPropertyArtist: nowPlayingSubtitle ?? "PocketVoice · Live",
+            MPMediaItemPropertyArtist: nowPlayingSubtitle ?? "Pocket Reader · Live",
             MPMediaItemPropertyPlaybackDuration: max(estimatedDuration, elapsedSeconds),
             MPNowPlayingInfoPropertyElapsedPlaybackTime: elapsedSeconds,
             MPNowPlayingInfoPropertyPlaybackRate: isPaused ? 0.0 : Double(playbackRate),
