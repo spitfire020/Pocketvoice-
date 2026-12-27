@@ -13,6 +13,8 @@ concurrency:
 
 jobs:
   build:
+    if: github.event_name != 'pull_request'
+    needs: unit-tests
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
@@ -89,13 +91,14 @@ jobs:
             -destination "platform=iOS Simulator,id=$SIM_ID" \
             -derivedDataPath build-tests \
             -clonedSourcePackagesDirPath build-tests/SourcePackages \
-                      ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
             test
 
 
   # App Store screenshots — boots a simulator, installs the app, captures
   # each tab via the pocketvoice://screenshot/<tab> deep link, uploads PNGs.
   screenshots:
+    if: github.event_name == 'workflow_dispatch'
     name: App Store screenshots
     runs-on: macos-26
     steps:
@@ -103,6 +106,14 @@ jobs:
 
       - name: Show Xcode version
         run: xcodebuild -version
+
+      - name: Cache Swift packages
+        uses: actions/cache@v4
+        with:
+          path: build-screenshots/SourcePackages
+          key: spm-screenshots-${{ runner.os }}-${{ hashFiles('PocketVoice.xcodeproj/project.pbxproj') }}
+          restore-keys: |
+            spm-screenshots-${{ runner.os }}-
 
       - name: Pick an iPhone simulator
         id: sim
