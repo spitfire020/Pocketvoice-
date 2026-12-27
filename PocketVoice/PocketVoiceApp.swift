@@ -29,6 +29,7 @@ final class AppState {
 
     var selectedTab: AppTab = .home
     var presentPlayer = false
+    var presentSettings = false
 
     /// Direct action chosen from Home Quick Add; SpeakView executes it
     /// immediately on arrival (paste / URL / link / file / scan / feed).

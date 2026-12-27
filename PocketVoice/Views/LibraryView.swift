@@ -148,7 +148,9 @@ struct LibraryView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
                         PageHeader(eyebrow: "Pocket Reader · Your shelf", title: "Library",
-                                   showAppearanceToggle: true)
+                                   actionIcon: "gearshape", actionLabel: "Settings") {
+                            appState.presentSettings = true
+                        }
                         searchField
                         filterChips
                         collectionsShelf

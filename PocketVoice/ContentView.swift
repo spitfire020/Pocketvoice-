@@ -14,6 +14,7 @@ struct ContentView: View {
     }
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var isKeyboardVisible = false
+    @State private var lastNonSettingsTab: AppTab = .home
 
     var body: some View {
         tabContainer
@@ -28,12 +29,25 @@ struct ContentView: View {
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
                 isKeyboardVisible = false
             }
+            .onChange(of: appState.selectedTab) { _, tab in
+                if tab == .about && horizontalSizeClass != .regular {
+                    appState.selectedTab = lastNonSettingsTab
+                    appState.presentSettings = true
+                } else if tab != .about {
+                    lastNonSettingsTab = tab
+                }
+            }
             .sheet(isPresented: playerPresentationBinding) { playerSheetContent }
+            .sheet(isPresented: settingsPresentationBinding) { settingsSheetContent }
             // One cover only: two fullScreenCover modifiers on the same
             // view conflict in SwiftUI presentation. Onboarding and the
             // reader are mutually exclusive, so they share one cover.
             .fullScreenCover(isPresented: coverPresentationBinding) { coverContent }
             .task {
+                if appState.selectedTab == .about && horizontalSizeClass != .regular {
+                    appState.selectedTab = lastNonSettingsTab
+                    appState.presentSettings = true
+                }
                 // Book-first: reopen the last document, paused in place.
                 if hasSeenOnboarding {
                     appState.resumeLastDocumentIfNeeded()
@@ -59,6 +73,13 @@ struct ContentView: View {
         Binding(
             get: { appState.presentPlayer },
             set: { appState.presentPlayer = $0 }
+        )
+    }
+
+    private var settingsPresentationBinding: Binding<Bool> {
+        Binding(
+            get: { appState.presentSettings },
+            set: { appState.presentSettings = $0 }
         )
     }
 
@@ -100,6 +121,13 @@ struct ContentView: View {
     private var playerSheetContent: some View {
         PlayerView()
             .environment(appState)
+            .presentationBackground(Theme.backgroundColor)
+    }
+
+    private var settingsSheetContent: some View {
+        AboutView(isSheet: true)
+            .environment(appState)
+            .presentationDragIndicator(.visible)
             .presentationBackground(Theme.backgroundColor)
     }
 
@@ -179,6 +207,10 @@ struct ContentView: View {
             || appState.liveStream.isActive
     }
 
+    private var showsBottomChrome: Bool {
+        !isKeyboardVisible && appState.selectedTab != .clone
+    }
+
     private var phoneTabs: some View {
         VStack(spacing: 0) {
             ZStack {
@@ -187,7 +219,7 @@ struct ContentView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            if !isKeyboardVisible {
+            if showsBottomChrome {
                 VStack(spacing: 10) {
                     if hasActiveAudio && !appState.presentLiveReader {
                         NowPlayingBar(onOpen: openNowPlaying)
@@ -586,26 +618,35 @@ struct HomeView: View {
                 Image(systemName: "book.fill")
                     .font(.subheadline.weight(.bold))
                     .foregroundStyle(Theme.backgroundColor)
-                    .frame(width: 36, height: 36)
+                    .frame(width: 34, height: 34)
                     .background(Theme.textPrimary, in: Circle())
                     .accessibilityHidden(true)
                 Text("Pocket Reader")
-                    .font(.system(size: 21, weight: .semibold, design: .serif))
+                    .font(.system(size: 20, weight: .semibold, design: .serif))
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
                 Spacer(minLength: 4)
-                AppearanceToggleButton()
                 Button { appState.selectedTab = .voices } label: {
-                    VoiceAvatar(name: appState.selectedVoice.name, size: 36,
-                                isCloned: appState.selectedVoice.isCloned)
-                        .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
-                        .contentShape(Circle())
+                    HStack(spacing: 6) {
+                        VoiceAvatar(name: appState.selectedVoice.name, size: 24,
+                                    isCloned: appState.selectedVoice.isCloned)
+                        Text(appState.selectedVoice.name)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                            .lineLimit(1)
+                    }
+                    .padding(.leading, 5)
+                    .padding(.trailing, 10)
+                    .frame(minHeight: 36)
+                    .background(Theme.elevatedColor, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Voices, current narrator \(appState.selectedVoice.name)")
 
-                Button { appState.selectedTab = .about } label: {
+                Button { appState.presentSettings = true } label: {
                     Image(systemName: "gearshape")
                         .font(.body.weight(.semibold))
                         .foregroundStyle(Theme.textPrimary)
@@ -757,9 +798,11 @@ struct HomeView: View {
                         appState.pendingAddAction = .file
                         appState.selectedTab = .speak
                     }
-                    welcomeTile(title: "Scan a page", icon: "camera.viewfinder") {
-                        appState.pendingAddAction = .scan
-                        appState.selectedTab = .speak
+                    if DocumentScanView.isAvailable {
+                        welcomeTile(title: "Scan a page", icon: "camera.viewfinder") {
+                            appState.pendingAddAction = .scan
+                            appState.selectedTab = .speak
+                        }
                     }
                     welcomeTile(title: "Clone a voice", icon: "waveform.badge.plus") {
                         appState.pendingCloneUpload = true
@@ -899,9 +942,11 @@ struct HomeView: View {
                             appState.pendingAddAction = .file
                             appState.selectedTab = .speak
                         }
-                        quickChip("Scan Page", icon: "camera.viewfinder") {
-                            appState.pendingAddAction = .scan
-                            appState.selectedTab = .speak
+                        if DocumentScanView.isAvailable {
+                            quickChip("Scan Page", icon: "camera.viewfinder") {
+                                appState.pendingAddAction = .scan
+                                appState.selectedTab = .speak
+                            }
                         }
                         quickChip("Podcast", icon: "dot.radiowaves.up.forward") {
                             appState.pendingAddAction = .feed
@@ -1169,8 +1214,7 @@ struct StatsView: View {
                             .buttonStyle(.plain)
                             .accessibilityLabel("Back to Home")
                         }
-                        PageHeader(eyebrow: "Pocket Reader · This week", title: "Stats",
-                                   showAppearanceToggle: true)
+                        PageHeader(eyebrow: "Pocket Reader · This week", title: "Stats")
                         streakCard
                         HStack(spacing: 12) {
                             metricCard(label: "Minutes",
@@ -1852,7 +1896,7 @@ struct OnboardingView: View {
     }
 }
 
-/// Compact banner showing model preparation state inside the app.
+/// Compact pill showing model preparation state inside the app.
 struct ModelStatusView: View {
     @Environment(AppState.self) private var appState
 
@@ -1861,94 +1905,106 @@ struct ModelStatusView: View {
         case .ready:
             EmptyView()
         case .notPrepared:
-            Card(style: .standard, padding: 14) {
-                HStack(spacing: 12) {
-                    Image(systemName: appState.engine.isCachedOnDisk
-                          ? "internaldrive.fill" : "arrow.down.circle")
-                        .foregroundStyle(Theme.textSecondary)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(appState.engine.isCachedOnDisk ? "Model ready to wake" : "Model not loaded")
-                            .font(.subheadline.weight(.semibold)).foregroundStyle(Theme.textPrimary)
-                        Text(appState.engine.isCachedOnDisk
-                             ? "Cached on-device · loads automatically when needed."
-                             : "Downloads automatically when you generate · \(appState.engine.precision.shortTitle).")
-                            .font(.caption).foregroundStyle(Theme.textSecondary)
-                    }
-                    Spacer()
-                    Button("Load") { Task { await appState.engine.prepare() } }
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Theme.accentText)
-                        .frame(minWidth: 44, minHeight: Theme.minTouchTarget)
+            HStack(spacing: 10) {
+                Image(systemName: appState.engine.isCachedOnDisk
+                      ? "internaldrive.fill" : "arrow.down.circle")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.accentText)
+                Text(appState.engine.isCachedOnDisk
+                     ? "Voice model cached · ready to wake"
+                     : "Voice model · ~\(appState.engine.precision.approximateMB) MB")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Button(appState.engine.isCachedOnDisk ? "Load" : "Download") {
+                    Task { await appState.engine.prepare() }
                 }
+                .font(.caption.weight(.bold))
+                .foregroundStyle(Theme.accentText)
+                .padding(.horizontal, 12)
+                .frame(minHeight: 30)
+                .background(Theme.accentColor.opacity(0.14), in: Capsule())
+                .buttonStyle(PressableButtonStyle())
             }
-        case .preparing:
-            Card(style: .standard, padding: 14) {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 10) {
-                        if appState.engine.downloadProgress == nil { ProgressView() }
-                        Text(appState.engine.downloadPhaseText.isEmpty
-                             ? "Preparing model…" : appState.engine.downloadPhaseText)
-                            .font(.subheadline.weight(.semibold)).foregroundStyle(Theme.textPrimary)
-                        Spacer()
-                        if let progress = appState.engine.downloadProgress {
-                            Text("\(Int((progress * 100).rounded()))%")
-                                .font(.caption.weight(.bold).monospacedDigit())
-                                .foregroundStyle(Theme.accentText)
-                        }
-                        Button("Cancel", role: .destructive) { appState.engine.cancelPrepare() }
-                            .font(.caption.weight(.semibold))
-                            .frame(minHeight: Theme.minTouchTarget)
-                    }
-                    if let progress = appState.engine.downloadProgress {
-                        ProgressView(value: progress).tint(Theme.accentColor)
-                        Text("\(Int((progress * Double(appState.engine.precision.approximateMB)).rounded())) of ~\(appState.engine.precision.approximateMB) MB")
-                            .font(.caption.monospacedDigit()).foregroundStyle(Theme.textSecondary)
-                    }
-                }
-            }
+            .padding(.leading, 12)
+            .padding(.trailing, 6)
+            .padding(.vertical, 5)
+            .background(Theme.surfaceColor, in: Capsule())
+            .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
             .accessibilityElement(children: .contain)
-        case .loading:
-            Card(style: .standard, padding: 14) {
-                HStack(spacing: 12) {
-                    ProgressView()
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Loading on-device model…")
-                            .font(.subheadline.weight(.semibold)).foregroundStyle(Theme.textPrimary)
-                        Text("Warming up CoreML — up to a minute on first launch.")
-                            .font(.caption).foregroundStyle(Theme.textSecondary)
+        case .preparing:
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    if appState.engine.downloadProgress == nil { ProgressView().controlSize(.small) }
+                    Text(appState.engine.downloadPhaseText.isEmpty
+                         ? "Preparing model…" : appState.engine.downloadPhaseText)
+                        .font(.caption.weight(.semibold)).foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if let progress = appState.engine.downloadProgress {
+                        Text("\(Int((progress * 100).rounded()))%")
+                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .foregroundStyle(Theme.accentText)
                     }
-                    Spacer()
                     Button("Cancel", role: .destructive) { appState.engine.cancelPrepare() }
                         .font(.caption.weight(.semibold))
-                        .frame(minHeight: Theme.minTouchTarget)
+                }
+                if let progress = appState.engine.downloadProgress {
+                    ProgressView(value: progress).tint(Theme.accentColor)
+                    Text("\(Int((progress * Double(appState.engine.precision.approximateMB)).rounded())) of ~\(appState.engine.precision.approximateMB) MB")
+                        .font(.caption2.monospacedDigit()).foregroundStyle(Theme.textSecondary)
                 }
             }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(Theme.surfaceColor, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.75))
+            .accessibilityElement(children: .contain)
+        case .loading:
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Loading on-device model…")
+                    .font(.caption.weight(.semibold)).foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Button("Cancel", role: .destructive) { appState.engine.cancelPrepare() }
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 30)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Theme.surfaceColor, in: Capsule())
+            .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
             .accessibilityElement(children: .contain)
         case .failed(let message):
-            Card(style: .standard, padding: 14) {
-                HStack(spacing: 12) {
+            Card(style: .standard, padding: 12) {
+                HStack(spacing: 10) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(Theme.danger)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Model download failed")
-                            .font(.subheadline.weight(.semibold)).foregroundStyle(Theme.textPrimary)
-                        Text(message).font(.caption).foregroundStyle(Theme.textSecondary)
-                            .lineLimit(3)
+                            .font(.caption.weight(.semibold)).foregroundStyle(Theme.textPrimary)
+                        Text(message).font(.caption2).foregroundStyle(Theme.textSecondary)
+                            .lineLimit(2)
                     }
-                    Spacer()
-                    VStack(spacing: 6) {
-                        Button("Retry") { Task { await appState.engine.prepare() } }
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Theme.accentText)
-                            .frame(minHeight: Theme.minTouchTarget)
+                    Spacer(minLength: 4)
+                    HStack(spacing: 6) {
                         if appState.engine.precision == .full {
                             Button("Compact") {
                                 Task { await appState.engine.setPrecision(.compact) }
                             }
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(Theme.textPrimary)
-                            .frame(minHeight: Theme.minTouchTarget)
+                            .frame(minHeight: 34)
                         }
+                        Button("Retry") { Task { await appState.engine.prepare() } }
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(Theme.accentText)
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 30)
+                            .background(Theme.accentColor.opacity(0.14), in: Capsule())
                     }
                 }
             }
