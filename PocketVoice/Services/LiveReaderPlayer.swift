@@ -1076,7 +1076,7 @@ final class LiveReaderPlayer {
     /// advance and sleep-timer behavior without requiring AVAudioEngine hardware.
     func loadSentencesForTesting(_ rawSentences: [String], chapterContext: ChapterContext? = nil) {
         sentences = rawSentences.enumerated().map { idx, text in
-            Sentence(id: idx, text: text, paragraphIndex: idx)
+            Sentence(id: idx, text: text, paragraphIndex: idx, estimatedDuration: 1.0)
         }
         self.chapterContext = chapterContext
         currentIndex = 0

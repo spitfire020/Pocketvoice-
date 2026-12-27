@@ -1316,7 +1316,7 @@ struct LiveReaderView: View {
                 } label: {
                     Image(systemName: "chevron.left")
                         .font(.caption.weight(.bold))
-                        .foregroundStyle(currentChapterIndex > 0 ? Theme.textPrimary : Theme.textTertiary)
+                        .foregroundStyle(currentChapterIndex > 0 ? Theme.textPrimary : Theme.textSecondary.opacity(0.45))
                         .frame(width: 28, height: 28)
                         .background(Theme.surfaceColor, in: Circle())
                         .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
@@ -1356,7 +1356,7 @@ struct LiveReaderView: View {
                 } label: {
                     Image(systemName: "chevron.right")
                         .font(.caption.weight(.bold))
-                        .foregroundStyle(currentChapterIndex + 1 < bookChapters.count ? Theme.textPrimary : Theme.textTertiary)
+                        .foregroundStyle(currentChapterIndex + 1 < bookChapters.count ? Theme.textPrimary : Theme.textSecondary.opacity(0.45))
                         .frame(width: 28, height: 28)
                         .background(Theme.surfaceColor, in: Circle())
                         .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))

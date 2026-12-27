@@ -648,7 +648,7 @@ final class LibraryStore {
                 ))
             }
 
-            if bookChapters.contains(where: .needsOCR), let sourcePDFURL {
+            if bookChapters.contains(where: { $0.needsOCR }), let sourcePDFURL {
                 let pdfDest = tempDir.appendingPathComponent("source.pdf")
                 try fm.copyItem(at: sourcePDFURL, to: pdfDest)
             }
@@ -730,7 +730,7 @@ final class LibraryStore {
             }
             clips[idx].chapters = chapters
             save()
-            if !chapters.contains(where: .needsOCR) {
+            if !chapters.contains(where: { $0.needsOCR }) {
                 try? FileManager.default.removeItem(at: bookSourcePDFURL(for: clipID))
             }
         }
