@@ -423,15 +423,45 @@ final class ImportCoordinator {
             }
             do {
                 let ext = picked.pathExtension.lowercased()
-                let imported: ImportedText
-                if ext == "docx" || ext == "pdf" {
-                    imported = try await AdvancedImporter.extractImportedText(from: picked)
+                let isEPUBFile: Bool
+                if DocumentImporter.isEPUB(picked) {
+                    isEPUBFile = true
+                } else if ext.isEmpty || ext == "zip" {
+                    isEPUBFile = (try? await Task.detached(priority: .userInitiated) {
+                        try DocumentImporter.withCoordinatedAccess(to: picked) {
+                            DocumentImporter.looksLikeEPUBContainer(at: $0)
+                        }
+                    }.value) ?? false
                 } else {
-                    imported = try await DocumentImporter.extractImportedText(from: picked)
+                    isEPUBFile = false
                 }
-                try Task.checkCancellation()
-                guard let self, self.activeImportID == importID else { return }
-                self.accept(imported)
+
+                if isEPUBFile {
+                    let book = try await DocumentImporter.extractEPUBBook(from: picked)
+                    try Task.checkCancellation()
+                    guard let self, self.activeImportID == importID else { return }
+                    self.acceptBook(book)
+                } else if ext == "pdf" {
+                    let book = try await AdvancedImporter.extractPDFBook(from: picked) { [weak self] done, total in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.activeImportID == importID else { return }
+                            self.progressMessage = "Importing PDF (\(done)/\(total))…"
+                        }
+                    }
+                    try Task.checkCancellation()
+                    guard let self, self.activeImportID == importID else { return }
+                    self.acceptBook(book)
+                } else {
+                    let imported: ImportedText
+                    if ext == "docx" {
+                        imported = try await AdvancedImporter.extractImportedText(from: picked)
+                    } else {
+                        imported = try await DocumentImporter.extractImportedText(from: picked)
+                    }
+                    try Task.checkCancellation()
+                    guard let self, self.activeImportID == importID else { return }
+                    self.accept(imported)
+                }
             } catch is CancellationError {
                 return
             } catch {
@@ -608,5 +638,62 @@ final class ImportCoordinator {
             }
         }
         return result
+    }
+
+    @discardableResult
+    func acceptBook(_ book: ImportedBook, openReader: Bool = true) -> (clip: LibraryClip, isNew: Bool)? {
+        guard let appState else { return nil }
+        cancelExtraction()
+
+        // Keep short single-chapter imports without lazy OCR as normal Library clips.
+        if book.chapters.count == 1,
+           let sole = book.chapters.first,
+           !sole.needsOCR,
+           sole.text.count <= Self.maxCharacters {
+            return accept(
+                ImportedText(title: book.title, text: sole.text, warnings: book.warnings),
+                openReader: openReader
+            )
+        }
+
+        do {
+            let result = try appState.libraryStore.addBook(
+                title: book.title,
+                sourceKind: book.sourceKind,
+                chapters: book.chapters,
+                voice: appState.selectedVoice,
+                sourcePDFURL: book.sourcePDFURL
+            )
+            var notices = book.warnings
+            if result.isNew {
+                notices.append("Added book (\(book.chapters.count) chapters) to Library.")
+            } else {
+                notices.append("Already in Library.")
+            }
+            errorMessage = nil
+            retryAction = nil
+            notice = notices.isEmpty ? nil : notices.joined(separator: " ")
+            appState.selectedTab = .library
+
+            if openReader {
+                let clipToOpen = result.clip
+                runOrDeferForOnboarding { [weak self] in
+                    guard let self, let appState = self.appState else { return }
+                    if self.hasAnyPresentation {
+                        self.dismissAllPresentations()
+                        Task { @MainActor [weak appState] in
+                            try? await Task.sleep(nanoseconds: 200_000_000)
+                            appState?.openLibraryClip(clipToOpen)
+                        }
+                    } else {
+                        appState.openLibraryClip(clipToOpen)
+                    }
+                }
+            }
+            return result
+        } catch {
+            errorMessage = "Couldn't save book to Library: \(error.localizedDescription)"
+            return nil
+        }
     }
 }

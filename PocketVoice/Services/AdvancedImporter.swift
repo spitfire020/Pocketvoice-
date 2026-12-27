@@ -35,6 +35,9 @@ enum AdvancedImporter {
 
     static let maxDocumentBytes = 25_000_000
     static let maxPDFPages = 200
+    static let maxBookPDFPages = 5_000
+    static let pdfChunkMaxPages = 20
+    static let pdfChunkMaxCharacters = 40_000
     /// Embedded text shorter than this is treated as a scanned page
     /// (or a page whose text layer is only a header/footer) and the
     /// rendered page is OCR'd instead.
@@ -517,6 +520,207 @@ enum AdvancedImporter {
 
     static func extractPDF(from url: URL) async throws -> String {
         try await extractPDFImportedText(from: url).text
+    }
+
+    /// Extracts a PDF as a structured multi-chapter `ImportedBook` up to
+    /// `maxBookPDFPages` (5,000 pages). Uses `PDFOutline` chapters when
+    /// available, or chunks by fixed page ranges (up to 20 pages / ~40k chars).
+    /// Pages with thin embedded text (< `mixedPageTextThreshold`) are flagged
+    /// with `needsOCR = true` for lazy OCR when the reader opens that chapter.
+    static func extractPDFBook(
+        from url: URL,
+        progress: (@Sendable (Int, Int) -> Void)? = nil
+    ) async throws -> ImportedBook {
+        if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize),
+           size > maxDocumentBytes {
+            throw ImportError.unreadable("file is larger than 25 MB")
+        }
+        guard let document = PDFDocument(url: url) else {
+            throw ImportError.unreadable("not a valid PDF")
+        }
+        if document.isLocked {
+            throw ImportError.unreadable("this PDF is password-protected")
+        }
+        let totalPages = document.pageCount
+        guard totalPages > 0 else { throw ImportError.noTextFound }
+
+        var warnings: [String] = []
+        if totalPages > maxBookPDFPages {
+            warnings.append(
+                "Only the first \(maxBookPDFPages.formatted()) of \(totalPages.formatted()) pages were imported."
+            )
+        }
+        let pageLimit = min(totalPages, maxBookPDFPages)
+
+        var embeddedTexts: [String] = []
+        embeddedTexts.reserveCapacity(pageLimit)
+        var pageNeedsOCR: [Bool] = []
+        pageNeedsOCR.reserveCapacity(pageLimit)
+
+        for index in 0..<pageLimit {
+            try Task.checkCancellation()
+            let embedded = (document.page(at: index)?.string ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            embeddedTexts.append(embedded)
+            pageNeedsOCR.append(embedded.count < mixedPageTextThreshold)
+            progress?(index + 1, pageLimit)
+        }
+
+        let ranges = outlineChapterRanges(for: document, pageLimit: pageLimit)
+            ?? fixedPDFChapterRanges(embeddedTexts: embeddedTexts)
+
+        var chapters: [ImportedChapter] = []
+        var anyNeedsOCR = false
+
+        for range in ranges {
+            let sliceTexts = (range.start...range.end)
+                .map { embeddedTexts[$0] }
+                .filter { !$0.isEmpty }
+            let needsOCR = (range.start...range.end).contains { pageNeedsOCR[$0] }
+            let joined = sliceTexts.joined(separator: "\n\n")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !joined.isEmpty || needsOCR else { continue }
+            if needsOCR { anyNeedsOCR = true }
+            let ref = "pdf:\(range.start + 1)-\(range.end + 1)"
+            let split = DocumentImporter.splitOversizedChapter(
+                title: range.title,
+                text: joined,
+                sourceRef: ref,
+                needsOCR: needsOCR
+            )
+            chapters.append(contentsOf: split)
+        }
+
+        guard !chapters.isEmpty else { throw ImportError.noTextFound }
+
+        if anyNeedsOCR {
+            warnings.append(
+                "Some pages have thin or scanned text and will be recognised automatically when you open their chapters."
+            )
+        }
+
+        return ImportedBook(
+            title: ImportedText.title(fromFileURL: url),
+            chapters: chapters,
+            warnings: warnings,
+            sourceKind: .pdf,
+            sourcePDFURL: anyNeedsOCR ? url : nil
+        )
+    }
+
+    private struct PDFChapterRange {
+        let title: String
+        let start: Int // 0-based inclusive
+        let end: Int   // 0-based inclusive
+    }
+
+    private static func outlineChapterRanges(for document: PDFDocument, pageLimit: Int) -> [PDFChapterRange]? {
+        guard let root = document.outlineRoot, root.numberOfChildren > 0 else { return nil }
+        var entries: [(title: String, pageIndex: Int)] = []
+        for i in 0..<root.numberOfChildren {
+            guard let child = root.child(at: i) else { continue }
+            let destPage = child.destination?.page
+                ?? (child.action as? PDFActionGoTo)?.destination.page
+            guard let page = destPage else { continue }
+            let pageIndex = document.index(for: page)
+            guard pageIndex != NSNotFound, pageIndex >= 0, pageIndex < pageLimit else { continue }
+            let rawTitle = (child.label ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let title = rawTitle.isEmpty ? "Chapter \(entries.count + 1)" : rawTitle
+            entries.append((title, pageIndex))
+        }
+        guard !entries.isEmpty else { return nil }
+
+        // Sort ascending by pageIndex and drop duplicate start pages.
+        entries.sort { $0.pageIndex < $1.pageIndex }
+        var deduped: [(title: String, pageIndex: Int)] = []
+        for entry in entries {
+            if let last = deduped.last, last.pageIndex == entry.pageIndex {
+                continue
+            }
+            deduped.append(entry)
+        }
+        guard !deduped.isEmpty else { return nil }
+
+        var ranges: [PDFChapterRange] = []
+        if deduped[0].pageIndex > 0 {
+            let end = deduped[0].pageIndex - 1
+            let introTitle = end == 0 ? "Page 1" : "Pages 1–\(end + 1)"
+            ranges.append(PDFChapterRange(title: introTitle, start: 0, end: end))
+        }
+        for (idx, entry) in deduped.enumerated() {
+            let end = idx + 1 < deduped.count ? deduped[idx + 1].pageIndex - 1 : pageLimit - 1
+            guard entry.pageIndex <= end else { continue }
+            ranges.append(PDFChapterRange(title: entry.title, start: entry.pageIndex, end: end))
+        }
+        return ranges.isEmpty ? nil : ranges
+    }
+
+    private static func fixedPDFChapterRanges(embeddedTexts: [String]) -> [PDFChapterRange] {
+        guard !embeddedTexts.isEmpty else { return [] }
+        var ranges: [PDFChapterRange] = []
+        var chunkStart = 0
+        var chunkChars = 0
+
+        for idx in embeddedTexts.indices {
+            let pageChars = embeddedTexts[idx].count
+            let pageCountInChunk = idx - chunkStart
+            let wouldExceedPages = pageCountInChunk >= pdfChunkMaxPages
+            let wouldExceedChars = pageCountInChunk > 0 && (chunkChars + pageChars > pdfChunkMaxCharacters)
+            if wouldExceedPages || wouldExceedChars {
+                let end = idx - 1
+                let title = chunkStart == end ? "Page \(chunkStart + 1)" : "Pages \(chunkStart + 1)–\(end + 1)"
+                ranges.append(PDFChapterRange(title: title, start: chunkStart, end: end))
+                chunkStart = idx
+                chunkChars = pageChars
+            } else {
+                chunkChars += pageChars
+            }
+        }
+        let lastEnd = embeddedTexts.count - 1
+        let lastTitle = chunkStart == lastEnd ? "Page \(chunkStart + 1)" : "Pages \(chunkStart + 1)–\(lastEnd + 1)"
+        ranges.append(PDFChapterRange(title: lastTitle, start: chunkStart, end: lastEnd))
+        return ranges
+    }
+
+    /// Runs lazy OCR for one PDF book chapter identified by `sourceRef`
+    /// (format `"pdf:<1-based-start>-<1-based-end>"`).
+    static func ocrPDFChapter(sourcePDFURL: URL, sourceRef: String) async throws -> String {
+        guard sourceRef.hasPrefix("pdf:") else {
+            throw ImportError.unreadable("invalid PDF chapter reference")
+        }
+        let parts = sourceRef.dropFirst(4).split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 2, parts[0] >= 1, parts[1] >= parts[0] else {
+            throw ImportError.unreadable("invalid PDF page range")
+        }
+        guard let document = PDFDocument(url: sourcePDFURL) else {
+            throw ImportError.unreadable("could not open source PDF for OCR")
+        }
+        let startIndex = max(0, parts[0] - 1)
+        let endIndex = min(document.pageCount - 1, parts[1] - 1)
+        guard startIndex <= endIndex else { throw ImportError.noTextFound }
+
+        var pageTexts: [String] = []
+        for index in startIndex...endIndex {
+            try Task.checkCancellation()
+            guard let page = document.page(at: index) else { continue }
+            let embedded = (page.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            var pageText = embedded
+            if embedded.count < mixedPageTextThreshold, let image = render(page: page) {
+                if let ocr = try? await OCRService.recognizeText(in: image) {
+                    if embedded.count < scannedPageTextThreshold {
+                        pageText = ocr.text.isEmpty ? embedded : ocr.text
+                    } else {
+                        pageText = mergedPDFPageText(embedded: embedded, ocr: ocr.text)
+                    }
+                }
+            }
+            if !pageText.isEmpty {
+                pageTexts.append(pageText)
+            }
+        }
+        let joined = pageTexts.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !joined.isEmpty else { throw ImportError.noTextFound }
+        return joined
     }
 
     /// Merges OCR output into a page's embedded text. OCR lines whose

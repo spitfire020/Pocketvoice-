@@ -217,16 +217,27 @@ final class LibraryStore {
 
     @ObservationIgnored private var fileSizes: [UUID: Int64] = [:]
     @ObservationIgnored private var loadFailed = false
+    @ObservationIgnored private var lastChapterProgressSaveAt: [UUID: Date] = [:]
+    @ObservationIgnored private let libraryRoot: URL
 
     private var metadataURL: URL {
-        AppDirectories.library.appendingPathComponent("clips.json")
+        libraryRoot.appendingPathComponent("clips.json")
     }
     private var collectionsURL: URL {
-        AppDirectories.library.appendingPathComponent("collections.json")
+        libraryRoot.appendingPathComponent("collections.json")
     }
 
-    init() {
-        AppDirectories.ensureCreated()
+    init(libraryRoot: URL = AppDirectories.library) {
+        self.libraryRoot = libraryRoot
+        if libraryRoot == AppDirectories.library {
+            AppDirectories.ensureCreated()
+        } else {
+            try? FileManager.default.createDirectory(at: libraryRoot, withIntermediateDirectories: true)
+            try? FileManager.default.createDirectory(
+                at: libraryRoot.appendingPathComponent("books", isDirectory: true),
+                withIntermediateDirectories: true
+            )
+        }
         load()
         loadCollections()
     }
@@ -346,7 +357,7 @@ final class LibraryStore {
     }
 
     func url(for clip: LibraryClip) -> URL {
-        AppDirectories.library.appendingPathComponent(clip.filename)
+        libraryRoot.appendingPathComponent(clip.filename)
     }
 
     nonisolated private static func fileSize(at url: URL) -> Int64 {
@@ -489,6 +500,7 @@ final class LibraryStore {
         let cleanTitle = (normalizedTitle?.isEmpty == false) ? normalizedTitle : nil
 
         if let index = clips.firstIndex(where: { existing in
+            guard !existing.isBook else { return false }
             let existingText = existing.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard existingText == trimmed else { return false }
             if let cleanSource, let existingSource = existing.sourceURL, !existingSource.isEmpty {
@@ -536,6 +548,237 @@ final class LibraryStore {
             return nil
         }
         return (clip, true)
+    }
+
+    // MARK: - Multi-chapter books
+
+    private static let bookPreviewLimit = 1_000
+    private static let chapterProgressSaveThrottle: TimeInterval = 3.0
+
+    nonisolated static func bookPreviewText(from chapters: [ImportedChapter], limit: Int = bookPreviewLimit) -> String {
+        var preview = ""
+        for chapter in chapters {
+            let trimmed = chapter.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if !preview.isEmpty { preview += "\n\n" }
+            preview += trimmed
+            if preview.count >= limit { break }
+        }
+        if preview.count > limit {
+            return String(preview.prefix(limit))
+        }
+        return preview
+    }
+
+    func bookSourcePDFURL(for clipID: UUID) -> URL {
+        AppDirectories.bookSourcePDFURL(for: clipID, under: libraryRoot)
+    }
+
+    func chapterAudioURL(clipID: UUID, chapterIndex: Int, ext: String = "wav") -> URL {
+        AppDirectories.chapterAudioURL(clipID: clipID, index: chapterIndex, ext: ext, under: libraryRoot)
+    }
+
+    /// Saves an imported multi-chapter EPUB/PDF book to external chapter files under
+    /// `Documents/Library/books/<clipID>/chapters/<index>.txt` and inserts compact
+    /// metadata into `clips.json`. Rolls back the chapter folder if saving metadata fails.
+    @discardableResult
+    func addBook(
+        title: String?,
+        sourceURL: String? = nil,
+        sourceKind: BookSourceKind,
+        chapters: [ImportedChapter],
+        voice: VoiceProfile,
+        sourcePDFURL: URL? = nil
+    ) throws -> (clip: LibraryClip, isNew: Bool) {
+        guard !chapters.isEmpty else {
+            throw NSError(
+                domain: "PocketVoice",
+                code: 20,
+                userInfo: [NSLocalizedDescriptionKey: "No chapters to save."]
+            )
+        }
+        let cleanTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTitle = (cleanTitle?.isEmpty == false) ? cleanTitle : nil
+        let cleanSource = sourceURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedSource = (cleanSource?.isEmpty == false) ? cleanSource : nil
+        let totalChars = chapters.reduce(0) { $0 + $1.text.count }
+
+        // Dedupe books on (title, sourceKind, chapter count, total character count)
+        // so two books sharing a similar opening preview never collide.
+        if let existing = clips.first(where: { clip in
+            guard clip.isBook,
+                  clip.bookSourceKind == sourceKind,
+                  clip.chapters?.count == chapters.count,
+                  clip.totalChapterCharacters == totalChars
+            else { return false }
+            let existingTitle = (clip.title ?? clip.sourceTitle)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return existingTitle == resolvedTitle
+        }) {
+            return (existing, false)
+        }
+
+        let id = UUID()
+        let fm = FileManager.default
+        let booksRoot = libraryRoot.appendingPathComponent("books", isDirectory: true)
+        try fm.createDirectory(at: booksRoot, withIntermediateDirectories: true)
+
+        let tempDir = booksRoot.appendingPathComponent(".\(id.uuidString).tmp", isDirectory: true)
+        let tempChaptersDir = tempDir.appendingPathComponent("chapters", isDirectory: true)
+        let finalDir = AppDirectories.bookDirectory(for: id, under: libraryRoot)
+
+        try? fm.removeItem(at: tempDir)
+        do {
+            try fm.createDirectory(at: tempChaptersDir, withIntermediateDirectories: true)
+            var bookChapters: [BookChapter] = []
+            bookChapters.reserveCapacity(chapters.count)
+
+            for (idx, chapter) in chapters.enumerated() {
+                let fileURL = tempChaptersDir.appendingPathComponent("\(idx).txt")
+                try Data(chapter.text.utf8).write(to: fileURL, options: .atomic)
+                bookChapters.append(BookChapter(
+                    index: idx,
+                    title: chapter.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? "Chapter \(idx + 1)"
+                        : chapter.title.trimmingCharacters(in: .whitespacesAndNewlines),
+                    characterCount: chapter.text.count,
+                    sourceRef: chapter.sourceRef,
+                    needsOCR: chapter.needsOCR,
+                    lastSentence: 0,
+                    isCompleted: false
+                ))
+            }
+
+            if bookChapters.contains(where: .needsOCR), let sourcePDFURL {
+                let pdfDest = tempDir.appendingPathComponent("source.pdf")
+                try fm.copyItem(at: sourcePDFURL, to: pdfDest)
+            }
+
+            if fm.fileExists(atPath: finalDir.path) {
+                try fm.removeItem(at: finalDir)
+            }
+            try fm.moveItem(at: tempDir, to: finalDir)
+
+            let preview = Self.bookPreviewText(from: chapters)
+            let clip = LibraryClip(
+                id: id,
+                text: preview.isEmpty ? (resolvedTitle ?? "Book") : preview,
+                voiceName: voice.name,
+                voiceID: voice.isCloned ? voice.id : nil,
+                voicePresetID: voice.presetID,
+                filename: "\(id.uuidString).wav",
+                createdAt: Date(),
+                sourceURL: resolvedSource,
+                sourceTitle: resolvedTitle,
+                isFavourite: false,
+                isDownloaded: false,
+                durationSeconds: nil,
+                lastPosition: 0,
+                collectionID: matchingCollectionID(forSourceURL: resolvedSource),
+                chapters: bookChapters,
+                bookSourceKind: sourceKind,
+                currentChapterIndex: 0
+            )
+            clips.insert(clip, at: 0)
+            guard save() else {
+                clips.removeAll { $0.id == id }
+                try? fm.removeItem(at: finalDir)
+                throw NSError(
+                    domain: "PocketVoice",
+                    code: 21,
+                    userInfo: [NSLocalizedDescriptionKey: errorMessage ?? "Couldn't save book metadata."]
+                )
+            }
+            return (clip, true)
+        } catch {
+            try? fm.removeItem(at: tempDir)
+            throw error
+        }
+    }
+
+    /// Reads one chapter's UTF-8 text from disk.
+    func chapterText(clipID: UUID, chapterIndex: Int) throws -> String {
+        let url = AppDirectories.chapterTextURL(clipID: clipID, index: chapterIndex, under: libraryRoot)
+        let data = try Data(contentsOf: url)
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw NSError(
+                domain: "PocketVoice",
+                code: 22,
+                userInfo: [NSLocalizedDescriptionKey: "Chapter \(chapterIndex + 1) could not be decoded as UTF-8."]
+            )
+        }
+        return text
+    }
+
+    /// Overwrites a chapter's text file (e.g. after lazy OCR) and optionally clears `needsOCR`.
+    /// Removes `source.pdf` once no chapter in the book still requires OCR.
+    func saveChapterText(
+        _ text: String,
+        clipID: UUID,
+        chapterIndex: Int,
+        clearNeedsOCR: Bool = false
+    ) throws {
+        let dir = AppDirectories.bookChaptersDirectory(for: clipID, under: libraryRoot)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = AppDirectories.chapterTextURL(clipID: clipID, index: chapterIndex, under: libraryRoot)
+        try Data(text.utf8).write(to: url, options: .atomic)
+        if let idx = clips.firstIndex(where: { $0.id == clipID }),
+           var chapters = clips[idx].chapters,
+           chapters.indices.contains(chapterIndex) {
+            chapters[chapterIndex].characterCount = text.count
+            if clearNeedsOCR {
+                chapters[chapterIndex].needsOCR = false
+            }
+            clips[idx].chapters = chapters
+            save()
+            if !chapters.contains(where: .needsOCR) {
+                try? FileManager.default.removeItem(at: bookSourcePDFURL(for: clipID))
+            }
+        }
+    }
+
+    /// Updates per-chapter reading progress and throttles metadata writes so
+    /// `clips.json` isn't rewritten on every sentence advance.
+    func updateChapterProgress(
+        clipID: UUID,
+        chapterIndex: Int,
+        sentence: Int,
+        completed: Bool? = nil,
+        forceSave: Bool = false
+    ) {
+        guard let idx = clips.firstIndex(where: { $0.id == clipID }),
+              var chapters = clips[idx].chapters,
+              chapters.indices.contains(chapterIndex) else { return }
+
+        let chapterChanged = clips[idx].currentChapterIndex != chapterIndex
+        clips[idx].currentChapterIndex = chapterIndex
+        chapters[chapterIndex].lastSentence = max(0, sentence)
+        if let completed {
+            chapters[chapterIndex].isCompleted = completed
+            if completed && chapterIndex == chapters.count - 1 {
+                clips[idx].isCompleted = true
+            } else if !completed {
+                clips[idx].isCompleted = false
+            }
+        }
+        clips[idx].chapters = chapters
+
+        let now = Date()
+        let lastSaved = lastChapterProgressSaveAt[clipID] ?? .distantPast
+        if forceSave || chapterChanged || completed != nil || now.timeIntervalSince(lastSaved) >= Self.chapterProgressSaveThrottle {
+            lastChapterProgressSaveAt[clipID] = now
+            save()
+        }
+    }
+
+    /// Saves offline audio for one book chapter under `books/<clipID>/audio/<index>.wav`.
+    @discardableResult
+    func saveChapterAudio(wavFileURL: URL, clipID: UUID, chapterIndex: Int) throws -> URL {
+        let dir = AppDirectories.bookAudioDirectory(for: clipID, under: libraryRoot)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dest = AppDirectories.chapterAudioURL(clipID: clipID, index: chapterIndex, under: libraryRoot)
+        try? FileManager.default.removeItem(at: dest)
+        try FileManager.default.copyItem(at: wavFileURL, to: dest)
+        return dest
     }
 
     /// Attaches generated WAV audio to an existing library entry (e.g. an
@@ -622,8 +865,10 @@ final class LibraryStore {
     /// Deletes the clip and its audio file entirely.
     func delete(_ clip: LibraryClip) {
         try? FileManager.default.removeItem(at: url(for: clip))
+        try? FileManager.default.removeItem(at: AppDirectories.bookDirectory(for: clip.id, under: libraryRoot))
         clips.removeAll { $0.id == clip.id }
         fileSizes.removeValue(forKey: clip.id)
+        lastChapterProgressSaveAt.removeValue(forKey: clip.id)
         recomputeDownloadedBytes()
         save()
     }
@@ -767,7 +1012,9 @@ final class LibraryStore {
     func deleteClips(forVoiceID voiceID: UUID) {
         for clip in clips where clip.voiceID == voiceID {
             try? FileManager.default.removeItem(at: url(for: clip))
+            try? FileManager.default.removeItem(at: AppDirectories.bookDirectory(for: clip.id, under: libraryRoot))
             fileSizes.removeValue(forKey: clip.id)
+            lastChapterProgressSaveAt.removeValue(forKey: clip.id)
         }
         clips.removeAll { $0.voiceID == voiceID }
         recomputeDownloadedBytes(); save()

@@ -43,7 +43,7 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
             sections.append(CPListSection(items: queueItems, header: "Up Next", sectionIndexTitle: nil))
         }
 
-        let downloadedClips: [LibraryClip] = appState.map { Array($0.libraryStore.clips.filter(\.isDownloaded).prefix(25)) } ?? []
+        let downloadedClips: [LibraryClip] = appState.map { Array($0.libraryStore.clips.filter { $0.isDownloaded && !$0.isBook }.prefix(25)) } ?? []
         if !downloadedClips.isEmpty, let appState {
             let clipItems = downloadedClips.map { clip -> CPListItem in
                 let durationText = PocketFormatters.time(clip.durationSeconds ?? 0)

@@ -960,6 +960,7 @@ struct LibraryView: View {
     }
 
     private func playAll(_ clips: [LibraryClip]) {
+        let clips = clips.filter { !$0.isBook }
         guard !clips.isEmpty else { return }
         errorMessage = nil
         // Play-all always starts at the beginning of the first playable
@@ -983,6 +984,7 @@ struct LibraryView: View {
     }
 
     private func queueAll(_ clips: [LibraryClip]) {
+        let clips = clips.filter { !$0.isBook }
         guard !clips.isEmpty else { return }
         let existingKeys = Set(appState.player.queue.map(\.key) + (appState.player.playingKey.map { [$0] } ?? []))
         var added = 0
@@ -1017,7 +1019,13 @@ struct LibraryView: View {
 
         let metaLine: String = {
             var parts: [String] = []
-            if clip.isDownloaded {
+            if let bookChapters = clip.chapters, !bookChapters.isEmpty {
+                let currentCh = min(max(0, clip.currentChapterIndex ?? 0), bookChapters.count - 1) + 1
+                let kindLabel = clip.bookSourceKind == .pdf ? "PDF Book" : "Book"
+                parts.append(kindLabel)
+                parts.append("\(bookChapters.count) chapters")
+                parts.append("Ch \(currentCh)")
+            } else if clip.isDownloaded {
                 parts.append(isM4A ? "M4A" : "WAV")
                 if let size = appState.libraryStore.fileSize(of: clip) {
                     parts.append(PocketFormatters.bytes(size))
@@ -1194,7 +1202,7 @@ struct LibraryView: View {
                 Label("Save to Files", systemImage: "folder")
             }
             .disabled(isBusy)
-        } else {
+        } else if !clip.isBook {
             Button {
                 appState.importCoordinator.request(.edit(clipID: clip.id, text: clip.text))
             } label: {
@@ -1294,7 +1302,7 @@ struct LibraryView: View {
     }
 
     private func regenerate(_ clip: LibraryClip) async {
-        guard regeneratingID == nil else { return }
+        guard regeneratingID == nil, !clip.isBook else { return }
         errorMessage = nil
         regeneratingID = clip.id
         defer { regeneratingID = nil }

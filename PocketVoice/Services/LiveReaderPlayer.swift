@@ -54,8 +54,20 @@ final class LiveReaderPlayer {
     private(set) var isPlaying = false
     private(set) var isBuffering = false
     private(set) var isFinished = false
+    struct ChapterContext: Equatable {
+        var clipID: UUID
+        var chapterIndex: Int
+        var chapterCount: Int
+    }
+
     private(set) var title = "Pocket Reader"
     private(set) var sessionText = ""
+    private(set) var chapterContext: ChapterContext?
+    @ObservationIgnored var onChapterFinished: (() -> Void)?
+
+    func setChapterContext(_ context: ChapterContext?) {
+        chapterContext = context
+    }
     var errorMessage: String?
     /// Sleep timer: wall-clock end (nil = off). Volume fades over the
     /// last `ReaderSleepFade.fadeDuration` seconds, then playback pauses.
@@ -277,6 +289,7 @@ final class LiveReaderPlayer {
         states = [:]
         sessionText = ""
         settings = nil
+        chapterContext = nil
         currentIndex = 0
         positionInSentence = 0
         isFinished = false
@@ -1009,7 +1022,7 @@ final class LiveReaderPlayer {
         kickGeneration()
     }
 
-    private func advanceAfterSentence(_ index: Int) {
+    func advanceAfterSentence(_ index: Int) {
         flushListeningClock(keepRunning: false)
         guard index == currentIndex else { return }
         if let stopAt = sleepStopAtSentence, index + 1 >= stopAt {
@@ -1020,7 +1033,8 @@ final class LiveReaderPlayer {
                 currentIndex = index + 1
                 positionInSentence = 0
             } else {
-                isFinished = true
+                let hasMoreChapters = chapterContext.map { $0.chapterIndex + 1 < $0.chapterCount } ?? false
+                isFinished = !hasMoreChapters
                 positionInSentence = duration(of: index)
             }
             wantsPlayback = false
@@ -1035,6 +1049,18 @@ final class LiveReaderPlayer {
             currentIndex = index + 1
             positionInSentence = 0
             playCurrentIfReady()
+        } else if let ctx = chapterContext,
+                  ctx.chapterIndex + 1 < ctx.chapterCount,
+                  let onChapterFinished {
+            isPlaying = false
+            isBuffering = false
+            wantsPlayback = false
+            positionInSentence = duration(of: index)
+            positionTimer?.invalidate()
+            positionTimer = nil
+            updateNowPlaying()
+            onChapterFinished()
+            return
         } else {
             isPlaying = false
             isBuffering = false
@@ -1044,6 +1070,20 @@ final class LiveReaderPlayer {
             positionTimer = nil
         }
         updateNowPlaying()
+    }
+
+    /// Configures a lightweight sentence list for unit testing chapter-boundary
+    /// advance and sleep-timer behavior without requiring AVAudioEngine hardware.
+    func loadSentencesForTesting(_ rawSentences: [String], chapterContext: ChapterContext? = nil) {
+        sentences = rawSentences.enumerated().map { idx, text in
+            Sentence(id: idx, text: text, paragraphIndex: idx)
+        }
+        self.chapterContext = chapterContext
+        currentIndex = 0
+        positionInSentence = 0
+        isFinished = false
+        isPlaying = true
+        wantsPlayback = true
     }
 
     private func startPositionTimer() {
