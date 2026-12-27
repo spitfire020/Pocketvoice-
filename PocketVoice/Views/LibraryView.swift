@@ -679,17 +679,19 @@ struct LibraryView: View {
         }
     }
 
-    private func coverTile(_ clip: LibraryClip, width: CGFloat, height: CGFloat) -> some View {
-        let initial = clip.displayTitle.first.map(String.init)?.uppercased() ?? "P"
-        return Text(initial)
-            .font(.system(size: height * 0.32, weight: .semibold, design: .serif))
-            .foregroundStyle(Theme.onCover)
-            .frame(width: width, height: height)
-            .background(Theme.coverColor(seed: clip.displayTitle),
-                        in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Theme.hairline, lineWidth: 0.75))
-            .accessibilityHidden(true)
+    private func coverTile(_ clip: LibraryClip, width: CGFloat, height: CGFloat, showDuration: Bool = false) -> some View {
+        let dur: String? = showDuration ? clip.durationSeconds.flatMap { d in
+            d >= 60 ? "\(Int((d / 60).rounded()))m" : (d > 0 ? "\(Int(d.rounded()))s" : nil)
+        } : nil
+        return BookCoverArtwork(
+            title: clip.displayTitle,
+            badge: BookCoverArtwork.sourceBadge(sourceURL: clip.sourceURL, isDownloaded: clip.isDownloaded),
+            durationLabel: dur,
+            width: width,
+            height: height,
+            cornerRadius: 12,
+            progress: fraction(of: clip)
+        )
     }
 
     private func heroLabel(_ clip: LibraryClip) -> String {
@@ -708,39 +710,45 @@ struct LibraryView: View {
     }
 
     private func continueCard(_ clip: LibraryClip) -> some View {
-        Button { openClip(clip) } label: {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text(heroLabel(clip))
-                        .font(.caption2.weight(.bold)).tracking(1.1)
-                        .foregroundStyle(Theme.accentText)
-                    Spacer()
-                    Text("\(Int((fraction(of: clip) * 100).rounded()))%")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(Theme.textSecondary)
-                }
-                HStack(spacing: 14) {
-                    coverTile(clip, width: 52, height: 68)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(clip.displayTitle)
-                            .font(.system(.headline, design: .serif).weight(.semibold))
-                            .foregroundStyle(Theme.textPrimary)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-                        Text(clipMeta(clip))
-                            .font(.caption)
-                            .foregroundStyle(Theme.textSecondary)
-                            .lineLimit(1)
-                        PaperProgressBar(fraction: fraction(of: clip), height: 4)
-                            .padding(.top, 4)
-                        Text(remainingText(of: clip))
-                            .font(.caption2)
-                            .foregroundStyle(Theme.textSecondary)
+        let pct = Int((fraction(of: clip) * 100).rounded())
+        return Button { openClip(clip) } label: {
+            HStack(spacing: 12) {
+                coverTile(clip, width: 50, height: 66)
+                    .overlay(alignment: .topLeading) {
+                        if pct > 0 {
+                            Text("\(pct)%")
+                                .font(.system(size: 8.5, weight: .bold).monospacedDigit())
+                                .foregroundStyle(Theme.onCover)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(Color.black.opacity(0.35), in: Capsule())
+                                .padding(4)
+                        }
                     }
-                    Spacer(minLength: 0)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(heroLabel(clip))
+                        .font(.system(size: 9.5, weight: .bold)).tracking(1.0)
+                        .foregroundStyle(Theme.accentText)
+                    Text(clip.displayTitle)
+                        .font(.system(.subheadline, design: .serif).weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                    Text("\(remainingText(of: clip)) · \(clip.voiceName)")
+                        .font(.caption2)
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1)
                 }
+                Spacer(minLength: 4)
+                Image(systemName: appState.player.playingKey == clip.id.uuidString && appState.player.isPlaying ? "pause.fill" : "play.fill")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(Theme.backgroundColor)
+                    .offset(x: appState.player.playingKey == clip.id.uuidString && appState.player.isPlaying ? 0 : 1)
+                    .frame(width: 38, height: 38)
+                    .background(Theme.textPrimary, in: Circle())
+                    .accessibilityHidden(true)
             }
-            .padding(16)
+            .padding(12)
             .background(Theme.surfaceColor,
                         in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
@@ -748,8 +756,8 @@ struct LibraryView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(PressableButtonStyle())
-        .accessibilityLabel("\(heroLabel(clip).capitalized) \(clip.displayTitle), \(Int((fraction(of: clip) * 100).rounded())) percent, \(remainingText(of: clip))\(clip.isDownloaded ? "" : ", not downloaded")")
-        .accessibilityHint(clip.isDownloaded ? "Opens the full player" : "Regenerates this clip for offline listening")
+        .accessibilityLabel("\(heroLabel(clip).capitalized) \(clip.displayTitle), \(pct) percent, \(remainingText(of: clip))\(clip.isDownloaded ? "" : ", not downloaded")")
+        .accessibilityHint(clip.isDownloaded ? "Opens the full player" : "Opens in Live Reader")
         .contextMenu {
             clipMenuContent(clip: clip, url: appState.libraryStore.url(for: clip),
                             isBusy: isBusy(clip), isConverting: appState.libraryStore.convertingIDs.contains(clip.id))
@@ -757,33 +765,40 @@ struct LibraryView: View {
     }
 
     private var bookshelfGrid: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 100, maximum: 140), spacing: 14)],
-                  alignment: .leading, spacing: 18) {
+        let columns = [
+            GridItem(.flexible(), spacing: 10),
+            GridItem(.flexible(), spacing: 10),
+            GridItem(.flexible(), spacing: 10),
+        ]
+        return LazyVGrid(columns: columns, alignment: .leading, spacing: 14) {
             ForEach(shelfClips) { clip in
+                let shortDur = clip.durationSeconds.flatMap { d in
+                    d >= 60 ? "\(Int((d / 60).rounded()))m" : (d > 0 ? "\(Int(d.rounded()))s" : nil)
+                } ?? (clip.isDownloaded ? "Audio" : "Read")
                 Button { openClip(clip) } label: {
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(spacing: 5) {
                         GeometryReader { geo in
-                            coverTile(clip, width: geo.size.width,
-                                      height: geo.size.width * 1.18)
+                            coverTile(clip, width: geo.size.width, height: 122)
                         }
-                        .aspectRatio(1 / 1.18, contentMode: .fit)
-                        Text(clip.displayTitle)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Theme.textPrimary)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-                        Text(clip.voiceName)
-                            .font(.caption2)
-                            .foregroundStyle(Theme.textSecondary)
-                            .lineLimit(1)
-                        PaperProgressBar(fraction: fraction(of: clip), height: 3)
+                        .frame(height: 122)
+                        HStack(spacing: 4) {
+                            if clip.isFavourite {
+                                Image(systemName: "heart.fill")
+                                    .font(.system(size: 8.5, weight: .bold))
+                                    .foregroundStyle(Theme.accentText)
+                            }
+                            Text(shortDur)
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(Theme.textSecondary)
+                                .lineLimit(1)
+                        }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(maxWidth: .infinity)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(PressableButtonStyle())
                 .accessibilityLabel("\(clip.displayTitle), \(clipMeta(clip))\(clip.isDownloaded ? "" : ", not downloaded")")
-                .accessibilityHint(clip.isDownloaded ? "Opens the full player" : "Regenerates this clip for offline listening")
+                .accessibilityHint(clip.isDownloaded ? "Opens the full player" : "Opens in Live Reader")
                 .contextMenu {
                     clipMenuContent(clip: clip, url: appState.libraryStore.url(for: clip),
                                     isBusy: isBusy(clip), isConverting: appState.libraryStore.convertingIDs.contains(clip.id))

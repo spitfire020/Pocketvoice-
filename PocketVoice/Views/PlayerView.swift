@@ -324,46 +324,31 @@ struct PlayerView: View {
     }
 
     private var artwork: some View {
-        let initials = artworkSeed
-            .split(separator: " ").prefix(2).compactMap { $0.first }.map(String.init).joined().uppercased()
-        let size = min(max(artworkBaseSize, 132), 178)
-        let ringSize = size + 22
+        let clipTitle = appState.player.nowPlayingTitle ?? "Pocket Reader"
+        let isM4A = currentClip?.filename.lowercased().hasSuffix(".m4a") == true
+        let badge = currentClip != nil ? (isM4A ? "OFFLINE M4A" : "OFFLINE WAV") : "AUDIO"
+        let progress: Double? = appState.player.duration > 0
+            ? min(1, max(0, appState.player.currentTime / appState.player.duration))
+            : nil
         let isPlaying = appState.player.isPlaying
 
-        return ZStack {
-            Circle()
-                .strokeBorder(isPlaying ? Theme.accentColor : Theme.hairline, lineWidth: 2)
-                .opacity(isPlaying ? 0.55 : 1)
-                .frame(width: ringSize, height: ringSize)
-                .scaleEffect(reduceMotion ? 1.0 : (isPlaying ? 1.03 : 0.96))
-                .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: isPlaying)
-
-            Circle()
-                .fill(Theme.orbGradient(seed: artworkSeed))
-                .frame(width: size, height: size)
-                .overlay(
-                    Circle()
-                        .strokeBorder(Theme.hairline, lineWidth: 0.75)
-                )
-                .shadow(
-                    color: Color.black.opacity(colorScheme == .dark ? 0.42 : 0.18),
-                    radius: isPlaying ? 24 : 16,
-                    x: 0,
-                    y: isPlaying ? 12 : 8
-                )
-                .scaleEffect(reduceMotion ? 1.0 : (isPlaying ? 1.0 : 0.94))
-                .animation(reduceMotion ? nil : .spring(response: 0.38, dampingFraction: 0.76), value: isPlaying)
-
-            VStack(spacing: 10) {
-                Text(initials.isEmpty ? "PR" : initials)
-                    .font(.system(size: size * 0.28, weight: .bold, design: .serif))
-                    .foregroundStyle(Theme.onCover)
-                WaveformView(isActive: isPlaying, barCount: 14, maxHeight: 28)
-                    .frame(width: 81, height: 28)
-                    .clipped()
-            }
-        }
-        .padding(.vertical, 2)
+        return BookCoverArtwork(
+            title: clipTitle,
+            badge: badge,
+            width: 146,
+            height: 192,
+            cornerRadius: 16,
+            progress: progress
+        )
+        .shadow(
+            color: Color.black.opacity(colorScheme == .dark ? 0.36 : 0.14),
+            radius: isPlaying ? 20 : 12,
+            x: 0,
+            y: isPlaying ? 10 : 6
+        )
+        .scaleEffect(reduceMotion ? 1.0 : (isPlaying ? 1.0 : 0.96))
+        .animation(reduceMotion ? nil : .spring(response: 0.38, dampingFraction: 0.78), value: isPlaying)
+        .padding(.vertical, 4)
         .accessibilityHidden(true)
     }
 

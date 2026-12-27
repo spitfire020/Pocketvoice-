@@ -154,41 +154,44 @@ struct SpeakEditorCard: View {
                 if text.isEmpty {
                     Divider().overlay(Theme.hairline)
 
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            QuickActionChip(title: "Paste", systemImage: "doc.on.clipboard", action: onPaste)
-                            QuickActionChip(title: "URL", systemImage: "link", action: onToggleURLField)
-                            QuickActionChip(title: "File", systemImage: "doc.text", action: onOpenFileImporter)
-                            if DocumentScanView.isAvailable {
-                                QuickActionChip(title: "Scan", systemImage: "doc.viewfinder", action: onOpenScanner)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Try a starter")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.textSecondary)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(starterPrompts) { prompt in
+                                    Button {
+                                        onApplyStarter(prompt)
+                                    } label: {
+                                        HStack(spacing: 5) {
+                                            Image(systemName: prompt.icon)
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(Theme.accentText)
+                                            Text(prompt.label)
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(Theme.textPrimary)
+                                        }
+                                        .padding(.horizontal, 11)
+                                        .frame(minHeight: 34)
+                                        .background(Theme.elevatedColor, in: Capsule())
+                                        .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                                        .contentShape(Capsule())
+                                    }
+                                    .buttonStyle(PressableButtonStyle())
+                                }
                             }
-                            QuickActionChip(title: "Feed", systemImage: "antenna.radiowaves.left.and.right", action: onOpenFeedImport)
                         }
                     }
 
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(starterPrompts) { prompt in
-                                Button {
-                                    onApplyStarter(prompt)
-                                } label: {
-                                    HStack(spacing: 5) {
-                                        Image(systemName: prompt.icon)
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(Theme.textSecondary)
-                                        Text(prompt.label)
-                                            .font(.subheadline.weight(.medium))
-                                            .foregroundStyle(Theme.textSecondary)
-                                    }
-                                    .padding(.horizontal, 12)
-                                    .frame(minHeight: Theme.minTouchTarget)
-                                    .background(Theme.elevatedColor, in: Capsule())
-                                    .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.5))
-                                    .contentShape(Capsule())
-                                }
-                                .buttonStyle(PressableButtonStyle())
-                            }
+                    HStack(spacing: 6) {
+                        compactChip("Paste", icon: "doc.on.clipboard", action: onPaste)
+                        compactChip("URL", icon: "link", action: onToggleURLField)
+                        compactChip("Book", icon: "book.closed", action: onOpenFileImporter)
+                        if DocumentScanView.isAvailable {
+                            compactChip("Scan", icon: "doc.viewfinder", action: onOpenScanner)
                         }
+                        compactChip("Feed", icon: "antenna.radiowaves.left.and.right", action: onOpenFeedImport)
                     }
                 } else {
                     HStack {
@@ -196,6 +199,10 @@ struct SpeakEditorCard: View {
                             Label("Ready to play below", systemImage: "checkmark.circle.fill")
                                 .font(.caption2.weight(.medium))
                                 .foregroundStyle(Theme.success(for: colorScheme))
+                        } else {
+                            Text(wordCountSummary)
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(Theme.secondaryText(for: colorScheme))
                         }
                         Spacer()
                         Text("\(text.count.formatted()) / \(maxCharacters.formatted())")
@@ -206,6 +213,28 @@ struct SpeakEditorCard: View {
                 }
             }
         }
+    }
+
+    private func compactChip(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 3) {
+                Image(systemName: icon)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.accentText)
+                Text(title)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 8)
+            .background(Theme.elevatedColor, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.75))
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(PressableButtonStyle())
+        .accessibilityLabel(title)
     }
 }
 
