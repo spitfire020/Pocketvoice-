@@ -272,8 +272,11 @@ struct SpeakView: View {
             PageHeader(
                 eyebrow: "Pocket Reader · Studio",
                 title: "Create",
-                showAppearanceToggle: true
-            )
+                actionIcon: "gearshape",
+                actionLabel: "Settings"
+            ) {
+                appState.presentSettings = true
+            }
             Text("Paste text, import a book or link, scan a page, or clone a voice.")
                 .font(.subheadline)
                 .foregroundStyle(Theme.textSecondary)
@@ -299,8 +302,10 @@ struct SpeakView: View {
                 subtitleImportOnly = false
                 isImportingText = true
             }
-            quickCreateTile(title: "Scan page", icon: "camera.viewfinder") {
-                activeSheet = .documentScan
+            if DocumentScanView.isAvailable {
+                quickCreateTile(title: "Scan page", icon: "camera.viewfinder") {
+                    activeSheet = .documentScan
+                }
             }
             quickCreateTile(title: "Podcast", icon: "dot.radiowaves.up.forward") {
                 activeSheet = .feedImport(initialURL: nil)

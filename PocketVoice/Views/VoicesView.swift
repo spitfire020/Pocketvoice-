@@ -21,7 +21,9 @@ struct VoicesView: View {
                         PageHeader(eyebrow: segment == .voices
                                        ? "Pocket Reader · Your voices" : "Pocket Reader · Quick phrases",
                                    title: segment == .voices ? "Voices" : "Phrases",
-                                   showAppearanceToggle: true)
+                                   actionIcon: "gearshape", actionLabel: "Settings") {
+                            appState.presentSettings = true
+                        }
                         PaperSegmentedPicker(
                             options: Segment.allCases.map {
                                 (value: $0, title: $0.rawValue, systemImage: String?.none)

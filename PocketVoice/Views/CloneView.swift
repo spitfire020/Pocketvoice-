@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 struct CloneView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dismiss) private var dismiss
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var recorder = AudioRecorder()
 
@@ -12,7 +13,7 @@ struct CloneView: View {
     /// Optional callback invoked after creating or replacing a voice.
     var onCompleted: ((VoiceProfile) -> Void)? = nil
 
-    private enum SourceMode: Equatable {
+    private enum SourceMode: Hashable {
         case record
         case upload
     }
@@ -23,6 +24,7 @@ struct CloneView: View {
     @State private var sampleName = ""
     @State private var isImportedSample = false
     @State private var waveformBins: [Float] = []
+    @State private var recordedLevels: [Float] = []
 
     // Trim picker state (Option 1)
     @State private var trimStart: TimeInterval = 0
@@ -98,6 +100,13 @@ struct CloneView: View {
         appState.player.isPlaying && appState.player.playingKey == Self.previewKey
     }
 
+    private var showsActiveModelBanner: Bool {
+        switch appState.engine.modelState {
+        case .preparing, .loading, .failed: return true
+        case .ready, .notPrepared: return false
+        }
+    }
+
     var body: some View {
         NavigationStack {
             ZStack {
@@ -114,12 +123,14 @@ struct CloneView: View {
                         if let recorderError = recorder.errorMessage {
                             ErrorBanner(message: recorderError)
                         }
-                        ModelStatusView()
+                        if showsActiveModelBanner {
+                            ModelStatusView()
+                        }
                         sourceChoiceRow
 
                         if isExtractingImport {
                             extractingCard
-                        } else if sampleURL == nil || recorder.isRecording || sourceMode == .record && sampleURL == nil {
+                        } else if sampleURL == nil || recorder.isRecording {
                             recordCard
                         }
 
@@ -127,12 +138,13 @@ struct CloneView: View {
                             trimCard
                             detailsCard
                         } else if !isExtractingImport {
+                            modelPrivacyHint
                             checklistCard
                         }
                     }
                     .padding(.horizontal, Theme.screenMargin)
-                    .padding(.top, 8)
-                    .padding(.bottom, 28)
+                    .padding(.top, replacingVoice != nil ? 16 : 8)
+                    .padding(.bottom, 32)
                     .animation(.spring(response: 0.35, dampingFraction: 0.85), value: sampleURL)
                     .animation(.easeInOut(duration: 0.2), value: currentStep)
                     .animation(.easeInOut(duration: 0.2), value: isExtractingImport)
@@ -165,6 +177,18 @@ struct CloneView: View {
             .onChange(of: appState.selectedTab) { _, tab in
                 if tab != .clone && recorder.isRecording {
                     _ = recorder.stopRecording()
+                }
+            }
+            .onChange(of: recorder.elapsed) { _, _ in
+                guard recorder.isRecording else { return }
+                recordedLevels.append(recorder.level)
+                if recordedLevels.count > 28 {
+                    recordedLevels.removeFirst(recordedLevels.count - 28)
+                }
+            }
+            .onChange(of: recorder.isRecording) { _, recording in
+                if recording {
+                    recordedLevels = []
                 }
             }
             .onDisappear {
@@ -215,107 +239,104 @@ struct CloneView: View {
 
     // MARK: - Header & Source Choice (Step 1)
 
-    @ViewBuilder
     private var headerSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if replacingVoice == nil && horizontalSizeClass != .regular {
-                Button {
-                    appState.selectedTab = .voices
-                } label: {
-                    Label("Voices", systemImage: "chevron.left")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Theme.accentText)
-                        .frame(minHeight: Theme.minTouchTarget)
-                        .contentShape(Rectangle())
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                if replacingVoice != nil || horizontalSizeClass != .regular {
+                    Button {
+                        if recorder.isRecording {
+                            _ = recorder.stopRecording()
+                        }
+                        if replacingVoice != nil {
+                            dismiss()
+                        } else {
+                            appState.selectedTab = .voices
+                        }
+                    } label: {
+                        Text("Cancel")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Theme.accentText)
+                            .frame(minHeight: 36)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Cancel voice cloning")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Back to Voices")
+                Spacer()
+                Text("STEP \(currentStep + 1) OF 3")
+                    .font(.caption2.weight(.bold)).tracking(1.1)
+                    .foregroundStyle(Theme.accentText)
+                Spacer()
+                if replacingVoice != nil || horizontalSizeClass != .regular {
+                    Text("Cancel")
+                        .font(.subheadline.weight(.semibold))
+                        .hidden()
+                        .accessibilityHidden(true)
+                }
             }
-            PageHeader(
-                eyebrow: "Pocket Reader · Step \(currentStep + 1) of 3",
-                title: replacingVoice != nil ? "Replace sample" : "Clone a voice",
-                showAppearanceToggle: true
-            )
-            Text(replacingVoice != nil
-                 ? "Swap in a clearer recording or upload without losing your voice name."
-                 : "Record 10 seconds or upload any clear audio or video clip.")
-                .font(.system(.subheadline, design: .serif))
-                .foregroundStyle(Theme.textSecondary)
+
+            StepIndicator(steps: ["Sample", "Trim", "Consent"], currentIndex: currentStep)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(replacingVoice != nil ? "Replace sample" : "Clone a voice")
+                    .font(.system(size: 30, weight: .semibold, design: .serif))
+                    .foregroundStyle(Theme.textPrimary)
+                    .accessibilityAddTraits(.isHeader)
+                Text(replacingVoice != nil
+                     ? "Swap in a clearer recording or upload without losing your voice name."
+                     : "Record 10 seconds or upload WAV, M4A, MP3, or MOV/MP4.")
+                    .font(.subheadline)
+                    .foregroundStyle(Theme.textSecondary)
+            }
         }
     }
 
     private var sourceChoiceRow: some View {
-        HStack(spacing: 12) {
-            sourceChoiceCard(
-                mode: .record,
-                icon: "mic.fill",
-                title: "Record now",
-                subtitle: "Read a 10 s passage aloud",
-                isActive: sourceMode == .record
-            ) {
-                sourceMode = .record
-                if sampleURL != nil && isImportedSample {
-                    showRedoConfirm = true
+        PaperSegmentedPicker(
+            options: [
+                (value: SourceMode.record, title: "Record now", systemImage: String?.some("mic.fill")),
+                (value: SourceMode.upload, title: "Upload file", systemImage: String?.some("arrow.up.doc.fill")),
+            ],
+            selection: Binding(
+                get: { sourceMode },
+                set: { newMode in
+                    guard newMode != sourceMode || (newMode == .upload && sampleURL == nil) else { return }
+                    if isCloning || isExtractingImport { return }
+                    if sampleURL != nil {
+                        showRedoConfirm = true
+                        return
+                    }
+                    if newMode == .upload {
+                        if recorder.isRecording {
+                            _ = recorder.stopRecording()
+                        }
+                        sourceMode = .upload
+                        isImporting = true
+                    } else {
+                        sourceMode = .record
+                    }
                 }
-            }
-            sourceChoiceCard(
-                mode: .upload,
-                icon: "arrow.up.doc.fill",
-                title: "Upload file",
-                subtitle: "WAV, M4A, MP3, or MOV/MP4",
-                isActive: sourceMode == .upload
-            ) {
-                if recorder.isRecording {
-                    _ = recorder.stopRecording()
-                }
-                sourceMode = .upload
-                isImporting = true
-            }
-        }
+            )
+        )
+        .disabled(isCloning || isExtractingImport)
+        .accessibilityLabel("Voice sample source")
     }
 
-    private func sourceChoiceCard(
-        mode: SourceMode,
-        icon: String,
-        title: String,
-        subtitle: String,
-        isActive: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        let shape = RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
-        return Button(action: action) {
-            VStack(alignment: .leading, spacing: 8) {
-                Image(systemName: icon)
-                    .font(.title3.weight(.semibold))
-                    .foregroundStyle(isActive ? Theme.onAccent : Theme.textPrimary)
-                    .frame(width: 40, height: 40)
-                    .background(isActive ? Theme.accentColor : Theme.elevatedColor, in: Circle())
-                    .accessibilityHidden(true)
-                Text(title)
-                    .font(.subheadline.weight(.bold))
-                    .foregroundStyle(Theme.textPrimary)
-                    .lineLimit(1)
-                Text(subtitle)
-                    .font(.caption)
-                    .foregroundStyle(Theme.textSecondary)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(14)
-            .background(Theme.surfaceColor, in: shape)
-            .overlay(
-                shape.strokeBorder(
-                    isActive ? Theme.accentColor : Theme.hairline,
-                    lineWidth: isActive ? 1.5 : 0.75
-                )
-            )
-            .contentShape(shape)
+    private var modelPrivacyHint: some View {
+        let needsModel = !appState.engine.isCachedOnDisk && appState.engine.modelState == .notPrepared
+        return HStack(spacing: 6) {
+            Image(systemName: "lock.shield")
+                .font(.caption)
+                .foregroundStyle(Theme.textSecondary)
+                .accessibilityHidden(true)
+            Text(needsModel
+                 ? "On-device only · Model downloads after recording"
+                 : "Stored privately on this iPhone")
+                .font(.caption)
+                .foregroundStyle(Theme.textSecondary)
         }
-        .buttonStyle(PressableButtonStyle())
-        .disabled(isCloning || isExtractingImport)
-        .accessibilityLabel("\(title). \(subtitle)")
-        .accessibilityAddTraits(isActive ? [.isSelected] : [])
+        .frame(maxWidth: .infinity, alignment: .center)
+        .padding(.vertical, 2)
     }
 
     private var extractingCard: some View {
@@ -337,86 +358,120 @@ struct CloneView: View {
 
     // MARK: - Record Card
 
+    private var micStatusLabel: (text: String, color: Color) {
+        if !recorder.isRecording {
+            return ("MIC READY", Theme.success(for: colorScheme))
+        }
+        if recorder.level > 0.88 {
+            return ("TOO LOUD", Theme.danger)
+        }
+        if recorder.level < 0.08 {
+            return ("SPEAK UP", Theme.textSecondary)
+        }
+        return ("GOOD LEVEL", Theme.success(for: colorScheme))
+    }
+
     private var recordCard: some View {
         let displayedTime = recorder.isRecording ? recorder.elapsed : 0
-        let fraction = min(max(displayedTime / AudioRecorder.maxDuration, 0), 1)
-        return Card(style: .standard, padding: 16) {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Text(recorder.isRecording ? "RECORDING" : "READY TO RECORD")
-                        .font(.caption2.weight(.bold)).tracking(1.1)
-                        .foregroundStyle(Theme.accentText)
-                    Spacer()
-                    Text("\(PocketFormatters.time(displayedTime)) / \(PocketFormatters.time(AudioRecorder.maxDuration))")
-                        .font(.caption.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(Theme.textPrimary)
+        let status = micStatusLabel
+        return VStack(spacing: 18) {
+            Card(style: .standard, padding: 16) {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(status.color)
+                                .frame(width: 7, height: 7)
+                                .accessibilityHidden(true)
+                            Text(status.text)
+                                .font(.caption2.weight(.bold)).tracking(1.0)
+                                .foregroundStyle(status.color)
+                        }
+                        Spacer()
+                        Text("\(PocketFormatters.time(displayedTime)) / \(PocketFormatters.time(AudioRecorder.maxDuration))")
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                    }
+                    liveRecordWaveform
+                    Divider().overlay(Theme.hairline)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(recorder.isRecording
+                             ? (recorder.elapsed < 5 ? "Keep reading clearly…" : "Great length — tap stop when ready.")
+                             : "Read this aloud in a quiet room:")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(recorder.isRecording && recorder.elapsed >= 5 ? Theme.accentText : Theme.textSecondary)
+                        Text("“\(suggestedScript)”")
+                            .font(.system(.body, design: .serif).italic())
+                            .foregroundStyle(Theme.textPrimary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
-                liveRecordWaveform(fraction: fraction)
-                Text("Read this aloud in a quiet room:")
+            }
+
+            // Tactile Voice-Memos-style shutter trigger (never clipped without tab bar)
+            VStack(spacing: 8) {
+                Button {
+                    Task { await toggleRecording() }
+                } label: {
+                    ZStack {
+                        Circle()
+                            .strokeBorder(Theme.recordColor, lineWidth: 3)
+                            .frame(width: 74, height: 74)
+                        Circle()
+                            .fill(Theme.recordColor)
+                            .frame(width: 58, height: 58)
+                        if recorder.isRecording {
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill(Theme.onCover)
+                                .frame(width: 20, height: 20)
+                        } else {
+                            Image(systemName: "mic.fill")
+                                .font(.title3.weight(.semibold))
+                                .foregroundStyle(Theme.onCover)
+                        }
+                    }
+                    .contentShape(Circle())
+                }
+                .buttonStyle(PressableButtonStyle())
+                .disabled(isCloning || isExtractingImport)
+                .sensoryFeedback(.impact(weight: .medium), trigger: recorder.isRecording)
+                .accessibilityLabel(recorder.isRecording ? "Stop recording" : "Start recording")
+
+                Text(recorder.isRecording ? "Tap to stop" : "Start recording")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Theme.textSecondary)
-                Text("“\(suggestedScript)”")
-                    .font(.system(.body, design: .serif).italic())
-                    .foregroundStyle(Theme.textPrimary)
-                    .fixedSize(horizontal: false, vertical: true)
-                if recorder.isRecording {
-                    Text(recorder.elapsed < 5 ? "Keep reading clearly…" : "Great length — tap stop when ready.")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(recorder.elapsed < 5 ? Theme.textSecondary : Theme.accentText)
-                }
-                HStack {
-                    Spacer()
-                    Button {
-                        Task { await toggleRecording() }
-                    } label: {
-                        HStack(spacing: 10) {
-                            ZStack {
-                                Circle().fill(Theme.recordColor).frame(width: 44, height: 44)
-                                if recorder.isRecording {
-                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                        .fill(Theme.onCover)
-                                        .frame(width: 15, height: 15)
-                                } else {
-                                    Image(systemName: "mic.fill")
-                                        .font(.body.weight(.semibold))
-                                        .foregroundStyle(Theme.onCover)
-                                }
-                            }
-                            Text(recorder.isRecording ? "Stop recording" : "Start recording")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(Theme.textPrimary)
-                        }
-                        .padding(.trailing, 18)
-                        .padding(.vertical, 6)
-                        .padding(.leading, 6)
-                        .background(Theme.elevatedColor, in: Capsule())
-                        .contentShape(Capsule())
-                    }
-                    .buttonStyle(PressableButtonStyle())
-                    .disabled(isCloning || isExtractingImport)
-                    .sensoryFeedback(.impact(weight: .medium), trigger: recorder.isRecording)
-                    .accessibilityLabel(recorder.isRecording ? "Stop recording" : "Start recording")
-                    Spacer()
-                }
-                .padding(.top, 4)
             }
         }
     }
 
-    private func liveRecordWaveform(fraction: Double) -> some View {
-        let heights: [CGFloat] = [18, 34, 52, 28, 60, 40, 68, 36, 54, 26, 62, 44,
-                                  30, 66, 42, 52, 24, 58, 34, 64, 44, 30, 56, 38,
-                                  50, 28, 60, 42, 34, 54, 26, 48]
-        return HStack(alignment: .center, spacing: 3) {
-            ForEach(Array(heights.enumerated()), id: \.offset) { index, height in
+    private var liveRecordWaveform: some View {
+        let count = 28
+        let bars: [CGFloat] = (0..<count).map { index in
+            if recorder.isRecording {
+                let offset = count - recordedLevels.count
+                if index >= offset {
+                    let level = CGFloat(recordedLevels[index - offset])
+                    return max(8, 8 + level * 56)
+                }
+                return 8
+            } else {
+                // Subtle symmetric resting contour while waiting for mic start.
+                let dist = abs(Double(index) - Double(count - 1) / 2.0) / (Double(count) / 2.0)
+                return CGFloat(max(8, (1.0 - dist * 0.72) * 20))
+            }
+        }
+        return HStack(alignment: .center, spacing: 3.5) {
+            ForEach(Array(bars.enumerated()), id: \.offset) { index, height in
+                let offset = count - recordedLevels.count
+                let isLive = recorder.isRecording && index >= offset
                 Capsule()
-                    .fill(fraction > 0 && Double(index) / Double(heights.count) < fraction
-                          ? Theme.accentColor : Theme.textSecondary.opacity(0.35))
+                    .fill(isLive ? Theme.accentColor : Theme.textSecondary.opacity(0.32))
                     .frame(width: 3.5, height: height)
+                    .animation(.linear(duration: 0.08), value: height)
             }
         }
         .frame(maxWidth: .infinity)
-        .frame(height: 70)
+        .frame(height: 68)
         .accessibilityHidden(true)
     }
 
@@ -846,7 +901,6 @@ struct CloneView: View {
         isImportedSample = isImported
         sourceMode = isImported ? .upload : .record
         trimStart = 0
-        targetWindowDuration = min(10, max(5, duration ?? 10))
         if let duration, duration < 5 {
             targetWindowDuration = duration
         } else {
@@ -1197,5 +1251,19 @@ private struct CloneTrimWaveformView: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Audio waveform trim selector")
         .accessibilityValue("Selected from \(PocketFormatters.time(windowStart)) to \(PocketFormatters.time(min(totalDuration, windowStart + windowDuration)))")
+        .accessibilityAdjustableAction { direction in
+            let maxStart = max(0, totalDuration - windowDuration)
+            guard maxStart > 0 else { return }
+            switch direction {
+            case .increment:
+                windowStart = min(maxStart, windowStart + 1)
+                onScrubEnded()
+            case .decrement:
+                windowStart = max(0, windowStart - 1)
+                onScrubEnded()
+            @unknown default:
+                break
+            }
+        }
     }
 }

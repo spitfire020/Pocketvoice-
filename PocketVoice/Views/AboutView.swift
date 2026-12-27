@@ -3,7 +3,9 @@ import SwiftUI
 struct AboutView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dismiss) private var dismiss
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    var isSheet = false
     @AppStorage("libraryAudioFormat") private var libraryAudioFormatRaw = LibraryAudioFormat.wav.rawValue
     @AppStorage("voicePolishPreset") private var voicePolishRaw = VoicePolishPreset.natural.rawValue
     @State private var autoCopySharedText = false
@@ -39,7 +41,7 @@ struct AboutView: View {
                 AppBackground()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        if horizontalSizeClass != .regular {
+                        if !isSheet && horizontalSizeClass != .regular {
                             Button {
                                 appState.selectedTab = .home
                             } label: {
@@ -52,21 +54,31 @@ struct AboutView: View {
                             .buttonStyle(.plain)
                             .accessibilityLabel("Back to Home")
                         }
-                        PageHeader(eyebrow: "Pocket Reader · Preferences", title: "Settings",
-                                   showAppearanceToggle: true)
+                        HStack(alignment: .center, spacing: 12) {
+                            PageHeader(eyebrow: "Pocket Reader · Preferences", title: "Settings")
+                            if isSheet {
+                                Button("Done") { dismiss() }
+                                    .font(.subheadline.weight(.bold))
+                                    .foregroundStyle(Theme.backgroundColor)
+                                    .padding(.horizontal, 16)
+                                    .frame(minHeight: 38)
+                                    .background(Theme.textPrimary, in: Capsule())
+                                    .buttonStyle(PressableButtonStyle())
+                                    .accessibilityLabel("Close Settings")
+                            }
+                        }
                         appCard
-                        ModelStatusView()
                         appearanceCard
-                        iCloudSyncCard
                         storageCard
                         safariShareCard
                         pronunciationCard
+                        iCloudSyncCard
                         privacyCard
                         diagnosticsCard
                         attributionCard
                     }
                     .padding(.horizontal, Theme.screenMargin)
-                    .padding(.top, 8)
+                    .padding(.top, isSheet ? 16 : 8)
                     .padding(.bottom, 28)
                 }
                 .scrollDismissesKeyboard(.interactively)
@@ -186,49 +198,141 @@ struct AboutView: View {
 
     private var appearanceCard: some View {
         Card(style: .standard) {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 14) {
-                    HStack(spacing: 6) {
-                        // Fixed swatches so light vs dark actually preview.
-                        Circle().fill(Color(red: 250/255, green: 246/255, blue: 239/255))
-                            .frame(width: 30, height: 30)
-                            .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
-                        Circle().fill(Color(red: 23/255, green: 21/255, blue: 18/255))
-                            .frame(width: 30, height: 30)
-                            .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
-                        Circle().fill(Theme.accentColor).frame(width: 30, height: 30)
-                    }
-                    .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Paper Reader")
-                            .font(Theme.headlineFont).foregroundStyle(Theme.textPrimary)
-                        Text("Cream in light, charcoal in dark. Amber marks what's tappable or playing.")
-                            .font(.caption).foregroundStyle(Theme.textSecondary)
-                    }
-                    Spacer(minLength: 0)
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Appearance")
+                        .font(Theme.headlineFont).foregroundStyle(Theme.textPrimary)
+                    Text("Paper Reader · Cream in light, charcoal in dark, amber accent.")
+                        .font(.caption).foregroundStyle(Theme.textSecondary)
                 }
-                PaperSegmentedPicker(
-                    options: AppearanceMode.allCases.map {
-                        (value: $0.rawValue, title: $0.title, systemImage: $0.systemImage)
-                    },
-                    selection: $appearanceModeRaw)
-                .accessibilityLabel("Appearance")
-                .accessibilityHint("Light, dark, or follow the system setting")
 
-                VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 10) {
+                    ForEach(AppearanceMode.allCases) { mode in
+                        let selected = appearanceModeRaw == mode.rawValue
+                        Button {
+                            appearanceModeRaw = mode.rawValue
+                        } label: {
+                            VStack(spacing: 6) {
+                                appearanceThumbnail(for: mode)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 52)
+                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .strokeBorder(selected ? Theme.accentColor : Theme.hairline,
+                                                          lineWidth: selected ? 2 : 0.9)
+                                    )
+                                Text(mode.title)
+                                    .font(.caption.weight(selected ? .bold : .medium))
+                                    .foregroundStyle(selected ? Theme.accentText : Theme.textSecondary)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("\(mode.title) appearance")
+                        .accessibilityAddTraits(selected ? [.isSelected] : [])
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
                     Text("Page texture")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(Theme.textSecondary)
-                    PaperSegmentedPicker(
-                        options: PaperTextureMode.allCases.map {
-                            (value: $0.rawValue, title: $0.title, systemImage: String?.none)
-                        },
-                        selection: $paperTextureModeRaw)
-                    .accessibilityLabel("Page texture")
-                    .accessibilityHint("Choose subtle book-page grain, linen weave, lighter grain, or flat colour")
+                    HStack(spacing: 8) {
+                        ForEach(PaperTextureMode.allCases) { texture in
+                            let selected = paperTextureModeRaw == texture.rawValue
+                            Button {
+                                paperTextureModeRaw = texture.rawValue
+                            } label: {
+                                VStack(spacing: 5) {
+                                    textureSwatch(for: texture)
+                                        .frame(maxWidth: .infinity)
+                                        .frame(height: 32)
+                                        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                                .strokeBorder(selected ? Theme.accentColor : Theme.hairline,
+                                                              lineWidth: selected ? 2 : 0.9)
+                                        )
+                                    Text(texture.title)
+                                        .font(.caption2.weight(selected ? .bold : .medium))
+                                        .foregroundStyle(selected ? Theme.accentText : Theme.textSecondary)
+                                        .lineLimit(1)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("\(texture.title) page texture")
+                            .accessibilityAddTraits(selected ? [.isSelected] : [])
+                        }
+                    }
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func appearanceThumbnail(for mode: AppearanceMode) -> some View {
+        let cream = Color(red: 250/255, green: 246/255, blue: 239/255)
+        let charcoal = Color(red: 22/255, green: 20/255, blue: 17/255)
+        let ink = Color(red: 28/255, green: 25/255, blue: 23/255)
+        let creamInk = Color(red: 245/255, green: 239/255, blue: 230/255)
+        let amber = Color(red: 217/255, green: 119/255, blue: 6/255)
+
+        ZStack {
+            switch mode {
+            case .light:
+                cream
+            case .dark:
+                charcoal
+            case .system:
+                HStack(spacing: 0) {
+                    cream
+                    charcoal
+                }
+            }
+            VStack(alignment: .leading, spacing: 5) {
+                Capsule()
+                    .fill(mode == .dark ? creamInk : ink)
+                    .frame(width: 28, height: 3.5)
+                Capsule()
+                    .fill(amber)
+                    .frame(width: 42, height: 3.5)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 10)
+        }
+        .accessibilityHidden(true)
+    }
+
+    private func textureSwatch(for mode: PaperTextureMode) -> some View {
+        let isDark = colorScheme == .dark
+        let base = isDark
+            ? Color(red: 26/255, green: 23/255, blue: 20/255)
+            : Color(red: 250/255, green: 246/255, blue: 239/255)
+        return ZStack {
+            base
+            switch mode {
+            case .page:
+                Image(uiImage: isDark ? PaperTextureCache.pageDarkTile : PaperTextureCache.pageLightTile)
+                    .resizable(resizingMode: .tile)
+                    .blendMode(isDark ? .softLight : .multiply)
+                    .opacity(isDark ? 0.85 : 1.0)
+            case .linen:
+                Image(uiImage: isDark ? PaperTextureCache.linenDarkTile : PaperTextureCache.linenLightTile)
+                    .resizable(resizingMode: .tile)
+                    .blendMode(isDark ? .softLight : .multiply)
+                    .opacity(isDark ? 0.85 : 1.0)
+            case .subtle:
+                Image(uiImage: isDark ? PaperTextureCache.pageDarkTile : PaperTextureCache.pageLightTile)
+                    .resizable(resizingMode: .tile)
+                    .blendMode(isDark ? .softLight : .multiply)
+                    .opacity(isDark ? 0.35 : 0.45)
+            case .flat:
+                EmptyView()
+            }
+        }
+        .accessibilityHidden(true)
     }
 
     // MARK: - Audio, Model & Storage
@@ -379,12 +483,24 @@ struct AboutView: View {
                     subtitle: "Once downloaded, everything runs offline."
                 )
 
-                storageRow(
-                    icon: "cpu.fill",
-                    title: "Pocket TTS model",
-                    detail: modelDetail,
-                    accent: accent
-                )
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 10) {
+                        storageRow(
+                            icon: "cpu.fill",
+                            title: "Pocket TTS model",
+                            detail: modelDetail,
+                            accent: accent
+                        )
+                        modelStorageAction
+                    }
+                    if appState.engine.modelState == .preparing,
+                       let progress = appState.engine.downloadProgress {
+                        ProgressView(value: progress).tint(Theme.accentColor)
+                        Text("\(Int((progress * Double(appState.engine.precision.approximateMB)).rounded())) of ~\(appState.engine.precision.approximateMB) MB")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                }
 
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Model size & precision")
@@ -759,15 +875,53 @@ struct AboutView: View {
     private var modelDetail: String {
         switch appState.engine.modelState {
         case .ready:
-            return "\(appState.engine.precision.title) · managed by FluidAudio"
+            return "\(appState.engine.precision.title) · ready offline"
         case .notPrepared:
-            return "\(appState.engine.precision.shortTitle) · not loaded yet"
+            return appState.engine.isCachedOnDisk
+                ? "\(appState.engine.precision.shortTitle) · cached on device"
+                : "\(appState.engine.precision.shortTitle) · not downloaded"
         case .preparing:
-            return "Downloading \(appState.engine.precision.shortTitle)"
+            return appState.engine.downloadPhaseText.isEmpty
+                ? "Downloading \(appState.engine.precision.shortTitle)…"
+                : appState.engine.downloadPhaseText
         case .loading:
             return "Loading CoreML models…"
         case .failed:
-            return "Download failed — tap Retry above"
+            return "Download failed — tap Retry"
+        }
+    }
+
+    @ViewBuilder
+    private var modelStorageAction: some View {
+        switch appState.engine.modelState {
+        case .ready:
+            StatusPill(title: "Ready")
+        case .notPrepared:
+            Button(appState.engine.isCachedOnDisk ? "Load" : "Download") {
+                Task { await appState.engine.prepare() }
+            }
+            .font(.caption.weight(.bold))
+            .foregroundStyle(Theme.accentText)
+            .padding(.horizontal, 12)
+            .frame(minHeight: 32)
+            .background(Theme.accentColor.opacity(0.14), in: Capsule())
+            .buttonStyle(PressableButtonStyle())
+        case .preparing, .loading:
+            Button("Cancel", role: .destructive) {
+                appState.engine.cancelPrepare()
+            }
+            .font(.caption.weight(.semibold))
+            .frame(minHeight: 32)
+        case .failed:
+            Button("Retry") {
+                Task { await appState.engine.prepare() }
+            }
+            .font(.caption.weight(.bold))
+            .foregroundStyle(Theme.accentText)
+            .padding(.horizontal, 12)
+            .frame(minHeight: 32)
+            .background(Theme.accentColor.opacity(0.14), in: Capsule())
+            .buttonStyle(PressableButtonStyle())
         }
     }
 
