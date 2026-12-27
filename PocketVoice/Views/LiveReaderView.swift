@@ -67,6 +67,7 @@ struct LiveReaderView: View {
     @State private var saved = false
     @State private var cachedParagraphs: [(index: Int, sentences: [LiveReaderPlayer.Sentence])] = []
     @State private var cachedParagraphStarts: [Int] = []
+    @State private var cachedStartFractions: [Double] = []
 
     // Search in text
     @State private var showSearch = false
@@ -147,6 +148,9 @@ struct LiveReaderView: View {
         }
         .onChange(of: reader.sentences.count) { _, _ in
             rebuildCachedParagraphs()
+        }
+        .onChange(of: reader.generatedCount) { _, _ in
+            cachedStartFractions = cumulativeSentenceStartFractions()
         }
         .onChange(of: reader.sessionText) { _, _ in
             rebuildCachedParagraphs()
@@ -483,6 +487,7 @@ struct LiveReaderView: View {
         }
         cachedParagraphs = groups
         cachedParagraphStarts = starts
+        cachedStartFractions = cumulativeSentenceStartFractions()
     }
 
     private func applyReaderSettings(_ updated: LiveReaderSettings) {
@@ -1424,7 +1429,9 @@ struct LiveReaderView: View {
     }
 
     private var scrubber: some View {
-        let fractions = cumulativeSentenceStartFractions()
+        let fractions = cachedStartFractions.count == reader.sentences.count
+            ? cachedStartFractions
+            : cumulativeSentenceStartFractions()
         let markIndices = Set(chapters.map(\.sentenceIndex)).union(bookmarkedIndices)
         return VStack(spacing: 4) {
             if let preview = scrubPreviewIndex, reader.sentences.indices.contains(preview) {

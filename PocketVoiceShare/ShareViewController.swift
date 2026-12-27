@@ -45,8 +45,8 @@ final class ShareViewController: UIViewController {
         super.viewDidLoad()
         view.backgroundColor = UIColor { traits in
             traits.userInterfaceStyle == .dark
-                ? UIColor(red: 23 / 255, green: 20 / 255, blue: 17 / 255, alpha: 1)
-                : UIColor(red: 246 / 255, green: 239 / 255, blue: 226 / 255, alpha: 1)
+                ? UIColor(red: 22 / 255, green: 20 / 255, blue: 17 / 255, alpha: 1)
+                : UIColor(red: 250 / 255, green: 246 / 255, blue: 239 / 255, alpha: 1)
         }
         setupUI()
         inputTask = Task { [weak self] in
@@ -72,13 +72,17 @@ final class ShareViewController: UIViewController {
         }
 
         cardView.translatesAutoresizingMaskIntoConstraints = false
-        cardView.layer.cornerRadius = 22
+        cardView.layer.cornerRadius = 20
         cardView.layer.cornerCurve = .continuous
         cardView.layer.borderWidth = 0.75
-        cardView.layer.borderColor = UIColor.separator.withAlphaComponent(0.35).cgColor
+        cardView.layer.borderColor = UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor.white.withAlphaComponent(0.10)
+                : UIColor(red: 28 / 255, green: 25 / 255, blue: 23 / 255, alpha: 0.10)
+        }.cgColor
         cardView.backgroundColor = UIColor { traits in
             traits.userInterfaceStyle == .dark
-                ? UIColor(red: 34 / 255, green: 31 / 255, blue: 27 / 255, alpha: 1)
+                ? UIColor(red: 31 / 255, green: 28 / 255, blue: 24 / 255, alpha: 1)
                 : UIColor.white
         }
         view.addSubview(cardView)
@@ -86,7 +90,7 @@ final class ShareViewController: UIViewController {
         let badgeContainer = UIView()
         badgeContainer.translatesAutoresizingMaskIntoConstraints = false
         badgeContainer.backgroundColor = accentColor
-        badgeContainer.layer.cornerRadius = 26
+        badgeContainer.layer.cornerRadius = 22
         badgeImageView.translatesAutoresizingMaskIntoConstraints = false
         badgeImageView.image = UIImage(systemName: "book.fill")
         badgeImageView.tintColor = .white
@@ -122,7 +126,13 @@ final class ShareViewController: UIViewController {
         copyButton.titleLabel?.font = .preferredFont(forTextStyle: .subheadline)
         copyButton.titleLabel?.adjustsFontForContentSizeCategory = true
         copyButton.setTitleColor(inkColor, for: .normal)
-        copyButton.backgroundColor = UIColor.secondarySystemFill
+        copyButton.backgroundColor = UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 44 / 255, green: 40 / 255, blue: 34 / 255, alpha: 1)
+                : UIColor(red: 242 / 255, green: 236 / 255, blue: 226 / 255, alpha: 1)
+        }
+        copyButton.layer.borderWidth = 0.75
+        copyButton.layer.borderColor = UIColor.separator.withAlphaComponent(0.35).cgColor
         copyButton.layer.cornerRadius = 22
         copyButton.isHidden = true
         copyButton.addTarget(self, action: #selector(copyFallback), for: .touchUpInside)
@@ -150,8 +160,8 @@ final class ShareViewController: UIViewController {
             cardView.topAnchor.constraint(greaterThanOrEqualTo: safe.topAnchor, constant: 20),
             cardView.bottomAnchor.constraint(lessThanOrEqualTo: safe.bottomAnchor, constant: -20),
 
-            badgeContainer.widthAnchor.constraint(equalToConstant: 52),
-            badgeContainer.heightAnchor.constraint(equalToConstant: 52),
+            badgeContainer.widthAnchor.constraint(equalToConstant: 44),
+            badgeContainer.heightAnchor.constraint(equalToConstant: 44),
             badgeContainer.centerXAnchor.constraint(equalTo: stack.centerXAnchor),
             badgeImageView.centerXAnchor.constraint(equalTo: badgeContainer.centerXAnchor),
             badgeImageView.centerYAnchor.constraint(equalTo: badgeContainer.centerYAnchor),

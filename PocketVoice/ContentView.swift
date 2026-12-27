@@ -314,13 +314,6 @@ struct NowPlayingBar: View {
         case .live: return !appState.liveStream.isPaused
         }
     }
-    private var sourceIcon: String {
-        switch source {
-        case .reader: return isPlaying ? "waveform" : "book.fill"
-        case .clip: return isPlaying ? "waveform" : "headphones"
-        case .live: return "dot.radiowaves.left.and.right"
-        }
-    }
     private var title: String {
         switch source {
         case .reader: return appState.liveReaderTitle.isEmpty ? "Reading" : appState.liveReaderTitle
@@ -1218,43 +1211,74 @@ struct StatsView: View {
             ZStack {
                 AppBackground()
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
-                        if horizontalSizeClass != .regular {
-                            Button {
-                                appState.selectedTab = .home
-                            } label: {
-                                Label("Home", systemImage: "chevron.left")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(Theme.accentText)
-                                    .frame(minHeight: Theme.minTouchTarget)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Back to Home")
-                        }
-                        PageHeader(eyebrow: "Pocket Reader · This week", title: "Stats")
-                        streakCard
-                        HStack(spacing: 12) {
-                            metricCard(label: "Minutes",
-                                       value: "\(Int(listenedMinutes.rounded())) min",
-                                       detail: "listened in total")
-                            metricCard(label: "Words in library",
-                                       value: totalWords.formatted(),
-                                       detail: "\(clips.count) saved \(clips.count == 1 ? "clip" : "clips")")
-                        }
-                        dailyGoalCard
-                        weekCard
-                        if clips.isEmpty && listenedMinutes < 0.5 && appState.listeningDays.isEmpty {
-                            Card(style: .standard) {
-                                EmptyStateView(
-                                    systemImage: "waveform",
-                                    title: "Nothing to count yet",
-                                    message: "Listen to your first article and your stats will appear here.",
-                                    actionTitle: "Add something to listen to"
-                                ) {
-                                    appState.selectedTab = .speak
+                    VStack(alignment: .leading, spacing: 18) {
+                        HStack(alignment: .center) {
+                            if horizontalSizeClass != .regular {
+                                Button {
+                                    appState.selectedTab = .home
+                                } label: {
+                                    Label("Home", systemImage: "chevron.left")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(Theme.accentText)
+                                        .frame(minHeight: Theme.minTouchTarget)
+                                        .contentShape(Rectangle())
                                 }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Back to Home")
                             }
+                            Spacer()
+                            Text("This week")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Theme.textSecondary)
+                        }
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("YOUR RHYTHM")
+                                .font(.caption2.weight(.bold)).tracking(1.3)
+                                .foregroundStyle(Theme.accentText)
+                            Text("Stats")
+                                .font(.system(size: 32, weight: .semibold, design: .serif))
+                                .foregroundStyle(Theme.textPrimary)
+                        }
+
+                        streakCard
+
+                        HStack(alignment: .top, spacing: 20) {
+                            metricColumn(
+                                label: "TOTAL TIME",
+                                value: "\(Int(listenedMinutes.rounded()))",
+                                unit: "min",
+                                detail: "listened offline"
+                            )
+                            metricColumn(
+                                label: "LIBRARY",
+                                value: totalWords >= 1000
+                                    ? String(format: "%.1fk", Double(totalWords) / 1000.0)
+                                    : "\(totalWords)",
+                                unit: nil,
+                                detail: "words · \(clips.count) \(clips.count == 1 ? "clip" : "clips")"
+                            )
+                        }
+                        .padding(.vertical, 4)
+
+                        Divider().overlay(Theme.hairline)
+
+                        dailyGoalCard
+
+                        Divider().overlay(Theme.hairline)
+
+                        weekCard
+
+                        if clips.isEmpty && listenedMinutes < 0.5 && appState.listeningDays.isEmpty {
+                            EmptyStateView(
+                                systemImage: "waveform",
+                                title: "Nothing to count yet",
+                                message: "Listen to your first article and your stats will appear here.",
+                                actionTitle: "Add something to listen to"
+                            ) {
+                                appState.selectedTab = .speak
+                            }
+                            .padding(.top, 8)
                         }
                     }
                     .padding(.horizontal, Theme.screenMargin)
@@ -1268,159 +1292,172 @@ struct StatsView: View {
     }
 
     private var streakCard: some View {
-        Card(style: .standard, padding: 16) {
+        Card(style: .hero, padding: 16) {
             HStack(spacing: 16) {
                 ZStack {
                     Circle()
-                        .stroke(Theme.elevatedColor, lineWidth: 7)
+                        .stroke(Theme.elevatedColor, lineWidth: 6.5)
                     Circle()
                         .trim(from: 0, to: streak == 0 ? 0 : min(1, Double(streak) / 14))
-                        .stroke(Theme.accentColor, style: StrokeStyle(lineWidth: 7, lineCap: .round))
+                        .stroke(Theme.accentColor, style: StrokeStyle(lineWidth: 6.5, lineCap: .round))
                         .rotationEffect(.degrees(-90))
                     VStack(spacing: 0) {
                         Text("\(streak)")
-                            .font(.system(size: 30, weight: .semibold, design: .serif))
+                            .font(.system(size: 26, weight: .semibold, design: .serif))
                             .foregroundStyle(Theme.textPrimary)
-                        Text("day streak")
+                        Text(streak == 1 ? "day" : "days")
                             .font(.caption2)
                             .foregroundStyle(Theme.textSecondary)
                     }
                 }
-                .frame(width: 92, height: 92)
+                .frame(width: 78, height: 78)
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("\(streak) day streak")
 
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(streak >= 3 ? "You're on fire" : streak > 0 ? "Keep it going" : "Start today")
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(streak >= 3 ? "Quiet consistency" : streak > 0 ? "Keep it going" : "Start today")
                         .font(.system(.title3, design: .serif).weight(.semibold))
                         .foregroundStyle(Theme.textPrimary)
-                    Text(streak > 0 && listenedToday
-                         ? "You've kept your streak alive today. Come back tomorrow for \(streak + 1) days."
-                         : streak > 0
-                            ? "Listen today to reach \(streak + 1) days."
-                            : "Listen to anything today to start your streak.")
-                        .font(.caption)
-                        .foregroundStyle(Theme.textSecondary)
-                    HStack(spacing: 4) {
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                    HStack(spacing: 6) {
                         ForEach(weekDays) { day in
-                            ZStack {
-                                Circle()
-                                    .fill(day.listened ? Theme.accentColor : Theme.elevatedColor)
-                                    .frame(width: 20, height: 20)
-                                if day.listened {
-                                    Image(systemName: "checkmark")
-                                        .font(.system(size: 9, weight: .bold))
-                                        .foregroundStyle(Theme.onAccent)
-                                } else {
-                                    Text(day.label)
-                                        .font(.system(size: 9, weight: .semibold))
-                                        .foregroundStyle(Theme.textSecondary)
-                                }
-                            }
-                            .overlay(Circle().strokeBorder(
-                                day.isToday ? Theme.textPrimary : Color.clear, lineWidth: 1.25))
-                            .accessibilityElement(children: .ignore)
-                            .accessibilityLabel("\(day.fullLabel)\(day.isToday ? ", today" : "")\(day.listened ? ", listened" : "")")
+                            Text(day.label)
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(day.listened ? Theme.onAccent : (day.isToday ? Theme.textPrimary : Theme.textSecondary))
+                                .frame(width: 24, height: 24)
+                                .background(day.listened ? Theme.accentColor : Theme.elevatedColor, in: Circle())
+                                .overlay(
+                                    Circle().strokeBorder(
+                                        day.isToday ? (day.listened ? Theme.textPrimary : Theme.accentColor) : Color.clear,
+                                        lineWidth: 1.5
+                                    )
+                                )
+                                .accessibilityElement(children: .ignore)
+                                .accessibilityLabel("\(day.fullLabel)\(day.isToday ? ", today" : "")\(day.listened ? ", listened" : "")")
                         }
                     }
-                    .padding(.top, 4)
                 }
                 Spacer(minLength: 0)
             }
         }
     }
 
-    private func metricCard(label: String, value: String, detail: String) -> some View {
+    private func metricColumn(label: String, value: String, unit: String?, detail: String) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(label)
+                .font(.caption2.weight(.bold)).tracking(1.1)
+                .foregroundStyle(Theme.accentText)
+            HStack(alignment: .lastTextBaseline, spacing: 3) {
+                Text(value)
+                    .font(.system(size: 28, weight: .semibold, design: .serif).monospacedDigit())
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                if let unit {
+                    Text(unit)
+                        .font(.subheadline)
+                        .foregroundStyle(Theme.textSecondary)
+                }
+            }
+            Text(detail)
                 .font(.caption)
                 .foregroundStyle(Theme.textSecondary)
-            Text(value)
-                .font(.system(size: 26, weight: .semibold, design: .serif))
-                .foregroundStyle(Theme.textPrimary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
-            Text(detail)
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(Theme.accentText)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(16)
-        .background(Theme.surfaceColor,
-                    in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
-            .strokeBorder(Theme.hairline, lineWidth: 0.75))
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(label): \(value), \(detail)")
+        .accessibilityLabel("\(label.capitalized): \(value)\(unit.map { " \($0)" } ?? ""), \(detail)")
     }
 
     private var dailyGoalCard: some View {
-        Card(style: .standard, padding: 16) {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text("Daily goal")
-                        .font(.system(.title3, design: .serif).weight(.semibold))
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Daily listening goal")
+                        .font(.subheadline.weight(.semibold))
                         .foregroundStyle(Theme.textPrimary)
-                    Spacer()
-                    Text("\(Int((goalFraction * 100).rounded()))%")
-                        .font(.subheadline.weight(.bold).monospacedDigit())
-                        .foregroundStyle(Theme.accentText)
+                    Text(goalText)
+                        .font(.caption)
+                        .foregroundStyle(Theme.textSecondary)
                 }
-                PaperProgressBar(fraction: goalFraction, height: 5)
-                Text(goalText)
-                    .font(.caption)
-                    .foregroundStyle(Theme.textSecondary)
-                Stepper(value: $dailyGoalMinutes, in: 5...120, step: 5) {
-                    Text("Goal: \(dailyGoalMinutes) min a day")
-                        .font(.caption.weight(.semibold))
+                Spacer(minLength: 4)
+                HStack(spacing: 8) {
+                    Button {
+                        dailyGoalMinutes = max(5, dailyGoalMinutes - 5)
+                    } label: {
+                        Image(systemName: "minus")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(Theme.textPrimary)
+                            .frame(width: 28, height: 28)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(dailyGoalMinutes <= 5)
+                    .accessibilityLabel("Decrease daily goal by 5 minutes")
+
+                    Text("\(dailyGoalMinutes)m")
+                        .font(.caption.weight(.bold).monospacedDigit())
                         .foregroundStyle(Theme.textPrimary)
+                        .frame(minWidth: 34)
+
+                    Button {
+                        dailyGoalMinutes = min(120, dailyGoalMinutes + 5)
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(Theme.textPrimary)
+                            .frame(width: 28, height: 28)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(dailyGoalMinutes >= 120)
+                    .accessibilityLabel("Increase daily goal by 5 minutes")
                 }
-                .accessibilityLabel("Daily listening goal, \(dailyGoalMinutes) minutes")
+                .padding(.horizontal, 6)
+                .frame(minHeight: 36)
+                .background(Theme.surfaceColor, in: Capsule())
+                .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
             }
+            PaperProgressBar(fraction: goalFraction, height: 4)
         }
     }
 
     private var goalText: String {
         let done = Int(todayMinutes.rounded())
         let remaining = max(0, dailyGoalMinutes - done)
-        if remaining == 0 { return "\(done) of \(dailyGoalMinutes) min · goal reached" }
-        return "\(done) of \(dailyGoalMinutes) min · \(remaining) min to go"
+        if remaining == 0 { return "\(done) of \(dailyGoalMinutes) min today · goal reached" }
+        return "\(done) of \(dailyGoalMinutes) min today · \(remaining) min left"
     }
 
     private var weekCard: some View {
         let maxMinutes = max(weekDays.map(\.minutes).max() ?? 0, 1)
-        return Card(style: .standard, padding: 16) {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text("This week")
-                        .font(.system(.title3, design: .serif).weight(.semibold))
-                        .foregroundStyle(Theme.textPrimary)
-                    Spacer()
-                    Text("\(durationText(weekMinutes * 60)) total")
-                        .font(.caption)
-                        .foregroundStyle(Theme.textSecondary)
-                }
-                HStack(alignment: .bottom, spacing: 10) {
-                    ForEach(weekDays) { day in
-                        VStack(spacing: 6) {
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .fill(day.minutes > 0 ? Theme.accentColor : Theme.elevatedColor)
-                                .frame(height: day.minutes > 0
-                                       ? max(10, 64 * CGFloat(day.minutes / maxMinutes)) : 4)
-                                .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                    .strokeBorder(day.isToday ? Theme.textPrimary : Color.clear,
-                                                  lineWidth: 1))
-                            Text(day.label)
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(day.isToday ? Theme.textPrimary : Theme.textSecondary)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .accessibilityElement(children: .ignore)
-                        .accessibilityLabel("\(day.fullLabel)\(day.isToday ? ", today" : ""): \(Int(day.minutes.rounded())) minutes")
-                    }
-                }
-                .frame(height: 92, alignment: .bottom)
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("THIS WEEK")
+                    .font(.caption2.weight(.bold)).tracking(1.1)
+                    .foregroundStyle(Theme.accentText)
+                Spacer()
+                Text("\(durationText(weekMinutes * 60)) total")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(Theme.textSecondary)
             }
+            HStack(alignment: .bottom, spacing: 10) {
+                ForEach(weekDays) { day in
+                    VStack(spacing: 6) {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(day.isToday ? Theme.accentColor : (day.minutes > 0 ? Theme.textSecondary.opacity(0.35) : Theme.elevatedColor))
+                            .frame(height: day.minutes > 0
+                                   ? max(12, 74 * CGFloat(day.minutes / maxMinutes)) : (day.isToday ? 14 : 6))
+                        Text(day.label)
+                            .font(.caption2.weight(day.isToday ? .bold : .semibold))
+                            .foregroundStyle(day.isToday ? Theme.textPrimary : Theme.textSecondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("\(day.fullLabel)\(day.isToday ? ", today" : ""): \(Int(day.minutes.rounded())) minutes")
+                }
+            }
+            .frame(height: 100, alignment: .bottom)
         }
     }
 
@@ -1495,12 +1532,29 @@ struct OnboardingView: View {
 
     private var topBar: some View {
         HStack {
-            Text("POCKET READER")
-                .font(.caption2.weight(.bold)).tracking(1.4)
-                .foregroundStyle(Theme.accentText)
+            if page == 2 {
+                Button {
+                    withAnimation { page = 1 }
+                } label: {
+                    Label("Back", systemImage: "chevron.left")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.accentText)
+                        .frame(minHeight: 34)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Previous onboarding page")
+            } else {
+                Text("POCKET READER")
+                    .font(.caption2.weight(.bold)).tracking(1.4)
+                    .foregroundStyle(Theme.accentText)
+            }
             Spacer()
-            AppearanceToggleButton()
-            if page < 2 {
+            if page == 2 {
+                Text("STEP 3 OF 3")
+                    .font(.caption2.weight(.bold)).tracking(1.1)
+                    .foregroundStyle(Theme.textSecondary)
+            } else {
+                AppearanceToggleButton()
                 Button("Skip") {
                     stopOnboardingSample()
                     onFinish()
@@ -1592,15 +1646,15 @@ struct OnboardingView: View {
     private var narratorAndModelPage: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                Spacer(minLength: 8)
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text("Pick your narrator")
-                        .font(.system(size: 32, weight: .semibold, design: .serif))
+                        .font(.system(size: 30, weight: .semibold, design: .serif))
                         .foregroundStyle(Theme.textPrimary)
-                    Text("Choose a built-in voice to start. You can clone a voice from audio or video anytime.")
+                    Text("You can switch voices or clone your own anytime.")
                         .font(.subheadline)
                         .foregroundStyle(Theme.textSecondary)
                 }
+                .padding(.top, 8)
 
                 narratorGrid
                 modelCard
@@ -1620,20 +1674,21 @@ struct OnboardingView: View {
                     appState.select(voice)
                 } label: {
                     HStack(spacing: 10) {
-                        VoiceAvatar(name: voice.name, size: 36, isCloned: false)
-                        VStack(alignment: .leading, spacing: 2) {
+                        VoiceAvatar(name: voice.name, size: 34, isCloned: false)
+                        VStack(alignment: .leading, spacing: 1) {
                             Text(voice.name)
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(Theme.textPrimary)
                                 .lineLimit(1)
-                            Text(selected ? "Selected" : "Narrator")
+                            Text(selected ? "Selected" : "Preset")
                                 .font(.caption2)
                                 .foregroundStyle(selected ? Theme.accentText : Theme.textSecondary)
                         }
                         Spacer(minLength: 0)
                     }
-                    .padding(10)
-                    .background(Theme.surfaceColor, in: shape)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 9)
+                    .background(selected ? Theme.accentColor.opacity(0.08) : Theme.surfaceColor, in: shape)
                     .overlay(
                         shape.strokeBorder(
                             selected ? Theme.accentColor : Theme.hairline,
@@ -1887,12 +1942,21 @@ struct OnboardingView: View {
     }
 
     private var modelCard: some View {
-        Card(style: .standard) {
+        Card(style: .standard, padding: 14) {
             VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("On-device English model")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(Theme.textPrimary)
+                    Spacer()
+                    Text("Wi-Fi advised")
+                        .font(.caption2)
+                        .foregroundStyle(Theme.textSecondary)
+                }
                 if !appState.engine.isReady {
                     PaperSegmentedPicker(
-                        options: [(value: TTSEngine.ModelPrecision.compact, title: "Compact ~550 MB", systemImage: String?.none),
-                                  (value: TTSEngine.ModelPrecision.full, title: "Full ~767 MB", systemImage: String?.none)],
+                        options: [(value: TTSEngine.ModelPrecision.compact, title: "Compact · ~550 MB", systemImage: String?.none),
+                                  (value: TTSEngine.ModelPrecision.full, title: "Full · ~767 MB", systemImage: String?.none)],
                         selection: Binding(
                             get: { appState.engine.precision },
                             set: { newValue in
@@ -1902,50 +1966,63 @@ struct OnboardingView: View {
                                 Task { await appState.engine.setPrecision(newValue) }
                             }))
                     .disabled(appState.engine.modelState == .loading || appState.engine.modelState == .preparing)
-                    Text("Compact (int8) is recommended — smaller download, less RAM.")
-                        .font(.caption).foregroundStyle(Theme.textSecondary)
                 }
                 switch appState.engine.modelState {
                 case .ready:
-                    Label("On-device model ready", systemImage: "checkmark.circle.fill")
-                        .font(.headline).foregroundStyle(Theme.accentText)
-                    Text("Everything works offline now.")
-                        .font(.subheadline).foregroundStyle(Theme.textSecondary)
+                    Label("On-device model ready · works offline", systemImage: "checkmark.circle.fill")
+                        .font(.caption.weight(.semibold)).foregroundStyle(Theme.successColor)
                 case .notPrepared:
-                    Label("One-time model download", systemImage: "arrow.down.circle")
-                        .font(.headline).foregroundStyle(Theme.textPrimary)
-                    Text("Downloads once · \(appState.engine.precision.shortTitle) · over Wi-Fi, then runs completely offline.")
-                        .font(.subheadline).foregroundStyle(Theme.textSecondary)
-                    Button("Download now") { Task { await appState.engine.prepare() } }
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Theme.accentText)
-                        .frame(minHeight: Theme.minTouchTarget)
+                    HStack {
+                        Text("\(appState.engine.precision.shortTitle) one-time download")
+                            .font(.caption).foregroundStyle(Theme.textSecondary)
+                        Spacer()
+                        Button("Download now") { Task { await appState.engine.prepare() } }
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(Theme.accentText)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 34)
+                            .background(Theme.accentColor.opacity(0.14), in: Capsule())
+                    }
                 case .preparing:
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 10) {
-                            if appState.engine.downloadProgress == nil { ProgressView() }
-                            Text(appState.engine.downloadPhaseText.isEmpty
-                                 ? "Downloading English model…" : appState.engine.downloadPhaseText)
-                                .font(.headline).foregroundStyle(Theme.textPrimary)
-                            Spacer()
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            if appState.engine.downloadProgress == nil { ProgressView().controlSize(.small) }
                             if let progress = appState.engine.downloadProgress {
-                                Text("\(Int((progress * 100).rounded()))%")
-                                    .font(.subheadline.weight(.bold).monospacedDigit())
+                                Text("Downloading · \(Int((progress * 100).rounded()))%")
+                                    .font(.caption.weight(.bold).monospacedDigit())
                                     .foregroundStyle(Theme.accentText)
+                                Spacer()
+                                Text(downloadSizeText(progress: progress))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(Theme.textSecondary)
+                            } else {
+                                Text(appState.engine.downloadPhaseText.isEmpty
+                                     ? "Downloading English model…" : appState.engine.downloadPhaseText)
+                                    .font(.caption.weight(.semibold)).foregroundStyle(Theme.textPrimary)
                             }
                         }
                         if let progress = appState.engine.downloadProgress {
                             ProgressView(value: progress).tint(Theme.accentColor)
-                            Text(downloadSizeText(progress: progress))
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(Theme.textSecondary)
                         }
                     }
-                    Button("Cancel download", role: .destructive) {
-                        appState.engine.cancelPrepare()
+                    HStack {
+                        Button {
+                            BackgroundGeneration.shared.requestNotificationPermission()
+                            notificationsAsked = true
+                        } label: {
+                            Label(notificationsAsked ? "Will notify" : "Notify when complete",
+                                  systemImage: notificationsAsked ? "checkmark" : "bell")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(notificationsAsked ? Theme.textSecondary : Theme.textPrimary)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(notificationsAsked)
+                        Spacer()
+                        Button("Cancel", role: .destructive) {
+                            appState.engine.cancelPrepare()
+                        }
+                        .font(.caption.weight(.semibold))
                     }
-                    .font(.caption.weight(.semibold))
-                    .frame(minHeight: Theme.minTouchTarget)
                 case .loading:
                     HStack(spacing: 12) {
                         ProgressView()
