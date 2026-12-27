@@ -278,7 +278,11 @@ final class AppState {
         listeningDays = Set(UserDefaults.standard.stringArray(forKey: Self.listeningDaysKey) ?? [])
         listeningSecondsByDay = UserDefaults.standard.dictionary(forKey: Self.listeningSecondsKey) as? [String: Double] ?? [:]
 
-        engine.pronunciationTransform = { [weak self] in self?.pronunciationStore.apply(to: $0) ?? $0 }
+        engine.pronunciationTransform = { [weak self] raw in
+            guard let self else { return raw }
+            let perVoice = self.voiceStore.applyVoicePronunciations(to: raw, voiceKey: self.selectedVoiceKey)
+            return self.pronunciationStore.apply(to: perVoice)
+        }
         // Every reader stop path (mini-player, Stop and close, clip
         // playback taking over, a fresh session replacing the old one)
         // releases the lock-screen remote commands back to AudioPlayer.
@@ -571,6 +575,50 @@ final class AppState {
         }
     }
 
+    func switchPlayerToLiveReader() {
+        let currentClip = player.playingKey
+            .flatMap(UUID.init(uuidString:))
+            .flatMap { id in libraryStore.clips.first(where: { $0.id == id }) }
+        let rawText: String
+        if let active = player.activeText, !active.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            rawText = active
+        } else {
+            rawText = currentClip?.text ?? ""
+        }
+        guard !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+
+        let title = player.nowPlayingTitle ?? currentClip?.displayTitle ?? "Reading"
+        let fraction = (player.duration.isFinite && player.duration > 0)
+            ? min(1.0, max(0.0, player.currentTime / player.duration))
+            : 0.0
+        let wasPlaying = player.isPlaying
+        let rate = max(0.5, min(2.0, Double(player.playbackRate)))
+        let approxSentences = max(
+            1,
+            rawText.components(separatedBy: CharacterSet(charactersIn: ".!?;\n"))
+                .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+                .count
+        )
+        player.pause()
+        presentPlayer = false
+
+        let second = PresetVoices.all.first { $0.presetID != selectedVoice.presetID }
+            ?? PresetVoices.defaultVoice
+        liveReaderText = rawText
+        liveReaderTitle = title
+        liveReaderSettings = LiveReaderSettings(
+            voice: selectedVoice,
+            secondVoice: second,
+            controls: VoiceControls(speed: rate, pitchSemitones: 0),
+            expressiveness: engine.expressiveness,
+            dialogue: false
+        )
+        onSaveLiveReader = nil
+        liveReaderResumeSentence = max(0, Int((fraction * Double(approxSentences - 1)).rounded()))
+        liveReaderResumePaused = !wasPlaying
+        presentLiveReader = true
+    }
+
     var selectedVoice: VoiceProfile {
         if let preset = PresetVoices.all.first(where: { $0.presetID == selectedVoiceKey }) {
             return preset
@@ -584,6 +632,10 @@ final class AppState {
 
     func select(_ voice: VoiceProfile) {
         selectedVoiceKey = voice.presetID ?? voice.id.uuidString
+        let presetRaw = voiceStore.tuning(for: voice).stylePresetRaw
+        if let exp = TTSEngine.Expressiveness(rawValue: presetRaw) {
+            engine.expressiveness = exp
+        }
     }
 
     func isSelected(_ voice: VoiceProfile) -> Bool {

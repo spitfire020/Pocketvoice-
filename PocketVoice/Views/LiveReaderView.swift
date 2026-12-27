@@ -59,6 +59,7 @@ struct LiveReaderView: View {
     }
     @State private var settings: LiveReaderSettings
     @State private var activeSheet: ActiveSheet?
+    @State private var isAudioDisplayMode = false
     @State private var contentsTab: ContentsTab = .contents
     @State private var followPlayback = true
     @State private var scrubPreviewIndex: Int?
@@ -231,6 +232,21 @@ struct LiveReaderView: View {
                 .opacity(chromeVisible ? 1 : 0)
                 .allowsHitTesting(chromeVisible)
                 .accessibilityHidden(!chromeVisible)
+            if !reader.sentences.isEmpty {
+                PaperSegmentedPicker(
+                    options: [
+                        (value: false, title: "Page", systemImage: "book.pages"),
+                        (value: true, title: "Audio", systemImage: "waveform")
+                    ],
+                    selection: $isAudioDisplayMode
+                )
+                .padding(.horizontal, 20)
+                .padding(.bottom, 6)
+                .opacity(chromeVisible ? 1 : 0)
+                .allowsHitTesting(chromeVisible)
+                .accessibilityHidden(!chromeVisible)
+                .accessibilityLabel("Switch between Page reading and Audio player view")
+            }
             readerText(height: height)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -240,9 +256,181 @@ struct LiveReaderView: View {
     private func readerText(height: CGFloat) -> some View {
         if reader.sentences.isEmpty {
             emptyState
+        } else if isAudioDisplayMode {
+            liveAudioModeView
         } else {
             sentenceList
         }
+    }
+
+    private var matchingOfflineClip: LibraryClip? {
+        appState.libraryStore.clips.first { clip in
+            clip.isDownloaded && (clip.displayTitle == title || clip.text == text)
+        }
+    }
+
+    private var liveAudioModeView: some View {
+        let count = max(1, reader.sentences.count)
+        let currentIdx = min(max(0, reader.currentIndex), count - 1)
+        let currentSentence = reader.sentences.indices.contains(currentIdx)
+            ? reader.sentences[currentIdx].text
+            : ""
+        let generatedUpTo = reader.generatedCount
+
+        return ScrollView {
+            VStack(spacing: 18) {
+                Spacer(minLength: 10)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(title.uppercased())
+                        .font(.system(size: 13, weight: .semibold, design: .serif))
+                        .foregroundStyle(Theme.onCover)
+                        .lineLimit(4)
+                    Spacer(minLength: 0)
+                    Image(systemName: reader.isPlaying ? "waveform" : "book.pages.fill")
+                        .font(.title3)
+                        .foregroundStyle(Theme.onCover.opacity(0.9))
+                }
+                .padding(16)
+                .frame(width: 150, height: 196, alignment: .topLeading)
+                .background(Theme.coverGradient(seed: title),
+                            in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .shadow(color: .black.opacity(effectiveColorScheme == .dark ? 0.38 : 0.16),
+                        radius: 18, x: 0, y: 10)
+
+                VStack(spacing: 4) {
+                    Text(title)
+                        .font(.system(.title3, design: .serif).weight(.semibold))
+                        .foregroundStyle(isSepia ? sepiaText : Theme.textPrimary)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+                    Text("\(settings.voice.name) · Sentence \(currentIdx + 1) of \(count)")
+                        .font(.caption)
+                        .foregroundStyle(Theme.textSecondary)
+                }
+
+                if !currentSentence.isEmpty {
+                    Text("“\(currentSentence)”")
+                        .font(.system(.subheadline, design: .serif))
+                        .foregroundStyle(isSepia ? sepiaText : Theme.textPrimary)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(3)
+                        .padding(.horizontal, 12)
+                }
+
+                liveSentenceWaveform(count: count, currentIndex: currentIdx, generatedCount: generatedUpTo)
+                    .padding(.horizontal, 8)
+
+                HStack(spacing: 28) {
+                    Button {
+                        reader.seek(toSentence: max(0, currentIdx - 1))
+                    } label: {
+                        Image(systemName: "backward.end.fill")
+                            .font(.title2)
+                            .frame(width: 48, height: 48)
+                    }
+                    .disabled(currentIdx == 0)
+                    .accessibilityLabel("Previous sentence")
+
+                    Button {
+                        reader.togglePlayPause()
+                    } label: {
+                        ZStack {
+                            Circle()
+                                .fill(Theme.accentColor)
+                                .frame(width: 72, height: 72)
+                            if reader.isBuffering {
+                                ProgressView().tint(Theme.onAccent)
+                            } else {
+                                Image(systemName: reader.isPlaying ? "pause.fill" : "play.fill")
+                                    .font(.title.weight(.bold))
+                                    .foregroundStyle(Theme.onAccent)
+                            }
+                        }
+                    }
+                    .buttonStyle(PressableButtonStyle())
+                    .accessibilityLabel(reader.isPlaying ? "Pause" : "Play")
+
+                    Button {
+                        reader.seek(toSentence: min(count - 1, currentIdx + 1))
+                    } label: {
+                        Image(systemName: "forward.end.fill")
+                            .font(.title2)
+                            .frame(width: 48, height: 48)
+                    }
+                    .disabled(currentIdx >= count - 1)
+                    .accessibilityLabel("Next sentence")
+                }
+                .foregroundStyle(isSepia ? sepiaText : Theme.textPrimary)
+
+                if let matching = matchingOfflineClip {
+                    Button {
+                        reader.stop()
+                        appState.player.readerRemoteHandler = nil
+                        appState.player.play(
+                            url: appState.libraryStore.url(for: matching),
+                            key: matching.id.uuidString,
+                            title: matching.displayTitle,
+                            subtitle: matching.voiceName,
+                            startAt: matching.lastPosition,
+                            text: matching.text,
+                            preferredRate: matching.preferredRate,
+                            paragraphTimings: matching.paragraphTimings
+                        )
+                        dismiss()
+                        appState.presentPlayer = true
+                    } label: {
+                        Label("Play saved offline audio", systemImage: "arrow.down.circle.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.accentText)
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 38)
+                            .background(Theme.surfaceColor, in: Capsule())
+                            .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Spacer(minLength: 120)
+            }
+            .padding(.horizontal, 24)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    private func liveSentenceWaveform(count: Int, currentIndex: Int, generatedCount: Int) -> some View {
+        let barCount = 40
+        let playedFrac = Double(currentIndex + 1) / Double(max(1, count))
+        let generatedFrac = Double(generatedCount) / Double(max(1, count))
+        return GeometryReader { geo in
+            let width = max(1, geo.size.width)
+            HStack(alignment: .center, spacing: 2.5) {
+                ForEach(0..<barCount, id: \.self) { idx in
+                    let barFrac = (Double(idx) + 0.5) / Double(barCount)
+                    let amp = 0.25 + 0.6 * abs(sin(Double(idx) * 0.55 + Double(title.count)))
+                    let fill: Color = barFrac <= playedFrac
+                        ? Theme.accentColor
+                        : (barFrac <= generatedFrac ? Theme.accentColor.opacity(0.35) : Theme.textSecondary.opacity(0.22))
+                    Capsule()
+                        .fill(fill)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: max(6, CGFloat(amp) * 38))
+                }
+            }
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onEnded { value in
+                        let frac = max(0, min(1, Double(value.location.x / width)))
+                        let target = min(count - 1, max(0, Int((frac * Double(count - 1)).rounded())))
+                        reader.seek(toSentence: target)
+                    }
+            )
+        }
+        .frame(height: 44)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Sentence progress scrubber")
+        .accessibilityValue("Sentence \(currentIndex + 1) of \(count)")
     }
 
     private var bottomControls: some View {

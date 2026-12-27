@@ -480,4 +480,64 @@ final class SprintBReaderTests: XCTestCase {
         state.recordListeningSeconds(50_000, on: day)
         XCTAssertEqual(state.listeningMinutes(onDayKey: key), 250.0, accuracy: 0.001)
     }
+
+    func testLibraryClipCollectionIDCodableAndLegacyDecode() throws {
+        let colID = UUID()
+        let clip = LibraryClip(
+            id: UUID(),
+            text: "Test article",
+            voiceName: "Alba",
+            filename: "a.wav",
+            createdAt: Date(timeIntervalSince1970: 1_700_000_000),
+            collectionID: colID
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded = try decoder.decode(LibraryClip.self, from: encoder.encode(clip))
+        XCTAssertEqual(decoded.collectionID, colID)
+
+        // Legacy JSON missing collectionID should decode cleanly with nil.
+        let legacyJSON = """
+        {"id":"\(UUID().uuidString)","text":"Old","voiceName":"Alba","filename":"b.wav","createdAt":"2026-01-01T00:00:00Z"}
+        """
+        let legacy = try decoder.decode(LibraryClip.self, from: Data(legacyJSON.utf8))
+        XCTAssertNil(legacy.collectionID)
+    }
+
+    @MainActor
+    func testLibraryStoreDomainNormalizationAndMatching() {
+        XCTAssertEqual(LibraryStore.normalizeDomain("https://www.Substack.com/p/hello"), "substack.com")
+        XCTAssertEqual(LibraryStore.normalizeDomain("www.NYTimes.com/2026/news"), "nytimes.com")
+
+        let store = LibraryStore()
+        let created = store.saveCollection(name: "Essays Test", icon: "newspaper.fill", rawDomains: "www.paulgraham.com, substack.com")
+        defer { if let created { store.deleteCollection(created) } }
+        XCTAssertEqual(store.matchingCollectionID(forSourceURL: "https://newsletter.substack.com/p/1"), created?.id)
+        XCTAssertEqual(store.matchingCollectionID(forSourceURL: "https://paulgraham.com/read.html"), created?.id)
+        XCTAssertNil(store.matchingCollectionID(forSourceURL: "https://example.org/other"))
+    }
+
+    @MainActor
+    func testVoiceStorePerVoicePronunciationsWordBoundary() {
+        let store = VoiceStore()
+        let voice = PresetVoices.defaultVoice
+        let key = VoiceStore.favouriteKey(for: voice)
+        let original = store.tuning(for: voice)
+        defer { store.setTuning(original, for: voice) }
+
+        var tuned = original
+        tuned.pronunciations = [PronunciationEntry(word: "Kyutai", spoken: "Q-tie")]
+        store.setTuning(tuned, for: voice)
+
+        XCTAssertEqual(
+            store.applyVoicePronunciations(to: "Kyutai builds models; kyutai-like is fine.", voiceKey: key),
+            "Q-tie builds models; Q-tie-like is fine."
+        )
+        XCTAssertEqual(
+            store.applyVoicePronunciations(to: "MyKyutai stays untouched.", voiceKey: key),
+            "MyKyutai stays untouched."
+        )
+    }
 }

@@ -3,7 +3,7 @@ import AVKit
 import SwiftUI
 
 /// Paper Reader audio player opening at full height so artwork/live caption,
-/// scrubber, all 5 transport buttons, and the 4-item utility dock sit cleanly above the fold.
+/// waveform scrubber, all 5 transport buttons, and the 4-item utility dock sit cleanly above the fold.
 struct PlayerView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.dismiss) private var dismiss
@@ -16,6 +16,8 @@ struct PlayerView: View {
     @State private var scrubPosition: Double?
     @State private var scrubClipKey: String?
     @State private var showTranscript = false
+    @State private var waveformBins: [Float] = []
+    @State private var showQueueAndSleepSheet = false
     @State private var bookmarkNotice: String?
     @State private var bookmarkNoticeTask: Task<Void, Never>?
     @State private var isSavingForBookmark = false
@@ -59,6 +61,21 @@ struct PlayerView: View {
         return appState.libraryStore.clips.first { $0.id == id }
     }
 
+    private var resolvedWaveformBins: [Float] {
+        if waveformBins.count == 48 { return waveformBins }
+        var seed: UInt64 = 1469598103934665603
+        for b in artworkSeed.utf8 {
+            seed ^= UInt64(b)
+            seed &*= 1099511628211
+        }
+        return (0..<48).map { i in
+            let wave = sin(Double(i) * 0.42 + Double(seed % 17))
+            let pseudo = Double((seed &+ UInt64(i * 7919)) % 100) / 100.0
+            let amp = 0.25 + 0.45 * abs(wave) + 0.25 * pseudo
+            return Float(max(0.14, min(0.95, amp)))
+        }
+    }
+
     var body: some View {
         let accent = Theme.adaptiveAccent(for: colorScheme)
         NavigationStack {
@@ -78,10 +95,13 @@ struct PlayerView: View {
                     VStack(spacing: showTranscript ? 14 : 18) {
                         if activeTranscript != nil {
                             PaperSegmentedPicker(
-                                options: [(value: false, title: "Controls", systemImage: String?.none),
-                                          (value: true, title: "Transcript", systemImage: String?.none)],
-                                selection: $showTranscript)
-                            .accessibilityLabel("Switch between controls and live transcript")
+                                options: [
+                                    (value: false, title: "Audio", systemImage: "waveform"),
+                                    (value: true, title: "Page", systemImage: "book.pages")
+                                ],
+                                selection: $showTranscript
+                            )
+                            .accessibilityLabel("Switch between Audio player and Page transcript")
                         }
 
                         if showTranscript, let transcript = activeTranscript {
@@ -95,7 +115,6 @@ struct PlayerView: View {
                                     maxHeight: 370,
                                     showsFontControls: true,
                                     onTapSentence: { fraction in
-                                        // Preserve play state, like the reader.
                                         appState.player.seek(to: fraction * appState.player.duration)
                                     }
                                 )
@@ -168,6 +187,21 @@ struct PlayerView: View {
                     Spacer()
                     Button("Done") { isSearchFocused = false }
                 }
+            }
+            .task(id: appState.player.currentURL) {
+                guard let url = appState.player.currentURL else {
+                    waveformBins = []
+                    return
+                }
+                let envelope = await Task.detached(priority: .utility) {
+                    CloneSafety.waveformEnvelope(url: url, bins: 48)
+                }.value
+                if !Task.isCancelled {
+                    waveformBins = envelope
+                }
+            }
+            .sheet(isPresented: $showQueueAndSleepSheet) {
+                queueAndSleepSheet(accent: accent)
             }
             .onChange(of: appState.player.isPlaying) { _, playing in
                 guard appState.player.playingKey != nil else { return }
@@ -272,9 +306,19 @@ struct PlayerView: View {
                 .foregroundStyle(Theme.textSecondary)
             }
             Spacer(minLength: 4)
-            WaveformView(isActive: appState.player.isPlaying, barCount: 8, maxHeight: 24)
-                .frame(width: 45, height: 24)
-                .clipped()
+            Button {
+                appState.switchPlayerToLiveReader()
+            } label: {
+                Label("Full Page", systemImage: "arrow.up.left.and.arrow.down.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(Theme.accentText)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 34)
+                    .background(Theme.elevatedColor, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Expand into full-screen Live Reader")
         }
         .padding(.horizontal, 4)
     }
@@ -311,7 +355,7 @@ struct PlayerView: View {
                 .animation(reduceMotion ? nil : .spring(response: 0.38, dampingFraction: 0.76), value: isPlaying)
 
             VStack(spacing: 10) {
-                Text(initials.isEmpty ? "PV" : initials)
+                Text(initials.isEmpty ? "PR" : initials)
                     .font(.system(size: size * 0.28, weight: .bold, design: .serif))
                     .foregroundStyle(Theme.onCover)
                 WaveformView(isActive: isPlaying, barCount: 14, maxHeight: 28)
@@ -347,32 +391,33 @@ struct PlayerView: View {
         }
     }
 
-    // MARK: - Scrubber & Transport
+    // MARK: - Waveform Scrubber & Transport
 
     private func scrubber(accent: Color) -> some View {
         let total = max(appState.player.duration.isFinite ? appState.player.duration : 0, 0)
         let shownTime = min(max(scrubPosition ?? appState.player.currentTime, 0), max(total, 0))
         let remaining = max(0, total - shownTime)
-        return VStack(spacing: 4) {
-            Slider(
-                value: Binding(
-                    get: { shownTime },
-                    set: { scrubPosition = $0 }
-                ),
-                in: 0...max(total, 1)
-            ) { editing in
-                if editing {
-                    scrubClipKey = appState.player.playingKey
-                } else {
-                    if let scrubPosition, scrubClipKey == appState.player.playingKey {
-                        appState.player.seek(to: scrubPosition)
+        let fraction = total > 0 ? min(1, max(0, shownTime / total)) : 0
+        return VStack(spacing: 6) {
+            PlayerWaveformScrubberView(
+                bins: resolvedWaveformBins,
+                fraction: fraction,
+                accent: accent,
+                onChanged: { newFrac in
+                    if scrubClipKey == nil {
+                        scrubClipKey = appState.player.playingKey
+                    }
+                    scrubPosition = newFrac * max(total, 0)
+                },
+                onEnded: { newFrac in
+                    if scrubClipKey == appState.player.playingKey, total > 0 {
+                        appState.player.seek(to: newFrac * total)
                     }
                     scrubPosition = nil
                     scrubClipKey = nil
                 }
-            }
-            .tint(accent)
-            .frame(minHeight: Theme.minTouchTarget)
+            )
+            .accessibilityElement(children: .ignore)
             .accessibilityLabel("Playback position")
             .accessibilityValue("\(PocketFormatters.time(shownTime)) of \(PocketFormatters.time(total)), \(PocketFormatters.time(remaining)) remaining")
             .accessibilityAdjustableAction { direction in
@@ -389,7 +434,7 @@ struct PlayerView: View {
                     showRemainingTime.toggle()
                 } label: {
                     Text(showRemainingTime ? "-\(PocketFormatters.time(remaining))" : PocketFormatters.time(total))
-                        .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget, alignment: .trailing)
+                        .frame(minWidth: Theme.minTouchTarget, minHeight: 34, alignment: .trailing)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -435,7 +480,6 @@ struct PlayerView: View {
                         .fill(Theme.gradient(for: colorScheme))
                         .frame(width: 72, height: 72)
 
-
                     Image(systemName: appState.player.isPlaying ? "pause.fill" : "play.fill")
                         .font(.title.weight(.bold))
                         .foregroundStyle(Theme.palette.primaryButtonForeground(for: colorScheme))
@@ -474,7 +518,7 @@ struct PlayerView: View {
 
     private func utilityDock(accent: Color) -> some View {
         let speedActive = abs(appState.player.playbackRate - 1.0) > 0.01
-        let sleepActive = appState.player.sleepTimerEndsAt != nil
+        let sleepActive = appState.player.sleepTimerEndsAt != nil || !appState.player.queue.isEmpty
         let tileShape = RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
 
         return HStack(spacing: 8) {
@@ -500,24 +544,19 @@ struct PlayerView: View {
             }
             .accessibilityLabel("Playback speed \(PocketFormatters.speed(appState.player.playbackRate))")
 
-            Menu {
-                Button("Off") { appState.player.setSleepTimer(minutes: nil) }
-                ForEach([5, 10, 15, 30, 45, 60], id: \.self) { minutes in
-                    Button("\(minutes) minutes") {
-                        appState.player.setSleepTimer(minutes: minutes)
-                        AccessibilityAnnouncer.announce("Sleep timer set for \(minutes) minutes")
-                    }
-                }
+            Button {
+                showQueueAndSleepSheet = true
             } label: {
                 dockTileLabel(
-                    title: sleepLabel,
-                    systemImage: "moon.zzz.fill",
+                    title: appState.player.sleepTimerEndsAt != nil ? sleepLabel : "Queue",
+                    systemImage: appState.player.sleepTimerEndsAt != nil ? "moon.zzz.fill" : "list.bullet",
                     isActive: sleepActive,
                     accent: accent,
                     shape: tileShape
                 )
             }
-            .accessibilityLabel("Sleep timer \(sleepLabel)")
+            .buttonStyle(.plain)
+            .accessibilityLabel("Up Next queue and sleep timer")
 
             let canSaveAndMark = currentClip == nil && appState.player.playingKey == "speak-preview" && appState.onSaveActiveSpeak != nil
             Button {
@@ -630,6 +669,146 @@ struct PlayerView: View {
         }
     }
 
+    // MARK: - Up Next & Sleep Timer Sheet
+
+    private func queueAndSleepSheet(accent: Color) -> some View {
+        NavigationStack {
+            ZStack {
+                AppBackground()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        Card(style: .standard, padding: 16) {
+                            VStack(alignment: .leading, spacing: 12) {
+                                HStack {
+                                    Label("Sleep timer", systemImage: "moon.zzz.fill")
+                                        .font(.system(.title3, design: .serif).weight(.semibold))
+                                        .foregroundStyle(Theme.textPrimary)
+                                    Spacer()
+                                    if appState.player.sleepTimerEndsAt != nil {
+                                        StatusPill(title: sleepLabel, systemImage: "timer", tint: accent)
+                                    }
+                                }
+                                let options: [Int?] = [nil, 5, 10, 15, 30, 45, 60]
+                                LazyVGrid(columns: [GridItem(.adaptive(minimum: 68), spacing: 8)], spacing: 8) {
+                                    ForEach(Array(options.enumerated()), id: \.offset) { _, mins in
+                                        let isOff = mins == nil && appState.player.sleepTimerEndsAt == nil
+                                        Button {
+                                            appState.player.setSleepTimer(minutes: mins)
+                                            if let mins {
+                                                AccessibilityAnnouncer.announce("Sleep timer set for \(mins) minutes")
+                                            }
+                                        } label: {
+                                            Text(mins.map { "\($0)m" } ?? "Off")
+                                                .font(.caption.weight(.semibold).monospacedDigit())
+                                                .foregroundStyle(isOff ? Theme.onAccent : Theme.textPrimary)
+                                                .frame(maxWidth: .infinity, minHeight: 38)
+                                                .background(isOff ? accent : Theme.elevatedColor, in: Capsule())
+                                                .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                        }
+
+                        Card(style: .standard, padding: 16) {
+                            VStack(alignment: .leading, spacing: 12) {
+                                HStack {
+                                    Text("Up Next (\(appState.player.queue.count))")
+                                        .font(.system(.title3, design: .serif).weight(.semibold))
+                                        .foregroundStyle(Theme.textPrimary)
+                                    Spacer()
+                                    if !appState.player.queue.isEmpty {
+                                        Button("Clear") {
+                                            appState.player.clearQueue()
+                                        }
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(Theme.danger)
+                                    }
+                                }
+                                if appState.player.queue.isEmpty {
+                                    Text("Queue clips from your Library to play back-to-back.")
+                                        .font(.subheadline)
+                                        .foregroundStyle(Theme.textSecondary)
+                                } else {
+                                    ForEach(Array(appState.player.queue.enumerated()), id: \.element.id) { idx, item in
+                                        HStack(spacing: 8) {
+                                            Button {
+                                                appState.player.jumpToQueueItem(item)
+                                            } label: {
+                                                HStack(spacing: 10) {
+                                                    Image(systemName: "play.circle.fill")
+                                                        .foregroundStyle(accent)
+                                                    VStack(alignment: .leading, spacing: 1) {
+                                                        Text(item.title)
+                                                            .font(.subheadline.weight(.semibold))
+                                                            .foregroundStyle(Theme.textPrimary)
+                                                            .lineLimit(1)
+                                                        if let sub = item.subtitle {
+                                                            Text(sub)
+                                                                .font(.caption2)
+                                                                .foregroundStyle(Theme.textSecondary)
+                                                                .lineLimit(1)
+                                                        }
+                                                    }
+                                                    Spacer(minLength: 0)
+                                                }
+                                                .contentShape(Rectangle())
+                                            }
+                                            .buttonStyle(.plain)
+
+                                            Button {
+                                                appState.player.moveQueueItem(fromOffsets: IndexSet(integer: idx), toOffset: max(0, idx - 1))
+                                            } label: {
+                                                Image(systemName: "chevron.up")
+                                                    .font(.caption.weight(.semibold))
+                                                    .foregroundStyle(idx == 0 ? Theme.textSecondary.opacity(0.35) : Theme.textSecondary)
+                                                    .frame(width: 30, height: 36)
+                                            }
+                                            .buttonStyle(.plain)
+                                            .disabled(idx == 0)
+
+                                            Button {
+                                                appState.player.moveQueueItem(fromOffsets: IndexSet(integer: idx), toOffset: min(appState.player.queue.count, idx + 2))
+                                            } label: {
+                                                Image(systemName: "chevron.down")
+                                                    .font(.caption.weight(.semibold))
+                                                    .foregroundStyle(idx == appState.player.queue.count - 1 ? Theme.textSecondary.opacity(0.35) : Theme.textSecondary)
+                                                    .frame(width: 30, height: 36)
+                                            }
+                                            .buttonStyle(.plain)
+                                            .disabled(idx == appState.player.queue.count - 1)
+
+                                            Button {
+                                                appState.player.removeFromQueue(item)
+                                            } label: {
+                                                Image(systemName: "xmark.circle.fill")
+                                                    .foregroundStyle(Theme.textSecondary)
+                                                    .frame(width: 32, height: 36)
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .padding(Theme.screenMargin)
+                }
+            }
+            .navigationTitle("Up Next & Sleep")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { showQueueAndSleepSheet = false }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .paperSheet()
+        .presentationDragIndicator(.visible)
+    }
+
     // MARK: - Queue & Document Navigation
 
     private func navigationSection(_ clip: LibraryClip, accent: Color) -> some View {
@@ -719,25 +898,31 @@ struct PlayerView: View {
                 HStack {
                     SectionTitle(title: "Up next")
                     Spacer()
-                    Button {
-                        appState.player.playNextInQueue()
-                    } label: {
-                        Label("Skip", systemImage: "forward.end.alt.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(accent)
+                    Button("Manage") {
+                        showQueueAndSleepSheet = true
                     }
-                    .accessibilityLabel("Skip to next item in queue")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(accent)
                 }
-                ForEach(Array(appState.player.queue.enumerated()), id: \.element.id) { index, item in
+                ForEach(Array(appState.player.queue.prefix(4).enumerated()), id: \.element.id) { index, item in
                     HStack(spacing: 10) {
-                        Text("\(index + 1)")
-                            .font(.caption.monospacedDigit().weight(.semibold))
-                            .foregroundStyle(Theme.textSecondary)
-                            .frame(width: 18, alignment: .leading)
-                        Text(item.title)
-                            .font(.subheadline)
-                            .lineLimit(1)
-                        Spacer()
+                        Button {
+                            appState.player.jumpToQueueItem(item)
+                        } label: {
+                            HStack(spacing: 10) {
+                                Text("\(index + 1)")
+                                    .font(.caption.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(Theme.textSecondary)
+                                    .frame(width: 18, alignment: .leading)
+                                Text(item.title)
+                                    .font(.subheadline)
+                                    .foregroundStyle(Theme.textPrimary)
+                                    .lineLimit(1)
+                                Spacer()
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
                         Button {
                             appState.player.removeFromQueue(item)
                         } label: {
@@ -761,6 +946,45 @@ struct PlayerView: View {
             return PocketFormatters.time(seconds)
         }
         return "Sleep"
+    }
+}
+
+/// Interactive 48-bar waveform scrubber for PlayerView.
+private struct PlayerWaveformScrubberView: View {
+    var bins: [Float]
+    var fraction: Double
+    var accent: Color
+    var onChanged: (Double) -> Void
+    var onEnded: (Double) -> Void
+
+    var body: some View {
+        GeometryReader { geo in
+            let width = max(1, geo.size.width)
+            let count = max(1, bins.count)
+            HStack(alignment: .center, spacing: 2.5) {
+                ForEach(Array(bins.enumerated()), id: \.offset) { idx, amp in
+                    let barFrac = (Double(idx) + 0.5) / Double(count)
+                    Capsule()
+                        .fill(barFrac <= fraction ? accent : Theme.textSecondary.opacity(0.28))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: max(6, CGFloat(amp) * 40))
+                }
+            }
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        let frac = max(0, min(1, Double(value.location.x / width)))
+                        onChanged(frac)
+                    }
+                    .onEnded { value in
+                        let frac = max(0, min(1, Double(value.location.x / width)))
+                        onEnded(frac)
+                    }
+            )
+        }
+        .frame(height: 44)
     }
 }
 

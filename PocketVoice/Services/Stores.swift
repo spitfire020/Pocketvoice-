@@ -1,12 +1,22 @@
 import Foundation
 import Observation
 
+/// Per-voice Voice Studio preferences: default pace, expressiveness preset,
+/// and voice-specific pronunciation overrides.
+struct VoiceStudioTuning: Codable, Equatable {
+    var pace: Float = 1.0
+    var stylePresetRaw: String = "natural"
+    var pronunciations: [PronunciationEntry] = []
+}
+
 /// Persists cloned voices (metadata JSON + reference audio + voice data
 /// files) in Documents/Voices. Preset voices are not stored.
 @Observable
 @MainActor
 final class VoiceStore {
     private(set) var clonedVoices: [VoiceProfile] = []
+    /// Per-voice Studio tuning keyed by presetID (for presets) or UUID string (for clones).
+    private(set) var tunings: [String: VoiceStudioTuning] = [:]
     /// Favourite voice keys (presetID for presets, UUID string for clones),
     /// persisted in UserDefaults so presets (rebuilt each launch) keep theirs.
     private(set) var favouriteVoiceKeys: Set<String> = []
@@ -17,6 +27,9 @@ final class VoiceStore {
     private var metadataURL: URL {
         AppDirectories.voices.appendingPathComponent("voices.json")
     }
+    private var tuningsURL: URL {
+        AppDirectories.voices.appendingPathComponent("voice_tunings.json")
+    }
     @ObservationIgnored private var loadFailed = false
 
     init() {
@@ -25,10 +38,41 @@ final class VoiceStore {
             UserDefaults.standard.stringArray(forKey: Self.favouritesDefaultsKey) ?? []
         )
         load()
+        loadTunings()
     }
 
     static func favouriteKey(for voice: VoiceProfile) -> String {
         voice.presetID ?? voice.id.uuidString
+    }
+
+    func tuning(for voice: VoiceProfile) -> VoiceStudioTuning {
+        tunings[Self.favouriteKey(for: voice)] ?? VoiceStudioTuning()
+    }
+
+    func setTuning(_ tuning: VoiceStudioTuning, for voice: VoiceProfile) {
+        let key = Self.favouriteKey(for: voice)
+        tunings[key] = tuning
+        saveTunings()
+    }
+
+    func applyVoicePronunciations(to text: String, voiceKey: String) -> String {
+        guard let list = tunings[voiceKey]?.pronunciations, !list.isEmpty else { return text }
+        let sorted = list.sorted { $0.word.count > $1.word.count }
+        var map: [String: String] = [:]
+        for entry in sorted {
+            map[entry.word.lowercased()] = entry.spoken
+        }
+        let alternation = sorted.map { NSRegularExpression.escapedPattern(for: $0.word) }.joined(separator: "|")
+        let pattern = "(?i)(?<![\\p{L}\\p{N}])(?:" + alternation + ")(?![\\p{L}\\p{N}])"
+        guard let re = try? NSRegularExpression(pattern: pattern) else { return text }
+        var result = text
+        let matches = re.matches(in: result, range: NSRange(result.startIndex..., in: result))
+        for match in matches.reversed() {
+            guard let range = Range(match.range, in: result),
+                  let replacement = map[result[range].lowercased()] else { continue }
+            result.replaceSubrange(range, with: replacement)
+        }
+        return result
     }
 
     func isFavourite(_ voice: VoiceProfile) -> Bool {
@@ -96,8 +140,12 @@ final class VoiceStore {
                 at: AppDirectories.voices.appendingPathComponent(filename)
             )
         }
+        let key = Self.favouriteKey(for: voice)
         clonedVoices.removeAll { $0.id == voice.id }
-        if favouriteVoiceKeys.remove(Self.favouriteKey(for: voice)) != nil {
+        if tunings.removeValue(forKey: key) != nil {
+            saveTunings()
+        }
+        if favouriteVoiceKeys.remove(key) != nil {
             UserDefaults.standard.set(
                 Array(favouriteVoiceKeys).sorted(),
                 forKey: Self.favouritesDefaultsKey
@@ -117,6 +165,20 @@ final class VoiceStore {
         } catch {
             loadFailed = true
             errorMessage = "Saved voices could not be loaded: \(error.localizedDescription)"
+        }
+    }
+
+    private func loadTunings() {
+        guard FileManager.default.fileExists(atPath: tuningsURL.path) else { return }
+        if let data = try? Data(contentsOf: tuningsURL),
+           let decoded = try? JSONDecoder().decode([String: VoiceStudioTuning].self, from: data) {
+            tunings = decoded
+        }
+    }
+
+    private func saveTunings() {
+        if let data = try? JSONEncoder().encode(tunings) {
+            try? data.write(to: tuningsURL, options: .atomic)
         }
     }
 
@@ -148,6 +210,7 @@ final class VoiceStore {
 @MainActor
 final class LibraryStore {
     private(set) var clips: [LibraryClip] = []
+    private(set) var collections: [LibraryCollection] = []
     private(set) var downloadedBytes: Int64 = 0
     private(set) var convertingIDs: Set<UUID> = []
     var errorMessage: String?
@@ -158,10 +221,128 @@ final class LibraryStore {
     private var metadataURL: URL {
         AppDirectories.library.appendingPathComponent("clips.json")
     }
+    private var collectionsURL: URL {
+        AppDirectories.library.appendingPathComponent("collections.json")
+    }
 
     init() {
         AppDirectories.ensureCreated()
         load()
+        loadCollections()
+    }
+
+    // MARK: - Collections & Auto-Add Domain Rules
+
+    nonisolated static func normalizeDomain(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return "" }
+        let candidateHost: String
+        if trimmed.contains("://"), let host = URL(string: trimmed)?.host {
+            candidateHost = host.lowercased()
+        } else {
+            candidateHost = trimmed
+                .components(separatedBy: CharacterSet(charactersIn: "/?#"))
+                .first ?? trimmed
+        }
+        return candidateHost.hasPrefix("www.") ? String(candidateHost.dropFirst(4)) : candidateHost
+    }
+
+    func matchingCollectionID(forSourceURL sourceURL: String?) -> UUID? {
+        guard let sourceURL, !sourceURL.isEmpty else { return nil }
+        let host = Self.normalizeDomain(sourceURL)
+        guard !host.isEmpty else { return nil }
+        return collections.first(where: { collection in
+            collection.autoAddDomains.contains { rule in
+                let normalizedRule = Self.normalizeDomain(rule)
+                return !normalizedRule.isEmpty && (host == normalizedRule || host.hasSuffix("." + normalizedRule))
+            }
+        })?.id
+    }
+
+    @discardableResult
+    func saveCollection(
+        id: UUID? = nil,
+        name: String,
+        icon: String,
+        rawDomains: String
+    ) -> LibraryCollection? {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else { return nil }
+        let domains = Array(Set(
+            rawDomains
+                .components(separatedBy: CharacterSet(charactersIn: ",\n;"))
+                .map { Self.normalizeDomain($0) }
+                .filter { !$0.isEmpty }
+        )).sorted()
+
+        let saved: LibraryCollection
+        if let id, let idx = collections.firstIndex(where: { $0.id == id }) {
+            collections[idx].name = trimmedName
+            collections[idx].icon = icon.isEmpty ? "folder.fill" : icon
+            collections[idx].autoAddDomains = domains
+            saved = collections[idx]
+        } else {
+            let created = LibraryCollection(
+                name: trimmedName,
+                icon: icon.isEmpty ? "folder.fill" : icon,
+                autoAddDomains: domains
+            )
+            collections.append(created)
+            saved = created
+        }
+        saveCollections()
+
+        // Retroactively auto-assign unassigned clips matching the updated domain rules.
+        if !domains.isEmpty {
+            var clipsChanged = false
+            for idx in clips.indices where clips[idx].collectionID == nil {
+                guard let source = clips[idx].sourceURL else { continue }
+                let host = Self.normalizeDomain(source)
+                if domains.contains(where: { host == $0 || host.hasSuffix("." + $0) }) {
+                    clips[idx].collectionID = saved.id
+                    clipsChanged = true
+                }
+            }
+            if clipsChanged { save() }
+        }
+        return saved
+    }
+
+    func deleteCollection(_ collection: LibraryCollection) {
+        collections.removeAll { $0.id == collection.id }
+        saveCollections()
+        var clipsChanged = false
+        for idx in clips.indices where clips[idx].collectionID == collection.id {
+            clips[idx].collectionID = nil
+            clipsChanged = true
+        }
+        if clipsChanged { save() }
+    }
+
+    func setCollection(_ collectionID: UUID?, for clip: LibraryClip) {
+        guard let idx = clips.firstIndex(where: { $0.id == clip.id }) else { return }
+        clips[idx].collectionID = collectionID
+        save()
+    }
+
+    private func loadCollections() {
+        guard FileManager.default.fileExists(atPath: collectionsURL.path) else { return }
+        if let data = try? Data(contentsOf: collectionsURL) {
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            if let decoded = try? decoder.decode([LibraryCollection].self, from: data) {
+                collections = decoded
+            }
+        }
+    }
+
+    private func saveCollections() {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? encoder.encode(collections) {
+            try? data.write(to: collectionsURL, options: .atomic)
+        }
     }
 
     func url(for clip: LibraryClip) -> URL {
@@ -211,7 +392,8 @@ final class LibraryStore {
             sourceTitle: sourceTitle,
             durationSeconds: WAVStitcher.duration(ofFileAt: destination),
             preferredRate: preferredRate,
-            paragraphTimings: paragraphTimings
+            paragraphTimings: paragraphTimings,
+            collectionID: matchingCollectionID(forSourceURL: sourceURL)
         )
         clips.insert(clip, at: 0)
         fileSizes[id] = Self.fileSize(at: destination)
@@ -271,7 +453,8 @@ final class LibraryStore {
             sourceTitle: sourceTitle,
             durationSeconds: duration,
             preferredRate: preferredRate,
-            paragraphTimings: paragraphTimings
+            paragraphTimings: paragraphTimings,
+            collectionID: matchingCollectionID(forSourceURL: sourceURL)
         )
         clips.insert(clip, at: 0)
         fileSizes[id] = size
@@ -322,6 +505,10 @@ final class LibraryStore {
                 clips[index].sourceURL = cleanSource
                 changed = true
             }
+            if clips[index].collectionID == nil, let matched = matchingCollectionID(forSourceURL: clips[index].sourceURL) {
+                clips[index].collectionID = matched
+                changed = true
+            }
             if changed { save() }
             return (clips[index], false)
         }
@@ -340,7 +527,8 @@ final class LibraryStore {
             isFavourite: false,
             isDownloaded: false,
             durationSeconds: nil,
-            lastPosition: 0
+            lastPosition: 0,
+            collectionID: matchingCollectionID(forSourceURL: cleanSource)
         )
         clips.insert(clip, at: 0)
         guard save() else {

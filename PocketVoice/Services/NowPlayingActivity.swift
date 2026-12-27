@@ -13,15 +13,33 @@ final class NowPlayingActivity {
     private var lastWidgetIsPlaying: Bool?
     private var generation = 0
 
-    func update(title: String?, isPlaying: Bool, elapsed: Double, duration: Double, clipKey: String?) {
+    func update(
+        title: String?,
+        isPlaying: Bool,
+        elapsed: Double,
+        duration: Double,
+        clipKey: String?,
+        subtitle: String? = nil,
+        chapterTitle: String? = nil,
+        upNextTitles: [String] = []
+    ) {
+        let safeDuration = duration.isFinite ? max(0, duration) : 0
+        let safeElapsed = elapsed.isFinite ? min(max(0, elapsed), safeDuration) : 0
+        let progress = safeDuration > 0 ? safeElapsed / safeDuration : 0
+
         // Widget snapshot via App Group (no-op if group not provisioned).
-        if (title != lastWidgetTitle || isPlaying != lastWidgetIsPlaying),
-           let defaults = AppGroupResolver.defaults {
-            lastWidgetTitle = title
-            lastWidgetIsPlaying = isPlaying
-            defaults.set(title, forKey: "widgetNowPlayingTitle")
-            defaults.set(isPlaying, forKey: "widgetNowPlayingIsPlaying")
-            WidgetCenter.shared.reloadTimelines(ofKind: "PocketVoiceNowPlaying")
+        if let defaults = AppGroupResolver.defaults {
+            defaults.set(progress, forKey: "widgetNowPlayingProgress")
+            defaults.set(subtitle, forKey: "widgetNowPlayingSubtitle")
+            defaults.set(chapterTitle, forKey: "widgetNowPlayingChapter")
+            defaults.set(Array(upNextTitles.prefix(3)), forKey: "widgetUpNextTitles")
+            if title != lastWidgetTitle || isPlaying != lastWidgetIsPlaying {
+                lastWidgetTitle = title
+                lastWidgetIsPlaying = isPlaying
+                defaults.set(title, forKey: "widgetNowPlayingTitle")
+                defaults.set(isPlaying, forKey: "widgetNowPlayingIsPlaying")
+                WidgetCenter.shared.reloadTimelines(ofKind: "PocketVoiceNowPlaying")
+            }
         }
         guard ActivityAuthorizationInfo().areActivitiesEnabled, let title, let clipKey else {
             if title == nil { end() }
@@ -29,10 +47,15 @@ final class NowPlayingActivity {
         }
         generation += 1
         let currentGeneration = generation
-        let safeDuration = duration.isFinite ? max(0, duration) : 0
-        let safeElapsed = elapsed.isFinite ? min(max(0, elapsed), safeDuration) : 0
         let state = NowPlayingAttributes.ContentState(
-            title: title, isPlaying: isPlaying, elapsed: safeElapsed, duration: safeDuration, clipKey: clipKey)
+            title: title,
+            isPlaying: isPlaying,
+            elapsed: safeElapsed,
+            duration: safeDuration,
+            clipKey: clipKey,
+            subtitle: subtitle,
+            chapterTitle: chapterTitle
+        )
         let staleDate = (isPlaying && safeDuration > safeElapsed)
             ? Date().addingTimeInterval(safeDuration - safeElapsed) : nil
         let content = ActivityContent(state: state, staleDate: staleDate)
@@ -70,6 +93,10 @@ final class NowPlayingActivity {
         lastWidgetIsPlaying = nil
         if let defaults = AppGroupResolver.defaults {
             defaults.removeObject(forKey: "widgetNowPlayingTitle")
+            defaults.removeObject(forKey: "widgetNowPlayingSubtitle")
+            defaults.removeObject(forKey: "widgetNowPlayingChapter")
+            defaults.removeObject(forKey: "widgetUpNextTitles")
+            defaults.set(0.0, forKey: "widgetNowPlayingProgress")
             defaults.set(false, forKey: "widgetNowPlayingIsPlaying")
             WidgetCenter.shared.reloadTimelines(ofKind: "PocketVoiceNowPlaying")
         }

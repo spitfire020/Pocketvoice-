@@ -80,6 +80,15 @@ struct ParagraphTiming: Codable, Equatable, Sendable {
     var endFraction: Double
 }
 
+/// User-created Library collection with optional auto-add domain rules.
+struct LibraryCollection: Identifiable, Codable, Equatable, Hashable {
+    var id: UUID = UUID()
+    var name: String
+    var icon: String = "folder.fill"
+    var autoAddDomains: [String] = []
+    var createdAt: Date = Date()
+}
+
 /// One generated clip saved in the library.
 struct LibraryClip: Identifiable, Codable, Equatable {
     var id: UUID
@@ -112,6 +121,8 @@ struct LibraryClip: Identifiable, Codable, Equatable {
     var bookmarks: [ClipBookmark] = []
     /// Measured per-paragraph bounds when synthesized via multi-paragraph session.
     var paragraphTimings: [ParagraphTiming]? = nil
+    /// Assigned collection ID (manual or auto-assigned by domain rule).
+    var collectionID: UUID? = nil
 
     init(
         id: UUID,
@@ -130,7 +141,8 @@ struct LibraryClip: Identifiable, Codable, Equatable {
         lastPosition: Double = 0,
         isCompleted: Bool = false,
         preferredRate: Float? = nil,
-        paragraphTimings: [ParagraphTiming]? = nil
+        paragraphTimings: [ParagraphTiming]? = nil,
+        collectionID: UUID? = nil
     ) {
         self.id = id
         self.text = text
@@ -149,6 +161,7 @@ struct LibraryClip: Identifiable, Codable, Equatable {
         self.isCompleted = isCompleted
         self.preferredRate = preferredRate
         self.paragraphTimings = paragraphTimings
+        self.collectionID = collectionID
     }
 
     init(from decoder: Decoder) throws {
@@ -171,6 +184,7 @@ struct LibraryClip: Identifiable, Codable, Equatable {
         preferredRate = try container.decodeIfPresent(Float.self, forKey: .preferredRate)
         bookmarks = try container.decodeIfPresent([ClipBookmark].self, forKey: .bookmarks) ?? []
         paragraphTimings = try container.decodeIfPresent([ParagraphTiming].self, forKey: .paragraphTimings)
+        collectionID = try container.decodeIfPresent(UUID.self, forKey: .collectionID)
     }
 
     var displayTitle: String {

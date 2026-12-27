@@ -10,6 +10,7 @@ struct VoicesView: View {
 
     @State private var segment: Segment = .voices
     @State private var voiceToDelete: VoiceProfile?
+    @State private var studioVoice: VoiceProfile?
 
     var body: some View {
         NavigationStack {
@@ -32,6 +33,7 @@ struct VoicesView: View {
                             PhraseBoardView()
                                 .transition(.opacity)
                         } else {
+                            activeStudioCard
                             VoicePickerGrid(
                                 selected: appState.selectedVoice,
                                 onSelect: { voice in
@@ -42,6 +44,9 @@ struct VoicesView: View {
                                 },
                                 onDelete: { voice in
                                     voiceToDelete = voice
+                                },
+                                onOpenStudio: { voice in
+                                    studioVoice = voice
                                 },
                                 showsTitle: false
                             )
@@ -56,6 +61,12 @@ struct VoicesView: View {
             }
             .navigationTitle(segment == .voices ? "Voices" : "Phrases")
             .toolbar(.hidden, for: .navigationBar)
+            .sheet(item: $studioVoice) { voice in
+                VoiceStudioSheet(voice: voice) { updated in
+                    studioVoice = updated
+                }
+                .environment(appState)
+            }
             .confirmationDialog(
                 "Delete this cloned voice?",
                 isPresented: Binding(
@@ -79,6 +90,43 @@ struct VoicesView: View {
                 Button("Cancel", role: .cancel) { voiceToDelete = nil }
             } message: {
                 Text(deleteMessage)
+            }
+        }
+    }
+
+    private var activeStudioCard: some View {
+        let active = appState.selectedVoice
+        let tuning = appState.voiceStore.tuning(for: active)
+        let styleTitle = TTSEngine.Expressiveness(rawValue: tuning.stylePresetRaw)?.title ?? "Natural"
+        return Card(style: .hero, padding: 14) {
+            HStack(spacing: 12) {
+                VoiceAvatar(name: active.name, size: 46, isCloned: active.isCloned)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("ACTIVE NARRATOR")
+                        .font(.caption2.weight(.bold)).tracking(1.1)
+                        .foregroundStyle(Theme.accentText)
+                    Text(active.name)
+                        .font(.system(.headline, design: .serif).weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1)
+                    Text("\(styleTitle) · \(String(format: "%.2f×", tuning.pace)) · \(tuning.pronunciations.count) custom words")
+                        .font(.caption)
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Button {
+                    studioVoice = active
+                } label: {
+                    Label("Studio", systemImage: "slider.horizontal.3")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.onAccent)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 38)
+                        .background(Theme.accentColor, in: Capsule())
+                }
+                .buttonStyle(PressableButtonStyle())
+                .accessibilityLabel("Open Voice Studio for \(active.name)")
             }
         }
     }
@@ -114,5 +162,335 @@ struct VoicesView: View {
             appState.voiceStore.delete(voiceToDelete)
         }
         voiceToDelete = nil
+    }
+}
+
+/// Voice Studio: style preset, default pace, A/B audition preview,
+/// per-voice pronunciations, rename, and Replace 10 s sample (for clones).
+private struct VoiceStudioSheet: View {
+    @Environment(AppState.self) private var appState
+    @Environment(\.dismiss) private var dismiss
+
+    let voice: VoiceProfile
+    var onVoiceUpdated: (VoiceProfile) -> Void
+
+    @State private var nameDraft = ""
+    @State private var tuning = VoiceStudioTuning()
+    @State private var sampleText = "Good morning. Here is how your narrator sounds on Pocket Reader."
+    @State private var compareVoice: VoiceProfile = PresetVoices.defaultVoice
+    @State private var newWord = ""
+    @State private var newSpoken = ""
+    @State private var isPreviewingA = false
+    @State private var isPreviewingB = false
+    @State private var errorMessage: String?
+    @State private var showReplaceSample = false
+
+    private var selectedStyle: Binding<TTSEngine.Expressiveness> {
+        Binding(
+            get: { TTSEngine.Expressiveness(rawValue: tuning.stylePresetRaw) ?? .natural },
+            set: { newValue in
+                tuning.stylePresetRaw = newValue.rawValue
+                appState.voiceStore.setTuning(tuning, for: voice)
+                if appState.isSelected(voice) {
+                    appState.engine.expressiveness = newValue
+                }
+            }
+        )
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                AppBackground()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        identityCard
+                        if let errorMessage {
+                            ErrorBanner(message: errorMessage)
+                        }
+                        styleAndPaceCard
+                        abPreviewCard
+                        pronunciationCard
+                        if voice.isCloned {
+                            replaceSampleCard
+                        }
+                    }
+                    .padding(Theme.screenMargin)
+                }
+            }
+            .navigationTitle("Voice Studio")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") {
+                        commitNameIfChanged()
+                        dismiss()
+                    }
+                }
+            }
+            .onAppear {
+                nameDraft = voice.name
+                tuning = appState.voiceStore.tuning(for: voice)
+                compareVoice = appState.voiceStore.allVoices.first(where: {
+                    VoiceStore.favouriteKey(for: $0) != VoiceStore.favouriteKey(for: voice)
+                }) ?? PresetVoices.defaultVoice
+            }
+            .sheet(isPresented: $showReplaceSample) {
+                CloneView(replacingVoice: voice) { updated in
+                    showReplaceSample = false
+                    nameDraft = updated.name
+                    onVoiceUpdated(updated)
+                }
+                .environment(appState)
+            }
+        }
+        .paperSheet()
+    }
+
+    private var identityCard: some View {
+        Card(style: .hero, padding: 16) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 12) {
+                    VoiceAvatar(name: nameDraft.isEmpty ? voice.name : nameDraft, size: 50, isCloned: voice.isCloned)
+                    VStack(alignment: .leading, spacing: 3) {
+                        if voice.isCloned {
+                            TextField("Voice name", text: $nameDraft)
+                                .font(.system(.title3, design: .serif).weight(.semibold))
+                                .paperField()
+                                .onSubmit { commitNameIfChanged() }
+                        } else {
+                            Text(voice.name)
+                                .font(.system(.title3, design: .serif).weight(.semibold))
+                                .foregroundStyle(Theme.textPrimary)
+                            Text("Built-in studio narrator")
+                                .font(.caption)
+                                .foregroundStyle(Theme.textSecondary)
+                        }
+                    }
+                }
+                Button {
+                    commitNameIfChanged()
+                    appState.select(voice)
+                    appState.player.playbackRate = tuning.pace
+                } label: {
+                    Label(appState.isSelected(voice) ? "Selected as default narrator" : "Use as default narrator",
+                          systemImage: appState.isSelected(voice) ? "checkmark.circle.fill" : "speaker.wave.2.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(appState.isSelected(voice) ? Theme.accentText : Theme.onAccent)
+                        .frame(maxWidth: .infinity, minHeight: Theme.minTouchTarget)
+                        .background(appState.isSelected(voice) ? Theme.elevatedColor : Theme.accentColor, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private var styleAndPaceCard: some View {
+        Card(style: .standard, padding: 16) {
+            VStack(alignment: .leading, spacing: 12) {
+                SectionTitle(title: "Style & default pace")
+                PaperSegmentedPicker(
+                    options: TTSEngine.Expressiveness.allCases.map {
+                        (value: $0, title: $0.title, systemImage: String?.none)
+                    },
+                    selection: selectedStyle
+                )
+                .accessibilityLabel("Voice style preset")
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Default pace")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                        Spacer()
+                        Text(String(format: "%.2f×", tuning.pace))
+                            .font(.caption.monospacedDigit().weight(.bold))
+                            .foregroundStyle(Theme.accentText)
+                    }
+                    Slider(
+                        value: Binding(
+                            get: { Double(tuning.pace) },
+                            set: { newVal in
+                                tuning.pace = Float(newVal)
+                                appState.voiceStore.setTuning(tuning, for: voice)
+                            }
+                        ),
+                        in: 0.7...1.5,
+                        step: 0.05
+                    )
+                    .tint(Theme.accentColor)
+                }
+            }
+        }
+    }
+
+    private var abPreviewCard: some View {
+        Card(style: .standard, padding: 16) {
+            VStack(alignment: .leading, spacing: 10) {
+                SectionTitle(title: "A/B audition preview")
+                TextField("Test sentence…", text: $sampleText, axis: .vertical)
+                    .lineLimit(2...3)
+                    .paperField()
+                HStack(spacing: 10) {
+                    Button {
+                        Task { await preview(target: voice, isA: true) }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if isPreviewingA { ProgressView().controlSize(.small) }
+                            else { Image(systemName: "play.fill") }
+                            Text("A · \(voice.name)")
+                                .lineLimit(1)
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.onAccent)
+                        .frame(maxWidth: .infinity, minHeight: 42)
+                        .background(Theme.accentColor, in: Capsule())
+                    }
+                    .buttonStyle(PressableButtonStyle())
+                    .disabled(isPreviewingA || isPreviewingB)
+
+                    Menu {
+                        ForEach(appState.voiceStore.allVoices) { candidate in
+                            Button(candidate.name) {
+                                compareVoice = candidate
+                            }
+                        }
+                    } label: {
+                        Text("B: \(compareVoice.name)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 42)
+                            .background(Theme.elevatedColor, in: Capsule())
+                    }
+
+                    Button {
+                        Task { await preview(target: compareVoice, isA: false) }
+                    } label: {
+                        Group {
+                            if isPreviewingB { ProgressView().controlSize(.small) }
+                            else { Image(systemName: "play.circle.fill").font(.title2) }
+                        }
+                        .foregroundStyle(Theme.accentText)
+                        .frame(width: 42, height: 42)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isPreviewingA || isPreviewingB)
+                    .accessibilityLabel("Play comparison voice \(compareVoice.name)")
+                }
+            }
+        }
+    }
+
+    private var pronunciationCard: some View {
+        Card(style: .standard, padding: 16) {
+            VStack(alignment: .leading, spacing: 10) {
+                SectionTitle(
+                    title: "Per-voice pronunciations",
+                    subtitle: "Overrides applied when speaking with \(voice.name)."
+                )
+                ForEach(tuning.pronunciations) { entry in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(entry.word).font(.subheadline.weight(.semibold))
+                            Text("sounds like “\(entry.spoken)”").font(.caption).foregroundStyle(Theme.textSecondary)
+                        }
+                        Spacer()
+                        Button(role: .destructive) {
+                            tuning.pronunciations.removeAll { $0.id == entry.id }
+                            appState.voiceStore.setTuning(tuning, for: voice)
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.caption)
+                                .foregroundStyle(Theme.danger)
+                                .frame(width: 36, height: 36)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                HStack(spacing: 8) {
+                    TextField("Word", text: $newWord).paperField()
+                    TextField("Say as…", text: $newSpoken).paperField()
+                    Button("Add") {
+                        let w = newWord.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let s = newSpoken.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !w.isEmpty, !s.isEmpty else { return }
+                        tuning.pronunciations.removeAll { $0.word.localizedCaseInsensitiveCompare(w) == .orderedSame }
+                        tuning.pronunciations.append(PronunciationEntry(word: w, spoken: s))
+                        appState.voiceStore.setTuning(tuning, for: voice)
+                        newWord = ""
+                        newSpoken = ""
+                    }
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(Theme.onAccent)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: Theme.minTouchTarget)
+                    .background(Theme.accentColor, in: Capsule())
+                }
+            }
+        }
+    }
+
+    private var replaceSampleCard: some View {
+        Card(style: .standard, padding: 16) {
+            VStack(alignment: .leading, spacing: 8) {
+                SectionTitle(
+                    title: "Reference sample",
+                    subtitle: "Swap in a clearer recording or audio/video clip without losing your name or rules."
+                )
+                Button {
+                    showReplaceSample = true
+                } label: {
+                    Label("Replace 10 s sample…", systemImage: "arrow.triangle.2.circlepath")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.accentText)
+                        .frame(maxWidth: .infinity, minHeight: Theme.minTouchTarget)
+                        .background(Theme.elevatedColor, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func commitNameIfChanged() {
+        let trimmed = nameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard voice.isCloned, !trimmed.isEmpty, trimmed != voice.name else { return }
+        appState.voiceStore.rename(voice, to: trimmed)
+        if let updated = appState.voiceStore.clonedVoices.first(where: { $0.id == voice.id }) {
+            onVoiceUpdated(updated)
+        }
+    }
+
+    private func preview(target: VoiceProfile, isA: Bool) async {
+        let textToSpeak = sampleText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !textToSpeak.isEmpty else { return }
+        errorMessage = nil
+        if isA { isPreviewingA = true } else { isPreviewingB = true }
+        defer { if isA { isPreviewingA = false } else { isPreviewingB = false } }
+
+        let targetKey = VoiceStore.favouriteKey(for: target)
+        let targetTuning = appState.voiceStore.tuning(for: target)
+        let previousExp = appState.engine.expressiveness
+        if let exp = TTSEngine.Expressiveness(rawValue: targetTuning.stylePresetRaw) {
+            appState.engine.expressiveness = exp
+        }
+        defer { appState.engine.expressiveness = previousExp }
+
+        let tunedText = appState.voiceStore.applyVoicePronunciations(to: textToSpeak, voiceKey: targetKey)
+        do {
+            let wav = try await appState.engine.synthesize(text: tunedText, voice: target)
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("studio-preview-\(isA ? "a" : "b")-\(target.id.uuidString).wav")
+            try wav.write(to: url, options: .atomic)
+            appState.player.playbackRate = targetTuning.pace
+            appState.player.play(
+                url: url,
+                key: "studio-preview-\(isA ? "a" : "b")",
+                title: target.name,
+                subtitle: "Voice Studio preview"
+            )
+        } catch {
+            errorMessage = "Preview failed: \(TTSEngine.friendlyMessage(for: error))"
+        }
     }
 }

@@ -11,6 +11,8 @@ struct NowPlayingAttributes: ActivityAttributes {
         var elapsed: Double
         var duration: Double
         var clipKey: String = ""
+        var subtitle: String? = nil
+        var chapterTitle: String? = nil
 
         /// Finite, clamped values: a NaN/infinite duration or an
         /// elapsed past the end must never reach ProgressView.
