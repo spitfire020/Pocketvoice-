@@ -25,6 +25,8 @@ struct VoicePickerGrid: View {
     var onOpenStudio: ((VoiceProfile) -> Void)? = nil
     /// Hide the "Voices" title where a navigation title already shows it.
     var showsTitle = true
+    /// Optional binding so VoicesView can place the A/B toggle in its top bar.
+    var externalCompareMode: Binding<Bool>? = nil
 
     @AppStorage("voicePickerLayout") private var layoutRaw = Layout.grid.rawValue
     @State private var searchText = ""
@@ -32,11 +34,23 @@ struct VoicePickerGrid: View {
     @State private var synthesizingKey: String?
     @State private var armedKey: String?
     /// A/B audition: pick two voices, hear the same sentence in both.
-    @State private var compareMode = false
+    @State private var internalCompareMode = false
     @State private var compareA: VoiceProfile?
     @State private var compareB: VoiceProfile?
     @State private var previewTask: Task<Void, Never>?
     @State private var errorMessage: String?
+
+    private var compareMode: Bool {
+        get { externalCompareMode?.wrappedValue ?? internalCompareMode }
+    }
+    private func setCompareMode(_ value: Bool) {
+        if let externalCompareMode {
+            externalCompareMode.wrappedValue = value
+        } else {
+            internalCompareMode = value
+        }
+        if !value { compareA = nil; compareB = nil }
+    }
 
     private let previewSentence = "Hello! This is how I sound reading your text aloud."
 
@@ -67,34 +81,42 @@ struct VoicePickerGrid: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            searchRow
-            headerRow
-            HStack(spacing: 10) {
-                Text(compareMode
-                     ? "Tap two voices to compare A and B."
-                     : "Tap to preview. Tap again to select.")
-                    .font(.subheadline)
-                    .foregroundStyle(Theme.secondaryText(for: colorScheme))
-                Spacer(minLength: 0)
-                Button {
-                    compareMode.toggle()
-                    if !compareMode { compareA = nil; compareB = nil }
-                } label: {
-                    Label(compareMode ? "Done" : "Compare A/B",
-                          systemImage: "arrow.left.arrow.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(compareMode ? Theme.accentText : Theme.textPrimary)
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: Theme.minTouchTarget)
-                        .background(Theme.elevatedColor, in: Capsule())
-                        .overlay(Capsule().strokeBorder(
-                            compareMode ? Theme.accentColor.opacity(0.5) : Theme.hairline,
-                            lineWidth: 0.75))
-                        .contentShape(Capsule())
+        VStack(alignment: .leading, spacing: 12) {
+            if showsTitle {
+                Text("Voices")
+                    .font(Theme.titleFont(.title2))
+                    .foregroundStyle(Theme.textPrimary)
+                    .accessibilityAddTraits(.isHeader)
+            }
+            compactToolbarRow
+            if compareMode || externalCompareMode == nil {
+                HStack(spacing: 8) {
+                    Text(compareMode
+                         ? "Tap two voices to compare A and B."
+                         : "Tap to preview. Tap again to select.")
+                        .font(.caption)
+                        .foregroundStyle(Theme.secondaryText(for: colorScheme))
+                    Spacer(minLength: 0)
+                    if externalCompareMode == nil {
+                        Button {
+                            setCompareMode(!compareMode)
+                        } label: {
+                            Label(compareMode ? "Done" : "A/B",
+                                  systemImage: "arrow.left.arrow.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(compareMode ? Theme.accentText : Theme.textPrimary)
+                                .padding(.horizontal, 10)
+                                .frame(minHeight: 32)
+                                .background(Theme.elevatedColor, in: Capsule())
+                                .overlay(Capsule().strokeBorder(
+                                    compareMode ? Theme.accentColor.opacity(0.5) : Theme.hairline,
+                                    lineWidth: 0.75))
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(compareMode ? "Exit voice compare" : "Compare two voices")
+                    }
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(compareMode ? "Exit voice compare" : "Compare two voices")
             }
             if compareMode {
                 compareBar
@@ -119,8 +141,12 @@ struct VoicePickerGrid: View {
                 carousel
             } else if layout == .grid {
                 LazyVGrid(
-                    columns: [GridItem(.adaptive(minimum: 100, maximum: 140), spacing: 12)],
-                    spacing: 22
+                    columns: [
+                        GridItem(.flexible(), spacing: 10),
+                        GridItem(.flexible(), spacing: 10),
+                        GridItem(.flexible(), spacing: 10),
+                    ],
+                    spacing: 10
                 ) {
                     addCustomTile
                     ForEach(filteredVoices) { voice in
@@ -138,6 +164,9 @@ struct VoicePickerGrid: View {
         }
         .onDisappear { stopPreview() }
         .onChange(of: appState.selectedTab) { _, _ in stopPreview() }
+        .onChange(of: compareMode) { _, active in
+            if !active { compareA = nil; compareB = nil }
+        }
         .onChange(of: appState.voiceStore.clonedVoices) { _, voices in
             let validIDs = Set(voices.map(\.id))
             if let a = compareA, a.isCloned, !validIDs.contains(a.id) { compareA = nil }
@@ -157,48 +186,38 @@ struct VoicePickerGrid: View {
         return "No voices match \u{201C}\(searchText)\u{201D}."
     }
 
-    // MARK: - Search + language
+    // MARK: - Compact Single-Row Search + Filter + Layout Toolbar
 
-    private var searchRow: some View {
+    private var compactToolbarRow: some View {
         HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .foregroundStyle(Theme.textSecondary)
-            TextField("Search voices", text: $searchText)
-                .font(.body)
-                .foregroundStyle(Theme.textPrimary)
-                .accessibilityLabel("Search voices")
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .submitLabel(.search)
-            if !searchText.isEmpty {
-                Button {
-                    searchText = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(Theme.textSecondary)
-                        .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
-                        .contentShape(Rectangle())
-                }
-                .accessibilityLabel("Clear search")
-            }
-        }
-        .padding(.horizontal, 14)
-        .frame(minHeight: 46)
-        .background(Theme.surfaceColor, in: Capsule())
-        .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
-    }
-
-    // MARK: - Header
-
-    private var headerRow: some View {
-        HStack(spacing: 12) {
-            if showsTitle {
-                Text("Voices")
-                    .font(Theme.titleFont(.title2))
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.textSecondary)
+                TextField("Search \(allVoices.count)…", text: $searchText)
+                    .font(.subheadline)
                     .foregroundStyle(Theme.textPrimary)
-                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityLabel("Search voices")
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.search)
+                if !searchText.isEmpty {
+                    Button {
+                        searchText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(Theme.textSecondary)
+                            .contentShape(Circle())
+                    }
+                    .accessibilityLabel("Clear search")
+                }
             }
-            Spacer()
+            .padding(.horizontal, 11)
+            .frame(minHeight: 38)
+            .background(Theme.surfaceColor, in: Capsule())
+            .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
+
             Menu {
                 Button {
                     favouritesOnly.toggle()
@@ -213,10 +232,12 @@ struct VoicePickerGrid: View {
                 Text("Language: English only")
             } label: {
                 Image(systemName: favouritesOnly ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
-                    .font(.title3)
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(favouritesOnly ? Theme.accentText : Theme.textSecondary)
-                    .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
-                    .contentShape(Rectangle())
+                    .frame(width: 36, height: 38)
+                    .background(Theme.surfaceColor, in: Circle())
+                    .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                    .contentShape(Circle())
             }
             .accessibilityLabel("Filter voices")
             .accessibilityValue(favouritesOnly ? "Favourites only" : "All English voices")
@@ -226,8 +247,9 @@ struct VoicePickerGrid: View {
                 layoutButton(.list, systemImage: "list.bullet", label: "List layout")
                 layoutButton(.grid, systemImage: "square.grid.2x2.fill", label: "Grid layout")
             }
-            .padding(3)
+            .padding(2)
             .background(Theme.elevatedColor, in: Capsule())
+            .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
         }
     }
 
@@ -238,15 +260,14 @@ struct VoicePickerGrid: View {
             }
         } label: {
             Image(systemName: systemImage)
-                .font(.subheadline.weight(.semibold))
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(layout == option ? Theme.textPrimary : Theme.textSecondary)
-                .frame(width: 44, height: Theme.minTouchTarget)
+                .frame(width: 32, height: 32)
                 .background(
                     layout == option ? Theme.surfaceColor : Color.clear,
                     in: Capsule()
                 )
-                .shadow(color: .black.opacity(layout == option ? 0.12 : 0), radius: 3, y: 1)
-                .contentShape(Rectangle())
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
@@ -328,93 +349,128 @@ struct VoicePickerGrid: View {
     }
 
     private var addCustomTile: some View {
-        Button {
+        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        return Button {
             onAddCustom()
         } label: {
             VStack(spacing: 8) {
                 ZStack {
                     Circle()
-                        .fill(Theme.elevatedColor)
-                        .frame(width: 92, height: 92)
-                        .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                        .fill(Theme.accentColor.opacity(colorScheme == .dark ? 0.16 : 0.12))
+                        .frame(width: 52, height: 52)
                     Image(systemName: "plus")
-                        .font(.system(size: 34, weight: .medium))
-                        .foregroundStyle(Theme.accentColor)
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(Theme.accentText)
                 }
                 VStack(spacing: 2) {
                     Text("Add voice")
-                        .font(.subheadline.weight(.semibold))
+                        .font(.caption.weight(.bold))
                         .foregroundStyle(Theme.textPrimary)
                         .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                    Text("Clone or import")
-                        .font(.caption)
-                        .foregroundStyle(Theme.textSecondary)
+                    Text("Clone 10s")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Theme.accentText)
                         .lineLimit(1)
                 }
-                .frame(maxWidth: .infinity, minHeight: Theme.minTouchTarget)
+                Spacer(minLength: 0)
             }
-            .frame(maxWidth: .infinity)
-            .contentShape(Rectangle())
+            .padding(.vertical, 14)
+            .padding(.horizontal, 6)
+            .frame(maxWidth: .infinity, minHeight: 146)
+            .background(Theme.elevatedColor.opacity(0.65), in: shape)
+            .overlay(shape.strokeBorder(Theme.hairline, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+            .contentShape(shape)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressableButtonStyle())
         .accessibilityLabel("Add custom voice")
         .accessibilityHint("Opens the Clone tab")
     }
 
     private func gridTile(_ voice: VoiceProfile) -> some View {
         let state = tileState(for: voice)
-        return VStack(spacing: 8) {
-            ZStack(alignment: .bottomTrailing) {
-                Button { handleSelect(voice) } label: {
-                    VoiceAvatar(name: voice.name, size: 92, isCloned: voice.isCloned)
-                        .overlay(
-                            Circle().strokeBorder(
-                                state == .selected ? Theme.accentColor : Theme.hairline,
-                                lineWidth: state == .selected ? 2.5 : 0.75
-                            )
-                        )
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(accessibilityLabel(for: voice, state: state))
-                .accessibilityHint(tileHint(for: voice, state: state))
-                .accessibilityAddTraits(state == .selected ? [.isSelected] : [])
-                previewBadge(voice, state: state)
-                    .offset(x: 6, y: 6)
-            }
-            .overlay(alignment: .topLeading) {
-                if appState.voiceStore.isFavourite(voice) {
-                    Image(systemName: "heart.fill")
-                        .font(.caption)
-                        .foregroundStyle(Theme.accentText)
-                        .padding(5)
-                        .background(Theme.surfaceColor, in: Circle())
-                        .offset(x: -4, y: -4)
-                        .accessibilityHidden(true)
-                }
-            }
+        let key = previewKey(for: voice)
+        let isLoading = synthesizingKey == key
+        let isPlaying = appState.player.playingKey == key && appState.player.isPlaying
+        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        return VStack(spacing: 7) {
             Button { handleSelect(voice) } label: {
-                VStack(spacing: 2) {
-                    Text(voice.name)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Theme.textPrimary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                    Text(caption(for: voice, state: state))
-                        .font(.caption)
-                        .foregroundStyle(state == .selected || state == .previewing ? Theme.accentText : Theme.textSecondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
+                VStack(spacing: 6) {
+                    VoiceAvatar(name: voice.name, size: 52, isCloned: voice.isCloned)
+                    VStack(spacing: 1) {
+                        Text(voice.name)
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(Theme.textPrimary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                        Text(voice.isCloned ? "Cloned" : (state == .selected ? "Active" : "Preset"))
+                            .font(.caption2)
+                            .foregroundStyle(state == .selected ? Theme.accentText : Theme.textSecondary)
+                            .lineLimit(1)
+                    }
                 }
-                .frame(maxWidth: .infinity, minHeight: Theme.minTouchTarget)
+                .frame(maxWidth: .infinity)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityHidden(true)
+            .accessibilityLabel(accessibilityLabel(for: voice, state: state))
+            .accessibilityHint(tileHint(for: voice, state: state))
+            .accessibilityAddTraits(state == .selected ? [.isSelected] : [])
+
+            Button {
+                if state == .selected && !isPlaying && !isLoading {
+                    handlePreview(voice)
+                } else {
+                    handlePreview(voice)
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    if isLoading {
+                        ProgressView().controlSize(.mini).tint(Theme.accentText)
+                    } else if isPlaying {
+                        Image(systemName: "stop.fill").font(.system(size: 8, weight: .bold))
+                    } else if state != .selected {
+                        Image(systemName: "play.fill").font(.system(size: 8, weight: .bold))
+                    }
+                    Text(isLoading ? "Wait…" : (isPlaying ? "Stop" : (state == .selected ? "Active" : "Play")))
+                        .font(.caption2.weight(.bold))
+                        .lineLimit(1)
+                }
+                .foregroundStyle((isPlaying || state == .selected) ? Theme.accentText : Theme.textPrimary)
+                .padding(.horizontal, 10)
+                .frame(minHeight: 24)
+                .background(
+                    (isPlaying || state == .selected)
+                        ? Theme.accentColor.opacity(colorScheme == .dark ? 0.16 : 0.12)
+                        : Theme.elevatedColor,
+                    in: Capsule()
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel((isLoading || isPlaying) ? "Stop previewing \(voice.name)" : "Preview \(voice.name)")
         }
-        .frame(maxWidth: .infinity)
-        .overlay(alignment: .topTrailing) { compareBadge(for: voice) }
+        .padding(.vertical, 12)
+        .padding(.horizontal, 6)
+        .frame(maxWidth: .infinity, minHeight: 146)
+        .background(Theme.surfaceColor, in: shape)
+        .overlay(
+            shape.strokeBorder(
+                state == .selected ? Theme.accentColor : Theme.hairline,
+                lineWidth: state == .selected ? 1.5 : 0.75
+            )
+        )
+        .overlay(alignment: .topLeading) {
+            if appState.voiceStore.isFavourite(voice) {
+                Image(systemName: "heart.fill")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(Theme.accentText)
+                    .padding(8)
+                    .accessibilityHidden(true)
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            compareBadge(for: voice)
+                .padding(6)
+        }
         .contextMenu { contextMenuItems(for: voice) }
     }
 
@@ -753,9 +809,7 @@ struct VoicePickerGrid: View {
                 .accessibilityLabel(voice == nil ? "Play voice \(label)" : (isPlaying ? "Stop voice \(label), \(voice!.name)" : "Play voice \(label), \(voice!.name)"))
                 Button {
                     if let voice {
-                        compareMode = false
-                        compareA = nil
-                        compareB = nil
+                        setCompareMode(false)
                         stopPreview()
                         onSelect(voice)
                         AccessibilityAnnouncer.announce("\(voice.name) selected")

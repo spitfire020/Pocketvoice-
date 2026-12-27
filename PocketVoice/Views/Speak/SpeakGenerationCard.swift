@@ -229,14 +229,22 @@ struct SpeakStickyGenerateBar: View {
                         .buttonStyle(.bordered)
                         .frame(minHeight: Theme.minTouchTarget)
                     } else {
-                        PrimaryButton(
-                            title: streamWhileGenerating && !usesVoiceControls ? "Listen" : "Generate",
-                            systemImage: streamWhileGenerating && !usesVoiceControls ? "play.fill" : "waveform",
-                            isLoading: isGenerating,
-                            isEnabled: canGenerate,
-                            action: onGenerate
-                        )
-                        .frame(maxWidth: 168)
+                        Button(action: onGenerate) {
+                            HStack(spacing: 6) {
+                                Image(systemName: streamWhileGenerating && !usesVoiceControls ? "waveform" : "play.fill")
+                                    .font(.caption.weight(.bold))
+                                Text(streamWhileGenerating && !usesVoiceControls ? "Listen live" : "Generate")
+                                    .font(.subheadline.weight(.bold))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(canGenerate ? Theme.onAccent : Theme.textSecondary)
+                            .padding(.horizontal, 18)
+                            .frame(minHeight: 44)
+                            .background(canGenerate ? Theme.accentColor : Theme.elevatedColor,
+                                        in: Capsule())
+                        }
+                        .buttonStyle(PressableButtonStyle())
+                        .disabled(!canGenerate)
                         .accessibilityLabel(streamWhileGenerating && !usesVoiceControls ? "Listen now" : "Generate speech")
                     }
                 }

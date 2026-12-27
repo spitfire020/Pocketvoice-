@@ -159,7 +159,7 @@ enum Theme {
     static let surfaceColor = dynamic(light: (255, 255, 255), dark: (34, 31, 27))       // #FFFFFF / #221F1B
     static let elevatedColor = dynamic(light: (243, 237, 226), dark: (42, 38, 33))
     static let accentColor = dynamic(light: (217, 119, 6), dark: (245, 158, 11))        // #D97706 / #F59E0B
-    static let highlightColor = dynamic(light: (253, 230, 138), dark: (146, 64, 14))    // #FDE68A / #92400E
+    static let highlightColor = dynamic(light: (253, 230, 138), dark: (120, 76, 20))    // #FDE68A / warm amber wash
     static let onAccent = dynamic(light: (28, 25, 23), dark: (23, 21, 18))
     static let textPrimary = dynamic(light: (28, 25, 23), dark: (245, 239, 230))        // #1C1917 / #F5EFE6
     static let textSecondary = dynamic(light: (107, 100, 94), dark: (168, 162, 158))
@@ -1022,30 +1022,131 @@ struct WordHighlightAttribute: TextAttribute {}
 /// Marks a search match inside the reader text.
 struct SearchHighlightAttribute: TextAttribute {}
 
+/// Reusable book-cloth cover artwork matching the v2 deck:
+/// title-case serif typography, subtle spine highlight, optional
+/// eyebrow/duration badge, and zero mid-word uppercase breaking.
+struct BookCoverArtwork: View {
+    var title: String
+    var badge: String? = nil
+    var durationLabel: String? = nil
+    var width: CGFloat
+    var height: CGFloat
+    var cornerRadius: CGFloat = 10
+    var progress: Double? = nil
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let isCompact = width < 52
+        ZStack(alignment: .bottomLeading) {
+            shape.fill(Theme.coverGradient(seed: title))
+            // Subtle book spine sheen on the left edge
+            HStack(spacing: 0) {
+                LinearGradient(
+                    colors: [Color.black.opacity(0.22), Color.white.opacity(0.08), Color.clear],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+                .frame(width: max(4, width * 0.10))
+                Spacer(minLength: 0)
+            }
+            // Gentle bottom vignette for crisp title contrast
+            LinearGradient(
+                colors: [Color.clear, Color.black.opacity(0.26)],
+                startPoint: .center,
+                endPoint: .bottom
+            )
+            if isCompact {
+                Text(String(title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2)).uppercased())
+                    .font(.system(size: max(11, width * 0.34), weight: .bold, design: .serif))
+                    .foregroundStyle(Theme.onCover)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 4) {
+                        if let durationLabel {
+                            Text(durationLabel)
+                                .font(.system(size: 9, weight: .bold).monospacedDigit())
+                                .foregroundStyle(Theme.onCover)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(Color.black.opacity(0.28), in: Capsule())
+                        } else if let badge {
+                            Text(badge.uppercased())
+                                .font(.system(size: 8.5, weight: .bold))
+                                .tracking(0.8)
+                                .foregroundStyle(Theme.onCover.opacity(0.84))
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    Spacer(minLength: 2)
+                    Text(title)
+                        .font(.system(size: width >= 110 ? 13 : (width >= 76 ? 11 : 10),
+                                      weight: .semibold, design: .serif))
+                        .foregroundStyle(Theme.onCover)
+                        .lineLimit(width >= 76 ? 3 : 2)
+                        .minimumScaleFactor(0.75)
+                        .multilineTextAlignment(.leading)
+                        .lineSpacing(1)
+                }
+                .padding(width >= 76 ? 9 : 7)
+            }
+            if let progress, progress > 0.01 {
+                VStack {
+                    Spacer(minLength: 0)
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Rectangle().fill(Color.black.opacity(0.25))
+                            Rectangle()
+                                .fill(Theme.accentColor)
+                                .frame(width: geo.size.width * min(1, max(0, progress)))
+                        }
+                    }
+                    .frame(height: 3)
+                }
+            }
+        }
+        .frame(width: width, height: height)
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(Theme.hairline, lineWidth: 0.75))
+        .accessibilityHidden(true)
+    }
+
+    static func sourceBadge(sourceURL: String?, isDownloaded: Bool) -> String {
+        guard let url = sourceURL?.lowercased(), !url.isEmpty else {
+            return isDownloaded ? "AUDIO" : "BOOK"
+        }
+        if url.contains("rss") || url.contains("podcast") || url.contains("feed") { return "RSS" }
+        if url.hasSuffix(".pdf") { return "PDF" }
+        if url.hasSuffix(".epub") { return "EPUB" }
+        if url.hasPrefix("http") { return "WEB" }
+        return isDownloaded ? "AUDIO" : "BOOK"
+    }
+}
+
 /// Draws rounded-corner highlights behind marked runs, then the text.
-/// Sentence = soft amber wash, word = stronger amber pill, search =
-/// accent wash. Radius scales slightly with run height so large
-/// Dynamic Type still looks like a marker stroke, not a capsule.
+/// Sentence = subtle warm paper wash, word = crisp amber pill, search =
+/// accent wash. Radius stays compact so multi-line sentences read like
+/// calm book ink instead of chunky opaque bars.
 struct RoundedHighlightRenderer: TextRenderer {
-    var sentenceColor: Color = Theme.highlightColor.opacity(0.85)
-    var wordColor: Color = Theme.accentColor.opacity(0.28)
+    var sentenceColor: Color = Theme.highlightColor.opacity(0.45)
+    var wordColor: Color = Theme.accentColor.opacity(0.32)
     var searchColor: Color = Theme.accentColor.opacity(0.22)
 
     var displayPadding: EdgeInsets {
-        EdgeInsets(top: 2, leading: 4, bottom: 2, trailing: 4)
+        EdgeInsets(top: 1, leading: 3, bottom: 1, trailing: 3)
     }
 
     func draw(layout: Text.Layout, in context: inout GraphicsContext) {
         for line in layout {
             for run in line {
                 if run[SentenceHighlightAttribute.self] != nil {
-                    fill(run, color: sentenceColor, insetX: 3, insetY: 1.5, in: &context)
+                    fill(run, color: sentenceColor, insetX: 2, insetY: 0.5, radiusScale: 0.16, maxRadius: 4, in: &context)
                 }
                 if run[SearchHighlightAttribute.self] != nil {
-                    fill(run, color: searchColor, insetX: 2.5, insetY: 1, in: &context)
+                    fill(run, color: searchColor, insetX: 2, insetY: 0.5, radiusScale: 0.22, maxRadius: 5, in: &context)
                 }
                 if run[WordHighlightAttribute.self] != nil {
-                    fill(run, color: wordColor, insetX: 2.5, insetY: 1, in: &context)
+                    fill(run, color: wordColor, insetX: 2.5, insetY: 1, radiusScale: 0.24, maxRadius: 5, in: &context)
                 }
                 context.draw(run)
             }
@@ -1054,11 +1155,12 @@ struct RoundedHighlightRenderer: TextRenderer {
 
     private func fill(_ run: Text.Layout.Run, color: Color,
                       insetX: CGFloat, insetY: CGFloat,
+                      radiusScale: CGFloat, maxRadius: CGFloat,
                       in context: inout GraphicsContext) {
         let rect = run.typographicBounds.rect
             .insetBy(dx: -insetX, dy: -insetY)
         guard rect.width > 0, rect.height > 0 else { return }
-        let radius = min(7, max(4, rect.height * 0.28))
+        let radius = min(maxRadius, max(3, rect.height * radiusScale))
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
             .path(in: rect)
         context.fill(shape, with: .color(color))

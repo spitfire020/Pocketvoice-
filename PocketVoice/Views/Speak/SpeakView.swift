@@ -897,9 +897,10 @@ struct SpeakView: View {
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(Color.primary)
                             .lineLimit(1)
-                        Text(appState.selectedVoice.isCloned ? "Cloned" : "Preset")
+                        Text("\(appState.engine.expressiveness.title) · \(PocketFormatters.speed(appState.player.playbackRate))")
                             .font(.caption2)
                             .foregroundStyle(Theme.secondaryText(for: colorScheme))
+                            .lineLimit(1)
                     }
                     Image(systemName: "chevron.up.chevron.down")
                         .font(.caption2.weight(.semibold))
