@@ -176,13 +176,31 @@ struct LibraryView: View {
                                         selectedCollectionID = nil
                                     }
                                 } else {
-                                    EmptyStateView(
-                                        systemImage: "books.vertical",
-                                        title: emptyTitle,
-                                        message: emptyMessage,
-                                        actionTitle: "Add something to listen to"
-                                    ) {
-                                        appState.selectedTab = .speak
+                                    VStack(spacing: 14) {
+                                        EmptyStateView(
+                                            systemImage: "books.vertical",
+                                            title: emptyTitle,
+                                            message: emptyMessage
+                                        )
+                                        VStack(spacing: 8) {
+                                            PrimaryButton(title: "Import EPUB or PDF", systemImage: "book.closed") {
+                                                appState.pendingAddAction = .file
+                                                appState.selectedTab = .speak
+                                            }
+                                            Button {
+                                                appState.pendingAddAction = .paste
+                                                appState.selectedTab = .speak
+                                            } label: {
+                                                Label("Paste link or text", systemImage: "link")
+                                                    .font(.subheadline.weight(.semibold))
+                                                    .foregroundStyle(Theme.textPrimary)
+                                                    .frame(maxWidth: .infinity)
+                                                    .frame(minHeight: Theme.minTouchTarget)
+                                                    .background(Theme.elevatedColor, in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
+                                                    .overlay(RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.75))
+                                            }
+                                            .buttonStyle(PressableButtonStyle())
+                                        }
                                     }
                                 }
                             }
@@ -199,8 +217,8 @@ struct LibraryView: View {
                                 }
                                 libraryMenu
                             }
+                            storageLine(accent: accent)
                             if showAllClips {
-                                storageLine(accent: accent)
                                 ForEach(shelfClips) { clip in
                                     SwipeableClipRow(
                                         onPlayNext: {
@@ -354,91 +372,129 @@ struct LibraryView: View {
                     .accessibilityAddTraits(selected ? [.isSelected] : [])
                 }
             }
+            .padding(.trailing, 20)
         }
+        .mask(
+            LinearGradient(
+                stops: [
+                    .init(color: .black, location: 0),
+                    .init(color: .black, location: 0.88),
+                    .init(color: .clear, location: 1),
+                ],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+        )
         .sensoryFeedback(.selection, trigger: filter)
     }
 
-    private var collectionsShelf: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                collectionChip(
-                    title: "All shelves",
-                    icon: "tray.full",
-                    count: appState.libraryStore.clips.count,
-                    isSelected: selectedCollectionID == nil
-                ) {
-                    selectedCollectionID = nil
-                }
-                ForEach(appState.libraryStore.collections) { col in
-                    let count = appState.libraryStore.clips.filter { $0.collectionID == col.id }.count
-                    collectionChip(
-                        title: col.name,
-                        icon: col.icon,
-                        count: count,
-                        isSelected: selectedCollectionID == col.id
-                    ) {
-                        selectedCollectionID = (selectedCollectionID == col.id) ? nil : col.id
-                    }
-                    .contextMenu {
-                        Button {
-                            beginEditCollection(col)
-                        } label: {
-                            Label("Edit collection & rules", systemImage: "pencil")
-                        }
-                        Button(role: .destructive) {
-                            if selectedCollectionID == col.id { selectedCollectionID = nil }
-                            appState.libraryStore.deleteCollection(col)
-                        } label: {
-                            Label("Delete collection", systemImage: "trash")
-                        }
-                    }
-                }
-                Button {
-                    editingCollection = nil
-                    collectionNameDraft = ""
-                    collectionIconDraft = "folder.fill"
-                    collectionDomainsDraft = ""
-                    showCollectionSheet = true
-                } label: {
-                    Label("Collection", systemImage: "plus")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Theme.accentText)
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 36)
-                        .background(Theme.surfaceColor, in: Capsule())
-                        .overlay(Capsule().strokeBorder(Theme.accentColor.opacity(0.45), lineWidth: 0.8))
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-            }
-        }
+    private var selectedCollection: LibraryCollection? {
+        guard let id = selectedCollectionID else { return nil }
+        return appState.libraryStore.collections.first { $0.id == id }
     }
 
-    private func collectionChip(
-        title: String,
-        icon: String,
-        count: Int,
-        isSelected: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                Image(systemName: icon)
-                    .font(.caption2.weight(.semibold))
-                Text(title)
-                    .font(.caption.weight(.semibold))
-                Text("\(count)")
-                    .font(.caption2.monospacedDigit())
-                    .opacity(0.72)
+    private var collectionsShelf: some View {
+        let shelfCount: Int = selectedCollection.map { col in
+            appState.libraryStore.clips.filter { $0.collectionID == col.id }.count
+        } ?? appState.libraryStore.clips.count
+        return HStack(spacing: 8) {
+            Menu {
+                Button {
+                    selectedCollectionID = nil
+                } label: {
+                    if selectedCollectionID == nil {
+                        Label("All shelves (\(appState.libraryStore.clips.count))", systemImage: "checkmark")
+                    } else {
+                        Text("All shelves (\(appState.libraryStore.clips.count))")
+                    }
+                }
+                if !appState.libraryStore.collections.isEmpty {
+                    Divider()
+                    ForEach(appState.libraryStore.collections) { col in
+                        let count = appState.libraryStore.clips.filter { $0.collectionID == col.id }.count
+                        Button {
+                            selectedCollectionID = (selectedCollectionID == col.id) ? nil : col.id
+                        } label: {
+                            if selectedCollectionID == col.id {
+                                Label("\(col.name) (\(count))", systemImage: "checkmark")
+                            } else {
+                                Label("\(col.name) (\(count))", systemImage: col.icon)
+                            }
+                        }
+                    }
+                }
+                if let current = selectedCollection {
+                    Divider()
+                    Button {
+                        beginEditCollection(current)
+                    } label: {
+                        Label("Edit “\(current.name)” & rules", systemImage: "pencil")
+                    }
+                    Button(role: .destructive) {
+                        selectedCollectionID = nil
+                        appState.libraryStore.deleteCollection(current)
+                    } label: {
+                        Label("Delete “\(current.name)”", systemImage: "trash")
+                    }
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: selectedCollection?.icon ?? "folder")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.accentText)
+                    Text(selectedCollection?.name ?? "All shelves")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1)
+                    Text("(\(shelfCount))")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(Theme.textSecondary)
+                    Image(systemName: "chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Theme.textSecondary)
+                }
+                .padding(.horizontal, 12)
+                .frame(minHeight: 36)
+                .background(Theme.surfaceColor, in: Capsule())
+                .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                .contentShape(Capsule())
             }
-            .foregroundStyle(isSelected ? Theme.onAccent : Theme.textPrimary)
-            .padding(.horizontal, 12)
-            .frame(minHeight: 36)
-            .background(isSelected ? Theme.accentColor : Theme.surfaceColor, in: Capsule())
-            .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
-            .contentShape(Capsule())
+            .accessibilityLabel("Filter by collection")
+
+            if selectedCollection != nil {
+                Button {
+                    selectedCollectionID = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(Theme.textSecondary)
+                        .frame(width: 30, height: 30)
+                        .background(Theme.elevatedColor, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Show all shelves")
+            }
+
+            Spacer(minLength: 0)
+
+            Button {
+                editingCollection = nil
+                collectionNameDraft = ""
+                collectionIconDraft = "folder.fill"
+                collectionDomainsDraft = ""
+                showCollectionSheet = true
+            } label: {
+                Label("Collection", systemImage: "plus")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.accentText)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 36)
+                    .background(Theme.surfaceColor, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
         }
-        .buttonStyle(.plain)
     }
 
     private func beginEditCollection(_ col: LibraryCollection) {
@@ -740,7 +796,7 @@ struct LibraryView: View {
         if !searchText.isEmpty { return "No matching clips" }
         if selectedCollectionID != nil && filter == .all { return "Collection is empty" }
         switch filter {
-        case .all: return "Nothing saved yet"
+        case .all: return "Your shelf is ready"
         case .unplayed: return "All caught up"
         case .inProgress: return "Nothing in progress"
         case .offline: return "No offline audio yet"
@@ -755,7 +811,7 @@ struct LibraryView: View {
             return "Assign clips from the ••• menu or add matching domains to auto-file them here."
         }
         switch filter {
-        case .all: return "Listen to something from Create, then save it here for offline listening."
+        case .all: return "Everything you paste, scan, or import appears here automatically for offline listening."
         case .unplayed: return "Unstarted clips will appear here."
         case .inProgress: return "Clips you have started but not finished appear here."
         case .offline: return "Downloaded WAV and M4A clips ready for airplane mode appear here."
@@ -1039,6 +1095,13 @@ struct LibraryView: View {
                 Label("Save to Files", systemImage: "folder")
             }
             .disabled(isBusy)
+        } else {
+            Button {
+                Task { await regenerate(clip) }
+            } label: {
+                Label(regeneratingID == clip.id ? "Downloading…" : "Download audio", systemImage: "arrow.down.circle")
+            }
+            .disabled(isBusy || regeneratingID != nil)
         }
         if !appState.libraryStore.collections.isEmpty {
             Menu {

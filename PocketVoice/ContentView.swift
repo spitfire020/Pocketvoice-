@@ -513,6 +513,7 @@ struct FloatingTabBar: View {
 struct HomeView: View {
     @Environment(AppState.self) private var appState
     @AppStorage("dailyListeningGoalMinutes") private var dailyGoalMinutes = 30
+    @AppStorage("homeSafariTipDismissed") private var safariTipDismissed = false
     @State private var quickLinkText = ""
     @FocusState private var quickLinkFocused: Bool
 
@@ -573,18 +574,21 @@ struct HomeView: View {
             ZStack {
                 AppBackground()
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 14) {
                         homeHeader
                         ModelStatusView()
                         if hasContinueSource {
                             continueListeningHero
+                            quickAddCard(isHero: false)
                         } else {
-                            firstRunWelcomeCard
+                            quickAddCard(isHero: true)
+                            if !safariTipDismissed {
+                                safariTipBanner
+                            }
                         }
                         if !appState.player.queue.isEmpty {
                             upNextCard
                         }
-                        quickAddCard
                         if !recentClips.isEmpty {
                             recentShelf
                         }
@@ -773,77 +777,38 @@ struct HomeView: View {
         }
     }
 
-    // MARK: - First-Run Empty State
+    // MARK: - Dismissible Safari Share Tip
 
-    private var firstRunWelcomeCard: some View {
-        let columns = [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
-        return Card(style: .hero, padding: 16) {
-            VStack(alignment: .leading, spacing: 12) {
-                Text("START HERE")
-                    .font(.caption2.weight(.bold)).tracking(1.2)
-                    .foregroundStyle(Theme.accentText)
-                Text("Your calm listening shelf")
-                    .font(.system(.title2, design: .serif).weight(.semibold))
-                    .foregroundStyle(Theme.textPrimary)
-                Text("Everything runs privately on this phone — no account, no cloud.")
-                    .font(.caption)
-                    .foregroundStyle(Theme.textSecondary)
-
-                LazyVGrid(columns: columns, spacing: 10) {
-                    welcomeTile(title: "Paste link or text", icon: "link") {
-                        appState.pendingAddAction = .paste
-                        appState.selectedTab = .speak
-                    }
-                    welcomeTile(title: "Import EPUB / PDF", icon: "book.closed") {
-                        appState.pendingAddAction = .file
-                        appState.selectedTab = .speak
-                    }
-                    if DocumentScanView.isAvailable {
-                        welcomeTile(title: "Scan a page", icon: "camera.viewfinder") {
-                            appState.pendingAddAction = .scan
-                            appState.selectedTab = .speak
-                        }
-                    }
-                    welcomeTile(title: "Clone a voice", icon: "waveform.badge.plus") {
-                        appState.pendingCloneUpload = true
-                        appState.selectedTab = .clone
-                    }
+    private var safariTipBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "safari")
+                .font(.subheadline)
+                .foregroundStyle(Theme.accentText)
+                .accessibilityHidden(true)
+            Text("In Safari, tap Share → Read with Pocket Reader to capture articles offline.")
+                .font(.caption)
+                .foregroundStyle(Theme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    safariTipDismissed = true
                 }
-
-                HStack(spacing: 8) {
-                    Image(systemName: "safari")
-                        .font(.caption)
-                        .foregroundStyle(Theme.accentText)
-                        .accessibilityHidden(true)
-                    Text("Tip: In Safari, tap Share → Read with Pocket Reader.")
-                        .font(.caption)
-                        .foregroundStyle(Theme.textSecondary)
-                }
-                .padding(.top, 2)
-            }
-        }
-    }
-
-    private func welcomeTile(title: String, icon: String, action: @escaping () -> Void) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
-        return Button(action: action) {
-            VStack(alignment: .leading, spacing: 8) {
-                Image(systemName: icon)
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(Theme.accentText)
-                    .accessibilityHidden(true)
-                Text(title)
+            } label: {
+                Image(systemName: "xmark")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(Theme.textPrimary)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
+                    .foregroundStyle(Theme.textSecondary)
+                    .frame(width: 30, height: 30)
+                    .contentShape(Circle())
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(12)
-            .background(Theme.elevatedColor, in: shape)
-            .contentShape(shape)
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss Safari tip")
         }
-        .buttonStyle(PressableButtonStyle())
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(Theme.elevatedColor, in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
+            .strokeBorder(Theme.hairline, lineWidth: 0.75))
     }
 
     // MARK: - Up Next Queue
@@ -908,12 +873,20 @@ struct HomeView: View {
 
     // MARK: - Quick Add
 
-    private var quickAddCard: some View {
-        Card(style: .standard, padding: 14) {
-            VStack(alignment: .leading, spacing: 10) {
-                Text("Quick add")
-                    .font(.system(.title3, design: .serif).weight(.semibold))
-                    .foregroundStyle(Theme.textPrimary)
+    private func quickAddCard(isHero: Bool) -> some View {
+        let isEmpty = quickLinkText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return Card(style: isHero ? .hero : .standard, padding: isHero ? 16 : 14) {
+            VStack(alignment: .leading, spacing: isHero ? 14 : 10) {
+                if isHero {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Listen to anything")
+                            .font(.system(.title2, design: .serif).weight(.semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                        Text("Private on-device · no account, no cloud")
+                            .font(.caption)
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                }
                 HStack(spacing: 8) {
                     TextField("Paste an article or feed link…", text: $quickLinkText)
                         .textInputAutocapitalization(.never)
@@ -924,13 +897,13 @@ struct HomeView: View {
                         .onSubmit { submitQuickLink() }
                         .paperField()
                     Button("Read") { submitQuickLink() }
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Theme.onAccent)
-                        .padding(.horizontal, 14)
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(isEmpty ? Theme.textSecondary : Theme.onAccent)
+                        .padding(.horizontal, 16)
                         .frame(minHeight: Theme.minTouchTarget)
-                        .background(Theme.accentColor, in: Capsule())
-                        .disabled(quickLinkText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        .opacity(quickLinkText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.45 : 1)
+                        .background(isEmpty ? Theme.elevatedColor : Theme.accentColor, in: Capsule())
+                        .overlay(Capsule().strokeBorder(isEmpty ? Theme.hairline : Color.clear, lineWidth: 0.75))
+                        .disabled(isEmpty)
                 }
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -938,12 +911,12 @@ struct HomeView: View {
                             appState.pendingAddAction = .paste
                             appState.selectedTab = .speak
                         }
-                        quickChip("File / Book", icon: "book.closed") {
+                        quickChip("Book / File", icon: "book.closed") {
                             appState.pendingAddAction = .file
                             appState.selectedTab = .speak
                         }
                         if DocumentScanView.isAvailable {
-                            quickChip("Scan Page", icon: "camera.viewfinder") {
+                            quickChip("Scan", icon: "camera.viewfinder") {
                                 appState.pendingAddAction = .scan
                                 appState.selectedTab = .speak
                             }
@@ -952,12 +925,23 @@ struct HomeView: View {
                             appState.pendingAddAction = .feed
                             appState.selectedTab = .speak
                         }
-                        quickChip("Audio / Video Voice", icon: "waveform.badge.plus") {
+                        quickChip("Clone", icon: "waveform.badge.plus") {
                             appState.pendingCloneUpload = true
                             appState.selectedTab = .clone
                         }
                     }
                 }
+                .mask(
+                    LinearGradient(
+                        stops: [
+                            .init(color: .black, location: 0),
+                            .init(color: .black, location: 0.88),
+                            .init(color: .clear, location: 1),
+                        ],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                )
             }
         }
     }

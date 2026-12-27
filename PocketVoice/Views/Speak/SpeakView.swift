@@ -247,11 +247,10 @@ struct SpeakView: View {
         VStack(alignment: .leading, spacing: 14) {
             createHeader
             ModelStatusView()
-            quickCreateGrid
-            topVoiceAndControlsRow
-            editorCard.id("editorCard")
             shareAutoListenSection
             urlSection
+            editorCard.id("editorCard")
+            topVoiceAndControlsRow
             undoSection
             generationSection
             resultSection
@@ -277,70 +276,10 @@ struct SpeakView: View {
             ) {
                 appState.presentSettings = true
             }
-            Text("Paste text, import a book or link, scan a page, or clone a voice.")
+            Text("Paste text, import a book or link, or tap a starter below.")
                 .font(.subheadline)
                 .foregroundStyle(Theme.textSecondary)
         }
-    }
-
-    private var quickCreateGrid: some View {
-        let columns = [
-            GridItem(.flexible(), spacing: 10),
-            GridItem(.flexible(), spacing: 10),
-            GridItem(.flexible(), spacing: 10)
-        ]
-        return LazyVGrid(columns: columns, spacing: 10) {
-            quickCreateTile(title: "Paste text", icon: "doc.on.clipboard") {
-                pasteFromClipboard()
-                scrollToEditorRequest += 1
-            }
-            quickCreateTile(title: "Web link", icon: "link") {
-                withAnimation { showURLField = true }
-                scrollToEditorRequest += 1
-            }
-            quickCreateTile(title: "Book / PDF", icon: "book.closed") {
-                subtitleImportOnly = false
-                isImportingText = true
-            }
-            if DocumentScanView.isAvailable {
-                quickCreateTile(title: "Scan page", icon: "camera.viewfinder") {
-                    activeSheet = .documentScan
-                }
-            }
-            quickCreateTile(title: "Podcast", icon: "dot.radiowaves.up.forward") {
-                activeSheet = .feedImport(initialURL: nil)
-            }
-            quickCreateTile(title: "Clone voice", icon: "waveform.badge.plus") {
-                appState.selectedTab = .clone
-            }
-        }
-    }
-
-    private func quickCreateTile(title: String, icon: String, action: @escaping () -> Void) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-        return Button(action: action) {
-            VStack(spacing: 7) {
-                Image(systemName: icon)
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(Theme.accentText)
-                    .frame(width: 34, height: 34)
-                    .background(Theme.elevatedColor, in: Circle())
-                    .accessibilityHidden(true)
-                Text(title)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Theme.textPrimary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 12)
-            .padding(.horizontal, 6)
-            .background(Theme.surfaceColor, in: shape)
-            .overlay(shape.strokeBorder(Theme.hairline, lineWidth: 0.75))
-            .contentShape(shape)
-        }
-        .buttonStyle(PressableButtonStyle())
-        .accessibilityLabel(title)
     }
 
     // Each section below is a single (possibly conditional) card,
@@ -937,6 +876,13 @@ struct SpeakView: View {
                                 }
                             }
                         }
+                    }
+                }
+                Section {
+                    Button {
+                        appState.selectedTab = .clone
+                    } label: {
+                        Label("Clone a voice…", systemImage: "waveform.badge.plus")
                     }
                 }
             } label: {

@@ -146,7 +146,7 @@ struct SpeakEditorCard: View {
                         .font(.system(.body, design: .serif))
                         .foregroundStyle(Theme.textPrimary)
                         .tint(Theme.accentColor)
-                        .frame(minHeight: text.isEmpty ? 132 : 168)
+                        .frame(minHeight: text.isEmpty ? 180 : 220)
                         .scrollContentBackground(.hidden)
                         .accessibilityLabel("Text to speak")
                 }
