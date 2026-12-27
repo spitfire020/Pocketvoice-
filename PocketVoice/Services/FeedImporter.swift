@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 // MARK: - Subtitles / transcripts
@@ -36,6 +37,7 @@ enum SubtitleParser {
         var start: Double?
         var end: Double?
         var text: String
+        var paragraphBreakBefore: Bool = false
     }
 
     private struct Segment {
@@ -43,6 +45,19 @@ enum SubtitleParser {
         var end: Double?
         var paragraphBreakBefore: Bool
     }
+
+    private static let leadingTimestampRegex = try! NSRegularExpression(
+        pattern: #"^\s*[\[\(]?\s*(\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?)\s*[\]\)]?\s*[-–—:]?\s+"#
+    )
+    private static let firstTimestampRegex = try! NSRegularExpression(
+        pattern: #"\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?"#
+    )
+    private static let assOverrideRegex = try! NSRegularExpression(
+        pattern: #"\{\\[^}]*\}"#, options: [.caseInsensitive]
+    )
+    private static let htmlTagRegex = try! NSRegularExpression(
+        pattern: #"<[^>]+>"#, options: [.caseInsensitive]
+    )
 
     /// The format `raw` appears to be, or `nil` when it does not look
     /// like subtitles at all (ordinary prose must never be mangled).
@@ -89,7 +104,7 @@ enum SubtitleParser {
             let cleaned = cleanCueText(cue.text)
             guard !cleaned.isEmpty else { continue }
             let gap = cue.start.flatMap { start in previousCueEnd.map { start - $0 } }
-            let paragraphBreak = (gap ?? 0) > 2.0 && !segments.isEmpty
+            let paragraphBreak = cue.paragraphBreakBefore || ((gap ?? 0) > 2.0 && !segments.isEmpty)
             if let end = cue.end ?? cue.start {
                 previousCueEnd = max(previousCueEnd ?? end, end)
             }
@@ -167,11 +182,26 @@ enum SubtitleParser {
     }
 
     private static func parseCueBlocks(_ raw: String, isVTT: Bool) -> [Cue] {
+        var blocks: [[String]] = []
+        var currentBlock: [String] = []
+        for rawLine in raw.components(separatedBy: "\n") {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty {
+                if !currentBlock.isEmpty {
+                    blocks.append(currentBlock)
+                    currentBlock = []
+                }
+            } else {
+                currentBlock.append(trimmed)
+            }
+        }
+        if !currentBlock.isEmpty {
+            blocks.append(currentBlock)
+        }
+
         var cues: [Cue] = []
-        for block in raw.components(separatedBy: "\n\n") {
-            let lines = block.components(separatedBy: "\n")
-                .map { $0.trimmingCharacters(in: .whitespaces) }
-            guard let first = lines.first(where: { !$0.isEmpty }) else { continue }
+        for lines in blocks {
+            guard let first = lines.first else { continue }
             if isVTT {
                 let upper = first.uppercased()
                 if upper.hasPrefix("WEBVTT") || upper.hasPrefix("NOTE")
@@ -212,8 +242,8 @@ enum SubtitleParser {
                     .trimmingCharacters(in: .whitespaces)
             }
             guard !text.isEmpty else { continue }
-            // Encode an explicit blank line as a >2s gap so the shared
-            // paragraph logic picks it up.
+            // Encode an explicit blank line as a >2s gap when timestamps
+            // exist, and also preserve it directly for untimestamped lines.
             let syntheticStart: Double?
             if let start {
                 syntheticStart = start
@@ -226,7 +256,12 @@ enum SubtitleParser {
             // paragraph-gap logic measures pauses, not line spacing.
             let wordCount = text.split(whereSeparator: { $0.isWhitespace }).count
             let estimatedEnd = syntheticStart.map { $0 + max(1.0, Double(wordCount) / 2.5) }
-            cues.append(Cue(start: syntheticStart, end: estimatedEnd, text: text))
+            cues.append(Cue(
+                start: syntheticStart,
+                end: estimatedEnd,
+                text: text,
+                paragraphBreakBefore: paragraphBreakPending && !cues.isEmpty
+            ))
             paragraphBreakPending = false
         }
         return cues
@@ -234,9 +269,7 @@ enum SubtitleParser {
 
     /// `[00:12:34]`, `(00:12)`, `00:12:34` or `12:34` at the start of a line.
     private static func leadingTimestamp(in line: String) -> (seconds: Double, restStart: String.Index)? {
-        let pattern = #"^\s*[\[\(]?\s*(\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?)\s*[\]\)]?\s*[-–—:]?\s+"#
-        guard let regex = try? NSRegularExpression(pattern: pattern),
-              let match = regex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
+        guard let match = leadingTimestampRegex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
               let stampRange = Range(match.range(at: 1), in: line),
               let fullRange = Range(match.range, in: line),
               let seconds = parseTimestamp(String(line[stampRange])) else {
@@ -255,9 +288,7 @@ enum SubtitleParser {
     }
 
     private static func firstTimestamp(in text: String) -> Double? {
-        let pattern = #"\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?"#
-        guard let regex = try? NSRegularExpression(pattern: pattern),
-              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+        guard let match = firstTimestampRegex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
               let range = Range(match.range, in: text) else { return nil }
         return parseTimestamp(String(text[range]))
     }
@@ -279,8 +310,10 @@ enum SubtitleParser {
     private static func cleanCueText(_ raw: String) -> String {
         var text = raw
         // ASS/SSA override blocks and HTML/VTT tags (<c>, <v Speaker>, <b>…).
-        text = replacing(#"\{\\[^}]*\}"#, in: text, with: " ")
-        text = replacing(#"<[^>]+>"#, in: text, with: " ")
+        text = assOverrideRegex.stringByReplacingMatches(
+            in: text, range: NSRange(text.startIndex..., in: text), withTemplate: " ")
+        text = htmlTagRegex.stringByReplacingMatches(
+            in: text, range: NSRange(text.startIndex..., in: text), withTemplate: " ")
         text = FeedTextCleaner.decodeEntities(text)
         // Leading dialogue dash and music markers carry no speech.
         text = text.trimmingCharacters(in: .whitespaces)
@@ -312,27 +345,29 @@ enum SubtitleParser {
     private static func normalizedWord(_ word: String) -> String {
         word.lowercased().trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
     }
-
-    private static func replacing(_ pattern: String, in string: String, with template: String) -> String {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
-        else { return string }
-        return regex.stringByReplacingMatches(
-            in: string, range: NSRange(string.startIndex..., in: string), withTemplate: template)
-    }
 }
 
 // MARK: - Shared text cleaning
 
 enum FeedTextCleaner {
+    private static let scriptStyleRegex = try! NSRegularExpression(
+        pattern: #"(?is)<(script|style|noscript)[^>]*>.*?</\1\s*>"#
+    )
+    private static let brTagRegex = try! NSRegularExpression(pattern: #"(?i)<br\s*/?>"#)
+    private static let blockCloseRegex = try! NSRegularExpression(pattern: #"(?i)</(p|div|li|h[1-6]|blockquote|tr)\s*>"#)
+    private static let liOpenRegex = try! NSRegularExpression(pattern: #"(?i)<li[^>]*>"#)
+    private static let htmlTagRegex = try! NSRegularExpression(pattern: #"<[^>]+>"#)
+    private static let entityRegex = try! NSRegularExpression(pattern: #"&(?:([a-zA-Z]+)|#(\d+)|#x([0-9a-fA-F]+));"#)
+
     /// HTML fragment (show notes, HTML transcripts) to readable plain
     /// text with paragraph breaks preserved.
     static func plainText(fromHTML html: String) -> String {
         var working = html
-        working = replacing(#"(?is)<(script|style|noscript)[^>]*>.*?</\1\s*>"#, in: working, with: " ")
-        working = replacing(#"(?i)<br\s*/?>"#, in: working, with: "\n")
-        working = replacing(#"(?i)</(p|div|li|h[1-6]|blockquote|tr)\s*>"#, in: working, with: "\n\n")
-        working = replacing(#"(?i)<li[^>]*>"#, in: working, with: "\n• ")
-        working = replacing(#"<[^>]+>"#, in: working, with: " ")
+        working = replacing(scriptStyleRegex, in: working, with: " ")
+        working = replacing(brTagRegex, in: working, with: "\n")
+        working = replacing(blockCloseRegex, in: working, with: "\n\n")
+        working = replacing(liOpenRegex, in: working, with: "\n• ")
+        working = replacing(htmlTagRegex, in: working, with: " ")
         working = decodeEntities(working)
         let lines = working.components(separatedBy: "\n").map {
             $0.split(whereSeparator: { $0 == " " || $0 == "\t" }).joined(separator: " ")
@@ -354,9 +389,7 @@ enum FeedTextCleaner {
     }
 
     static func decodeEntities(_ string: String) -> String {
-        guard string.contains("&"),
-              let regex = try? NSRegularExpression(pattern: #"&(?:([a-zA-Z]+)|#(\d+)|#x([0-9a-fA-F]+));"#)
-        else { return string }
+        guard string.contains("&") else { return string }
         let named: [String: String] = [
             "nbsp": " ", "amp": "&", "lt": "<", "gt": ">",
             "quot": "\"", "apos": "'", "rsquo": "'", "lsquo": "'",
@@ -364,7 +397,7 @@ enum FeedTextCleaner {
             "hellip": "…", "copy": "©", "reg": "®", "trade": "™",
         ]
         var result = string
-        let matches = regex.matches(in: result, range: NSRange(result.startIndex..., in: result))
+        let matches = entityRegex.matches(in: result, range: NSRange(result.startIndex..., in: result))
         for match in matches.reversed() {
             guard let fullRange = Range(match.range, in: result) else { continue }
             var replacement: String?
@@ -386,10 +419,8 @@ enum FeedTextCleaner {
         return result
     }
 
-    private static func replacing(_ pattern: String, in string: String, with template: String) -> String {
-        guard let regex = try? NSRegularExpression(pattern: pattern)
-        else { return string }
-        return regex.stringByReplacingMatches(
+    private static func replacing(_ regex: NSRegularExpression, in string: String, with template: String) -> String {
+        regex.stringByReplacingMatches(
             in: string, range: NSRange(string.startIndex..., in: string), withTemplate: template)
     }
 }
@@ -651,7 +682,7 @@ struct FeedImporter {
            head.contains("<!doctype html") || head.contains("<html") {
             throw FeedImportError.notFeed
         }
-        let delegate = FeedXMLDelegate()
+        let delegate = FeedXMLDelegate(baseURL: feedURL)
         let parser = XMLParser(data: data)
         parser.delegate = delegate
         parser.shouldProcessNamespaces = false
@@ -690,6 +721,10 @@ struct FeedImporter {
         let data: Data
         do {
             data = try await fetcher(lookupURL)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
         } catch {
             throw FeedImportError.appleLookupFailed
         }
@@ -754,6 +789,10 @@ struct FeedImporter {
                     return Self.makeImportedText(
                         episode: episode, feed: feed, transcript: parsed, transcriptLink: link)
                 }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let error as URLError where error.code == .cancelled {
+                throw CancellationError()
             } catch let error as FeedImportError where error == .tooLarge {
                 throw error
             } catch {
@@ -834,8 +873,11 @@ struct FeedImporter {
                 + "text/vtt, application/x-subrip, text/plain, application/json",
             forHTTPHeaderField: "Accept"
         )
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 45
         let session = URLSession(
-            configuration: .ephemeral, delegate: FeedRedirectGuard(), delegateQueue: nil)
+            configuration: config, delegate: FeedRedirectGuard(), delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         do {
             let (bytes, response) = try await session.bytes(for: request)
@@ -859,12 +901,16 @@ struct FeedImporter {
                     chunk.removeAll(keepingCapacity: true)
                 }
             }
+            guard buffer.count + chunk.count <= maxResponseBytes else {
+                throw FeedImportError.tooLarge
+            }
             buffer.append(contentsOf: chunk)
-            guard buffer.count <= maxResponseBytes else { throw FeedImportError.tooLarge }
             return buffer
         } catch let error as FeedImportError {
             throw error
         } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled {
             throw CancellationError()
         } catch {
             throw FeedImportError.network(error.localizedDescription)
@@ -874,49 +920,83 @@ struct FeedImporter {
     /// Localhost / private-range hosts are never fetched, mirroring the
     /// article extractor's guard (feeds are user-pasted URLs too).
     static func isBlockedHost(_ rawHost: String) -> Bool {
-        let host = rawHost.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        var host = rawHost.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        if let zoneIndex = host.firstIndex(of: "%") {
+            host = String(host[..<zoneIndex])
+        }
+        while host.hasSuffix(".") {
+            host.removeLast()
+        }
         if host.isEmpty || host == "localhost" || host.hasSuffix(".localhost")
             || host.hasSuffix(".local") || host.hasSuffix(".internal") {
             return true
         }
-        let parts = host.split(separator: ".").compactMap { Int($0) }
-        if parts.count == 4 {
-            if parts[0] == 0 || parts[0] == 10 || parts[0] == 127 { return true }
-            if parts[0] == 169 && parts[1] == 254 { return true }
-            if parts[0] == 172 && (16...31).contains(parts[1]) { return true }
-            if parts[0] == 192 && parts[1] == 168 { return true }
+        var ipv4 = in_addr()
+        if inet_pton(AF_INET, host, &ipv4) == 1 {
+            let b = withUnsafeBytes(of: &ipv4) { Array($0) }
+            if b.count == 4, isBlockedIPv4Octets(b[0], b[1]) {
+                return true
+            }
         }
-        if host == "::1" || host.hasPrefix("fc") && host.contains(":")
-            || host.hasPrefix("fd") && host.contains(":")
-            || host.hasPrefix("fe80:") {
-            return true
+        var ipv6 = in6_addr()
+        if inet_pton(AF_INET6, host, &ipv6) == 1 {
+            let b = withUnsafeBytes(of: &ipv6) { Array($0) }
+            if b.count == 16 {
+                let isAllZero = b.allSatisfy { $0 == 0 }
+                let isLoopback = b[0..<15].allSatisfy { $0 == 0 } && b[15] == 1
+                if isAllZero || isLoopback { return true }
+                if (b[0] & 0xFE) == 0xFC { return true }
+                if b[0] == 0xFE && (b[1] & 0xC0) == 0x80 { return true }
+                if b[0..<10].allSatisfy({ $0 == 0 }) && b[10] == 0xFF && b[11] == 0xFF,
+                   isBlockedIPv4Octets(b[12], b[13]) {
+                    return true
+                }
+            }
         }
+        return false
+    }
+
+    private static func isBlockedIPv4Octets(_ first: UInt8, _ second: UInt8) -> Bool {
+        if first == 0 || first == 10 || first == 127 { return true }
+        if first == 100 && (64...127).contains(second) { return true }
+        if first == 169 && second == 254 { return true }
+        if first == 172 && (16...31).contains(second) { return true }
+        if first == 192 && second == 168 { return true }
         return false
     }
 
     // MARK: Dates
 
     static func parseFeedDate(_ raw: String) -> Date? {
+        FeedDateParser().parse(raw)
+    }
+}
+
+private final class FeedDateParser {
+    private let iso = ISO8601DateFormatter()
+    private let formatters: [DateFormatter] = [
+        "EEE, dd MMM yyyy HH:mm:ss Z",
+        "EEE, dd MMM yyyy HH:mm:ss zzz",
+        "EEE, dd MMM yyyy HH:mm Z",
+        "dd MMM yyyy HH:mm:ss Z",
+        "yyyy-MM-dd'T'HH:mm:ssZ",
+        "yyyy-MM-dd HH:mm:ss Z",
+        "yyyy-MM-dd",
+    ].map { format in
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = format
+        return formatter
+    }
+
+    func parse(_ raw: String) -> Date? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         if let date = iso.date(from: trimmed) { return date }
         iso.formatOptions = [.withInternetDateTime]
         if let date = iso.date(from: trimmed) { return date }
-        let formats = [
-            "EEE, dd MMM yyyy HH:mm:ss Z",
-            "EEE, dd MMM yyyy HH:mm:ss zzz",
-            "EEE, dd MMM yyyy HH:mm Z",
-            "dd MMM yyyy HH:mm:ss Z",
-            "yyyy-MM-dd'T'HH:mm:ssZ",
-            "yyyy-MM-dd HH:mm:ss Z",
-            "yyyy-MM-dd",
-        ]
-        for format in formats {
-            let formatter = DateFormatter()
-            formatter.locale = Locale(identifier: "en_US_POSIX")
-            formatter.timeZone = TimeZone(secondsFromGMT: 0)
-            formatter.dateFormat = format
+        for formatter in formatters {
             if let date = formatter.date(from: trimmed) { return date }
         }
         return nil
@@ -948,6 +1028,13 @@ private final class FeedRedirectGuard: NSObject, URLSessionTaskDelegate {
 /// with their prefixes (`podcast:transcript`, `itunes:author`,
 /// `content:encoded`) and can be matched literally.
 private final class FeedXMLDelegate: NSObject, XMLParserDelegate {
+    private static let xhtmlStructuralTags: Set<String> = [
+        "p", "div", "br", "li", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "tr"
+    ]
+
+    private let baseURL: URL
+    private let dateParser = FeedDateParser()
+
     var sawFeedRoot = false
     var channelTitle: String?
     var channelAuthor: String?
@@ -964,6 +1051,19 @@ private final class FeedXMLDelegate: NSObject, XMLParserDelegate {
     private var currentEnclosureURL: URL?
     private var currentLink: URL?
     private var channelFields: [String: String] = [:]
+    private var xhtmlTargetElement: String?
+    private var xhtmlDepth = 0
+    private var xhtmlBuffer = ""
+
+    init(baseURL: URL) {
+        self.baseURL = baseURL
+    }
+
+    private func resolveURL(_ raw: String?) -> URL? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else { return nil }
+        return URL(string: trimmed, relativeTo: baseURL)?.absoluteURL
+    }
 
     func parser(
         _ parser: XMLParser,
@@ -973,8 +1073,28 @@ private final class FeedXMLDelegate: NSObject, XMLParserDelegate {
         attributes attributeDict: [String: String] = [:]
     ) {
         let name = elementName.lowercased()
+        let parent = elementStack.last
         elementStack.append(name)
         textStack.append("")
+
+        if xhtmlDepth > 0 {
+            xhtmlDepth += 1
+            if Self.xhtmlStructuralTags.contains(name) {
+                xhtmlBuffer += "<\(name)>"
+            }
+            return
+        }
+
+        if inItem,
+           (parent == "item" || parent == "entry"),
+           (name == "content" || name == "summary"),
+           attributeDict["type"]?.lowercased() == "xhtml" {
+            xhtmlTargetElement = name
+            xhtmlDepth = 1
+            xhtmlBuffer = ""
+            return
+        }
+
         switch name {
         case "rss", "feed", "rdf:rdf", "channel":
             sawFeedRoot = true
@@ -986,12 +1106,15 @@ private final class FeedXMLDelegate: NSObject, XMLParserDelegate {
             currentChaptersURL = nil
             currentEnclosureURL = nil
             currentLink = nil
+            xhtmlTargetElement = nil
+            xhtmlDepth = 0
+            xhtmlBuffer = ""
         case "enclosure":
-            if let url = attributeDict["url"].flatMap(URL.init(string:)) {
+            if inItem, let url = resolveURL(attributeDict["url"]) {
                 currentEnclosureURL = url
             }
         case "podcast:transcript":
-            if let url = attributeDict["url"].flatMap(URL.init(string:)) {
+            if inItem, let url = resolveURL(attributeDict["url"]) {
                 currentTranscripts.append(FeedTranscriptLink(
                     url: url,
                     type: attributeDict["type"],
@@ -1000,17 +1123,21 @@ private final class FeedXMLDelegate: NSObject, XMLParserDelegate {
                 ))
             }
         case "podcast:chapters":
-            if let url = attributeDict["url"].flatMap(URL.init(string:)) {
+            if inItem, let url = resolveURL(attributeDict["url"]) {
                 currentChaptersURL = url
             }
         case "link":
             // Atom carries the URL in href; RSS uses element text.
-            if let href = attributeDict["href"].flatMap(URL.init(string:)) {
+            if let href = resolveURL(attributeDict["href"]) {
                 let rel = (attributeDict["rel"] ?? "alternate").lowercased()
                 if rel == "enclosure" {
-                    currentEnclosureURL = href
+                    if inItem { currentEnclosureURL = href }
                 } else if rel == "alternate" {
-                    if inItem { currentLink = href } else { channelLink = href }
+                    if inItem {
+                        if currentLink == nil { currentLink = href }
+                    } else if channelLink == nil {
+                        channelLink = href
+                    }
                 }
             }
         default:
@@ -1019,13 +1146,21 @@ private final class FeedXMLDelegate: NSObject, XMLParserDelegate {
     }
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
+        if xhtmlDepth > 0 {
+            xhtmlBuffer += string
+            return
+        }
         guard !textStack.isEmpty else { return }
         textStack[textStack.count - 1] += string
     }
 
     func parser(_ parser: XMLParser, foundCDATA CDATABlock: Data) {
-        guard !textStack.isEmpty,
-              let string = String(data: CDATABlock, encoding: .utf8) else { return }
+        guard let string = String(data: CDATABlock, encoding: .utf8) else { return }
+        if xhtmlDepth > 0 {
+            xhtmlBuffer += string
+            return
+        }
+        guard !textStack.isEmpty else { return }
         textStack[textStack.count - 1] += string
     }
 
@@ -1041,6 +1176,22 @@ private final class FeedXMLDelegate: NSObject, XMLParserDelegate {
         let parent = elementStack.dropLast().last
         elementStack.removeLast()
 
+        if xhtmlDepth > 0 {
+            xhtmlDepth -= 1
+            if xhtmlDepth == 0 {
+                if let target = xhtmlTargetElement,
+                   current[target] == nil,
+                   !xhtmlBuffer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    current[target] = xhtmlBuffer
+                }
+                xhtmlTargetElement = nil
+                xhtmlBuffer = ""
+            } else if Self.xhtmlStructuralTags.contains(name), name != "br" {
+                xhtmlBuffer += "</\(name)>"
+            }
+            return
+        }
+
         if name == "item" || name == "entry" {
             finishEpisode()
             inItem = false
@@ -1049,16 +1200,18 @@ private final class FeedXMLDelegate: NSObject, XMLParserDelegate {
         guard !text.isEmpty else { return }
 
         if inItem {
+            guard parent == "item" || parent == "entry" else { return }
             // First value wins for repeated elements, except show notes
             // where the richest field is chosen at finish time.
             if current[name] == nil { current[name] = text }
             if name == "link", currentLink == nil {
-                currentLink = URL(string: text)
+                currentLink = resolveURL(text)
             }
         } else if parent == "channel" || parent == "feed" || parent == "rss" {
             if channelFields[name] == nil { channelFields[name] = text }
             switch name {
-            case "title": channelTitle = FeedTextCleaner.decodeEntities(text)
+            case "title":
+                if channelTitle == nil { channelTitle = FeedTextCleaner.decodeEntities(text) }
             case "itunes:author", "author", "managingeditor":
                 if channelAuthor == nil { channelAuthor = FeedTextCleaner.decodeEntities(text) }
             case "description", "subtitle", "itunes:summary":
@@ -1066,7 +1219,7 @@ private final class FeedXMLDelegate: NSObject, XMLParserDelegate {
                     channelDescription = FeedTextCleaner.plainText(fromHTML: text)
                 }
             case "link":
-                if channelLink == nil { channelLink = URL(string: text) }
+                if channelLink == nil { channelLink = resolveURL(text) }
             default:
                 break
             }
@@ -1087,7 +1240,7 @@ private final class FeedXMLDelegate: NSObject, XMLParserDelegate {
         episodes.append(FeedEpisode(
             id: guid + "|" + (dateRaw ?? ""),
             title: title,
-            publishedAt: dateRaw.flatMap(FeedImporter.parseFeedDate),
+            publishedAt: dateRaw.flatMap(dateParser.parse),
             showNotes: FeedTextCleaner.plainText(fromHTML: notesHTML),
             link: currentLink,
             enclosureURL: currentEnclosureURL,

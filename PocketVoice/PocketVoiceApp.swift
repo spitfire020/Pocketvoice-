@@ -77,6 +77,7 @@ final class AppState {
 
     var liveReaderResumeSentence = 0
     var liveReaderResumePaused = false
+    @ObservationIgnored var didHandleLaunchDeepLink = false
     private static let lastDocTextKey = "lastReaderText"
     private static let lastDocTitleKey = "lastReaderTitle"
     private static let lastDocSentenceKey = "lastReaderSentence"
@@ -117,6 +118,15 @@ final class AppState {
     /// when a document was resumed.
     @discardableResult
     func resumeLastDocumentIfNeeded(autoplay: Bool = false) -> Bool {
+        if !autoplay {
+            consumeSharedInbox()
+            guard !didHandleLaunchDeepLink,
+                  pendingExtractURL == nil,
+                  pendingSpeakText == nil,
+                  pendingAddAction == nil else {
+                return false
+            }
+        }
         let defaults = UserDefaults.standard
         // Crash-loop guard: if the previous auto-resume never finished
         // appearing, skip it once instead of relaunching into a crash.
@@ -167,51 +177,52 @@ final class AppState {
     // MARK: - Listening streak
 
     private static let listeningDaysKey = "listeningDays"
-
-    func recordListeningDay() {
+    private static let listeningSecondsKey = "listeningSecondsByDay"
+    private static let dayFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd"
-        let today = formatter.string(from: Date())
-        var days = UserDefaults.standard.stringArray(forKey: Self.listeningDaysKey) ?? []
-        if !days.contains(today) {
-            days.append(today)
-            UserDefaults.standard.set(Array(days.suffix(400)), forKey: Self.listeningDaysKey)
-        }
+        return formatter
+    }()
+
+    static func dayKey(for date: Date = Date()) -> String {
+        dayFormatter.string(from: date)
     }
 
-    var listeningDays: Set<String> {
-        Set(UserDefaults.standard.stringArray(forKey: Self.listeningDaysKey) ?? [])
+    private(set) var listeningDays: Set<String> = []
+    private(set) var listeningSecondsByDay: [String: Double] = [:]
+
+    func recordListeningDay(for date: Date = Date()) {
+        let day = Self.dayKey(for: date)
+        guard !listeningDays.contains(day) else { return }
+        listeningDays.insert(day)
+        let sorted = Array(listeningDays.sorted().suffix(400))
+        listeningDays = Set(sorted)
+        UserDefaults.standard.set(sorted, forKey: Self.listeningDaysKey)
     }
 
-    private static let listeningSecondsKey = "listeningSecondsByDay"
-
-    /// Real listened minutes for a yyyy-MM-dd day key (clip playback;
-    /// reader sessions record the day but not yet the minutes).
-    /// Accumulated listened minutes across all recorded days.
+    /// Real listened minutes across all recorded days (clip + live reader + background).
     var totalListeningMinutes: Double {
-        let dict = UserDefaults.standard.dictionary(forKey: Self.listeningSecondsKey) as? [String: Double] ?? [:]
-        return dict.values.reduce(0, +) / 60
+        listeningSecondsByDay.values.reduce(0, +) / 60
     }
 
     func listeningMinutes(onDayKey key: String) -> Double {
-        let dict = UserDefaults.standard.dictionary(forKey: Self.listeningSecondsKey) as? [String: Double] ?? [:]
-        return (dict[key] ?? 0) / 60
+        (listeningSecondsByDay[key] ?? 0) / 60
     }
 
-    private func addListeningSeconds(_ seconds: Double) {
-        guard seconds > 0, seconds <= 5 else { return }
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd"
-        let today = formatter.string(from: Date())
-        var dict = UserDefaults.standard.dictionary(forKey: Self.listeningSecondsKey) as? [String: Double] ?? [:]
-        dict[today, default: 0] += seconds
-        if dict.count > 400 {
-            for key in dict.keys.sorted().prefix(dict.count - 400) { dict.removeValue(forKey: key) }
+    func recordListeningSeconds(_ seconds: Double, on date: Date = Date()) {
+        guard seconds.isFinite, seconds > 0 else { return }
+        let clamped = min(seconds, 14_400)
+        let key = Self.dayKey(for: date)
+        listeningSecondsByDay[key, default: 0] += clamped
+        if listeningSecondsByDay.count > 400 {
+            for oldKey in listeningSecondsByDay.keys.sorted().prefix(listeningSecondsByDay.count - 400) {
+                listeningSecondsByDay.removeValue(forKey: oldKey)
+            }
         }
-        UserDefaults.standard.set(dict, forKey: Self.listeningSecondsKey)
+        UserDefaults.standard.set(listeningSecondsByDay, forKey: Self.listeningSecondsKey)
+        recordListeningDay(for: date)
     }
 
-    @ObservationIgnored private var lastPositionByKey: [String: TimeInterval] = [:]
     /// Populated by `pocketvoice://extract?url=...` deep links (e.g. Share Extension / Shortcuts).
     var pendingExtractURL: String?
     /// Populated by `pocketvoice://speak?text=...` deep links or Safari DOM extraction.
@@ -260,6 +271,8 @@ final class AppState {
         selectedVoiceKey = UserDefaults.standard.string(forKey: Self.selectedVoiceDefaultsKey)
             ?? PresetVoices.defaultVoice.presetID
             ?? "alba"
+        listeningDays = Set(UserDefaults.standard.stringArray(forKey: Self.listeningDaysKey) ?? [])
+        listeningSecondsByDay = UserDefaults.standard.dictionary(forKey: Self.listeningSecondsKey) as? [String: Double] ?? [:]
 
         engine.pronunciationTransform = { [weak self] in self?.pronunciationStore.apply(to: $0) ?? $0 }
         // Every reader stop path (mini-player, Stop and close, clip
@@ -267,6 +280,12 @@ final class AppState {
         // releases the lock-screen remote commands back to AudioPlayer.
         liveReader.onStop = { [weak self] in
             self?.player.readerRemoteHandler = nil
+        }
+        liveReader.onListeningSeconds = { [weak self] seconds in
+            self?.recordListeningSeconds(seconds)
+        }
+        player.onListeningSeconds = { [weak self] seconds in
+            self?.recordListeningSeconds(seconds)
         }
         player.onWillStartPlayback = { [weak self] in
             guard let self else { return }
@@ -297,10 +316,6 @@ final class AppState {
         // throttling periodic updates to avoid rewriting clips.json every second.
         player.onPositionUpdate = { [weak self] key, position, force in
             guard let self else { return }
-            if let last = self.lastPositionByKey[key] {
-                self.addListeningSeconds(position - last)
-            }
-            self.lastPositionByKey[key] = position
             guard let uuid = UUID(uuidString: key) else { return }
             let lastSaved = self.lastSavedPositions[uuid]
             let existing = self.libraryStore.clips.first(where: { $0.id == uuid })
@@ -479,8 +494,10 @@ final class AppState {
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             return
         }
+        didHandleLaunchDeepLink = true
         let host = url.host?.lowercased() ?? ""
         if host == "tab" {
+            if !liveReader.isPlaying { presentLiveReader = false }
             // pocketvoice://tab/<speak|library|add|stats|about|clone|voices>
             // (CI screenshots, Shortcuts, widgets).
             switch url.pathComponents.dropFirst().first?.lowercased() {
@@ -494,14 +511,17 @@ final class AppState {
             default: break
             }
         } else if host == "inbox" {
+            if !liveReader.isPlaying { presentLiveReader = false }
             consumeSharedInbox()
             selectedTab = .speak
         } else if host == "extract",
                   let raw = components.queryItems?.first(where: { $0.name == "url" })?.value,
                   !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if !liveReader.isPlaying { presentLiveReader = false }
             pendingExtractURL = raw
             selectedTab = .speak
         } else if host == "speak" {
+            if !liveReader.isPlaying { presentLiveReader = false }
             if let raw = components.queryItems?.first(where: { $0.name == "text" })?.value,
                !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 pendingSpeakText = raw

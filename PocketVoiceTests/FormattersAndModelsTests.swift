@@ -448,4 +448,36 @@ final class SprintBReaderTests: XCTestCase {
         }
         XCTAssertEqual(store.phrases.count, before.count)
     }
+
+    @MainActor
+    func testAppStateRecordListeningSecondsUpdatesReactiveStats() {
+        let defaults = UserDefaults.standard
+        let oldDays = defaults.object(forKey: "listeningDays")
+        let oldSeconds = defaults.object(forKey: "listeningSecondsByDay")
+        defer {
+            if let oldDays { defaults.set(oldDays, forKey: "listeningDays") } else { defaults.removeObject(forKey: "listeningDays") }
+            if let oldSeconds { defaults.set(oldSeconds, forKey: "listeningSecondsByDay") } else { defaults.removeObject(forKey: "listeningSecondsByDay") }
+        }
+        defaults.removeObject(forKey: "listeningDays")
+        defaults.removeObject(forKey: "listeningSecondsByDay")
+
+        let state = AppState()
+        let day = Date(timeIntervalSince1970: 1_766_000_000)
+        let key = AppState.dayKey(for: day)
+        XCTAssertEqual(state.totalListeningMinutes, 0, accuracy: 0.001)
+        XCTAssertFalse(state.listeningDays.contains(key))
+
+        state.recordListeningSeconds(600, on: day)
+        state.recordListeningSeconds(-5, on: day)
+        state.recordListeningSeconds(.nan, on: day)
+        state.recordListeningSeconds(.infinity, on: day)
+
+        XCTAssertTrue(state.listeningDays.contains(key))
+        XCTAssertEqual(state.listeningMinutes(onDayKey: key), 10.0, accuracy: 0.001)
+        XCTAssertEqual(state.totalListeningMinutes, 10.0, accuracy: 0.001)
+
+        // Upper clamp (4 hours = 14,400 seconds = 240 min).
+        state.recordListeningSeconds(50_000, on: day)
+        XCTAssertEqual(state.listeningMinutes(onDayKey: key), 250.0, accuracy: 0.001)
+    }
 }

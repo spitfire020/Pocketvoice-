@@ -11,7 +11,6 @@ struct SpeakView: View {
     @State private var text = ""
     @State private var urlText = ""
     @State private var showURLField = false
-    @State private var showControlsSheet = false
     @State private var isExtracting = false
     @State private var extractTask: Task<Void, Never>?
     @State private var activeExtractID: UUID?
@@ -50,18 +49,39 @@ struct SpeakView: View {
     @State private var isImportingDocument = false
     @State private var importTask: Task<Void, Never>?
     @State private var activeImportID: UUID?
-    @FocusState private var isKeyboardFocused: Bool
+    @FocusState private var focusedField: SpeakFocusField?
     @AppStorage("streamWhileGenerating") private var streamWhileGenerating = true
     @AppStorage("voiceSpeed") private var voiceSpeed = 1.0
     @AppStorage("voicePitch") private var voicePitch = 0.0
     @AppStorage("dialogueMode") private var dialogueMode = false
     @AppStorage("dialogueVoiceKey") private var dialogueVoiceKey = ""
     @AppStorage("voicePolishPreset") private var voicePolishRaw = VoicePolishPreset.natural.rawValue
-    @State private var showFeedImport = false
-    @State private var feedImportInitialURL: String?
+    private enum ActiveSheet: Identifiable {
+        case controls
+        case feedImport(initialURL: String?)
+        case documentScan
+
+        var id: String {
+            switch self {
+            case .controls: return "controls"
+            case .feedImport(let url): return "feedImport-\(url ?? "")"
+            case .documentScan: return "documentScan"
+            }
+        }
+    }
+    private struct GenerationSignature: Equatable {
+        let text: String
+        let voiceKey: String
+        let secondVoiceKey: String
+        let speed: Double
+        let pitch: Double
+        let dialogue: Bool
+        let expressiveness: TTSEngine.Expressiveness
+    }
+    @State private var activeSheet: ActiveSheet?
+    @State private var generatedSignature: GenerationSignature?
     @State private var subtitleImportOnly = false
     @State private var showYouTubeHelp = false
-    @State private var isScanningDocument = false
     @State private var isScanProcessing = false
     @State private var shareAutoListen = false
 
@@ -98,11 +118,27 @@ struct SpeakView: View {
         !voiceControls.isDefault || dialogueMode || SpeechMarkup.containsMarkup(trimmedText)
     }
 
+    private var currentGenerationSignature: GenerationSignature {
+        GenerationSignature(
+            text: trimmedText,
+            voiceKey: voiceKey(for: appState.selectedVoice),
+            secondVoiceKey: dialogueMode ? voiceKey(for: resolvedDialogueVoice) : "",
+            speed: voiceSpeed,
+            pitch: voicePitch,
+            dialogue: dialogueMode,
+            expressiveness: appState.engine.expressiveness
+        )
+    }
+
+    private var isResultMatchingCurrentInputs: Bool {
+        generatedURL != nil && generatedSignature == currentGenerationSignature
+    }
+
     private var shouldShowStickyGenerateBar: Bool {
         if isGenerating { return true }
         guard !trimmedText.isEmpty else { return false }
-        // Step out of the way when the generated clip matches the editor so NowPlayingBar doesn't stack.
-        if generatedURL != nil && trimmedText == generatedText {
+        // Step out of the way when the generated clip matches all current inputs so NowPlayingBar doesn't stack.
+        if isResultMatchingCurrentInputs {
             return false
         }
         return true
@@ -367,14 +403,14 @@ struct SpeakView: View {
     private var editorCard: some View {
         SpeakEditorCard(
             text: $text,
-            isKeyboardFocused: $isKeyboardFocused,
+            focusedField: $focusedField,
             wordCountSummary: wordCountSummary,
             activeSourceTitle: activeSourceTitle,
             activeSourceDomain: activeSourceDomain,
             hasExtractedSource: extractedSource != nil,
             isExtracting: isExtracting,
             isImportingDocument: isImportingDocument,
-            isResultMatchingText: generatedURL != nil && trimmedText == generatedText,
+            isResultMatchingText: isResultMatchingCurrentInputs,
             maxCharacters: maxCharacters,
             starterPrompts: starterPrompts,
             onPaste: { pasteFromClipboard() },
@@ -383,14 +419,13 @@ struct SpeakView: View {
                 isImportingText = true
             },
             onOpenFeedImport: {
-                feedImportInitialURL = nil
-                showFeedImport = true
+                activeSheet = .feedImport(initialURL: nil)
             },
             onOpenSubtitleImporter: {
                 subtitleImportOnly = true
                 isImportingText = true
             },
-            onOpenScanner: { isScanningDocument = true },
+            onOpenScanner: { activeSheet = .documentScan },
             onShowURLField: { withAnimation { showURLField = true } },
             onToggleURLField: { withAnimation { showURLField.toggle() } },
             onClear: { clearDraftWithUndo() },
@@ -425,7 +460,7 @@ struct SpeakView: View {
         if showURLField {
             SpeakURLCard(
                 urlText: $urlText,
-                isKeyboardFocused: $isKeyboardFocused,
+                focusedField: $focusedField,
                 isExtracting: isExtracting,
                 onClose: { withAnimation { showURLField = false } },
                 onExtract: { startExtraction(from: urlText) }
@@ -543,7 +578,7 @@ struct SpeakView: View {
             .toolbar {
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
-                    Button("Done") { isKeyboardFocused = false }
+                    Button("Done") { focusedField = nil }
                 }
             }
     }
@@ -560,7 +595,7 @@ struct SpeakView: View {
             canGenerate: !trimmedText.isEmpty && text.count <= maxCharacters,
             onCancel: { generationTask?.cancel() },
             onGenerate: {
-                isKeyboardFocused = false
+                focusedField = nil
                 startGeneration()
             }
         )
@@ -570,8 +605,8 @@ struct SpeakView: View {
         _ content: Content
     ) -> some View {
         content
-            .sheet(isPresented: $showControlsSheet) {
-                controlsSheet
+            .sheet(item: $activeSheet) { sheet in
+                sheetContent(for: sheet)
             }
             // One fileImporter, two modes: a second fileImporter
             // modifier on the same view can shadow the first.
@@ -582,14 +617,14 @@ struct SpeakView: View {
             ) { result in
                 handleTextImport(result)
             }
-            .sheet(isPresented: $showFeedImport) {
-                feedImportSheet
-            }
             .alert("YouTube link", isPresented: $showYouTubeHelp) {
                 Button("Paste transcript") { pasteFromClipboard() }
                 Button("Import .srt / .vtt file") {
-                    subtitleImportOnly = true
-                    isImportingText = true
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 150_000_000)
+                        subtitleImportOnly = true
+                        isImportingText = true
+                    }
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
@@ -598,9 +633,18 @@ struct SpeakView: View {
                     + "… → Open transcript) and paste it here, or import a subtitle "
                     + "(.srt/.vtt) file you already have.")
             }
-            .sheet(isPresented: $isScanningDocument) {
-                documentScanSheet
-            }
+    }
+
+    @ViewBuilder
+    private func sheetContent(for sheet: ActiveSheet) -> some View {
+        switch sheet {
+        case .controls:
+            controlsSheet
+        case .feedImport(let initialURL):
+            feedImportSheet(initialURL: initialURL)
+        case .documentScan:
+            documentScanSheet
+        }
     }
 
     private var controlsSheet: some View {
@@ -636,8 +680,8 @@ struct SpeakView: View {
             ] + DocumentImporter.epubContentTypes
     }
 
-    private var feedImportSheet: some View {
-        FeedImportSheet(initialURL: feedImportInitialURL) { imported in
+    private func feedImportSheet(initialURL: String?) -> some View {
+        FeedImportSheet(initialURL: initialURL) { imported in
             applyImportedText(imported)
         }
         .presentationDetents([.medium, .large])
@@ -654,18 +698,18 @@ struct SpeakView: View {
                 isImportingDocument = true
             },
             onImported: { imported in
-                isScanningDocument = false
+                activeSheet = nil
                 isScanProcessing = false
                 isImportingDocument = false
                 applyImportedText(imported)
             },
             onCancel: {
-                isScanningDocument = false
+                activeSheet = nil
                 isScanProcessing = false
                 isImportingDocument = false
             },
             onError: { message in
-                isScanningDocument = false
+                activeSheet = nil
                 isScanProcessing = false
                 isImportingDocument = false
                 retryAction = nil
@@ -726,7 +770,12 @@ struct SpeakView: View {
     }
 
     private func handleTextChange(_ newValue: String) {
-        if let source = extractedSource, newValue != source.text {
+        if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            extractedSource = nil
+            importedTitle = nil
+            importedSourceURL = nil
+            shareAutoListen = false
+        } else if let source = extractedSource, newValue != source.text {
             // Keep article metadata with the edited draft.
             importedTitle = source.title
             importedSourceURL = source.sourceURL.absoluteString
@@ -804,54 +853,59 @@ struct SpeakView: View {
 
     private var shareAutoListenBar: some View {
         Card(style: .hero, padding: 14) {
-            HStack(spacing: 12) {
-                Image(systemName: "square.and.arrow.down")
-                    .font(.title3)
-                    .foregroundStyle(Theme.textSecondary)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(isExtracting ? "Extracting shared link…" : "Shared article ready")
-                        .font(.headline).foregroundStyle(Theme.textPrimary)
-                    Text(activeSourceTitle ?? "Listen now, or keep editing below.")
-                        .font(.caption).foregroundStyle(Theme.textSecondary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 0)
-                if undoDraft != nil {
-                    Button("Undo") { restoreUndoDraft() }
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Theme.textPrimary)
-                        .frame(minWidth: 44, minHeight: Theme.minTouchTarget)
-                        .accessibilityLabel("Undo share import and restore previous draft")
-                }
-                Button {
-                    shareAutoListen = false
-                    isKeyboardFocused = false
-                    startGeneration()
-                } label: {
-                    Label("Listen", systemImage: "play.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Theme.onAccent)
-                        .padding(.horizontal, 14)
-                        .frame(minHeight: Theme.minTouchTarget)
-                        .background(Theme.accentColor, in: Capsule())
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(PressableButtonStyle())
-                .disabled(isExtracting || trimmedText.isEmpty)
-                .opacity(isExtracting || trimmedText.isEmpty ? 0.5 : 1)
-                .accessibilityLabel("Listen to shared article now")
-                Button {
-                    shareAutoListen = false
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.caption.weight(.semibold))
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "square.and.arrow.down")
+                        .font(.title3)
                         .foregroundStyle(Theme.textSecondary)
-                        .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
-                        .contentShape(Rectangle())
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(isExtracting ? "Extracting shared link…" : "Shared article ready")
+                            .font(.headline).foregroundStyle(Theme.textPrimary)
+                        Text(activeSourceTitle ?? "Listen now, or keep editing below.")
+                            .font(.caption).foregroundStyle(Theme.textSecondary)
+                            .lineLimit(2)
+                    }
+                    Spacer(minLength: 0)
+                    Button {
+                        shareAutoListen = false
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.textSecondary)
+                            .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss shared article bar")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Dismiss shared article bar")
+                HStack(spacing: 10) {
+                    if undoDraft != nil {
+                        Button("Undo") { restoreUndoDraft() }
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                            .frame(minWidth: 44, minHeight: Theme.minTouchTarget)
+                            .accessibilityLabel("Undo share import and restore previous draft")
+                    }
+                    Spacer(minLength: 0)
+                    Button {
+                        shareAutoListen = false
+                        focusedField = nil
+                        startGeneration()
+                    } label: {
+                        Label("Listen", systemImage: "play.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Theme.onAccent)
+                            .padding(.horizontal, 16)
+                            .frame(minHeight: Theme.minTouchTarget)
+                            .background(Theme.accentColor, in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(PressableButtonStyle())
+                    .disabled(isExtracting || trimmedText.isEmpty)
+                    .opacity(isExtracting || trimmedText.isEmpty ? 0.5 : 1)
+                    .accessibilityLabel("Listen to shared article now")
+                }
             }
         }
     }
@@ -899,10 +953,9 @@ struct SpeakView: View {
         case .file:
             subtitleImportOnly = false
             isImportingText = true
-        case .scan: isScanningDocument = true
+        case .scan: activeSheet = .documentScan
         case .feed:
-            feedImportInitialURL = nil
-            showFeedImport = true
+            activeSheet = .feedImport(initialURL: nil)
         }
     }
 
@@ -974,7 +1027,7 @@ struct SpeakView: View {
             Spacer(minLength: 4)
 
             Button {
-                showControlsSheet = true
+                activeSheet = .controls
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "slider.horizontal.3")
@@ -1047,6 +1100,7 @@ struct SpeakView: View {
         clearGeneratedResult()
         undoDraft = nil
         undoClearTask?.cancel()
+        shareAutoListen = false
         withAnimation {
             text = prompt.text
             extractedSource = nil
@@ -1114,6 +1168,7 @@ struct SpeakView: View {
         // share (title/source kept, expiry enforced), not as raw text.
         switch ClipboardSharePayload.parse(rawPasted) {
         case .valid(let payload):
+            shareAutoListen = false
             if payload.isURLBody {
                 let url = payload.body.trimmingCharacters(in: .whitespacesAndNewlines)
                 urlText = url
@@ -1140,6 +1195,7 @@ struct SpeakView: View {
             errorMessage = "Clipboard is empty — copy some text or a link first."
             return
         }
+        shareAutoListen = false
         errorMessage = nil
         retryAction = nil
         noticeMessage = nil
@@ -1299,6 +1355,7 @@ struct SpeakView: View {
         clearGeneratedResult()
         undoDraft = nil
         undoClearTask?.cancel()
+        shareAutoListen = false
         let capped = imported.capped(at: maxCharacters)
         let added = autoAddToLibrary(
             text: capped.text,
@@ -1369,12 +1426,14 @@ struct SpeakView: View {
         switch FeedImporter.classify(raw) {
         case .youtube:
             cancelExtraction()
+            shareAutoListen = false
             errorMessage = nil
             retryAction = nil
             showYouTubeHelp = true
             return
         case .spotify:
             cancelExtraction()
+            shareAutoListen = false
             retryAction = nil
             errorMessage = "Spotify doesn't publish podcast RSS feeds or transcripts for other apps, "
                 + "so PocketVoice can't read that link. Paste the podcast's RSS feed URL or its "
@@ -1382,11 +1441,11 @@ struct SpeakView: View {
             return
         case .feed, .applePodcasts:
             cancelExtraction()
+            shareAutoListen = false
             errorMessage = nil
             retryAction = nil
-            feedImportInitialURL = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             showURLField = false
-            showFeedImport = true
+            activeSheet = .feedImport(initialURL: raw.trimmingCharacters(in: .whitespacesAndNewlines))
             return
         case .article, .invalid:
             break
@@ -1437,6 +1496,7 @@ struct SpeakView: View {
                 return
             } catch {
                 guard !Task.isCancelled, activeExtractID == extractID else { return }
+                shareAutoListen = false
                 // Not HTML often means the link is really a feed whose
                 // URL gave no hint (opaque podcast-host URLs). Try it as
                 // a feed before reporting the extraction failure.
@@ -1446,9 +1506,8 @@ struct SpeakView: View {
                    let feed = try? await FeedImporter().loadFeed(from: url) {
                     guard !Task.isCancelled, activeExtractID == extractID else { return }
                     noticeMessage = "\(feed.title) is a podcast/RSS feed — pick an episode to import."
-                    feedImportInitialURL = url.absoluteString
                     showURLField = false
-                    showFeedImport = true
+                    activeSheet = .feedImport(initialURL: url.absoluteString)
                     return
                 }
                 if let extractionError = error as? ArticleExtractionError {
@@ -1493,6 +1552,7 @@ struct SpeakView: View {
     }
 
     private func startGeneration() {
+        shareAutoListen = false
         // Live mode is the sentence-level reader player: tap-to-seek,
         // highlighting from played position, settings apply to unplayed
         // sentences. Non-live generation keeps the batch path (Save/Share).
@@ -1501,7 +1561,7 @@ struct SpeakView: View {
         // pauses, so it cannot honour them (matches generate()'s
         // wantsStream and the "Generate" button label).
         if streamWhileGenerating && !usesVoiceControls {
-            isKeyboardFocused = false
+            focusedField = nil
             generationTask?.cancel()
             appState.liveStream.stop()
             errorMessage = nil
@@ -1552,6 +1612,7 @@ struct SpeakView: View {
             }
         }
         generatedURL = nil
+        generatedSignature = nil
         appState.activeSpeakURL = nil
         generatedText = ""
         generatedVoiceName = ""
@@ -1684,6 +1745,7 @@ struct SpeakView: View {
         generationProgress = nil
         chunkProgress = nil
         let inputText = trimmedText
+        let runSignature = currentGenerationSignature
         activeGenerationText = inputText
         let voice = appState.selectedVoice
         let secondVoice = resolvedDialogueVoice
@@ -1807,6 +1869,7 @@ struct SpeakView: View {
             let existingClipID = savedClipID
             clearGeneratedResult(stopLiveStream: !didStartStream)
             generatedURL = url
+            generatedSignature = runSignature
             BackgroundGeneration.shared.finish(success: true)
             appState.activeSpeakURL = url
             generatedText = inputText
@@ -1855,8 +1918,10 @@ struct SpeakView: View {
                 try? FileManager.default.removeItem(at: fileURL)
             }
             let existingClipID = savedClipID
+            let savedSignature = currentGenerationSignature
             clearGeneratedResult()
             generatedURL = url
+            generatedSignature = savedSignature
             appState.activeSpeakURL = url
             generatedText = trimmedText
             generatedVoiceName = appState.selectedVoice.name
@@ -2036,7 +2101,7 @@ private struct ResumeDocumentCard: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("CONTINUE READING")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(Theme.accentColor)
+                        .foregroundStyle(Theme.accentText)
                     Text(title)
                         .font(Theme.headlineFont)
                         .foregroundStyle(Theme.textPrimary)
@@ -2093,7 +2158,7 @@ private struct ContinueClipCard: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(isResumable ? "CONTINUE READING" : "LISTEN AGAIN")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(Theme.accentColor)
+                    .foregroundStyle(Theme.accentText)
                 Text(clip.displayTitle)
                     .font(Theme.headlineFont)
                     .foregroundStyle(Theme.textPrimary)

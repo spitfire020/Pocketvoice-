@@ -25,6 +25,9 @@ struct AboutView: View {
     @AppStorage("iCloudLastSync") private var iCloudLastSync: Double = 0
     @State private var iCloudStatus: String?
     @State private var iCloudSyncing = false
+    @State private var iCloudContainerURL: URL?
+    @State private var iCloudChecked = false
+    @State private var pendingPrecision: TTSEngine.ModelPrecision?
 
     private static let autoCopyKey = "autoCopySharedText"
 
@@ -65,13 +68,50 @@ struct AboutView: View {
                 autoCopySharedText = Self.readAutoCopyPreference()
                 Task { await refreshStorage() }
             }
+            .task {
+                let container = await Task.detached(priority: .utility) {
+                    FileManager.default.url(forUbiquityContainerIdentifier: nil)
+                }.value
+                iCloudContainerURL = container
+                iCloudChecked = true
+            }
             .onDisappear {
                 previewTask?.cancel()
                 previewTask = nil
                 previewingID = nil
             }
+            .onChange(of: appState.selectedTab) { _, tab in
+                if tab == .about {
+                    autoCopySharedText = Self.readAutoCopyPreference()
+                    Task { await refreshStorage() }
+                }
+            }
             .onChange(of: appState.voiceStore.clonedVoices.count) { _, _ in
                 Task { await refreshStorage() }
+            }
+            .onChange(of: appState.libraryStore.downloadedBytes) { _, _ in
+                Task { await refreshStorage() }
+            }
+            .confirmationDialog(
+                "Switch speech model?",
+                isPresented: Binding(
+                    get: { pendingPrecision != nil },
+                    set: { if !$0 { pendingPrecision = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                if let precision = pendingPrecision {
+                    Button("Switch model (~\(precision.approximateMB) MB)") {
+                        pendingPrecision = nil
+                        Self.clearVoicePreviewsCache()
+                        Task { await appState.engine.setPrecision(precision) }
+                    }
+                }
+                Button("Cancel", role: .cancel) { pendingPrecision = nil }
+            } message: {
+                if let precision = pendingPrecision {
+                    Text("Switching to \(precision.title) downloads approximately \(precision.approximateMB) MB if not already cached on this device.")
+                }
             }
         }
     }
@@ -173,24 +213,24 @@ struct AboutView: View {
     /// entitlement (paid Apple Developer Program); under free sideload
     /// signing the ubiquity container is unavailable and this degrades
     /// to an explanatory status instead of failing.
-    private var iCloudContainer: URL? {
-        FileManager.default.url(forUbiquityContainerIdentifier: nil)
-    }
-
     private var iCloudSyncCard: some View {
         Card(style: .standard) {
             VStack(alignment: .leading, spacing: 12) {
                 SectionTitle(
-                    title: "iCloud sync",
-                    subtitle: "Sync library, cloned voices, bookmarks, and dictionary across your devices."
+                    title: "iCloud backup",
+                    subtitle: "Back up library, cloned voices, bookmarks, and dictionary to iCloud Drive."
                 )
-                Toggle("Sync with iCloud", isOn: $iCloudSyncEnabled)
-                    .disabled(iCloudContainer == nil)
+                Toggle("Back up to iCloud", isOn: $iCloudSyncEnabled)
+                    .disabled(!iCloudChecked || iCloudContainerURL == nil)
                     .tint(Theme.accentColor)
                     .onChange(of: iCloudSyncEnabled) { _, enabled in
                         if enabled { Task { await runICloudSync() } }
                     }
-                if iCloudContainer == nil {
+                if !iCloudChecked {
+                    Label("Checking iCloud availability…", systemImage: "icloud")
+                        .font(.caption)
+                        .foregroundStyle(Theme.textSecondary)
+                } else if iCloudContainerURL == nil {
                     Label("iCloud isn't available in this build. It needs the paid Apple Developer Program iCloud entitlement; free sideload signing can't provision it. Your data stays on this iPhone.",
                           systemImage: "icloud.slash")
                         .font(.caption)
@@ -203,14 +243,14 @@ struct AboutView: View {
                             if iCloudSyncing {
                                 ProgressView().controlSize(.small)
                             } else {
-                                Label("Sync now", systemImage: "arrow.triangle.2.circlepath.icloud")
+                                Label("Back up now", systemImage: "arrow.triangle.2.circlepath.icloud")
                             }
                         }
                         .buttonStyle(.bordered)
                         .disabled(iCloudSyncing || !iCloudSyncEnabled)
                         Spacer()
                         if iCloudLastSync > 0 {
-                            Text("Last synced \(Date(timeIntervalSince1970: iCloudLastSync).formatted(date: .abbreviated, time: .shortened))")
+                            Text("Last backed up \(Date(timeIntervalSince1970: iCloudLastSync).formatted(date: .abbreviated, time: .shortened))")
                                 .font(.caption)
                                 .foregroundStyle(Theme.textSecondary)
                         }
@@ -226,47 +266,79 @@ struct AboutView: View {
     }
 
     private func runICloudSync() async {
-        guard let container = iCloudContainer else {
+        guard let container = iCloudContainerURL else {
             iCloudStatus = "Unavailable: needs paid Developer iCloud entitlement."
             return
         }
         iCloudSyncing = true
         defer { iCloudSyncing = false }
-        let fm = FileManager.default
-        let remote = container.appendingPathComponent("Documents/PocketVoiceSync", isDirectory: true)
-        let sources: [(local: URL, name: String)] = [
-            (AppDirectories.library.appendingPathComponent("clips.json"), "clips.json"),
-            (AppDirectories.voices.appendingPathComponent("voices.json"), "voices.json"),
-            (AppDirectories.documents.appendingPathComponent("pronunciations.json"), "pronunciations.json"),
-            (AppDirectories.documents.appendingPathComponent("reader-bookmarks.json"), "reader-bookmarks.json"),
-        ]
-        do {
-            try fm.createDirectory(at: remote, withIntermediateDirectories: true)
-            var copied = 0
-            for source in sources where fm.fileExists(atPath: source.local.path) {
-                let dest = remote.appendingPathComponent(source.name)
-                if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
-                try fm.copyItem(at: source.local, to: dest)
-                copied += 1
-            }
-            // Audio + voice sample files, one folder each.
-            for (dir, name) in [(AppDirectories.library, "LibraryAudio"), (AppDirectories.voices, "VoiceFiles")] {
-                let destDir = remote.appendingPathComponent(name, isDirectory: true)
-                try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
-                for file in (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
-                where !file.lastPathComponent.hasPrefix(".")
-                    && ["wav", "m4a"].contains(file.pathExtension.lowercased()) {
-                    let dest = destDir.appendingPathComponent(file.lastPathComponent)
-                    if !fm.fileExists(atPath: dest.path) {
-                        try fm.copyItem(at: file, to: dest)
-                        copied += 1
+        let hasClips = !appState.libraryStore.clips.isEmpty
+        let hasVoices = !appState.voiceStore.clonedVoices.isEmpty
+        let hasPronunciations = !appState.pronunciationStore.entries.isEmpty
+        let libraryDir = AppDirectories.library
+        let voicesDir = AppDirectories.voices
+        let documentsDir = AppDirectories.documents
+        let result: Result<Int, Error> = await Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            let remote = container.appendingPathComponent("Documents/PocketVoiceSync", isDirectory: true)
+            let sources: [(local: URL, name: String, hasData: Bool)] = [
+                (libraryDir.appendingPathComponent("clips.json"), "clips.json", hasClips),
+                (voicesDir.appendingPathComponent("voices.json"), "voices.json", hasVoices),
+                (documentsDir.appendingPathComponent("pronunciations.json"), "pronunciations.json", hasPronunciations),
+                (documentsDir.appendingPathComponent("reader-bookmarks.json"), "reader-bookmarks.json", Self.hasNonEmptyBookmarksJSON(at: documentsDir.appendingPathComponent("reader-bookmarks.json"))),
+            ]
+            do {
+                try fm.createDirectory(at: remote, withIntermediateDirectories: true)
+                var copied = 0
+                for source in sources where fm.fileExists(atPath: source.local.path) {
+                    let dest = remote.appendingPathComponent(source.name)
+                    if !source.hasData && fm.fileExists(atPath: dest.path) {
+                        continue
+                    }
+                    let data = try Data(contentsOf: source.local)
+                    try data.write(to: dest, options: .atomic)
+                    copied += 1
+                }
+                // Audio + cloned voice data files (.bin), one folder each.
+                let folders: [(dir: URL, name: String, extensions: Set<String>)] = [
+                    (libraryDir, "LibraryAudio", ["wav", "m4a"]),
+                    (voicesDir, "VoiceFiles", ["wav", "m4a", "bin"]),
+                ]
+                for folder in folders {
+                    let destDir = remote.appendingPathComponent(folder.name, isDirectory: true)
+                    try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
+                    for file in (try? fm.contentsOfDirectory(at: folder.dir, includingPropertiesForKeys: nil)) ?? []
+                    where !file.lastPathComponent.hasPrefix(".")
+                        && folder.extensions.contains(file.pathExtension.lowercased()) {
+                        let dest = destDir.appendingPathComponent(file.lastPathComponent)
+                        if !fm.fileExists(atPath: dest.path) {
+                            try fm.copyItem(at: file, to: dest)
+                            copied += 1
+                        }
                     }
                 }
+                return .success(copied)
+            } catch {
+                return .failure(error)
             }
+        }.value
+        switch result {
+        case .success(let copied):
             iCloudLastSync = Date().timeIntervalSince1970
-            iCloudStatus = "Synced \(copied) item\(copied == 1 ? "" : "s") to iCloud."
-        } catch {
-            iCloudStatus = "Sync failed: \(error.localizedDescription)"
+            iCloudStatus = "Backed up \(copied) item\(copied == 1 ? "" : "s") to iCloud."
+        case .failure(let error):
+            iCloudStatus = "Backup failed: \(error.localizedDescription)"
+        }
+    }
+
+    private nonisolated static func hasNonEmptyBookmarksJSON(at url: URL) -> Bool {
+        guard let data = try? Data(contentsOf: url),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return false
+        }
+        return object.values.contains { value in
+            if let array = value as? [Any] { return !array.isEmpty }
+            return true
         }
     }
 
@@ -297,8 +369,9 @@ struct AboutView: View {
                         selection: Binding(
                             get: { appState.engine.precision },
                             set: { newValue in
-                                Self.clearVoicePreviewsCache()
-                                Task { await appState.engine.setPrecision(newValue) }
+                                if newValue != appState.engine.precision {
+                                    pendingPrecision = newValue
+                                }
                             }))
                     .disabled(appState.engine.modelState == .loading || appState.engine.modelState == .preparing)
                 }
@@ -404,6 +477,7 @@ struct AboutView: View {
 
     private var safariShareCard: some View {
         let accent = Theme.adaptiveAccent(for: colorScheme)
+        let hasAppGroup = AppGroupResolver.defaults != nil
         return Card {
             VStack(alignment: .leading, spacing: 10) {
                 SectionTitle(
@@ -411,8 +485,9 @@ struct AboutView: View {
                     subtitle: "Extracts rendered page text and title — never just a raw URL."
                 )
                 Toggle(isOn: Binding(
-                    get: { autoCopySharedText },
+                    get: { hasAppGroup ? autoCopySharedText : false },
                     set: { newValue in
+                        guard hasAppGroup else { return }
                         autoCopySharedText = newValue
                         Self.writeAutoCopyPreference(newValue)
                     }
@@ -421,6 +496,13 @@ struct AboutView: View {
                         .font(.subheadline)
                 }
                 .tint(accent)
+                .disabled(!hasAppGroup)
+                if !hasAppGroup {
+                    Label("Unavailable in this build: sharing this preference requires a provisioned App Group (paid Apple Developer signing).",
+                          systemImage: "info.circle")
+                        .font(.caption)
+                        .foregroundStyle(Theme.textSecondary)
+                }
                 Text("On iOS 18+, Share Extensions cannot force-open their app. PocketVoice posts a tappable notification when allowed. For 1-tap Safari launch, build a Shortcut: Get Details of Safari Web Page (Body) → PocketVoice: Read Text.")
                     .font(.caption)
                     .foregroundStyle(Theme.textSecondary)

@@ -80,6 +80,7 @@ final class AudioPlayer: NSObject {
     /// Called periodically with (key, position, force) so the library can persist
     /// resume positions. Wired up by AppState.
     @ObservationIgnored var onPositionUpdate: ((String, TimeInterval, Bool) -> Void)?
+    @ObservationIgnored var onListeningSeconds: ((Double) -> Void)?
     /// Called when a clip finishes playing naturally so completion state persists.
     @ObservationIgnored var onClipFinished: ((String) -> Void)?
     /// Called immediately before activating playback so live streaming stops cleanly.
@@ -120,6 +121,7 @@ final class AudioPlayer: NSObject {
     @ObservationIgnored private var engineGeneration = 0
     @ObservationIgnored private var suppressRateRestart = false
     @ObservationIgnored private var uiUpdatesPaused = false
+    @ObservationIgnored private var listeningAnchorDate: Date?
     var currentPlaybackTime: TimeInterval {
         playbackTime(atRate: playbackRate)
     }
@@ -369,6 +371,7 @@ final class AudioPlayer: NSObject {
             lastReportedSecond = -1
             updateSleepFade()
             if autoPlay {
+                beginListeningClock()
                 startProgressTimer()
             } else {
                 stopProgressTimer()
@@ -439,6 +442,7 @@ final class AudioPlayer: NSObject {
             updateSleepFade()
             if autoPlay {
                 node.play()
+                beginListeningClock()
                 startProgressTimer()
             } else {
                 stopProgressTimer()
@@ -454,6 +458,7 @@ final class AudioPlayer: NSObject {
     }
 
     private func clearPlaybackStateAfterFailure() {
+        flushListeningClock(keepRunning: false)
         stopEngine()
         player?.stop(); player = nil
         currentItem = nil
@@ -481,6 +486,7 @@ final class AudioPlayer: NSObject {
     }
 
     private func finishPlayback() {
+        flushListeningClock(keepRunning: false)
         if let key = playingKey {
             onPositionUpdate?(key, 0, true)
             onClipFinished?(key)
@@ -498,6 +504,7 @@ final class AudioPlayer: NSObject {
                 timePitch?.rate = playbackRate
                 updateSleepFade()
                 node.play(); engineStartedAt = Date(); isPlaying = true
+                beginListeningClock()
                 errorMessage = nil; startProgressTimer(); updateNowPlayingInfo()
             } catch { errorMessage = "Playback could not resume: \(error.localizedDescription)"; isPlaying = false }
             return
@@ -522,6 +529,7 @@ final class AudioPlayer: NSObject {
             }
             errorMessage = nil
             isPlaying = true
+            beginListeningClock()
             startProgressTimer()
             updateNowPlayingInfo()
         } catch {
@@ -531,6 +539,7 @@ final class AudioPlayer: NSObject {
     }
 
     func pause() {
+        flushListeningClock(keepRunning: false)
         if engine != nil {
             engineOffset = currentPlaybackTime; engineStartedAt = nil; engineNode?.pause()
             currentTime = engineOffset
@@ -543,6 +552,7 @@ final class AudioPlayer: NSObject {
     }
 
     func stop(persistPosition: Bool = true) {
+        flushListeningClock(keepRunning: false)
         if persistPosition {
             reportPosition(force: true)
         }
@@ -570,6 +580,7 @@ final class AudioPlayer: NSObject {
     }
 
     func seek(to time: TimeInterval) {
+        flushListeningClock(keepRunning: false)
         let safeTime = time.isFinite ? min(max(0, time), duration) : 0
         if engine != nil, let item = currentItem {
             if duration > 0, safeTime >= duration - 0.05 {
@@ -598,6 +609,7 @@ final class AudioPlayer: NSObject {
         guard let player else { return }
         player.currentTime = min(max(0, safeTime), player.duration)
         currentTime = player.currentTime
+        if isPlaying { beginListeningClock() }
         reportPosition(force: true)
         updateNowPlayingInfo()
     }
@@ -728,6 +740,7 @@ final class AudioPlayer: NSObject {
             stopProgressTimer()
         } else if player != nil || engine != nil {
             currentTime = currentPlaybackTime
+            flushListeningClock(keepRunning: isPlaying)
             updateSleepFade()
             if isPlaying {
                 startProgressTimer()
@@ -758,7 +771,29 @@ final class AudioPlayer: NSObject {
         reportPosition(force: true)
     }
 
+    private func beginListeningClock() {
+        if listeningAnchorDate == nil {
+            listeningAnchorDate = Date()
+        }
+    }
+
+    private func flushListeningClock(keepRunning: Bool) {
+        guard let anchor = listeningAnchorDate else { return }
+        let now = Date()
+        let elapsed = now.timeIntervalSince(anchor)
+        if keepRunning {
+            guard elapsed >= 1.0 else { return }
+            listeningAnchorDate = now
+        } else {
+            listeningAnchorDate = nil
+        }
+        if elapsed > 0 {
+            onListeningSeconds?(elapsed)
+        }
+    }
+
     private func reportPosition(force: Bool) {
+        flushListeningClock(keepRunning: isPlaying)
         guard let key = playingKey, player != nil || engine != nil else { return }
         let position = currentPlaybackTime
         let second = Int(position)
@@ -825,6 +860,7 @@ final class AudioPlayer: NSObject {
                 guard let self, let senderID, let engine = self.engine,
                       senderID == ObjectIdentifier(engine) else { return }
                 let savedPosition = self.currentPlaybackTime
+                self.flushListeningClock(keepRunning: false)
                 self.isPlaying = false
                 self.engineOffset = savedPosition
                 self.currentTime = savedPosition

@@ -38,11 +38,16 @@ struct SpeakStarterPrompt: Identifiable {
     ]
 }
 
+enum SpeakFocusField: Hashable {
+    case editor
+    case url
+}
+
 struct SpeakEditorCard: View {
     @Environment(\.colorScheme) private var colorScheme
 
     @Binding var text: String
-    var isKeyboardFocused: FocusState<Bool>.Binding
+    var focusedField: FocusState<SpeakFocusField?>.Binding
     var wordCountSummary: String
     var activeSourceTitle: String?
     var activeSourceDomain: String?
@@ -137,7 +142,7 @@ struct SpeakEditorCard: View {
                             .accessibilityHidden(true)
                     }
                     TextEditor(text: $text)
-                        .focused(isKeyboardFocused)
+                        .focused(focusedField, equals: .editor)
                         .font(.system(.body, design: .serif))
                         .foregroundStyle(Theme.textPrimary)
                         .tint(Theme.accentColor)
@@ -208,7 +213,7 @@ struct SpeakURLCard: View {
     @Environment(\.colorScheme) private var colorScheme
 
     @Binding var urlText: String
-    var isKeyboardFocused: FocusState<Bool>.Binding
+    var focusedField: FocusState<SpeakFocusField?>.Binding
     var isExtracting: Bool
     var onClose: () -> Void
     var onExtract: () -> Void
@@ -221,7 +226,10 @@ struct SpeakURLCard: View {
                     Label("Extract from URL", systemImage: "link")
                         .font(.subheadline.weight(.semibold))
                     Spacer()
-                    Button(action: onClose) {
+                    Button {
+                        focusedField.wrappedValue = nil
+                        onClose()
+                    } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(Theme.secondaryText(for: colorScheme))
                             .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
@@ -231,14 +239,14 @@ struct SpeakURLCard: View {
                 }
                 HStack(spacing: 10) {
                     TextField("https://example.com/article", text: $urlText)
-                        .focused(isKeyboardFocused)
+                        .focused(focusedField, equals: .url)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
                         .submitLabel(.go)
                         .onSubmit {
                             if !isExtracting && !urlText.trimmingCharacters(in: .whitespaces).isEmpty {
-                                isKeyboardFocused.wrappedValue = false
+                                focusedField.wrappedValue = nil
                                 onExtract()
                             }
                         }

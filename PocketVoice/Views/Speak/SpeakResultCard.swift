@@ -61,7 +61,14 @@ struct SpeakResultCard: View {
                         Slider(
                             value: Binding(
                                 get: { scrubPosition ?? appState.player.currentTime },
-                                set: { scrubPosition = $0 }
+                                set: { newValue in
+                                    if scrubActive {
+                                        scrubPosition = newValue
+                                    } else if isSpeakPreviewLoaded {
+                                        appState.player.seek(to: newValue)
+                                        scrubPosition = nil
+                                    }
+                                }
                             ),
                             in: 0...max(appState.player.duration, 1)
                         ) { editing in
@@ -77,6 +84,7 @@ struct SpeakResultCard: View {
                         }
                         .tint(accent)
                         .accessibilityLabel("Playback position")
+                        .accessibilityValue("\(PocketFormatters.time(scrubPosition ?? appState.player.currentTime)) of \(PocketFormatters.time(appState.player.duration))")
                         HStack {
                             Text(PocketFormatters.time(scrubPosition ?? appState.player.currentTime))
                             Spacer()
@@ -203,6 +211,7 @@ struct SpeakResultCard: View {
                     }
                     .buttonStyle(PressableButtonStyle())
                     .disabled(savedToLibrary || isSavingToLibrary)
+                    .accessibilityLabel(savedToLibrary ? "Saved to library" : isSavingToLibrary ? "Saving to library" : "Save to library")
 
                     ShareLink(item: url) {
                         resultTileLabel(
