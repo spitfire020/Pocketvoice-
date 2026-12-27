@@ -417,11 +417,7 @@ struct VoicePickerGrid: View {
             .accessibilityAddTraits(state == .selected ? [.isSelected] : [])
 
             Button {
-                if state == .selected && !isPlaying && !isLoading {
-                    handlePreview(voice)
-                } else {
-                    handlePreview(voice)
-                }
+                handlePreview(voice)
             } label: {
                 HStack(spacing: 4) {
                     if isLoading {

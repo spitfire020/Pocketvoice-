@@ -47,6 +47,7 @@ struct CloneView: View {
     @State private var lastCreatedVoice: VoiceProfile?
     @State private var isPreviewingCreatedVoice = false
     @State private var showRedoConfirm = false
+    @State private var wizardStep = 0
     @FocusState private var isKeyboardFocused: Bool
 
     private static let maxImportBytes = 500_000_000
@@ -87,13 +88,8 @@ struct CloneView: View {
 
     private var currentStep: Int {
         if lastCreatedVoice != nil { return 2 }
-        if sampleURL != nil {
-            if !voiceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasConsent || isCloning {
-                return 2
-            }
-            return 1
-        }
-        return 0
+        if sampleURL == nil || recorder.isRecording { return 0 }
+        return max(1, min(2, wizardStep))
     }
 
     private var isPreviewPlaying: Bool {
@@ -126,27 +122,24 @@ struct CloneView: View {
                         if showsActiveModelBanner {
                             ModelStatusView()
                         }
-                        sourceChoiceRow
 
                         if isExtractingImport {
                             extractingCard
-                        } else if sampleURL == nil || recorder.isRecording {
+                        } else if currentStep == 0 {
+                            sourceChoiceRow
                             recordCard
-                        }
-
-                        if sampleURL != nil && !recorder.isRecording {
-                            trimCard
-                            detailsCard
-                        } else if !isExtractingImport {
                             modelPrivacyHint
                             checklistCard
+                        } else if currentStep == 1 {
+                            trimCard
+                        } else if sampleURL != nil {
+                            detailsCard
                         }
                     }
                     .padding(.horizontal, Theme.screenMargin)
                     .padding(.top, replacingVoice != nil ? 16 : 8)
                     .padding(.bottom, 32)
-                    .animation(.spring(response: 0.35, dampingFraction: 0.85), value: sampleURL)
-                    .animation(.easeInOut(duration: 0.2), value: currentStep)
+                    .animation(.spring(response: 0.32, dampingFraction: 0.86), value: currentStep)
                     .animation(.easeInOut(duration: 0.2), value: isExtractingImport)
                 }
             }
@@ -240,34 +233,76 @@ struct CloneView: View {
     // MARK: - Header & Source Choice (Step 1)
 
     private var headerSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let trimmedEnd = min(sampleDuration ?? 0, trimStart + effectiveWindowDuration)
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                if replacingVoice != nil || horizontalSizeClass != .regular {
-                    Button {
-                        if recorder.isRecording {
-                            _ = recorder.stopRecording()
+                if currentStep == 0 {
+                    if replacingVoice != nil || horizontalSizeClass != .regular {
+                        Button {
+                            if recorder.isRecording {
+                                _ = recorder.stopRecording()
+                            }
+                            if replacingVoice != nil {
+                                dismiss()
+                            } else {
+                                appState.selectedTab = .voices
+                            }
+                        } label: {
+                            Text("Cancel")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Theme.accentText)
+                                .frame(minHeight: 36)
+                                .contentShape(Rectangle())
                         }
-                        if replacingVoice != nil {
-                            dismiss()
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Cancel voice cloning")
+                    }
+                } else {
+                    Button {
+                        if currentStep == 2 && lastCreatedVoice == nil {
+                            wizardStep = 1
+                        } else if lastCreatedVoice != nil {
+                            if let onCompleted, let lastCreatedVoice {
+                                onCompleted(lastCreatedVoice)
+                            } else if replacingVoice != nil {
+                                dismiss()
+                            } else {
+                                appState.selectedTab = .voices
+                            }
                         } else {
-                            appState.selectedTab = .voices
+                            showRedoConfirm = true
                         }
                     } label: {
-                        Text("Cancel")
+                        Text(lastCreatedVoice != nil ? "Done" : "Back")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(Theme.accentText)
                             .frame(minHeight: 36)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Cancel voice cloning")
+                    .accessibilityLabel(currentStep == 2 ? "Back to trim sample" : "Back to record or upload")
                 }
+
                 Spacer()
                 Text("STEP \(currentStep + 1) OF 3")
                     .font(.caption2.weight(.bold)).tracking(1.1)
                     .foregroundStyle(Theme.accentText)
                 Spacer()
-                if replacingVoice != nil || horizontalSizeClass != .regular {
+
+                if currentStep == 1 {
+                    Button {
+                        showRedoConfirm = true
+                    } label: {
+                        Text("Replace")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                            .frame(minHeight: 36)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isCloning)
+                    .accessibilityLabel("Replace sample")
+                } else {
                     Text("Cancel")
                         .font(.subheadline.weight(.semibold))
                         .hidden()
@@ -278,15 +313,32 @@ struct CloneView: View {
             StepIndicator(steps: ["Sample", "Trim", "Consent"], currentIndex: currentStep)
 
             VStack(alignment: .leading, spacing: 4) {
-                Text(replacingVoice != nil ? "Replace sample" : "Clone a voice")
-                    .font(.system(size: 30, weight: .semibold, design: .serif))
-                    .foregroundStyle(Theme.textPrimary)
-                    .accessibilityAddTraits(.isHeader)
-                Text(replacingVoice != nil
-                     ? "Swap in a clearer recording or upload without losing your voice name."
-                     : "Record 10 seconds or upload WAV, M4A, MP3, or MOV/MP4.")
-                    .font(.subheadline)
-                    .foregroundStyle(Theme.textSecondary)
+                switch currentStep {
+                case 1:
+                    Text("Check & trim sample")
+                        .font(.system(size: 30, weight: .semibold, design: .serif))
+                        .foregroundStyle(Theme.textPrimary)
+                        .accessibilityAddTraits(.isHeader)
+                    Text("\(sampleName.isEmpty ? "Reference sample" : sampleName) · \(PocketFormatters.time(trimStart))–\(PocketFormatters.time(trimmedEnd)) selected")
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1)
+                case 2:
+                    Text(lastCreatedVoice != nil ? "Voice ready" : "Name & confirm")
+                        .font(.system(size: 30, weight: .semibold, design: .serif))
+                        .foregroundStyle(Theme.textPrimary)
+                        .accessibilityAddTraits(.isHeader)
+                default:
+                    Text(replacingVoice != nil ? "Replace sample" : "Clone a voice")
+                        .font(.system(size: 30, weight: .semibold, design: .serif))
+                        .foregroundStyle(Theme.textPrimary)
+                        .accessibilityAddTraits(.isHeader)
+                    Text(replacingVoice != nil
+                         ? "Swap in a clearer recording or upload without losing your voice name."
+                         : "Record 10 seconds or upload WAV, M4A, MP3, or MOV/MP4.")
+                        .font(.subheadline)
+                        .foregroundStyle(Theme.textSecondary)
+                }
             }
         }
     }
@@ -488,97 +540,106 @@ struct CloneView: View {
                   let bestCandidate, bestCandidate.report.isUsable else { return false }
             return abs(bestCandidate.startSeconds - trimStart) > 0.4
         }()
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
 
-        return Card(style: .standard, padding: 16) {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(alignment: .firstTextBaseline) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(isImportedSample ? "TRIM UPLOADED SAMPLE" : "RECORDED SAMPLE")
-                            .font(.caption2.weight(.bold)).tracking(1.1)
-                            .foregroundStyle(Theme.accentText)
-                        Text(sampleName.isEmpty ? "Reference sample" : sampleName)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Theme.textPrimary)
-                            .lineLimit(1)
-                    }
-                    Spacer()
-                    Text("\(PocketFormatters.time(trimStart))–\(PocketFormatters.time(end))")
-                        .font(.caption.monospacedDigit().weight(.bold))
-                        .foregroundStyle(Theme.textPrimary)
-                }
-
-                CloneTrimWaveformView(
-                    bins: waveformBins,
-                    totalDuration: max(total, 0.1),
-                    windowStart: $trimStart,
-                    windowDuration: effectiveWindowDuration,
-                    highlightColor: isUsable ? Theme.accentColor : Theme.danger,
-                    onScrubEnded: { scheduleWindowAnalysis() }
-                )
-
-                if maxTrimStart > 0.1 {
-                    Slider(
-                        value: $trimStart,
-                        in: 0...maxTrimStart,
-                        onEditingChanged: { editing in
-                            if !editing { scheduleWindowAnalysis() }
-                        }
+        return VStack(alignment: .leading, spacing: 14) {
+            Card(style: .standard, padding: 14) {
+                VStack(alignment: .leading, spacing: 12) {
+                    CloneTrimWaveformView(
+                        bins: waveformBins,
+                        totalDuration: max(total, 0.1),
+                        windowStart: $trimStart,
+                        windowDuration: effectiveWindowDuration,
+                        highlightColor: isUsable ? Theme.accentColor : Theme.danger,
+                        onScrubEnded: { scheduleWindowAnalysis() }
                     )
-                    .tint(isUsable ? accent : Theme.danger)
-                    .accessibilityLabel("Sample start time")
-                    .accessibilityValue("\(PocketFormatters.time(trimStart)) to \(PocketFormatters.time(end))")
-                }
 
-                trimControlsRow(total: total, accent: accent)
-
-                if isAnalysing || isFindingCleanest {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text(isFindingCleanest ? "Finding the clearest stretch…" : "Checking selected window…")
-                            .font(.caption)
-                            .foregroundStyle(Theme.textSecondary)
+                    if maxTrimStart > 0.1 {
+                        Slider(
+                            value: $trimStart,
+                            in: 0...maxTrimStart,
+                            onEditingChanged: { editing in
+                                if !editing { scheduleWindowAnalysis() }
+                            }
+                        )
+                        .tint(isUsable ? accent : Theme.danger)
+                        .accessibilityLabel("Sample start time")
+                        .accessibilityValue("\(PocketFormatters.time(trimStart)) to \(PocketFormatters.time(end))")
                     }
-                } else if let quality {
-                    Label(quality.summary,
-                          systemImage: quality.isUsable ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(quality.isUsable ? success : Theme.danger)
-                }
 
-                if showRecovery, let bestCandidate {
-                    recoveryBanner(candidate: bestCandidate)
-                }
+                    trimControlsRow(total: total, accent: accent)
 
-                HStack(spacing: 10) {
                     Button {
                         Task { await toggleWindowPreview() }
                     } label: {
                         Label(isPreviewPlaying ? "Stop preview" : "Preview window",
                               systemImage: isPreviewPlaying ? "stop.fill" : "play.fill")
-                            .font(.caption.weight(.semibold))
+                            .font(.subheadline.weight(.semibold))
                             .foregroundStyle(Theme.textPrimary)
-                            .padding(.horizontal, 14)
-                            .frame(minHeight: Theme.minTouchTarget)
-                            .background(Theme.elevatedColor, in: Capsule())
-                            .contentShape(Capsule())
+                            .frame(maxWidth: .infinity, minHeight: 42)
+                            .background(Theme.elevatedColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.75))
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(PressableButtonStyle())
                     .disabled(isCloning || isExtractingImport)
-
-                    Spacer()
-
-                    Button {
-                        showRedoConfirm = true
-                    } label: {
-                        Label("Replace", systemImage: "arrow.counterclockwise")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Theme.accentText)
-                            .frame(minHeight: Theme.minTouchTarget)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(isCloning)
                 }
             }
+
+            if isAnalysing || isFindingCleanest {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(isFindingCleanest ? "Finding the clearest stretch…" : "Checking selected window…")
+                        .font(.caption)
+                        .foregroundStyle(Theme.textSecondary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Theme.elevatedColor, in: shape)
+                .overlay(shape.strokeBorder(Theme.hairline, lineWidth: 0.75))
+            } else if let quality {
+                let qaColor = quality.isUsable ? success : Theme.danger
+                HStack(spacing: 10) {
+                    Image(systemName: quality.isUsable ? "checkmark" : "exclamationmark.triangle.fill")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(qaColor)
+                    Text(quality.summary)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(qaColor)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .padding(12)
+                .background(qaColor.opacity(colorScheme == .dark ? 0.16 : 0.10), in: shape)
+                .overlay(shape.strokeBorder(qaColor.opacity(0.38), lineWidth: 0.9))
+            }
+
+            if showRecovery, let bestCandidate {
+                recoveryBanner(candidate: bestCandidate)
+            } else if let bestCandidate, bestCandidate.report.isUsable, total > effectiveWindowDuration + 0.3, abs(bestCandidate.startSeconds - trimStart) > 0.4 {
+                recoveryBanner(candidate: bestCandidate)
+            }
+
+            Button {
+                withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) {
+                    wizardStep = 2
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Text("Continue to name & consent")
+                        .font(.headline.weight(.semibold))
+                    Image(systemName: "arrow.right")
+                        .font(.subheadline.weight(.bold))
+                }
+                .foregroundStyle(Theme.backgroundColor)
+                .frame(maxWidth: .infinity, minHeight: 52)
+                .background(Theme.textPrimary, in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
+            }
+            .buttonStyle(PressableButtonStyle())
+            .disabled(!durationIsUsable || isAnalysing || isFindingCleanest || isExtractingImport)
+            .opacity((!durationIsUsable || isAnalysing) ? 0.5 : 1)
+            .padding(.top, 8)
         }
     }
 
@@ -596,11 +657,12 @@ struct CloneView: View {
                         scheduleWindowAnalysis()
                     } label: {
                         Text("\(Int(length)) s")
-                            .font(.caption.weight(.semibold).monospacedDigit())
-                            .foregroundStyle(isSelected ? Theme.onAccent : Theme.textPrimary)
+                            .font(.caption.weight(.bold).monospacedDigit())
+                            .foregroundStyle(isSelected ? Theme.backgroundColor : Theme.textPrimary)
                             .padding(.horizontal, 12)
-                            .frame(minHeight: 36)
-                            .background(isSelected ? accent : Theme.elevatedColor, in: Capsule())
+                            .frame(minHeight: 34)
+                            .background(isSelected ? Theme.textPrimary : Theme.elevatedColor, in: Capsule())
+                            .overlay(Capsule().strokeBorder(isSelected ? Color.clear : Theme.hairline, lineWidth: 0.75))
                             .opacity(isEnabled ? 1 : 0.4)
                     }
                     .buttonStyle(.plain)
@@ -611,13 +673,13 @@ struct CloneView: View {
                     Button {
                         Task { await pickClearestWindow() }
                     } label: {
-                        Label("Pick clearest \(Int(effectiveWindowDuration.rounded())) s", systemImage: "sparkles")
-                            .font(.caption.weight(.semibold))
+                        Label("Pick clearest", systemImage: "sparkles")
+                            .font(.caption.weight(.bold))
                             .foregroundStyle(Theme.accentText)
                             .padding(.horizontal, 12)
-                            .frame(minHeight: 36)
-                            .background(Theme.elevatedColor, in: Capsule())
-                            .overlay(Capsule().strokeBorder(accent.opacity(0.45), lineWidth: 0.8))
+                            .frame(minHeight: 34)
+                            .background(Theme.accentColor.opacity(colorScheme == .dark ? 0.18 : 0.12), in: Capsule())
+                            .overlay(Capsule().strokeBorder(Theme.accentColor.opacity(0.45), lineWidth: 0.75))
                     }
                     .buttonStyle(PressableButtonStyle())
                     .disabled(isFindingCleanest || isCloning)
@@ -627,32 +689,30 @@ struct CloneView: View {
     }
 
     private func recoveryBanner(candidate: CloneSafety.TrimCandidate) -> some View {
-        let shape = RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
-        let start = PocketFormatters.time(candidate.startSeconds)
-        let end = PocketFormatters.time(candidate.startSeconds + candidate.durationSeconds)
-        return VStack(alignment: .leading, spacing: 8) {
-            Text("We found a cleaner stretch in this file.")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(Theme.textPrimary)
-            Button {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        return HStack(spacing: 10) {
+            Text("Found a cleaner stretch in longer files")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(Theme.textSecondary)
+                .lineLimit(2)
+            Spacer(minLength: 4)
+            Button("Jump") {
                 withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
                     trimStart = min(candidate.startSeconds, maxTrimStart)
                     quality = candidate.report
                 }
-            } label: {
-                Label("Jump to clearest stretch (\(start)–\(end))", systemImage: "sparkles")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(Theme.onAccent)
-                    .padding(.horizontal, 12)
-                    .frame(minHeight: 38)
-                    .background(Theme.accentColor, in: Capsule())
             }
+            .font(.caption.weight(.bold))
+            .foregroundStyle(Theme.accentText)
+            .padding(.horizontal, 12)
+            .frame(minHeight: 32)
+            .background(Theme.accentColor.opacity(colorScheme == .dark ? 0.16 : 0.12), in: Capsule())
             .buttonStyle(PressableButtonStyle())
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(12)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
         .background(Theme.elevatedColor, in: shape)
-        .overlay(shape.strokeBorder(Theme.accentColor.opacity(0.35), lineWidth: 0.8))
+        .overlay(shape.strokeBorder(Theme.hairline, lineWidth: 0.75))
     }
 
     // MARK: - Details, Consent & Voice Ready (Step 3)
@@ -661,78 +721,92 @@ struct CloneView: View {
         let accent = Theme.adaptiveAccent(for: colorScheme)
         let success = Theme.success(for: colorScheme)
         let trimmedName = voiceName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let shape = RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
 
-        return Card(style: .hero) {
-            VStack(alignment: .leading, spacing: 14) {
-                SectionTitle(title: "Review & save")
-
-                HStack(spacing: 12) {
-                    VoiceAvatar(
-                        name: trimmedName,
-                        size: 46,
-                        isCloned: true,
-                        isPlaceholder: trimmedName.isEmpty
-                    )
-                    TextField("Name this voice (e.g. Alex)", text: $voiceName)
+        return VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 12) {
+                VoiceAvatar(
+                    name: trimmedName,
+                    size: 50,
+                    isCloned: true,
+                    isPlaceholder: trimmedName.isEmpty
+                )
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Voice name")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Theme.textSecondary)
+                    TextField("Alex", text: $voiceName)
                         .focused($isKeyboardFocused)
                         .submitLabel(.done)
                         .onSubmit { isKeyboardFocused = false }
                         .paperField()
                         .accessibilityLabel("Voice name")
                 }
+            }
 
-                Toggle(isOn: $makeDefaultVoice) {
-                    Text("Use as default narrator")
-                        .font(.subheadline.weight(.medium))
+            Toggle(isOn: $makeDefaultVoice) {
+                Text("Use as default narrator")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.textPrimary)
+            }
+            .tint(accent)
+            .disabled(isCloning)
+
+            Card(style: .standard, padding: 14) {
+                VStack(alignment: .leading, spacing: 12) {
+                    Label("REQUIRED PERMISSION", systemImage: "shield")
+                        .font(.caption2.weight(.bold)).tracking(1.1)
+                        .foregroundStyle(Theme.accentText)
+                    Text("“\(CloneSafety.consentPhrase)”")
+                        .font(.system(.subheadline, design: .serif).italic())
                         .foregroundStyle(Theme.textPrimary)
-                }
-                .tint(accent)
-                .disabled(isCloning)
-
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Please confirm: “\(CloneSafety.consentPhrase)”")
-                        .font(.caption)
-                        .foregroundStyle(Theme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
                     Toggle(isOn: $hasConsent) {
-                        Text("I confirm the consent statement above")
-                            .font(.subheadline.weight(.medium))
+                        Text("I confirm the statement above")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Theme.textPrimary)
                     }
-                    .tint(accent)
+                    .tint(hasConsent ? success : accent)
                     .disabled(isCloning)
                     .accessibilityLabel("Consent: this is my voice or I have permission to clone it")
                 }
-                .padding(12)
-                .background(Theme.palette.surface(for: .subtle, scheme: colorScheme), in: shape)
-                .overlay(
-                    shape.strokeBorder(
-                        hasConsent
-                            ? AnyShapeStyle(success.opacity(0.32))
-                            : AnyShapeStyle(Theme.hairlineBorder(for: .subtle, scheme: colorScheme)),
-                        lineWidth: 0.7
-                    )
+            }
+
+            Text("Exported WAV files include synthetic-voice metadata (LIST/INFO). Voice encoder downloads once on first clone.")
+                .font(.caption2)
+                .foregroundStyle(Theme.textSecondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity)
+
+            Button {
+                Task { await saveClone() }
+            } label: {
+                HStack(spacing: 8) {
+                    if isCloning { ProgressView().controlSize(.small).tint(Theme.onAccent) }
+                    Text(isCloning
+                         ? (replacingVoice != nil ? "Updating voice…" : "Cloning on-device…")
+                         : (replacingVoice != nil ? "Update voice sample" : "Create voice"))
+                        .font(.headline.weight(.bold))
+                }
+                .foregroundStyle(canSave ? Theme.onAccent : Theme.textSecondary)
+                .frame(maxWidth: .infinity, minHeight: 52)
+                .background(
+                    canSave ? Theme.accentColor : Theme.elevatedColor,
+                    in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
                 )
+            }
+            .buttonStyle(PressableButtonStyle())
+            .disabled(!canSave)
+            .padding(.top, 8)
 
-                PrimaryButton(
-                    title: isCloning
-                        ? (replacingVoice != nil ? "Updating voice…" : "Cloning on-device…")
-                        : (replacingVoice != nil ? "Update voice sample" : "Create voice"),
-                    systemImage: "person.wave.2.fill",
-                    isLoading: isCloning,
-                    isEnabled: canSave
-                ) {
-                    Task { await saveClone() }
-                }
-
-                if isCloning {
-                    Text("First clone downloads the voice encoder on-device — keep Pocket Reader open.")
-                        .font(.caption)
-                        .foregroundStyle(Theme.textSecondary)
-                } else if let reason = disabledReason {
-                    Text(reason)
-                        .font(.caption)
-                        .foregroundStyle(Theme.textSecondary)
-                }
+            if isCloning {
+                Text("First clone downloads the voice encoder on-device — keep Pocket Reader open.")
+                    .font(.caption)
+                    .foregroundStyle(Theme.textSecondary)
+            } else if let reason = disabledReason {
+                Text(reason)
+                    .font(.caption)
+                    .foregroundStyle(Theme.textSecondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
             }
         }
     }
@@ -879,6 +953,7 @@ struct CloneView: View {
         quality = nil
         isAnalysing = false
         lastCreatedVoice = nil
+        wizardStep = 0
         recorder.reset()
         if startRecording {
             sourceMode = .record
@@ -911,6 +986,7 @@ struct CloneView: View {
         quality = nil
         lastCreatedVoice = nil
         isAnalysing = true
+        wizardStep = 1
 
         let targetURL = url
         let windowLen = effectiveWindowDuration

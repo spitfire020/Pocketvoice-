@@ -83,40 +83,63 @@ struct PhraseBoardView: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 10) {
                 VoiceAvatar(name: appState.selectedVoice.name, size: 32, isCloned: appState.selectedVoice.isCloned)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Speaking as \(appState.selectedVoice.name)")
-                        .font(.system(.headline, design: .serif).weight(.bold))
-                        .foregroundStyle(Theme.textPrimary)
-                    Text("Tap a phrase to speak it, offline.")
-                        .font(.caption)
+                HStack(spacing: 3) {
+                    Text("Speaking as")
                         .foregroundStyle(Theme.textSecondary)
+                    Text(appState.selectedVoice.name)
+                        .fontWeight(.bold)
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1)
+                    Text("· offline")
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1)
                 }
+                .font(.subheadline)
                 Spacer()
                 Button {
                     showAddSheet = true
                 } label: {
                     Label("Add", systemImage: "plus")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Theme.backgroundColor)
-                        .padding(.horizontal, 16)
-                        .frame(minHeight: Theme.minTouchTarget)
-                        .background(Theme.textPrimary, in: Capsule())
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(Theme.onAccent)
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 36)
+                        .background(Theme.accentColor, in: Capsule())
                         .contentShape(Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PressableButtonStyle())
                 .accessibilityLabel("Add a phrase")
             }
 
             if !store.categories.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        QuickActionChip(title: "All", isActive: selectedCategory == nil) {
+                        Button {
                             selectedCategory = nil
+                        } label: {
+                            Text("All")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(selectedCategory == nil ? Theme.backgroundColor : Theme.textPrimary)
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: 34)
+                                .background(selectedCategory == nil ? Theme.textPrimary : Theme.elevatedColor, in: Capsule())
+                                .overlay(Capsule().strokeBorder(selectedCategory == nil ? Color.clear : Theme.hairline, lineWidth: 0.75))
                         }
+                        .buttonStyle(.plain)
                         ForEach(store.categories, id: \.self) { category in
-                            QuickActionChip(title: category, isActive: selectedCategory == category) {
-                                selectedCategory = (selectedCategory == category) ? nil : category
+                            let active = selectedCategory == category
+                            Button {
+                                selectedCategory = active ? nil : category
+                            } label: {
+                                Text(category)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(active ? Theme.backgroundColor : Theme.textPrimary)
+                                    .padding(.horizontal, 14)
+                                    .frame(minHeight: 34)
+                                    .background(active ? Theme.textPrimary : Theme.elevatedColor, in: Capsule())
+                                    .overlay(Capsule().strokeBorder(active ? Color.clear : Theme.hairline, lineWidth: 0.75))
                             }
+                            .buttonStyle(.plain)
                         }
                     }
                 }
@@ -126,17 +149,16 @@ struct PhraseBoardView: View {
                 ErrorBanner(message: errorMessage)
             }
             if visiblePhrases.isEmpty {
-                Card(style: .standard) {
-                    EmptyStateView(
-                        systemImage: "text.bubble",
-                        title: "No phrases here",
-                        message: "Save phrases you can speak with a single tap, offline.",
-                        actionTitle: selectedCategory == nil ? "Add a phrase" : "Show all phrases"
-                    ) {
-                        if selectedCategory == nil { showAddSheet = true }
-                        else { selectedCategory = nil }
-                    }
+                EmptyStateView(
+                    systemImage: "text.bubble",
+                    title: "No phrases here",
+                    message: "Save phrases you can speak with a single tap, offline.",
+                    actionTitle: selectedCategory == nil ? "Add a phrase" : "Show all phrases"
+                ) {
+                    if selectedCategory == nil { showAddSheet = true }
+                    else { selectedCategory = nil }
                 }
+                .padding(.vertical, 20)
             } else {
                 LazyVGrid(columns: gridColumns, spacing: 10) {
                     ForEach(visiblePhrases) { phrase in
@@ -145,6 +167,11 @@ struct PhraseBoardView: View {
                 }
             }
 
+            Text("+ Add supports up to \(PhraseStore.maxCharacters) characters & \(PhraseStore.maxCategoryCharacters)-char categories.")
+                .font(.caption2)
+                .foregroundStyle(Theme.textSecondary)
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.top, 2)
         }
         .sensoryFeedback(.selection, trigger: speakingID)
         .sheet(isPresented: $showAddSheet) {

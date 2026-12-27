@@ -65,13 +65,13 @@ struct NowPlayingWidgetView: View {
 
     private var paperBackground: Color {
         colorScheme == .dark
-            ? Color(red: 23 / 255, green: 20 / 255, blue: 17 / 255)
-            : Color(red: 246 / 255, green: 239 / 255, blue: 226 / 255)
+            ? Color(red: 22 / 255, green: 20 / 255, blue: 17 / 255)
+            : Color(red: 250 / 255, green: 246 / 255, blue: 239 / 255)
     }
 
     private var cardSurface: Color {
         colorScheme == .dark
-            ? Color(red: 34 / 255, green: 31 / 255, blue: 27 / 255)
+            ? Color(red: 31 / 255, green: 28 / 255, blue: 24 / 255)
             : Color.white
     }
 
@@ -150,12 +150,13 @@ struct NowPlayingWidgetView: View {
     }
 
     private func mediumView(accent: Color) -> some View {
-        HStack(spacing: 12) {
+        HStack(alignment: .top, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("POCKET READER")
-                    .font(.system(size: 9, weight: .bold))
+                    .font(.system(size: 9.5, weight: .bold))
                     .tracking(1.1)
                     .foregroundStyle(accent)
+                Spacer(minLength: 0)
                 Text(entry.title ?? "Your calm listening shelf")
                     .font(.system(.headline, design: .serif).weight(.semibold))
                     .foregroundStyle(inkPrimary)
@@ -166,31 +167,33 @@ struct NowPlayingWidgetView: View {
                         .foregroundStyle(inkMuted)
                         .lineLimit(1)
                 }
-                Spacer(minLength: 0)
                 if entry.title != nil {
                     ProgressView(value: entry.progress)
                         .tint(accent)
+                        .padding(.top, 4)
                 } else {
                     Text("Tap to open your library")
                         .font(.caption2)
                         .foregroundStyle(inkMuted)
+                        .padding(.top, 2)
                 }
             }
             Spacer(minLength: 4)
             if entry.title != nil {
                 Button(intent: TogglePlaybackIntent()) {
                     Image(systemName: entry.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.title3.weight(.bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 50, height: 50)
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(colorScheme == .dark ? Color.black : Color.white)
+                        .offset(x: entry.isPlaying ? 0 : 1)
+                        .frame(width: 38, height: 38)
                         .background(accent, in: Circle())
                 }
                 .buttonStyle(.plain)
             } else {
                 Image(systemName: "book.pages.fill")
-                    .font(.title2)
+                    .font(.headline)
                     .foregroundStyle(accent)
-                    .frame(width: 50, height: 50)
+                    .frame(width: 38, height: 38)
                     .background(cardSurface, in: Circle())
             }
         }

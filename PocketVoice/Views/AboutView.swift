@@ -16,6 +16,9 @@ struct AboutView: View {
     @State private var newWord = ""
     @State private var newSpoken = ""
     @State private var showAddPronunciation = false
+    @State private var showSafariSettings = false
+    @State private var showPronunciationSettings = false
+    @State private var showICloudSettings = false
     @State private var showDiagnostics = false
     @State private var showAttribution = false
     @State private var previewingID: UUID?
@@ -54,28 +57,32 @@ struct AboutView: View {
                             .buttonStyle(.plain)
                             .accessibilityLabel("Back to Home")
                         }
-                        HStack(alignment: .center, spacing: 12) {
-                            PageHeader(eyebrow: "Pocket Reader · Preferences", title: "Settings")
+                        HStack(alignment: .bottom, spacing: 12) {
+                            let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("POCKET READER · V\(version)")
+                                    .font(.caption2.weight(.bold)).tracking(1.3)
+                                    .foregroundStyle(Theme.accentText)
+                                Text("Settings")
+                                    .font(.system(size: 32, weight: .semibold, design: .serif))
+                                    .foregroundStyle(Theme.textPrimary)
+                            }
+                            Spacer()
                             if isSheet {
                                 Button("Done") { dismiss() }
                                     .font(.subheadline.weight(.bold))
                                     .foregroundStyle(Theme.backgroundColor)
-                                    .padding(.horizontal, 16)
+                                    .padding(.horizontal, 18)
                                     .frame(minHeight: 38)
                                     .background(Theme.textPrimary, in: Capsule())
                                     .buttonStyle(PressableButtonStyle())
                                     .accessibilityLabel("Close Settings")
                             }
                         }
-                        appCard
                         appearanceCard
                         storageCard
-                        safariShareCard
-                        pronunciationCard
-                        iCloudSyncCard
-                        privacyCard
-                        diagnosticsCard
-                        attributionCard
+                        flatSettingsRows
+                        storageFooterLine
                     }
                     .padding(.horizontal, Theme.screenMargin)
                     .padding(.top, isSheet ? 16 : 8)
@@ -161,111 +168,64 @@ struct AboutView: View {
         try? FileManager.default.removeItem(at: caches.appendingPathComponent("VoicePreviews", isDirectory: true))
     }
 
-    // MARK: - Brand Card
-
-    private var appCard: some View {
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
-        return Card(style: .hero) {
-            HStack(spacing: 14) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(Theme.surfaceColor)
-                        .frame(width: 56, height: 56)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .strokeBorder(Theme.hairline, lineWidth: 0.9)
-                        )
-                    Image(systemName: "waveform")
-                        .font(.title2.weight(.bold))
-                        .foregroundStyle(Theme.accentColor)
-                }
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 8) {
-                        Text("Pocket Reader")
-                            .font(.system(.title3, design: .serif).weight(.bold))
-                        StatusPill(title: "v\(version)")
-                    }
-                    Text("On-device English speech & voice cloning with Pocket TTS.")
-                        .font(.caption)
-                        .foregroundStyle(Theme.textSecondary)
-                }
-                Spacer()
-            }
-        }
-    }
-
     // MARK: - Appearance (single design system)
 
     private var appearanceCard: some View {
-        Card(style: .standard) {
-            VStack(alignment: .leading, spacing: 14) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Appearance")
-                        .font(Theme.headlineFont).foregroundStyle(Theme.textPrimary)
-                    Text("Paper Reader · Cream in light, charcoal in dark, amber accent.")
-                        .font(.caption).foregroundStyle(Theme.textSecondary)
-                }
-
-                HStack(spacing: 10) {
-                    ForEach(AppearanceMode.allCases) { mode in
-                        let selected = appearanceModeRaw == mode.rawValue
-                        Button {
-                            appearanceModeRaw = mode.rawValue
-                        } label: {
-                            VStack(spacing: 6) {
-                                appearanceThumbnail(for: mode)
-                                    .frame(maxWidth: .infinity)
-                                    .frame(height: 52)
-                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                            .strokeBorder(selected ? Theme.accentColor : Theme.hairline,
-                                                          lineWidth: selected ? 2 : 0.9)
-                                    )
-                                Text(mode.title)
-                                    .font(.caption.weight(selected ? .bold : .medium))
-                                    .foregroundStyle(selected ? Theme.accentText : Theme.textSecondary)
-                            }
-                            .contentShape(Rectangle())
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                ForEach(AppearanceMode.allCases) { mode in
+                    let selected = appearanceModeRaw == mode.rawValue
+                    Button {
+                        appearanceModeRaw = mode.rawValue
+                    } label: {
+                        VStack(spacing: 5) {
+                            appearanceThumbnail(for: mode)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 44)
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(selected ? Theme.accentColor : Theme.hairline,
+                                                      lineWidth: selected ? 2 : 0.9)
+                                )
+                            Text(mode.title)
+                                .font(.caption2.weight(selected ? .bold : .medium))
+                                .foregroundStyle(selected ? Theme.accentText : Theme.textSecondary)
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("\(mode.title) appearance")
-                        .accessibilityAddTraits(selected ? [.isSelected] : [])
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("\(mode.title) appearance")
+                    .accessibilityAddTraits(selected ? [.isSelected] : [])
                 }
+            }
 
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Page texture")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Theme.textSecondary)
-                    HStack(spacing: 8) {
-                        ForEach(PaperTextureMode.allCases) { texture in
-                            let selected = paperTextureModeRaw == texture.rawValue
-                            Button {
-                                paperTextureModeRaw = texture.rawValue
-                            } label: {
-                                VStack(spacing: 5) {
-                                    textureSwatch(for: texture)
-                                        .frame(maxWidth: .infinity)
-                                        .frame(height: 32)
-                                        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                                .strokeBorder(selected ? Theme.accentColor : Theme.hairline,
-                                                              lineWidth: selected ? 2 : 0.9)
-                                        )
-                                    Text(texture.title)
-                                        .font(.caption2.weight(selected ? .bold : .medium))
-                                        .foregroundStyle(selected ? Theme.accentText : Theme.textSecondary)
-                                        .lineLimit(1)
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("\(texture.title) page texture")
-                            .accessibilityAddTraits(selected ? [.isSelected] : [])
+            HStack(spacing: 8) {
+                ForEach(PaperTextureMode.allCases) { texture in
+                    let selected = paperTextureModeRaw == texture.rawValue
+                    Button {
+                        paperTextureModeRaw = texture.rawValue
+                    } label: {
+                        VStack(spacing: 4) {
+                            textureSwatch(for: texture)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 28)
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .strokeBorder(selected ? Theme.accentColor : Theme.hairline,
+                                                      lineWidth: selected ? 2 : 0.9)
+                                )
+                            Text(texture.title)
+                                .font(.caption2.weight(selected ? .bold : .medium))
+                                .foregroundStyle(selected ? Theme.accentText : Theme.textSecondary)
+                                .lineLimit(1)
                         }
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("\(texture.title) page texture")
+                    .accessibilityAddTraits(selected ? [.isSelected] : [])
                 }
             }
         }
@@ -340,62 +300,10 @@ struct AboutView: View {
 
     // MARK: - iCloud Sync
 
-    /// iCloud Documents sync for library metadata/clips, cloned voices,
-    /// bookmarks, and pronunciation dictionary. Requires the iCloud
-    /// entitlement (paid Apple Developer Program); under free sideload
-    /// signing the ubiquity container is unavailable and this degrades
-    /// to an explanatory status instead of failing.
-    private var iCloudSyncCard: some View {
-        Card(style: .standard) {
-            VStack(alignment: .leading, spacing: 12) {
-                SectionTitle(
-                    title: "iCloud backup",
-                    subtitle: "Back up library, cloned voices, bookmarks, and dictionary to iCloud Drive."
-                )
-                Toggle("Back up to iCloud", isOn: $iCloudSyncEnabled)
-                    .disabled(!iCloudChecked || iCloudContainerURL == nil)
-                    .tint(Theme.accentColor)
-                    .onChange(of: iCloudSyncEnabled) { _, enabled in
-                        if enabled { Task { await runICloudSync() } }
-                    }
-                if !iCloudChecked {
-                    Label("Checking iCloud availability…", systemImage: "icloud")
-                        .font(.caption)
-                        .foregroundStyle(Theme.textSecondary)
-                } else if iCloudContainerURL == nil {
-                    Label("iCloud isn't available in this build. It needs the paid Apple Developer Program iCloud entitlement; free sideload signing can't provision it. Your data stays on this iPhone.",
-                          systemImage: "icloud.slash")
-                        .font(.caption)
-                        .foregroundStyle(Theme.textSecondary)
-                } else {
-                    HStack {
-                        Button {
-                            Task { await runICloudSync() }
-                        } label: {
-                            if iCloudSyncing {
-                                ProgressView().controlSize(.small)
-                            } else {
-                                Label("Back up now", systemImage: "arrow.triangle.2.circlepath.icloud")
-                            }
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(iCloudSyncing || !iCloudSyncEnabled)
-                        Spacer()
-                        if iCloudLastSync > 0 {
-                            Text("Last backed up \(Date(timeIntervalSince1970: iCloudLastSync).formatted(date: .abbreviated, time: .shortened))")
-                                .font(.caption)
-                                .foregroundStyle(Theme.textSecondary)
-                        }
-                    }
-                }
-                if let iCloudStatus {
-                    Text(iCloudStatus)
-                        .font(.caption)
-                        .foregroundStyle(Theme.textSecondary)
-                }
-            }
-        }
-    }
+    /// iCloud Documents backup for library metadata/clips, cloned voices,
+    /// bookmarks, and dictionary. Requires the iCloud entitlement (paid
+    /// Apple Developer Program); under free sideload signing the ubiquity
+    /// container is unavailable and degrades to an explanatory status.
 
     private func runICloudSync() async {
         guard let container = iCloudContainerURL else {
@@ -476,48 +384,59 @@ struct AboutView: View {
 
     private var storageCard: some View {
         let accent = Theme.adaptiveAccent(for: colorScheme)
-        return Card {
-            VStack(alignment: .leading, spacing: 14) {
-                SectionTitle(
-                    title: "Audio, model & storage",
-                    subtitle: "Once downloaded, everything runs offline."
-                )
-
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 10) {
-                        storageRow(
-                            icon: "cpu.fill",
-                            title: "Pocket TTS model",
-                            detail: modelDetail,
-                            accent: accent
-                        )
-                        modelStorageAction
+        let cacheBytes = tempBytes + synthesisCacheBytes
+        return Card(style: .standard, padding: 14) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("Speech model")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(Theme.textPrimary)
+                    Spacer()
+                    Button {
+                        Task { await clearTemporaryFiles() }
+                    } label: {
+                        Text(cacheCleared ? "Cleared" : "Clear cache · \(PocketFormatters.bytes(cacheBytes))")
+                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .foregroundStyle(cacheCleared ? Theme.textSecondary : Theme.accentText)
                     }
-                    if appState.engine.modelState == .preparing,
-                       let progress = appState.engine.downloadProgress {
-                        ProgressView(value: progress).tint(Theme.accentColor)
-                        Text("\(Int((progress * Double(appState.engine.precision.approximateMB)).rounded())) of ~\(appState.engine.precision.approximateMB) MB")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(Theme.textSecondary)
-                    }
+                    .buttonStyle(.plain)
+                    .disabled(cacheCleared && cacheBytes == 0)
+                    .accessibilityLabel("Clear temporary files and cache")
                 }
 
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Model size & precision")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Theme.textSecondary)
-                    PaperSegmentedPicker(
-                        options: TTSEngine.ModelPrecision.allCases.map {
-                            (value: $0, title: $0.shortTitle, systemImage: String?.none)
-                        },
-                        selection: Binding(
-                            get: { appState.engine.precision },
-                            set: { newValue in
-                                if newValue != appState.engine.precision {
-                                    pendingPrecision = newValue
-                                }
-                            }))
-                    .disabled(appState.engine.modelState == .loading || appState.engine.modelState == .preparing)
+                PaperSegmentedPicker(
+                    options: TTSEngine.ModelPrecision.allCases.map {
+                        (value: $0, title: $0.shortTitle, systemImage: String?.none)
+                    },
+                    selection: Binding(
+                        get: { appState.engine.precision },
+                        set: { newValue in
+                            if newValue != appState.engine.precision {
+                                pendingPrecision = newValue
+                            }
+                        }))
+                .disabled(appState.engine.modelState == .loading || appState.engine.modelState == .preparing)
+
+                if appState.engine.modelState == .preparing,
+                   let progress = appState.engine.downloadProgress {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ProgressView(value: progress).tint(Theme.accentColor)
+                        HStack {
+                            Text("\(Int((progress * Double(appState.engine.precision.approximateMB)).rounded())) of ~\(appState.engine.precision.approximateMB) MB")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(Theme.textSecondary)
+                            Spacer()
+                            modelStorageAction
+                        }
+                    }
+                } else if appState.engine.modelState != .ready {
+                    HStack {
+                        Text(modelDetail)
+                            .font(.caption)
+                            .foregroundStyle(Theme.textSecondary)
+                        Spacer()
+                        modelStorageAction
+                    }
                 }
 
                 Toggle(isOn: Binding(
@@ -526,291 +445,382 @@ struct AboutView: View {
                         Task { await appState.engine.setCompatibilityComputeUnits(enabled) }
                     }
                 )) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Compatibility mode")
-                            .font(.subheadline)
-                        Text("Skips Neural Engine if generation stalls or fails.")
-                            .font(.caption)
-                            .foregroundStyle(Theme.textSecondary)
-                    }
+                    Text("Compatibility mode (skip ANE)")
+                        .font(.subheadline)
+                        .foregroundStyle(Theme.textPrimary)
                 }
                 .tint(accent)
                 .disabled(appState.engine.modelState == .loading || appState.engine.modelState == .preparing)
 
-                Divider().overlay(Theme.hairline)
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Voice expressiveness")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Theme.textSecondary)
-                    PaperSegmentedPicker(
-                        options: TTSEngine.Expressiveness.allCases.map {
-                            (value: $0, title: $0.title, systemImage: String?.none)
-                        },
-                        selection: Binding(
-                            get: { appState.engine.expressiveness },
-                            set: { newValue in
-                                appState.engine.expressiveness = newValue
+                HStack(spacing: 8) {
+                    Menu {
+                        ForEach(TTSEngine.Expressiveness.allCases) { exp in
+                            Button {
+                                appState.engine.expressiveness = exp
                                 Self.clearVoicePreviewsCache()
-                            }))
-                }
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Studio voice polish (on save)")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Theme.textSecondary)
-                    PaperSegmentedPicker(
-                        options: VoicePolishPreset.allCases.map {
-                            (value: $0, title: $0.title, systemImage: String?.none)
-                        },
-                        selection: Binding(
-                            get: { VoicePolishPreset(rawValue: voicePolishRaw) ?? .natural },
-                            set: { voicePolishRaw = $0.rawValue }))
-                }
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Library audio format")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Theme.textSecondary)
-                    PaperSegmentedPicker(
-                        options: LibraryAudioFormat.allCases.map {
-                            (value: $0, title: $0.title, systemImage: String?.none)
-                        },
-                        selection: Binding(
-                            get: { LibraryAudioFormat(rawValue: libraryAudioFormatRaw) ?? .wav },
-                            set: { libraryAudioFormatRaw = $0.rawValue }))
-                }
-
-                Divider().overlay(Theme.hairline)
-
-                storageRow(
-                    icon: "arrow.down.circle.fill",
-                    title: "Offline library",
-                    detail: "\(appState.libraryStore.clips.filter(\.isDownloaded).count) clips · \(PocketFormatters.bytes(appState.libraryStore.downloadedBytes))",
-                    accent: accent
-                )
-                storageRow(
-                    icon: "person.wave.2.fill",
-                    title: "Cloned voices",
-                    detail: "\(appState.voiceStore.clonedVoices.count) voices · \(PocketFormatters.bytes(voicesBytes))",
-                    accent: accent
-                )
-                storageRow(
-                    icon: "tray.fill",
-                    title: "Temporary files & cache",
-                    detail: PocketFormatters.bytes(tempBytes + synthesisCacheBytes),
-                    accent: accent
-                )
-
-                Button {
-                    Task { await clearTemporaryFiles() }
-                } label: {
-                    Label(cacheCleared ? "Temporary files cleared" : "Clear temporary files & cache",
-                          systemImage: cacheCleared ? "checkmark" : "trash")
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
-                }
-                .buttonStyle(.bordered)
-                .tint(accent)
-                .disabled(cacheCleared && tempBytes == 0 && synthesisCacheBytes == 0)
-            }
-        }
-    }
-
-    // MARK: - Safari Share & Shortcuts
-
-    private var safariShareCard: some View {
-        let accent = Theme.adaptiveAccent(for: colorScheme)
-        let hasAppGroup = AppGroupResolver.defaults != nil
-        return Card {
-            VStack(alignment: .leading, spacing: 10) {
-                SectionTitle(
-                    title: "Safari Share & Shortcuts",
-                    subtitle: "Extracts rendered page text and title — never just a raw URL."
-                )
-                Toggle(isOn: Binding(
-                    get: { hasAppGroup ? autoCopySharedText : false },
-                    set: { newValue in
-                        guard hasAppGroup else { return }
-                        autoCopySharedText = newValue
-                        Self.writeAutoCopyPreference(newValue)
-                    }
-                )) {
-                    Text("Also copy shared webpage text to clipboard")
-                        .font(.subheadline)
-                }
-                .tint(accent)
-                .disabled(!hasAppGroup)
-                if !hasAppGroup {
-                    Label("Unavailable in this build: sharing this preference requires a provisioned App Group (paid Apple Developer signing).",
-                          systemImage: "info.circle")
-                        .font(.caption)
-                        .foregroundStyle(Theme.textSecondary)
-                }
-                Text("On iOS 18+, Share Extensions cannot force-open their app. Pocket Reader posts a tappable notification when allowed. For 1-tap Safari launch, build a Shortcut: Get Details of Safari Web Page (Body) → Pocket Reader: Read Text.")
-                    .font(.caption)
-                    .foregroundStyle(Theme.textSecondary)
-            }
-        }
-    }
-
-    // MARK: - Pronunciation Dictionary
-
-    private var pronunciationCard: some View {
-        let accent = Theme.adaptiveAccent(for: colorScheme)
-        let entries = appState.pronunciationStore.entries
-        let shape = RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
-        return Card {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    SectionTitle(
-                        title: "Pronunciation dictionary",
-                        subtitle: "Custom spoken spellings used in every generation."
-                    )
-                    Spacer()
-                    if !entries.isEmpty {
-                        Button(showAddPronunciation ? "Close" : "Add") {
-                            withAnimation { showAddPronunciation.toggle() }
-                        }
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Theme.accentText)
-                        .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
-                    }
-                }
-
-                ForEach(entries) { entry in
-                    HStack {
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(entry.word).font(.subheadline.weight(.semibold)).foregroundStyle(Theme.textPrimary).lineLimit(2)
-                            Text("sounds like “\(entry.spoken)”").font(.caption).foregroundStyle(Theme.textSecondary)
-                        }
-                        Spacer()
-                        Button { preview(entry) } label: {
-                            Group {
-                                if previewingID == entry.id { ProgressView().controlSize(.small) } else { Image(systemName: "play.circle.fill") }
-                            }
-                            .foregroundStyle(accent)
-                            .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Preview \(entry.word)")
-                        Button(role: .destructive) { deletePronunciation(entry) } label: {
-                            Image(systemName: "trash")
-                                .font(.caption)
-                                .foregroundStyle(Theme.danger)
-                                .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Delete \(entry.word)")
-                    }
-                }
-
-                if let previewError {
-                    ErrorBanner(message: previewError)
-                }
-
-                if entries.isEmpty {
-                    Text("No pronunciations yet. Add a word below and Pocket Reader will say it your way.")
-                        .font(.caption)
-                        .foregroundStyle(Theme.textSecondary)
-                }
-                if entries.isEmpty || showAddPronunciation {
-                    VStack(spacing: 8) {
-                        TextField("Word or name", text: $newWord)
-                            .focused($dictFocus, equals: .word)
-                            .submitLabel(.next)
-                            .onSubmit { dictFocus = .spoken }
-                            .accessibilityLabel("Word or name")
-                            .paperField()
-                        TextField("Sounds like", text: $newSpoken)
-                            .focused($dictFocus, equals: .spoken)
-                            .accessibilityLabel("Sounds like")
-                            .submitLabel(.done)
-                            .onSubmit {
-                                if !newWord.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !newSpoken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                    appState.pronunciationStore.add(word: newWord, spoken: newSpoken)
-                                    Self.clearVoicePreviewsCache()
-                                    newWord = ""
-                                    newSpoken = ""
-                                    showAddPronunciation = false
-                                    dictFocus = nil
+                            } label: {
+                                if appState.engine.expressiveness == exp {
+                                    Label(exp.title, systemImage: "checkmark")
+                                } else {
+                                    Text(exp.title)
                                 }
                             }
-                            .paperField()
-                        PrimaryButton(
-                            title: "Add pronunciation",
-                            systemImage: "plus.circle.fill",
-                            isEnabled: !newWord.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !newSpoken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        ) {
-                            appState.pronunciationStore.add(word: newWord, spoken: newSpoken)
-                            Self.clearVoicePreviewsCache()
-                            newWord = ""
-                            newSpoken = ""
-                            showAddPronunciation = false
-                            dictFocus = nil
                         }
+                    } label: {
+                        inlineSettingPill(label: "Voice", value: appState.engine.expressiveness.title)
+                    }
+
+                    Menu {
+                        ForEach(VoicePolishPreset.allCases) { preset in
+                            Button {
+                                voicePolishRaw = preset.rawValue
+                            } label: {
+                                if (VoicePolishPreset(rawValue: voicePolishRaw) ?? .natural) == preset {
+                                    Label(preset.title, systemImage: "checkmark")
+                                } else {
+                                    Text(preset.title)
+                                }
+                            }
+                        }
+                    } label: {
+                        inlineSettingPill(label: "Polish", value: (VoicePolishPreset(rawValue: voicePolishRaw) ?? .natural).title)
+                    }
+
+                    Menu {
+                        ForEach(LibraryAudioFormat.allCases) { format in
+                            Button {
+                                libraryAudioFormatRaw = format.rawValue
+                            } label: {
+                                if (LibraryAudioFormat(rawValue: libraryAudioFormatRaw) ?? .wav) == format {
+                                    Label(format.title, systemImage: "checkmark")
+                                } else {
+                                    Text(format.title)
+                                }
+                            }
+                        }
+                    } label: {
+                        inlineSettingPill(label: "Format", value: (LibraryAudioFormat(rawValue: libraryAudioFormatRaw) ?? .wav).title)
                     }
                 }
             }
         }
     }
 
-    // MARK: - Privacy, Diagnostics & Attribution
+    private func inlineSettingPill(label: String, value: String) -> some View {
+        HStack(spacing: 4) {
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(Theme.textSecondary)
+            Text(value)
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(Theme.textPrimary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 9)
+        .frame(maxWidth: .infinity, minHeight: 34)
+        .background(Theme.elevatedColor, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.75))
+    }
 
-    private var privacyCard: some View {
-        Card(style: .subtle) {
-            VStack(alignment: .leading, spacing: 8) {
-                Label("Private & on-device", systemImage: "lock.shield.fill")
-                    .font(.system(.subheadline, design: .serif).weight(.bold))
-                    .foregroundStyle(Theme.success(for: colorScheme))
-                Text("No account, no backend, no analytics. Only the one-time model download and URLs you explicitly extract touch the network. Only clone voices you own or have permission to use.")
-                    .font(.caption)
+    // MARK: - Flat Hairline Settings Rows
+
+    private var flatSettingsRows: some View {
+        let hasAppGroup = AppGroupResolver.defaults != nil
+        let entryCount = appState.pronunciationStore.entries.count
+        let iCloudValue: String = {
+            if !iCloudChecked { return "Checking…" }
+            if iCloudContainerURL == nil { return "Unavailable" }
+            return iCloudSyncEnabled ? "On" : "Off"
+        }()
+
+        return VStack(spacing: 0) {
+            settingsDisclosureRow(
+                title: "Safari Share auto-copy",
+                value: hasAppGroup ? (autoCopySharedText ? "On · App Group" : "Off · App Group") : "Unavailable",
+                isExpanded: $showSafariSettings
+            ) {
+                safariShareExpandedContent
+            }
+            Divider().overlay(Theme.hairline)
+            settingsDisclosureRow(
+                title: "Pronunciation dictionary",
+                value: "\(entryCount) \(entryCount == 1 ? "entry" : "entries")",
+                isExpanded: $showPronunciationSettings
+            ) {
+                pronunciationExpandedContent
+            }
+            Divider().overlay(Theme.hairline)
+            settingsDisclosureRow(
+                title: "iCloud backup",
+                value: iCloudValue,
+                isExpanded: $showICloudSettings
+            ) {
+                iCloudExpandedContent
+            }
+            Divider().overlay(Theme.hairline)
+            settingsDisclosureRow(
+                title: "Diagnostics & logs",
+                value: "Export",
+                isExpanded: $showDiagnostics
+            ) {
+                diagnosticsExpandedContent
+            }
+            Divider().overlay(Theme.hairline)
+            settingsDisclosureRow(
+                title: "Attribution & licences",
+                value: "Kyutai · FluidAudio",
+                isExpanded: $showAttribution
+            ) {
+                attributionExpandedContent
+            }
+        }
+    }
+
+    private func settingsDisclosureRow<Content: View>(
+        title: String,
+        value: String,
+        isExpanded: Binding<Bool>,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    isExpanded.wrappedValue.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Text(title)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1)
+                    Spacer(minLength: 6)
+                    Text(value)
+                        .font(.caption)
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1)
+                    Image(systemName: isExpanded.wrappedValue ? "chevron.down" : "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Theme.textSecondary)
+                }
+                .padding(.vertical, 13)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded.wrappedValue {
+                content()
+                    .padding(.bottom, 14)
+                    .transition(.opacity)
+            }
+        }
+    }
+
+    private var storageFooterLine: some View {
+        Text("Model ~\(appState.engine.precision.approximateMB) MB · Library \(PocketFormatters.bytes(appState.libraryStore.downloadedBytes)) · Clones \(PocketFormatters.bytes(voicesBytes))")
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(Theme.textSecondary)
+            .frame(maxWidth: .infinity, alignment: .center)
+            .padding(.top, 8)
+    }
+
+    // MARK: - Expanded Row Contents
+
+    private var safariShareExpandedContent: some View {
+        let accent = Theme.adaptiveAccent(for: colorScheme)
+        let hasAppGroup = AppGroupResolver.defaults != nil
+        return VStack(alignment: .leading, spacing: 10) {
+            Toggle(isOn: Binding(
+                get: { hasAppGroup ? autoCopySharedText : false },
+                set: { newValue in
+                    guard hasAppGroup else { return }
+                    autoCopySharedText = newValue
+                    Self.writeAutoCopyPreference(newValue)
+                }
+            )) {
+                Text("Also copy shared webpage text to clipboard")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Theme.textPrimary)
+            }
+            .tint(accent)
+            .disabled(!hasAppGroup)
+            if !hasAppGroup {
+                Label("Unavailable in this build: sharing this preference requires a provisioned App Group (paid Apple Developer signing).",
+                      systemImage: "info.circle")
+                    .font(.caption2)
                     .foregroundStyle(Theme.textSecondary)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            Text("On iOS 18+, Share Extensions cannot force-open their app. Pocket Reader posts a tappable notification when allowed. For 1-tap Safari launch, build a Shortcut: Get Details of Safari Web Page (Body) → Pocket Reader: Read Text.")
+                .font(.caption2)
+                .foregroundStyle(Theme.textSecondary)
         }
     }
 
-    private var diagnosticsCard: some View {
-        Card(style: .subtle) {
-            DisclosureGroup("Advanced diagnostics", isExpanded: $showDiagnostics) {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text(diagnosticsText)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(Theme.textSecondary)
-                        .textSelection(.enabled)
-                        .padding(.top, 6)
-                    ShareLink(item: diagnosticsText) {
-                        Label("Export diagnostics", systemImage: "square.and.arrow.up")
-                            .font(.subheadline.weight(.semibold))
+    private var pronunciationExpandedContent: some View {
+        let accent = Theme.adaptiveAccent(for: colorScheme)
+        let entries = appState.pronunciationStore.entries
+        return VStack(alignment: .leading, spacing: 10) {
+            ForEach(entries) { entry in
+                HStack {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(entry.word).font(.subheadline.weight(.semibold)).foregroundStyle(Theme.textPrimary).lineLimit(2)
+                        Text("sounds like “\(entry.spoken)”").font(.caption2).foregroundStyle(Theme.textSecondary)
+                    }
+                    Spacer()
+                    Button { preview(entry) } label: {
+                        Group {
+                            if previewingID == entry.id { ProgressView().controlSize(.small) } else { Image(systemName: "play.circle.fill") }
+                        }
+                        .foregroundStyle(accent)
+                        .frame(minWidth: 38, minHeight: 38)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Preview \(entry.word)")
+                    Button(role: .destructive) { deletePronunciation(entry) } label: {
+                        Image(systemName: "trash")
+                            .font(.caption)
+                            .foregroundStyle(Theme.danger)
+                            .frame(minWidth: 38, minHeight: 38)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Delete \(entry.word)")
+                }
+            }
+
+            if let previewError {
+                ErrorBanner(message: previewError)
+            }
+
+            if entries.isEmpty {
+                Text("No pronunciations yet. Add a word below and Pocket Reader will say it your way.")
+                    .font(.caption2)
+                    .foregroundStyle(Theme.textSecondary)
+            }
+            if entries.isEmpty || showAddPronunciation {
+                VStack(spacing: 8) {
+                    TextField("Word or name", text: $newWord)
+                        .focused($dictFocus, equals: .word)
+                        .submitLabel(.next)
+                        .onSubmit { dictFocus = .spoken }
+                        .accessibilityLabel("Word or name")
+                        .paperField()
+                    TextField("Sounds like", text: $newSpoken)
+                        .focused($dictFocus, equals: .spoken)
+                        .accessibilityLabel("Sounds like")
+                        .submitLabel(.done)
+                        .onSubmit {
+                            if !newWord.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !newSpoken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                appState.pronunciationStore.add(word: newWord, spoken: newSpoken)
+                                Self.clearVoicePreviewsCache()
+                                newWord = ""
+                                newSpoken = ""
+                                showAddPronunciation = false
+                                dictFocus = nil
+                            }
+                        }
+                        .paperField()
+                    PrimaryButton(
+                        title: "Add pronunciation",
+                        systemImage: "plus.circle.fill",
+                        isEnabled: !newWord.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !newSpoken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ) {
+                        appState.pronunciationStore.add(word: newWord, spoken: newSpoken)
+                        Self.clearVoicePreviewsCache()
+                        newWord = ""
+                        newSpoken = ""
+                        showAddPronunciation = false
+                        dictFocus = nil
+                    }
+                }
+            } else {
+                Button("+ Add pronunciation") {
+                    withAnimation { showAddPronunciation = true }
+                }
+                .font(.caption.weight(.bold))
+                .foregroundStyle(Theme.accentText)
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private var iCloudExpandedContent: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Toggle("Back up to iCloud", isOn: $iCloudSyncEnabled)
+                .font(.caption.weight(.medium))
+                .disabled(!iCloudChecked || iCloudContainerURL == nil)
+                .tint(Theme.accentColor)
+                .onChange(of: iCloudSyncEnabled) { _, enabled in
+                    if enabled { Task { await runICloudSync() } }
+                }
+            if !iCloudChecked {
+                Label("Checking iCloud availability…", systemImage: "icloud")
+                    .font(.caption2)
+                    .foregroundStyle(Theme.textSecondary)
+            } else if iCloudContainerURL == nil {
+                Label("iCloud isn't available in this build. It needs the paid Apple Developer Program iCloud entitlement; free sideload signing can't provision it. Your data stays on this iPhone.",
+                      systemImage: "icloud.slash")
+                    .font(.caption2)
+                    .foregroundStyle(Theme.textSecondary)
+            } else {
+                HStack {
+                    Button {
+                        Task { await runICloudSync() }
+                    } label: {
+                        if iCloudSyncing {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Label("Back up now", systemImage: "arrow.triangle.2.circlepath.icloud")
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(iCloudSyncing || !iCloudSyncEnabled)
+                    Spacer()
+                    if iCloudLastSync > 0 {
+                        Text("Last backed up \(Date(timeIntervalSince1970: iCloudLastSync).formatted(date: .abbreviated, time: .shortened))")
+                            .font(.caption2)
+                            .foregroundStyle(Theme.textSecondary)
                     }
                 }
             }
-            .tint(Theme.adaptiveAccent(for: colorScheme))
+            if let iCloudStatus {
+                Text(iCloudStatus)
+                    .font(.caption2)
+                    .foregroundStyle(Theme.textSecondary)
+            }
         }
     }
 
-    private var attributionCard: some View {
-        Card(style: .subtle) {
-            DisclosureGroup("Attribution & licences", isExpanded: $showAttribution) {
-                VStack(alignment: .leading, spacing: 10) {
-                    attributionRow(
-                        title: "Pocket TTS by Kyutai",
-                        detail: "Model weights licensed CC BY 4.0 (kyutai.org). Preset voices are CC BY 4.0 or CC0 recordings."
-                    )
-                    attributionRow(
-                        title: "FluidAudio",
-                        detail: "On-device CoreML runtime by Fluid Inference, Apache License 2.0 (github.com/FluidInference/FluidAudio)."
-                    )
-                    attributionRow(
-                        title: "Your audio",
-                        detail: "Speech you generate with your own cloned voice is yours to use, subject to the licences above."
-                    )
-                }
-                .padding(.top, 6)
-                .frame(maxWidth: .infinity, alignment: .leading)
+    private var diagnosticsExpandedContent: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(diagnosticsText)
+                .font(.caption2.monospaced())
+                .foregroundStyle(Theme.textSecondary)
+                .textSelection(.enabled)
+            ShareLink(item: diagnosticsText) {
+                Label("Export diagnostics", systemImage: "square.and.arrow.up")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(Theme.accentText)
             }
-            .tint(Theme.adaptiveAccent(for: colorScheme))
+        }
+    }
+
+    private var attributionExpandedContent: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            attributionRow(
+                title: "Private & on-device",
+                detail: "No account, no backend, no analytics. Only the one-time model download and URLs you explicitly extract touch the network. Only clone voices you own or have permission to use."
+            )
+            attributionRow(
+                title: "Pocket TTS by Kyutai",
+                detail: "Model weights licensed CC BY 4.0 (kyutai.org). Preset voices are CC BY 4.0 or CC0 recordings."
+            )
+            attributionRow(
+                title: "FluidAudio",
+                detail: "On-device CoreML runtime by Fluid Inference, Apache License 2.0 (github.com/FluidInference/FluidAudio)."
+            )
+            attributionRow(
+                title: "Your audio",
+                detail: "Speech you generate with your own cloned voice is yours to use, subject to the licences above."
+            )
         }
     }
 
@@ -923,20 +933,6 @@ struct AboutView: View {
             .background(Theme.accentColor.opacity(0.14), in: Capsule())
             .buttonStyle(PressableButtonStyle())
         }
-    }
-
-    private func storageRow(icon: String, title: String, detail: String, accent: Color) -> some View {
-        HStack(spacing: 12) {
-            Image(systemName: icon)
-                .foregroundStyle(accent)
-                .frame(width: 24)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title).font(.subheadline.weight(.medium))
-                Text(detail).font(.caption).foregroundStyle(Theme.textSecondary)
-            }
-            Spacer()
-        }
-        .accessibilityElement(children: .combine)
     }
 
     private var diagnosticsText: String {

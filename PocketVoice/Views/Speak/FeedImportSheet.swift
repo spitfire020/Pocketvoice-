@@ -24,97 +24,146 @@ struct FeedImportSheet: View {
         _urlText = State(initialValue: initialURL ?? "")
     }
 
+    private static let publishedDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MMM d"
+        return formatter
+    }()
+
     var body: some View {
         NavigationStack {
-            List {
-                Section {
-                    TextField("https://example.com/podcast/feed.xml", text: $urlText)
-                        .focused($isURLFieldFocused)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .keyboardType(.URL)
-                        .submitLabel(.go)
-                        .onSubmit { loadFeed() }
-                        .accessibilityLabel("Feed or Apple Podcasts URL")
-                        .listRowBackground(Theme.surfaceColor)
-                    Button {
-                        loadFeed()
-                    } label: {
-                        if isLoadingFeed {
+            ZStack {
+                AppBackground()
+                VStack(spacing: 0) {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 14) {
                             HStack(spacing: 8) {
-                                ProgressView()
-                                Text("Loading feed…")
-                            }
-                        } else {
-                            Label("Load episodes", systemImage: "antenna.radiowaves.left.and.right")
-                        }
-                    }
-                    .disabled(isLoadingFeed || importingEpisodeID != nil
-                        || urlText.trimmingCharacters(in: .whitespaces).isEmpty)
-                    .foregroundStyle(Theme.accentText)
-                    .listRowBackground(Theme.surfaceColor)
-                } header: {
-                    Text("Podcast / RSS feed")
-                } footer: {
-                    Text("Paste a podcast RSS feed URL or an Apple Podcasts link. "
-                        + "Episodes with a published transcript import the full text; "
-                        + "others import their show notes, and Pocket Reader will say so.")
-                }
-
-                if let errorMessage {
-                    Section {
-                        Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
-                            .font(.subheadline)
-                            .foregroundStyle(Theme.danger)
-                            .listRowBackground(Theme.surfaceColor)
-                    }
-                }
-
-                if let feed {
-                    Section {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(feed.title)
-                                .font(Theme.headlineFont)
-                                .foregroundStyle(Theme.textPrimary)
-                            if let author = feed.author, !author.isEmpty {
-                                Text(author)
+                                TextField("https://example.com/podcast/feed.xml", text: $urlText)
+                                    .focused($isURLFieldFocused)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    .keyboardType(.URL)
+                                    .submitLabel(.go)
+                                    .onSubmit { loadFeed() }
+                                    .accessibilityLabel("Feed or Apple Podcasts URL")
                                     .font(.subheadline)
-                                    .foregroundStyle(Theme.secondaryText(for: colorScheme))
-                            }
-                            Text("\(feed.episodes.count) episodes")
-                                .font(.caption)
-                                .foregroundStyle(Theme.secondaryText(for: colorScheme))
-                        }
-                        .padding(.vertical, 2)
-                        .listRowBackground(Theme.surfaceColor)
-                        ForEach(feed.warnings, id: \.self) { warning in
-                            Label(warning, systemImage: "info.circle")
-                                .font(.caption)
-                                .foregroundStyle(Theme.secondaryText(for: colorScheme))
-                                .listRowBackground(Theme.surfaceColor)
-                        }
-                    }
+                                    .padding(.horizontal, 14)
+                                    .frame(minHeight: 44)
+                                    .background(Theme.elevatedColor, in: Capsule())
+                                    .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
 
-                    Section("Episodes") {
-                        ForEach(feed.episodes) { episode in
-                            let isUnavailable = !episode.hasUsableTranscript && !episode.hasShowNotes
-                            Button {
-                                importEpisode(episode, from: feed)
-                            } label: {
-                                episodeRow(episode, isUnavailable: isUnavailable)
+                                Button {
+                                    loadFeed()
+                                } label: {
+                                    if isLoadingFeed {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                            .tint(Theme.backgroundColor)
+                                            .frame(width: 66, height: 44)
+                                    } else {
+                                        Text("Load")
+                                            .font(.subheadline.weight(.bold))
+                                            .foregroundStyle(Theme.backgroundColor)
+                                            .padding(.horizontal, 18)
+                                            .frame(minHeight: 44)
+                                    }
+                                }
+                                .background(Theme.textPrimary, in: Capsule())
+                                .disabled(isLoadingFeed || importingEpisodeID != nil
+                                    || urlText.trimmingCharacters(in: .whitespaces).isEmpty)
+                                .opacity(urlText.trimmingCharacters(in: .whitespaces).isEmpty ? 0.45 : 1)
                             }
-                            .buttonStyle(.plain)
-                            .disabled(importingEpisodeID != nil || isUnavailable)
-                            .accessibilityLabel(accessibilityLabel(for: episode, isUnavailable: isUnavailable))
-                            .listRowBackground(Theme.surfaceColor)
+
+                            if let errorMessage {
+                                ErrorBanner(message: errorMessage)
+                            }
+
+                            if let feed {
+                                HStack(spacing: 12) {
+                                    ZStack {
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .fill(Theme.coverColor(seed: feed.title))
+                                            .frame(width: 44, height: 44)
+                                        Image(systemName: "antenna.radiowaves.left.and.right")
+                                            .font(.subheadline.weight(.bold))
+                                            .foregroundStyle(Theme.onCover)
+                                    }
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(feed.title)
+                                            .font(.system(.subheadline, design: .serif).weight(.semibold))
+                                            .foregroundStyle(Theme.textPrimary)
+                                            .lineLimit(2)
+                                        Text([
+                                            feed.author?.isEmpty == false ? feed.author : nil,
+                                            "\(feed.episodes.count) episodes"
+                                        ].compactMap { $0 }.joined(separator: " · "))
+                                            .font(.caption)
+                                            .foregroundStyle(Theme.textSecondary)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(12)
+                                .background(Theme.surfaceColor, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.75))
+
+                                ForEach(feed.warnings, id: \.self) { warning in
+                                    Label(warning, systemImage: "info.circle")
+                                        .font(.caption)
+                                        .foregroundStyle(Theme.textSecondary)
+                                }
+
+                                VStack(spacing: 0) {
+                                    ForEach(Array(feed.episodes.enumerated()), id: \.element.id) { index, episode in
+                                        let isUnavailable = !episode.hasUsableTranscript && !episode.hasShowNotes
+                                        Button {
+                                            importEpisode(episode, from: feed)
+                                        } label: {
+                                            episodeRow(episode, isUnavailable: isUnavailable)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .disabled(importingEpisodeID != nil || isUnavailable)
+                                        .accessibilityLabel(accessibilityLabel(for: episode, isUnavailable: isUnavailable))
+
+                                        if index < feed.episodes.count - 1 {
+                                            Divider().overlay(Theme.hairline)
+                                        }
+                                    }
+                                }
+                            } else if !isLoadingFeed && errorMessage == nil {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("Paste a podcast RSS feed URL or an Apple Podcasts link.")
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(Theme.textPrimary)
+                                    Text("Episodes with a published transcript import the full text; others import show notes with a clear label.")
+                                        .font(.caption)
+                                        .foregroundStyle(Theme.textSecondary)
+                                }
+                                .padding(.top, 8)
+                            }
                         }
+                        .padding(.horizontal, Theme.screenMargin)
+                        .padding(.vertical, 14)
                     }
+                    .scrollDismissesKeyboard(.interactively)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("One-shot import (no feed subscriptions yet).")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                        Text("YouTube & Spotify links aren't supported — import .srt/.vtt instead.")
+                            .font(.caption2)
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+                    .background(Theme.elevatedColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.75))
+                    .padding(.horizontal, Theme.screenMargin)
+                    .padding(.vertical, 10)
                 }
             }
-            .scrollContentBackground(.hidden)
-            .scrollDismissesKeyboard(.interactively)
-            .background(Theme.backgroundColor)
-            .navigationTitle("Feed / Podcast")
+            .navigationTitle("Podcast or RSS feed")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -122,6 +171,7 @@ struct FeedImportSheet: View {
                         isURLFieldFocused = false
                         dismiss()
                     }
+                    .foregroundStyle(Theme.accentText)
                 }
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
@@ -139,68 +189,65 @@ struct FeedImportSheet: View {
                 loadTask?.cancel()
             }
         }
+        .paperSheet()
     }
 
     @ViewBuilder
     private func episodeRow(_ episode: FeedEpisode, isUnavailable: Bool) -> some View {
-        HStack(alignment: .top, spacing: 10) {
+        let success = Theme.success(for: colorScheme)
+        HStack(alignment: .center, spacing: 10) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(episode.title)
-                    .font(.subheadline.weight(.medium))
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(Theme.textPrimary)
                     .multilineTextAlignment(.leading)
+                    .lineLimit(2)
                 HStack(spacing: 6) {
-                    if let date = episode.publishedAt {
-                        Text(date.formatted(date: .abbreviated, time: .omitted))
+                    let metaParts = [
+                        episode.publishedAt.map { Self.publishedDateFormatter.string(from: $0) },
+                        episode.duration?.isEmpty == false ? episode.duration : nil
+                    ].compactMap { $0 }
+                    if !metaParts.isEmpty {
+                        Text(metaParts.joined(separator: " · "))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(Theme.textSecondary)
+                            .lineLimit(1)
                     }
-                    if let duration = episode.duration, !duration.isEmpty {
-                        Text(duration)
+                    Spacer(minLength: 4)
+                    if episode.hasUsableTranscript {
+                        badge(episode.availabilityBadge, tint: success)
+                    } else if episode.hasShowNotes {
+                        badge(episode.availabilityBadge, tint: Theme.accentText)
+                    } else {
+                        badge(episode.availabilityBadge, tint: Theme.textSecondary)
                     }
-                }
-                .font(.caption)
-                .foregroundStyle(Theme.secondaryText(for: colorScheme))
-                HStack(spacing: 6) {
-                    badge(
-                        episode.availabilityBadge,
-                        systemImage: episode.hasUsableTranscript ? "text.quote" : "doc.text",
-                        emphasized: episode.hasUsableTranscript
-                    )
                     if episode.chaptersURL != nil {
-                        badge("Chapters", systemImage: "list.bullet", emphasized: false)
+                        badge("Chapters", tint: Theme.textSecondary)
                     }
                 }
             }
-            Spacer()
             if importingEpisodeID == episode.id {
-                ProgressView()
-            } else if !isUnavailable {
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Theme.secondaryText(for: colorScheme))
+                ProgressView().controlSize(.small)
             }
         }
-        .padding(.vertical, 3)
-        .opacity(isUnavailable ? 0.5 : 1)
+        .padding(.vertical, 11)
+        .opacity(isUnavailable ? 0.55 : 1)
         .contentShape(Rectangle())
     }
 
-    private func badge(_ title: String, systemImage: String, emphasized: Bool) -> some View {
-        let accent = Theme.adaptiveAccent(for: colorScheme)
-        return Label(title, systemImage: systemImage)
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(emphasized ? Theme.accentText : Theme.secondaryText(for: colorScheme))
-            .padding(.horizontal, 7)
+    private func badge(_ title: String, tint: Color) -> some View {
+        Text(title)
+            .font(.system(size: 10, weight: .bold))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 8)
             .padding(.vertical, 3)
-            .background(
-                (emphasized ? accent.opacity(0.13) : Theme.palette.surface(for: .subtle, scheme: colorScheme)),
-                in: Capsule()
-            )
+            .background(tint.opacity(colorScheme == .dark ? 0.18 : 0.12), in: Capsule())
     }
 
     private func accessibilityLabel(for episode: FeedEpisode, isUnavailable: Bool) -> String {
         var parts = [episode.title, episode.availabilityBadge]
         if let date = episode.publishedAt {
-            parts.append(date.formatted(date: .abbreviated, time: .omitted))
+            parts.append(Self.publishedDateFormatter.string(from: date))
         }
         if isUnavailable {
             parts.append("unavailable")
