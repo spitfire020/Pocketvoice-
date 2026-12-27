@@ -651,6 +651,10 @@ final class ImporterTests: XCTestCase {
         1
         00:00:01,000 --> 00:00:03,000
         Hello from subtitle \(marker)
+
+        2
+        00:00:03,500 --> 00:00:06,000
+        Second subtitle line
         """
         appState.importCoordinator.importPastedString(srt)
         let saved = appState.libraryStore.clips.first { $0.text.contains(marker) }
