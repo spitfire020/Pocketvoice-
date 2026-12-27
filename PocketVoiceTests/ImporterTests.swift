@@ -623,4 +623,77 @@ final class ImporterTests: XCTestCase {
             store.delete(clip)
         }
     }
+
+    @MainActor
+    func testLibraryStoreUpdateTextPersistsChanges() {
+        let store = LibraryStore()
+        let initial = "Original text \(UUID().uuidString)"
+        let updated = "Edited text \(UUID().uuidString)"
+        guard let added = store.addOrFindText(text: initial, voice: PresetVoices.defaultVoice) else {
+            XCTFail("Expected clip to be added")
+            return
+        }
+        defer { store.delete(added.clip) }
+
+        XCTAssertTrue(store.updateText(clipID: added.clip.id, text: "  \(updated)  "))
+        let refreshed = store.clips.first(where: { $0.id == added.clip.id })
+        XCTAssertEqual(refreshed?.text, updated)
+        XCTAssertFalse(store.updateText(clipID: added.clip.id, text: "   "))
+        XCTAssertFalse(store.updateText(clipID: UUID(), text: "Missing clip"))
+    }
+
+    @MainActor
+    func testImportCoordinatorPastedSubtitlesAndPlainTextSaveDirectlyToLibrary() {
+        UserDefaults.standard.set(true, forKey: "hasSeenOnboarding")
+        let appState = AppState()
+        let marker = UUID().uuidString
+        let srt = """
+        1
+        00:00:01,000 --> 00:00:03,000
+        Hello from subtitle \(marker)
+
+        2
+        00:00:03,500 --> 00:00:06,000
+        Second subtitle line
+        """
+        appState.importCoordinator.importPastedString(srt)
+        let saved = appState.libraryStore.clips.first { $0.text.contains(marker) }
+        XCTAssertNotNil(saved)
+        XCTAssertEqual(appState.selectedTab, .library)
+        XCTAssertFalse(saved?.text.contains("00:00:01") ?? true)
+        if let saved { appState.libraryStore.delete(saved) }
+    }
+
+    @MainActor
+    func testImportCoordinatorRoutesYouTubeAndSpotifyLinks() {
+        UserDefaults.standard.set(true, forKey: "hasSeenOnboarding")
+        let appState = AppState()
+
+        appState.importCoordinator.extractURL("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+        XCTAssertTrue(appState.importCoordinator.showYouTubeHelp)
+        XCTAssertEqual(appState.selectedTab, .library)
+
+        appState.importCoordinator.dismissAllPresentations()
+        appState.importCoordinator.extractURL("https://open.spotify.com/episode/12345")
+        XCTAssertNotNil(appState.importCoordinator.errorMessage)
+        XCTAssertTrue(appState.importCoordinator.errorMessage?.contains("Spotify") ?? false)
+        XCTAssertEqual(appState.selectedTab, .library)
+    }
+
+    @MainActor
+    func testDeepLinkTabCreateSelectsLibraryAndOpensComposer() {
+        UserDefaults.standard.set(true, forKey: "hasSeenOnboarding")
+        let appState = AppState()
+        guard let url = URL(string: "pocketvoice://tab/create") else {
+            XCTFail("Invalid URL")
+            return
+        }
+        appState.handleIncomingURL(url)
+        XCTAssertEqual(appState.selectedTab, .library)
+        if case .composer = appState.importCoordinator.activeSheet {
+            // expected
+        } else {
+            XCTFail("Expected composer sheet to open for pocketvoice://tab/create")
+        }
+    }
 }

@@ -26,8 +26,16 @@ final class AppState {
     let player = AudioPlayer()
     let liveStream = LiveStreamPlayer()
     let pronunciationStore = PronunciationStore()
+    let importCoordinator = ImportCoordinator()
 
-    var selectedTab: AppTab = .home
+    var selectedTab: AppTab = .home {
+        didSet {
+            if selectedTab == .speak {
+                selectedTab = .library
+                importCoordinator.request(.write)
+            }
+        }
+    }
     var presentPlayer = false
     var presentSettings = false
 
@@ -126,6 +134,8 @@ final class AppState {
         if !autoplay {
             consumeSharedInbox()
             guard !didHandleLaunchDeepLink,
+                  !importCoordinator.didHandleImportOnLaunch,
+                  !importCoordinator.isWorking,
                   pendingExtractURL == nil,
                   pendingSpeakText == nil,
                   pendingAddAction == nil else {
@@ -176,6 +186,89 @@ final class AppState {
                 wavFileURL: fileURL, text: text, voiceName: voice.name,
                 voiceID: voice.isCloned ? voice.id : nil,
                 voicePresetID: voice.presetID, sourceTitle: title)
+        }
+    }
+
+    func resolveVoice(for clip: LibraryClip) -> (voice: VoiceProfile, usedFallback: Bool) {
+        if let presetID = clip.voicePresetID,
+           let preset = PresetVoices.all.first(where: { $0.presetID == presetID }) {
+            return (preset, false)
+        }
+        if let voiceID = clip.voiceID,
+           let cloned = voiceStore.clonedVoices.first(where: { $0.id == voiceID }) {
+            return (cloned, false)
+        }
+        if clip.voiceID == nil && clip.voicePresetID == nil,
+           let match = voiceStore.allVoices.first(where: { $0.name == clip.voiceName }) {
+            return (match, false)
+        }
+        return (PresetVoices.defaultVoice, true)
+    }
+
+    /// Opens a Library clip in either the offline Player (when audio is
+    /// downloaded) or LiveReaderView (for text-only imports). Shared by
+    /// Library taps, Home taps, and ImportCoordinator.
+    func openLibraryClip(_ clip: LibraryClip) {
+        guard !libraryStore.convertingIDs.contains(clip.id) else { return }
+        guard clip.isDownloaded else {
+            let resolved = resolveVoice(for: clip)
+            let second = PresetVoices.all.first { $0.presetID != resolved.voice.presetID }
+                ?? PresetVoices.defaultVoice
+            openLiveReader(
+                text: clip.text,
+                title: clip.displayTitle,
+                settings: LiveReaderSettings(
+                    voice: resolved.voice,
+                    secondVoice: second,
+                    controls: VoiceControls(speed: Double(clip.preferredRate ?? 1.0), pitchSemitones: 0),
+                    expressiveness: engine.expressiveness,
+                    dialogue: false
+                ),
+                onSave: { [weak self] fileURL in
+                    Task { @MainActor [weak self] in
+                        defer { try? FileManager.default.removeItem(at: fileURL) }
+                        guard let self else { return }
+                        do {
+                            try await self.libraryStore.attachAudioAsync(
+                                to: clip.id,
+                                wavFileURL: fileURL,
+                                voice: resolved.voice
+                            )
+                            self.importCoordinator.notice = "Saved offline audio for “\(clip.displayTitle)”."
+                        } catch {
+                            self.importCoordinator.errorMessage = "Couldn't save audio: \(error.localizedDescription)"
+                        }
+                    }
+                }
+            )
+            return
+        }
+        let url = libraryStore.url(for: clip)
+        if player.playingKey != clip.id.uuidString {
+            player.play(
+                url: url,
+                key: clip.id.uuidString,
+                title: clip.displayTitle,
+                subtitle: clip.voiceName,
+                startAt: clip.lastPosition,
+                text: clip.text,
+                preferredRate: clip.preferredRate,
+                paragraphTimings: clip.paragraphTimings
+            )
+            if clip.durationSeconds == nil {
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          let seconds = await audioDuration(of: self.libraryStore.url(for: clip)) else {
+                        return
+                    }
+                    self.libraryStore.setDuration(clip, seconds: seconds)
+                }
+            }
+        }
+        if player.playingKey == clip.id.uuidString {
+            presentPlayer = true
+        } else if let playerError = player.errorMessage {
+            importCoordinator.errorMessage = playerError
         }
     }
 
@@ -380,6 +473,7 @@ final class AppState {
                 self?.consumeSharedInbox()
             }
         }
+        importCoordinator.appState = self
         Self.shared = self
     }
 
@@ -408,19 +502,13 @@ final class AppState {
             defaults.removeObject(forKey: Self.sharedTitleKey)
             defaults.removeObject(forKey: Self.sharedSourceURLKey)
             if let rawText, !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                pendingSpeakText = rawText
-                pendingSpeakTitle = (rawTitle?.isEmpty == false) ? rawTitle : nil
-                pendingSpeakSourceURL = (rawSourceURL?.isEmpty == false) ? rawSourceURL : nil
-                pendingExtractURL = nil
-                selectedTab = .speak
+                let cleanTitle = (rawTitle?.isEmpty == false) ? rawTitle : nil
+                let cleanSourceURL = (rawSourceURL?.isEmpty == false) ? rawSourceURL : nil
+                importCoordinator.acceptSharedText(rawText, title: cleanTitle, sourceURL: cleanSourceURL)
                 return
             }
             if let rawURL, !rawURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                pendingExtractURL = rawURL
-                pendingSpeakText = nil
-                pendingSpeakTitle = nil
-                pendingSpeakSourceURL = nil
-                selectedTab = .speak
+                importCoordinator.extractURL(rawURL, shared: true)
                 return
             }
         }
@@ -493,17 +581,10 @@ final class AppState {
             }
             let trimmed = payload.body.trimmingCharacters(in: .whitespacesAndNewlines)
             if payload.isURLBody {
-                pendingExtractURL = trimmed
-                pendingSpeakText = nil
-                pendingSpeakTitle = nil
-                pendingSpeakSourceURL = nil
+                importCoordinator.extractURL(trimmed, shared: true)
             } else {
-                pendingSpeakText = trimmed
-                pendingSpeakTitle = payload.title
-                pendingSpeakSourceURL = payload.sourceURL
-                pendingExtractURL = nil
+                importCoordinator.acceptSharedText(trimmed, title: payload.title, sourceURL: payload.sourceURL)
             }
-            selectedTab = .speak
         }
     }
 
@@ -521,7 +602,9 @@ final class AppState {
             switch route {
             case "home", "today": selectedTab = .home
             case "library": selectedTab = .library
-            case "create", "speak", "add", "capture": selectedTab = .speak
+            case "create", "speak", "add", "capture":
+                selectedTab = .library
+                importCoordinator.request(.write)
             case "voices", "voice": selectedTab = .voices
             case "clone": selectedTab = .clone
             case "stats", "insights": selectedTab = .stats
@@ -562,22 +645,21 @@ final class AppState {
             }
         } else if host == "inbox" {
             if !liveReader.isPlaying { presentLiveReader = false }
+            selectedTab = .library
             consumeSharedInbox()
-            selectedTab = .speak
         } else if host == "extract",
                   let raw = components.queryItems?.first(where: { $0.name == "url" })?.value,
                   !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             if !liveReader.isPlaying { presentLiveReader = false }
-            pendingExtractURL = raw
-            selectedTab = .speak
+            importCoordinator.extractURL(raw, shared: true)
         } else if host == "speak" {
             if !liveReader.isPlaying { presentLiveReader = false }
             if let raw = components.queryItems?.first(where: { $0.name == "text" })?.value,
                !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                pendingSpeakText = raw
-                selectedTab = .speak
+                importCoordinator.acceptSharedText(raw, title: nil, sourceURL: nil)
             } else {
-                selectedTab = .home
+                selectedTab = .library
+                importCoordinator.request(.write)
             }
         }
     }

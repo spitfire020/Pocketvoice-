@@ -1,20 +1,22 @@
 import SwiftUI
 import UIKit
-import UniformTypeIdentifiers
+
+enum SpeakPresentation {
+    case tab
+    case composer
+}
 
 struct SpeakView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.dismiss) private var dismiss
+
+    let presentation: SpeakPresentation
+    let seed: ComposeSeed?
 
     @State private var scrollToEditorRequest = 0
     @State private var text = ""
-    @State private var urlText = ""
-    @State private var showURLField = false
-    @State private var isExtracting = false
-    @State private var extractTask: Task<Void, Never>?
-    @State private var activeExtractID: UUID?
-    @State private var extractedSource: ExtractedArticle?
     @State private var isGenerating = false
     @State private var generationTask: Task<Void, Never>?
     @State private var activeGenerationID: UUID?
@@ -45,10 +47,6 @@ struct SpeakView: View {
     @State private var undoClearTask: Task<Void, Never>?
     @State private var draftStore = SpeakDraftStore()
     @State private var didRestoreDraft = false
-    @State private var isImportingText = false
-    @State private var isImportingDocument = false
-    @State private var importTask: Task<Void, Never>?
-    @State private var activeImportID: UUID?
     @FocusState private var focusedField: SpeakFocusField?
     @AppStorage("streamWhileGenerating") private var streamWhileGenerating = true
     @AppStorage("voiceSpeed") private var voiceSpeed = 1.0
@@ -58,16 +56,8 @@ struct SpeakView: View {
     @AppStorage("voicePolishPreset") private var voicePolishRaw = VoicePolishPreset.natural.rawValue
     private enum ActiveSheet: Identifiable {
         case controls
-        case feedImport(initialURL: String?)
-        case documentScan
 
-        var id: String {
-            switch self {
-            case .controls: return "controls"
-            case .feedImport(let url): return "feedImport-\(url ?? "")"
-            case .documentScan: return "documentScan"
-            }
-        }
+        var id: String { "controls" }
     }
     private struct GenerationSignature: Equatable {
         let text: String
@@ -80,26 +70,32 @@ struct SpeakView: View {
     }
     @State private var activeSheet: ActiveSheet?
     @State private var generatedSignature: GenerationSignature?
-    @State private var subtitleImportOnly = false
-    @State private var showYouTubeHelp = false
-    @State private var isScanProcessing = false
-    @State private var shareAutoListen = false
 
     private let maxCharacters = ArticleExtractor.maxCharacters
-    private static let maxImportBytes = 2_000_000
     private let previewSpeeds: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 3.5, 4.0]
     private let starterPrompts = SpeakStarterPrompt.defaults
 
+    init(presentation: SpeakPresentation = .composer, seed: ComposeSeed? = nil) {
+        self.presentation = presentation
+        self.seed = seed
+        _text = State(initialValue: seed?.text ?? "")
+        _savedClipID = State(initialValue: seed?.editingClipID)
+    }
+
+    private var isEditingExistingClip: Bool {
+        seed?.editingClipID != nil
+    }
+
     private var activeSourceTitle: String? {
-        extractedSource?.title ?? importedTitle
+        importedTitle
     }
 
     private var activeSourceURLString: String? {
-        extractedSource?.sourceURL.absoluteString ?? importedSourceURL
+        importedSourceURL
     }
 
     private var activeSourceDomain: String? {
-        extractedSource?.domain ?? PocketFormatters.cleanDomain(from: importedSourceURL)
+        PocketFormatters.cleanDomain(from: importedSourceURL)
     }
 
     private var selectedPolish: VoicePolishPreset {
@@ -245,10 +241,10 @@ struct SpeakView: View {
 
     private var scrollSections: some View {
         VStack(alignment: .leading, spacing: 14) {
-            createHeader
+            if presentation == .tab {
+                createHeader
+            }
             ModelStatusView()
-            shareAutoListenSection
-            urlSection
             editorCard.id("editorCard")
             topVoiceAndControlsRow
             undoSection
@@ -262,7 +258,6 @@ struct SpeakView: View {
         .padding(.bottom, 28)
         .animation(.spring(response: 0.35, dampingFraction: 0.85), value: generatedURL)
         .animation(.easeInOut(duration: 0.22), value: isGenerating)
-        .animation(.easeInOut(duration: 0.22), value: showURLField)
         .animation(.easeInOut(duration: 0.2), value: undoDraft != nil)
     }
 
@@ -270,13 +265,13 @@ struct SpeakView: View {
         VStack(alignment: .leading, spacing: 4) {
             PageHeader(
                 eyebrow: "Pocket Reader · Studio",
-                title: "Create",
+                title: "Type Text",
                 actionIcon: "gearshape",
                 actionLabel: "Settings"
             ) {
                 appState.presentSettings = true
             }
-            Text("Paste text, import a book or link, or tap a starter below.")
+            Text("Write from scratch, paste a note, or tap a starter below.")
                 .font(.subheadline)
                 .foregroundStyle(Theme.textSecondary)
         }
@@ -292,43 +287,19 @@ struct SpeakView: View {
             wordCountSummary: wordCountSummary,
             activeSourceTitle: activeSourceTitle,
             activeSourceDomain: activeSourceDomain,
-            hasExtractedSource: extractedSource != nil,
-            isExtracting: isExtracting,
-            isImportingDocument: isImportingDocument,
+            hasExtractedSource: false,
             isResultMatchingText: isResultMatchingCurrentInputs,
             maxCharacters: maxCharacters,
             starterPrompts: starterPrompts,
             onPaste: { pasteFromClipboard() },
-            onOpenFileImporter: {
-                subtitleImportOnly = false
-                isImportingText = true
-            },
-            onOpenFeedImport: {
-                activeSheet = .feedImport(initialURL: nil)
-            },
-            onOpenSubtitleImporter: {
-                subtitleImportOnly = true
-                isImportingText = true
-            },
-            onOpenScanner: { activeSheet = .documentScan },
-            onShowURLField: { withAnimation { showURLField = true } },
-            onToggleURLField: { withAnimation { showURLField.toggle() } },
             onClear: { clearDraftWithUndo() },
             onApplyStarter: { applyStarterPrompt($0) }
         )
     }
 
     @ViewBuilder
-    private var shareAutoListenSection: some View {
-        if shareAutoListen {
-            shareAutoListenBar
-                .transition(.opacity.combined(with: .move(edge: .top)))
-        }
-    }
-
-    @ViewBuilder
     private var undoSection: some View {
-        if undoDraft != nil && !shareAutoListen {
+        if undoDraft != nil {
             SpeakUndoBanner(
                 onUndo: { restoreUndoDraft() },
                 onDismiss: {
@@ -337,26 +308,6 @@ struct SpeakView: View {
                 }
             )
             .transition(.opacity.combined(with: .move(edge: .top)))
-        }
-    }
-
-    @ViewBuilder
-    private var urlSection: some View {
-        if showURLField {
-            SpeakURLCard(
-                urlText: $urlText,
-                focusedField: $focusedField,
-                isExtracting: isExtracting,
-                onClose: { withAnimation { showURLField = false } },
-                onExtract: { startExtraction(from: urlText) }
-            )
-            .transition(.opacity.combined(with: .move(edge: .top)))
-        } else if ArticleExtractor.looksLikeSingleURL(text) && extractedSource == nil {
-            SpeakExtractSuggestion(isExtracting: isExtracting) {
-                urlText = trimmedText
-                showURLField = true
-                startExtraction(from: trimmedText)
-            }
         }
     }
 
@@ -456,11 +407,23 @@ struct SpeakView: View {
             .safeAreaInset(edge: .bottom) {
                 stickyGenerateBar
             }
-            .navigationTitle("Home")
-            .navigationBarTitleDisplayMode(.large)
-            .toolbar(.hidden, for: .navigationBar)
+            .navigationTitle(isEditingExistingClip ? "Edit Text" : "Type Text")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar(presentation == .tab ? .hidden : .visible, for: .navigationBar)
             .scrollDismissesKeyboard(.interactively)
             .toolbar {
+                if presentation == .composer {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Cancel") { dismiss() }
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Save") { saveComposerTextAndDismiss() }
+                            .fontWeight(.semibold)
+                            .foregroundStyle(Theme.accentText)
+                            .disabled(trimmedText.isEmpty || text.count > maxCharacters)
+                    }
+                }
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
                     Button("Done") { focusedField = nil }
@@ -493,31 +456,6 @@ struct SpeakView: View {
             .sheet(item: $activeSheet) { sheet in
                 sheetContent(for: sheet)
             }
-            // One fileImporter, two modes: a second fileImporter
-            // modifier on the same view can shadow the first.
-            .fileImporter(
-                isPresented: $isImportingText,
-                allowedContentTypes: importContentTypes,
-                allowsMultipleSelection: false
-            ) { result in
-                handleTextImport(result)
-            }
-            .alert("YouTube link", isPresented: $showYouTubeHelp) {
-                Button("Paste transcript") { pasteFromClipboard() }
-                Button("Import .srt / .vtt file") {
-                    Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 150_000_000)
-                        subtitleImportOnly = true
-                        isImportingText = true
-                    }
-                }
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                Text("YouTube doesn't offer video transcripts to other apps, so Pocket Reader "
-                    + "can't fetch this one directly. Copy the transcript text (on YouTube: "
-                    + "… → Open transcript) and paste it here, or import a subtitle "
-                    + "(.srt/.vtt) file you already have.")
-            }
     }
 
     @ViewBuilder
@@ -525,10 +463,6 @@ struct SpeakView: View {
         switch sheet {
         case .controls:
             controlsSheet
-        case .feedImport(let initialURL):
-            feedImportSheet(initialURL: initialURL)
-        case .documentScan:
-            documentScanSheet
         }
     }
 
@@ -550,60 +484,6 @@ struct SpeakView: View {
         .presentationDragIndicator(.visible)
     }
 
-    private var importContentTypes: [UTType] {
-        subtitleImportOnly
-            ? [
-                UTType(filenameExtension: "srt") ?? .plainText,
-                UTType(filenameExtension: "vtt") ?? .plainText,
-                .plainText,
-            ]
-            : [
-                .plainText, .text, .pdf, .image,
-                UTType(filenameExtension: "docx") ?? .data,
-                UTType(filenameExtension: "srt") ?? .plainText,
-                UTType(filenameExtension: "vtt") ?? .plainText,
-            ] + DocumentImporter.epubContentTypes
-    }
-
-    private func feedImportSheet(initialURL: String?) -> some View {
-        FeedImportSheet(initialURL: initialURL) { imported in
-            applyImportedText(imported)
-        }
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
-    }
-
-    private var documentScanSheet: some View {
-        // The sheet stays open while OCR runs so
-        // DocumentScanView can show page progress and a
-        // cancel button; it is dismissed when OCR finishes.
-        DocumentScanView(
-            onScanStart: {
-                isScanProcessing = true
-                isImportingDocument = true
-            },
-            onImported: { imported in
-                activeSheet = nil
-                isScanProcessing = false
-                isImportingDocument = false
-                applyImportedText(imported)
-            },
-            onCancel: {
-                activeSheet = nil
-                isScanProcessing = false
-                isImportingDocument = false
-            },
-            onError: { message in
-                activeSheet = nil
-                isScanProcessing = false
-                isImportingDocument = false
-                retryAction = nil
-                errorMessage = message
-            }
-        )
-        .interactiveDismissDisabled(isScanProcessing)
-    }
-
     private func lifecycleModifiers<Content: View>(
         _ content: Content
     ) -> some View {
@@ -611,31 +491,24 @@ struct SpeakView: View {
             .onAppear { handleAppear() }
             .onDisappear { handleDisappear() }
             .onChange(of: scenePhase) { _, phase in
-                if phase != .active {
+                if phase != .active && !isEditingExistingClip {
                     draftStore.flush(currentDraft)
                 }
-            }
-            .onChange(of: appState.pendingExtractURL) { _, _ in
-                consumePendingDeepLink()
-            }
-            .onChange(of: appState.pendingSpeakText) { _, _ in
-                consumePendingDeepLink()
-            }
-            .onChange(of: appState.pendingAddAction) { _, _ in
-                consumePendingAddAction()
             }
             .onChange(of: text) { _, newValue in
                 handleTextChange(newValue)
             }
-            .onChange(of: urlText) { _, _ in draftStore.scheduleSave(currentDraft) }
-            .onChange(of: importedTitle) { _, _ in draftStore.scheduleSave(currentDraft) }
-            .onChange(of: importedSourceURL) { _, _ in draftStore.scheduleSave(currentDraft) }
+            .onChange(of: importedTitle) { _, _ in
+                if !isEditingExistingClip { draftStore.scheduleSave(currentDraft) }
+            }
+            .onChange(of: importedSourceURL) { _, _ in
+                if !isEditingExistingClip { draftStore.scheduleSave(currentDraft) }
+            }
             .sensoryFeedback(.success, trigger: savedToLibrary) { _, newValue in newValue }
     }
 
     private func handleAppear() {
-        // A share/deep-link payload wins over the saved draft.
-        if !consumePendingDeepLink() {
+        if !isEditingExistingClip {
             restoreDraftIfNeeded()
         }
         appState.onSaveActiveSpeak = {
@@ -646,27 +519,49 @@ struct SpeakView: View {
            appState.engine.modelState == .notPrepared {
             Task { await appState.engine.prepare() }
         }
-        consumePendingAddAction()
     }
 
     private func handleDisappear() {
         undoClearTask?.cancel()
-        draftStore.flush(currentDraft)
+        appState.onSaveActiveSpeak = nil
+        if !isEditingExistingClip {
+            draftStore.flush(currentDraft)
+        }
     }
 
     private func handleTextChange(_ newValue: String) {
         if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            extractedSource = nil
             importedTitle = nil
             importedSourceURL = nil
-            shareAutoListen = false
-        } else if let source = extractedSource, newValue != source.text {
-            // Keep article metadata with the edited draft.
-            importedTitle = source.title
-            importedSourceURL = source.sourceURL.absoluteString
-            extractedSource = nil
         }
-        draftStore.scheduleSave(currentDraft)
+        if !isEditingExistingClip {
+            draftStore.scheduleSave(currentDraft)
+        }
+    }
+
+    private func saveComposerTextAndDismiss() {
+        focusedField = nil
+        let finalText = trimmedText
+        guard !finalText.isEmpty, text.count <= maxCharacters else { return }
+        if let editingID = seed?.editingClipID {
+            if appState.libraryStore.updateText(clipID: editingID, text: finalText) {
+                appState.importCoordinator.notice = "Updated text in Library."
+                dismiss()
+            } else {
+                errorMessage = "Couldn't update that Library clip."
+            }
+        } else if let added = autoAddToLibrary(
+            text: finalText,
+            title: activeSourceTitle,
+            sourceURL: activeSourceURLString
+        ) {
+            draftStore.clear()
+            appState.importCoordinator.notice = added.isNew ? "Saved to Library." : "Already in Library."
+            appState.selectedTab = .library
+            dismiss()
+        } else {
+            errorMessage = "Couldn't save to Library."
+        }
     }
 
 
@@ -734,113 +629,14 @@ struct SpeakView: View {
         if openPlayer { appState.presentPlayer = true }
     }
 
-    // MARK: - Share import auto-listen
-
-    private var shareAutoListenBar: some View {
-        Card(style: .hero, padding: 14) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: "square.and.arrow.down")
-                        .font(.title3)
-                        .foregroundStyle(Theme.textSecondary)
-                        .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(isExtracting ? "Extracting shared link…" : "Shared article ready")
-                            .font(.headline).foregroundStyle(Theme.textPrimary)
-                        Text(activeSourceTitle ?? "Listen now, or keep editing below.")
-                            .font(.caption).foregroundStyle(Theme.textSecondary)
-                            .lineLimit(2)
-                    }
-                    Spacer(minLength: 0)
-                    Button {
-                        shareAutoListen = false
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Theme.textSecondary)
-                            .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Dismiss shared article bar")
-                }
-                HStack(spacing: 10) {
-                    if undoDraft != nil {
-                        Button("Undo") { restoreUndoDraft() }
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Theme.textPrimary)
-                            .frame(minWidth: 44, minHeight: Theme.minTouchTarget)
-                            .accessibilityLabel("Undo share import and restore previous draft")
-                    }
-                    Spacer(minLength: 0)
-                    Button {
-                        shareAutoListen = false
-                        focusedField = nil
-                        startGeneration()
-                    } label: {
-                        Label("Listen", systemImage: "play.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Theme.onAccent)
-                            .padding(.horizontal, 16)
-                            .frame(minHeight: Theme.minTouchTarget)
-                            .background(Theme.accentColor, in: Capsule())
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(PressableButtonStyle())
-                    .disabled(isExtracting || trimmedText.isEmpty)
-                    .opacity(isExtracting || trimmedText.isEmpty ? 0.5 : 1)
-                    .accessibilityLabel("Listen to shared article now")
-                }
-            }
-        }
-    }
-
     private func restoreUndoDraft() {
         guard let undoDraft else { return }
         undoClearTask?.cancel()
-        shareAutoListen = false
         withAnimation {
             text = undoDraft.text
-            urlText = undoDraft.urlText
-            extractedSource = undoDraft.extractedSource
             importedTitle = undoDraft.importedTitle
             importedSourceURL = undoDraft.importedSourceURL
             self.undoDraft = nil
-        }
-    }
-
-    /// Snapshot the current draft before a share import replaces it, so
-    /// the auto-listen bar can offer a one-tap Undo.
-    private func snapshotDraftForShareUndo() -> SpeakDraftSnapshot? {
-        guard !trimmedText.isEmpty else { return nil }
-        return SpeakDraftSnapshot(
-            text: text, urlText: urlText, extractedSource: extractedSource,
-            importedTitle: importedTitle, importedSourceURL: importedSourceURL)
-    }
-
-    // MARK: - Add tab direct actions
-
-    private func consumePendingAddAction() {
-        guard let action = appState.pendingAddAction else { return }
-        appState.pendingAddAction = nil
-        switch action {
-        case .paste:
-            pasteFromClipboard()
-            scrollToEditorRequest += 1
-        case .url:
-            withAnimation { showURLField = true }
-            scrollToEditorRequest += 1
-        case .link(let link):
-            urlText = link
-            withAnimation { showURLField = true }
-            scrollToEditorRequest += 1
-            startExtraction(from: link)
-        case .file:
-            subtitleImportOnly = false
-            isImportingText = true
-        case .scan: activeSheet = .documentScan
-        case .feed:
-            activeSheet = .feedImport(initialURL: nil)
         }
     }
 
@@ -989,14 +785,11 @@ struct SpeakView: View {
     }
 
     private func applyStarterPrompt(_ prompt: SpeakStarterPrompt) {
-        cancelExtraction()
         clearGeneratedResult()
         undoDraft = nil
         undoClearTask?.cancel()
-        shareAutoListen = false
         withAnimation {
             text = prompt.text
-            extractedSource = nil
             importedTitle = nil
             importedSourceURL = nil
             if prompt.enableDialogue {
@@ -1011,25 +804,19 @@ struct SpeakView: View {
     private func clearDraftWithUndo() {
         let snapshot = SpeakDraftSnapshot(
             text: text,
-            urlText: urlText,
-            extractedSource: extractedSource,
+            urlText: "",
+            extractedSource: nil,
             importedTitle: importedTitle,
             importedSourceURL: importedSourceURL
         )
         generationTask?.cancel()
-        cancelExtraction()
-        importTask?.cancel()
-        importTask = nil
-        activeImportID = nil
-        isImportingDocument = false
         clearGeneratedResult()
         undoClearTask?.cancel()
-        draftStore.clear()
-        shareAutoListen = false
+        if !isEditingExistingClip {
+            draftStore.clear()
+        }
         withAnimation {
             text = ""
-            urlText = ""
-            extractedSource = nil
             importedTitle = nil
             importedSourceURL = nil
             activeGenerationText = ""
@@ -1047,176 +834,49 @@ struct SpeakView: View {
         }
     }
 
+    /// Editor convenience: pastes clipboard text directly into the composer
+    /// without auto-saving to Library (saving happens on Save / Listen).
     private func pasteFromClipboard() {
-        guard !isExtracting else { return }
-        // Explicit user tap, so reading is expected; still avoid the
-        // paste prompt entirely when there is no text to paste.
         guard UIPasteboard.general.hasStrings,
               let rawPasted = UIPasteboard.general.string else {
             retryAction = nil
-            errorMessage = "Clipboard is empty — copy some text or a link first."
+            errorMessage = "Clipboard is empty — copy some text first."
             return
-        }
-        // A manually pasted PocketVoice share payload imports as a
-        // share (title/source kept, expiry enforced), not as raw text.
-        switch ClipboardSharePayload.parse(rawPasted) {
-        case .valid(let payload):
-            shareAutoListen = false
-            if payload.isURLBody {
-                let url = payload.body.trimmingCharacters(in: .whitespacesAndNewlines)
-                urlText = url
-                showURLField = true
-                startExtraction(from: url)
-            } else {
-                applyImportedText(ImportedText(
-                    title: payload.title,
-                    text: payload.body,
-                    sourceURL: payload.sourceURL.flatMap { URL(string: $0) }
-                ))
-            }
-            return
-        case .expired:
-            retryAction = nil
-            errorMessage = "That shared text has expired — share it again from Safari, or paste the text directly."
-            return
-        case .empty, .notSharePayload:
-            break
         }
         let pasted = rawPasted.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !pasted.isEmpty else {
             retryAction = nil
-            errorMessage = "Clipboard is empty — copy some text or a link first."
+            errorMessage = "Clipboard is empty — copy some text first."
             return
         }
-        shareAutoListen = false
         errorMessage = nil
         retryAction = nil
-        noticeMessage = nil
         undoDraft = nil
         undoClearTask?.cancel()
-        if SubtitleParser.looksLikeSubtitles(pasted) {
-            // Pasted SRT/VTT/timestamped transcript: strip cues,
-            // timestamps and rolling duplicates instead of reading them.
-            let parsed = SubtitleParser.parse(pasted)
-            if parsed.text.isEmpty {
-                retryAction = nil
-                errorMessage = "No readable text was found in those subtitles."
-            } else {
-                applyImportedText(ImportedText(text: parsed.text, warnings: parsed.warnings))
-            }
-        } else if ArticleExtractor.looksLikeSingleURL(pasted) {
-            urlText = pasted
-            showURLField = true
-            startExtraction(from: pasted)
-        } else {
-            cancelExtraction()
-            clearGeneratedResult()
-            let wasTruncated = pasted.count > maxCharacters
-            let finalText = String(pasted.prefix(maxCharacters))
-            let added = autoAddToLibrary(text: finalText, title: nil, sourceURL: nil)
-            var notices: [String] = []
-            if wasTruncated {
-                notices.append("Pasted text was shortened to \(maxCharacters.formatted()) characters.")
-            }
-            if added?.isNew == true {
-                notices.append("Added to Library.")
-            }
-            withAnimation {
-                text = finalText
-                extractedSource = nil
-                importedTitle = nil
-                importedSourceURL = nil
-                noticeMessage = notices.isEmpty ? nil : notices.joined(separator: " ")
-            }
-        }
-    }
+        clearGeneratedResult()
 
-    private func handleTextImport(_ result: Result<[URL], Error>) {
-        errorMessage = nil
-        retryAction = nil
-        noticeMessage = nil
-        switch result {
-        case .success(let urls):
-            guard let picked = urls.first else { return }
-            cancelExtraction()
-            let accessed = picked.startAccessingSecurityScopedResource()
-            let ext = picked.pathExtension.lowercased()
-            if ext == "docx" || ext == "pdf" || ext == "zip" || DocumentImporter.isDocument(picked) {
-                importDocument(picked, accessed: accessed)
+        let finalRaw: String
+        var notices: [String] = []
+        if SubtitleParser.looksLikeSubtitles(pasted) {
+            let parsed = SubtitleParser.parse(pasted)
+            guard !parsed.text.isEmpty else {
+                errorMessage = "No readable text was found in those subtitles."
                 return
             }
-            defer { if accessed { picked.stopAccessingSecurityScopedResource() } }
-            if let fileType = UTType(filenameExtension: ext),
-               fileType.conforms(to: .image) || fileType.conforms(to: .audiovisualContent) || fileType.conforms(to: .archive) {
-                errorMessage = "That file type isn't supported for text import."
-                return
-            }
-            do {
-                let maybeEPUBData: Result<String?, Error> = try DocumentImporter.withCoordinatedAccess(to: picked) { coordinatedURL in
-                    if ext.isEmpty && DocumentImporter.looksLikeEPUBContainer(at: coordinatedURL) {
-                        return .success(nil)
-                    }
-                    if let size = (try? coordinatedURL.resourceValues(forKeys: [.fileSizeKey]).fileSize),
-                       size > Self.maxImportBytes {
-                        throw NSError(domain: "PocketVoice", code: 10,
-                                      userInfo: [NSLocalizedDescriptionKey: "That file is too large to import (maximum 2 MB)."])
-                    }
-                    let handle = try FileHandle(forReadingFrom: coordinatedURL)
-                    defer { try? handle.close() }
-                    let data = try handle.read(upToCount: Self.maxImportBytes + 1) ?? Data()
-                    guard data.count <= Self.maxImportBytes else {
-                        throw NSError(domain: "PocketVoice", code: 10,
-                                      userInfo: [NSLocalizedDescriptionKey: "That file is too large to import (maximum 2 MB)."])
-                    }
-                    let decoded: String?
-                    if data.count >= 2 && ((data[0] == 0xFF && data[1] == 0xFE) || (data[0] == 0xFE && data[1] == 0xFF)) {
-                        decoded = String(data: data, encoding: .utf16)
-                    } else if let utf8 = String(data: data, encoding: .utf8) {
-                        decoded = utf8
-                    } else if data.contains(0) {
-                        decoded = nil
-                    } else {
-                        decoded = String(data: data, encoding: .isoLatin1)
-                    }
-                    guard let content = decoded else {
-                        throw NSError(domain: "PocketVoice", code: 11,
-                                      userInfo: [NSLocalizedDescriptionKey: "Couldn't decode that file as text."])
-                    }
-                    return .success(content)
-                }
-                if case .success(let maybeContent) = maybeEPUBData, maybeContent == nil {
-                    let reAccessed = picked.startAccessingSecurityScopedResource()
-                    importDocument(picked, accessed: reAccessed)
-                    return
-                }
-                guard case .success(let content?) = maybeEPUBData else { return }
-                let subtitleFormat: SubtitleFormat? = ext == "srt" ? .srt
-                    : ext == "vtt" ? .vtt
-                    : SubtitleParser.detectFormat(in: content)
-                if let subtitleFormat {
-                    let parsed = SubtitleParser.parse(content, format: subtitleFormat)
-                    guard !parsed.text.isEmpty else {
-                        errorMessage = "No readable text was found in that subtitle file."
-                        return
-                    }
-                    applyImportedText(ImportedText(
-                        title: ImportedText.title(fromFileURL: picked),
-                        text: parsed.text,
-                        warnings: parsed.warnings
-                    ))
-                    return
-                }
-                applyImportedText(ImportedText(
-                    title: ImportedText.title(fromFileURL: picked),
-                    text: content
-                ))
-            } catch {
-                errorMessage = "Couldn't read that file as text: \(error.localizedDescription)"
-            }
-        case .failure(let error):
-            if !(error is CancellationError) {
-                errorMessage = "Import failed: \(error.localizedDescription)"
-            }
+            finalRaw = parsed.text
+            notices.append(contentsOf: parsed.warnings)
+        } else {
+            finalRaw = pasted
+        }
+
+        let wasTruncated = finalRaw.count > maxCharacters
+        let finalText = String(finalRaw.prefix(maxCharacters))
+        if wasTruncated {
+            notices.append("Pasted text was shortened to \(maxCharacters.formatted()) characters.")
+        }
+        withAnimation {
+            text = finalText
+            noticeMessage = notices.isEmpty ? nil : notices.joined(separator: " ")
         }
     }
 
@@ -1237,189 +897,6 @@ struct SpeakView: View {
         savedClipID = result.clip.id
         savedToLibrary = result.clip.isDownloaded
         return result
-    }
-
-    private func applyImportedText(_ imported: String) {
-        applyImportedText(ImportedText(text: imported))
-    }
-
-    private func applyImportedText(_ imported: ImportedText) {
-        cancelExtraction()
-        clearGeneratedResult()
-        undoDraft = nil
-        undoClearTask?.cancel()
-        shareAutoListen = false
-        let capped = imported.capped(at: maxCharacters)
-        let added = autoAddToLibrary(
-            text: capped.text,
-            title: capped.title,
-            sourceURL: capped.sourceURL?.absoluteString
-        )
-        var notices = capped.warnings
-        if added?.isNew == true {
-            notices.append("Added to Library.")
-        }
-        withAnimation {
-            text = capped.text
-            extractedSource = nil
-            importedTitle = capped.title
-            importedSourceURL = capped.sourceURL?.absoluteString
-            errorMessage = nil
-            retryAction = nil
-            noticeMessage = notices.isEmpty ? nil : notices.joined(separator: " ")
-        }
-    }
-
-    private func importDocument(_ picked: URL, accessed: Bool) {
-        importTask?.cancel()
-        let importID = UUID()
-        activeImportID = importID
-        isImportingDocument = true
-        importTask = Task { @MainActor in
-            defer {
-                if accessed { picked.stopAccessingSecurityScopedResource() }
-                if activeImportID == importID {
-                    isImportingDocument = false
-                    importTask = nil
-                    activeImportID = nil
-                }
-            }
-            do {
-                let ext = picked.pathExtension.lowercased()
-                let imported: ImportedText
-                if ext == "docx" || ext == "pdf" {
-                    imported = try await AdvancedImporter.extractImportedText(from: picked)
-                } else {
-                    imported = try await DocumentImporter.extractImportedText(from: picked)
-                }
-                try Task.checkCancellation()
-                guard activeImportID == importID else { return }
-                applyImportedText(imported)
-            } catch is CancellationError {
-                return
-            } catch {
-                guard !Task.isCancelled, activeImportID == importID else { return }
-                retryAction = nil
-                errorMessage = error.localizedDescription
-            }
-        }
-    }
-
-    private func cancelExtraction() {
-        extractTask?.cancel()
-        extractTask = nil
-        activeExtractID = nil
-        isExtracting = false
-    }
-
-    private func startExtraction(from raw: String) {
-        // Route by link type first: feeds and Apple Podcasts go to the
-        // episode picker; YouTube/Spotify get honest explanations
-        // instead of a doomed article extraction.
-        switch FeedImporter.classify(raw) {
-        case .youtube:
-            cancelExtraction()
-            shareAutoListen = false
-            errorMessage = nil
-            retryAction = nil
-            showYouTubeHelp = true
-            return
-        case .spotify:
-            cancelExtraction()
-            shareAutoListen = false
-            retryAction = nil
-            errorMessage = "Spotify doesn't publish podcast RSS feeds or transcripts for other apps, "
-                + "so Pocket Reader can't read that link. Paste the podcast's RSS feed URL or its "
-                + "Apple Podcasts link (Import → Feed / Podcast), or paste the episode text."
-            return
-        case .feed, .applePodcasts:
-            cancelExtraction()
-            shareAutoListen = false
-            errorMessage = nil
-            retryAction = nil
-            showURLField = false
-            activeSheet = .feedImport(initialURL: raw.trimmingCharacters(in: .whitespacesAndNewlines))
-            return
-        case .article, .invalid:
-            break
-        }
-        cancelExtraction()
-        appState.liveStream.stop()
-        errorMessage = nil
-        retryAction = nil
-        noticeMessage = nil
-        let extractID = UUID()
-        activeExtractID = extractID
-        isExtracting = true
-        extractTask = Task {
-            defer {
-                if activeExtractID == extractID {
-                    isExtracting = false
-                    extractTask = nil
-                    activeExtractID = nil
-                }
-            }
-            do {
-                let article = try await ArticleExtractor.extract(from: raw)
-                try Task.checkCancellation()
-                guard activeExtractID == extractID else { return }
-                clearGeneratedResult()
-                let imported = article.importedText
-                let added = autoAddToLibrary(
-                    text: imported.text,
-                    title: article.title,
-                    sourceURL: article.sourceURL.absoluteString
-                )
-                var notices = imported.warnings
-                if added?.isNew == true {
-                    notices.append("Added to Library.")
-                }
-                withAnimation {
-                    text = imported.text
-                    extractedSource = article
-                    importedTitle = nil
-                    importedSourceURL = nil
-                    showURLField = false
-                    // Truncation / partial-paywall / low-content
-                    // warnings surface in the notice banner, like
-                    // document imports.
-                    noticeMessage = notices.isEmpty ? nil : notices.joined(separator: " ")
-                }
-            } catch is CancellationError {
-                return
-            } catch {
-                guard !Task.isCancelled, activeExtractID == extractID else { return }
-                shareAutoListen = false
-                // Not HTML often means the link is really a feed whose
-                // URL gave no hint (opaque podcast-host URLs). Try it as
-                // a feed before reporting the extraction failure.
-                if let extractionError = error as? ArticleExtractionError,
-                   case .notHTML = extractionError,
-                   let url = ArticleExtractor.validatedURL(from: raw),
-                   let feed = try? await FeedImporter().loadFeed(from: url) {
-                    guard !Task.isCancelled, activeExtractID == extractID else { return }
-                    noticeMessage = "\(feed.title) is a podcast/RSS feed — pick an episode to import."
-                    showURLField = false
-                    activeSheet = .feedImport(initialURL: url.absoluteString)
-                    return
-                }
-                if let extractionError = error as? ArticleExtractionError {
-                    // Paywall/access errors already carry the Safari
-                    // Share / paste remedy; retrying the same fetch
-                    // would just hit the same wall, so offer no retry.
-                    errorMessage = extractionError.errorDescription
-                    retryAction = extractionError.isPaywallRelated
-                        ? nil
-                        : { startExtraction(from: raw) }
-                    TTSEngine.logError(extractionError.errorDescription ?? "Extraction failed")
-                } else {
-                    let message = TTSEngine.friendlyMessage(for: error)
-                    errorMessage = message
-                    retryAction = { startExtraction(from: raw) }
-                    TTSEngine.logError(message)
-                }
-            }
-        }
     }
 
     private func playGenerated(url: URL, fromFraction fraction: Double) {
@@ -1445,7 +922,6 @@ struct SpeakView: View {
     }
 
     private func startGeneration() {
-        shareAutoListen = false
         // Live mode is the sentence-level reader player: tap-to-seek,
         // highlighting from played position, settings apply to unplayed
         // sentences. Non-live generation keeps the batch path (Save/Share).
@@ -1459,24 +935,35 @@ struct SpeakView: View {
             appState.liveStream.stop()
             errorMessage = nil
             retryAction = nil
-            autoAddToLibrary(
-                text: trimmedText,
-                title: activeSourceTitle,
-                sourceURL: activeSourceURLString
-            )
-            appState.openLiveReader(
-                text: trimmedText,
-                title: activeSourceTitle ?? "Generated speech",
-                settings: LiveReaderSettings(
-                    voice: appState.selectedVoice,
-                    secondVoice: resolvedDialogueVoice,
-                    controls: voiceControls,
-                    expressiveness: appState.engine.expressiveness,
-                    dialogue: dialogueMode
-                ),
-                onSave: { fileURL in handleLiveReaderSave(fileURL) }
-            )
+            let clipToOpen: LibraryClip?
+            if let editingID = seed?.editingClipID {
+                _ = appState.libraryStore.updateText(clipID: editingID, text: trimmedText)
+                savedClipID = editingID
+                clipToOpen = appState.libraryStore.clips.first(where: { $0.id == editingID })
+            } else {
+                clipToOpen = autoAddToLibrary(
+                    text: trimmedText,
+                    title: activeSourceTitle,
+                    sourceURL: activeSourceURLString
+                )?.clip
+                draftStore.clear()
+            }
+            if presentation == .composer {
+                dismiss()
+                if let clipToOpen {
+                    Task { @MainActor [appState] in
+                        try? await Task.sleep(nanoseconds: 200_000_000)
+                        appState.openLibraryClip(clipToOpen)
+                    }
+                }
+            } else if let clipToOpen {
+                appState.openLibraryClip(clipToOpen)
+            }
             return
+        }
+        if let editingID = seed?.editingClipID {
+            _ = appState.libraryStore.updateText(clipID: editingID, text: trimmedText)
+            savedClipID = editingID
         }
         generationTask?.cancel()
         appState.liveStream.stop()
@@ -1545,7 +1032,7 @@ struct SpeakView: View {
     private var currentDraft: SpeakDraft {
         SpeakDraft(
             text: text,
-            urlText: urlText,
+            urlText: "",
             importedTitle: activeSourceTitle,
             importedSourceURL: activeSourceURLString,
             updatedAt: Date()
@@ -1557,77 +1044,9 @@ struct SpeakView: View {
         didRestoreDraft = true
         guard text.isEmpty, let draft = draftStore.load() else { return }
         text = String(draft.text.prefix(maxCharacters))
-        urlText = draft.urlText
         importedTitle = draft.importedTitle
         importedSourceURL = draft.importedSourceURL
         noticeMessage = "Restored your draft."
-    }
-
-    /// Returns true when a share/deep-link payload was consumed, in which
-    /// case it wins over any saved draft.
-    @discardableResult
-    private func consumePendingDeepLink() -> Bool {
-        if let pendingURL = appState.pendingExtractURL {
-            let previousDraft = snapshotDraftForShareUndo()
-            appState.pendingExtractURL = nil
-            appState.pendingSpeakTitle = nil
-            appState.pendingSpeakSourceURL = nil
-            importedTitle = nil
-            importedSourceURL = nil
-            generationTask?.cancel()
-            appState.liveStream.stop()
-            urlText = pendingURL
-            showURLField = true
-            undoDraft = previousDraft
-            shareAutoListen = true
-            startExtraction(from: pendingURL)
-            return true
-        }
-        if let pendingText = appState.pendingSpeakText {
-            let previousDraft = snapshotDraftForShareUndo()
-            let pendingTitle = appState.pendingSpeakTitle
-            let pendingSourceURL = appState.pendingSpeakSourceURL
-            appState.pendingSpeakText = nil
-            appState.pendingSpeakTitle = nil
-            appState.pendingSpeakSourceURL = nil
-            generationTask?.cancel()
-            cancelExtraction()
-            importTask?.cancel()
-            importTask = nil
-            activeImportID = nil
-            isImportingDocument = false
-            errorMessage = nil
-            retryAction = nil
-            undoClearTask?.cancel()
-            clearGeneratedResult()
-            let wasTruncated = pendingText.count > maxCharacters
-            let capped = wasTruncated
-                ? String(pendingText.prefix(maxCharacters))
-                : pendingText
-            let added = autoAddToLibrary(
-                text: capped,
-                title: pendingTitle,
-                sourceURL: pendingSourceURL
-            )
-            var notices: [String] = []
-            if wasTruncated {
-                notices.append("Shared text was shortened to \(maxCharacters.formatted()) characters.")
-            }
-            if added?.isNew == true {
-                notices.append("Added to Library.")
-            }
-            withAnimation {
-                text = capped
-                extractedSource = nil
-                importedTitle = pendingTitle
-                importedSourceURL = pendingSourceURL
-                noticeMessage = notices.isEmpty ? nil : notices.joined(separator: " ")
-            }
-            undoDraft = previousDraft
-            shareAutoListen = true
-            return true
-        }
-        return false
     }
 
     private func generate(runID: UUID) async {
