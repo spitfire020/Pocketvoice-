@@ -216,7 +216,7 @@ final class AudioProcessingTests: XCTestCase {
         }
         let raw = makePCM16WAV(samples: tone, sampleRate: rate)
         let disclosed = CloneSafety.addingDisclosure(to: raw, voiceName: "My Clone")
-        let disclosedText = String(decoding: disclosed, as: ISOLatin1.self)
+        let disclosedText = String(bytes: disclosed, encoding: .isoLatin1) ?? ""
         XCTAssertTrue(disclosedText.contains("Pocket Reader"))
         XCTAssertTrue(disclosedText.contains("My Clone"))
         XCTAssertFalse(disclosedText.contains("PocketVoice"))
