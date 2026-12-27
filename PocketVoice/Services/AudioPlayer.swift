@@ -192,7 +192,7 @@ final class AudioPlayer: NSObject {
         let item = QueueItem(
             url: url,
             key: key ?? url.absoluteString,
-            title: title ?? "PocketVoice",
+            title: title ?? "Pocket Reader",
             subtitle: subtitle,
             text: text,
             preferredRate: preferredRate,
@@ -676,6 +676,33 @@ final class AudioPlayer: NSObject {
         queue.removeAll()
     }
 
+    func moveQueueItem(fromOffsets source: IndexSet, toOffset destination: Int) {
+        let validOffsets = source.filter { queue.indices.contains($0) }.sorted()
+        guard !validOffsets.isEmpty else { return }
+        let moved = validOffsets.map { queue[$0] }
+        let adjustedDestination = max(
+            0,
+            min(queue.count - moved.count, destination - validOffsets.filter { $0 < destination }.count)
+        )
+        for index in validOffsets.reversed() {
+            queue.remove(at: index)
+        }
+        queue.insert(contentsOf: moved, at: adjustedDestination)
+    }
+
+    func jumpToQueueItem(_ item: QueueItem) {
+        guard let index = queue.firstIndex(where: { $0.id == item.id }) else { return }
+        let target = queue.remove(at: index)
+        pendingText = target.text
+        pendingParagraphTimings = target.paragraphTimings
+        if let preferredRate = target.preferredRate {
+            suppressRateRestart = true
+            playbackRate = preferredRate
+            suppressRateRestart = false
+        }
+        _ = startWithQueueFallback(target, startAt: 0)
+    }
+
     func playNextInQueue() {
         guard !queue.isEmpty else {
             stop()
@@ -905,8 +932,8 @@ final class AudioPlayer: NSObject {
             title: nowPlayingTitle, isPlaying: isPlaying,
             elapsed: currentTime, duration: duration, clipKey: playingKey)
         var info: [String: Any] = [
-            MPMediaItemPropertyTitle: nowPlayingTitle ?? "PocketVoice",
-            MPMediaItemPropertyArtist: nowPlayingSubtitle ?? "PocketVoice",
+            MPMediaItemPropertyTitle: nowPlayingTitle ?? "Pocket Reader",
+            MPMediaItemPropertyArtist: nowPlayingSubtitle ?? "Pocket Reader",
             MPMediaItemPropertyPlaybackDuration: duration,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(playbackRate) : 0,

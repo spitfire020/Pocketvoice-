@@ -18,10 +18,10 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
     func templateApplicationScene(_ templateApplicationScene: CPTemplateApplicationScene,
                                   didConnect interfaceController: CPInterfaceController) {
         self.interfaceController = interfaceController
-        let item = CPListItem(text: "PocketVoice Library",
-                              detailText: "Open PocketVoice on iPhone to generate speech")
+        let item = CPListItem(text: "Pocket Reader Library",
+                              detailText: "Open Pocket Reader on iPhone to generate speech")
         let section = CPListSection(items: [item])
-        let template = CPListTemplate(title: "PocketVoice", sections: [section])
+        let template = CPListTemplate(title: "Pocket Reader", sections: [section])
         interfaceController.setRootTemplate(template, animated: true, completion: nil)
     }
 

@@ -345,6 +345,8 @@ final class AppState {
                     self.player.pause()
                 } else if self.player.playingKey != nil {
                     self.player.resume()
+                } else if self.hasLiveReaderSession {
+                    self.liveReader.togglePlayPause()
                 } else if self.liveStream.isActive {
                     if self.liveStream.isPaused {
                         self.liveStream.resume()
@@ -363,6 +365,7 @@ final class AppState {
                 self?.consumeSharedInbox()
             }
         }
+        Self.shared = self
     }
 
     deinit {
@@ -490,25 +493,57 @@ final class AppState {
     }
 
     func handleIncomingURL(_ url: URL) {
-        guard url.scheme?.lowercased() == "pocketvoice",
+        guard let scheme = url.scheme?.lowercased(),
+              scheme == "pocketvoice" || scheme == "pocketreader",
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             return
         }
         didHandleLaunchDeepLink = true
         let host = url.host?.lowercased() ?? ""
-        if host == "tab" {
+        if host == "tab" || host == "screenshot" {
             if !liveReader.isPlaying { presentLiveReader = false }
-            // pocketvoice://tab/<speak|library|add|stats|about|clone|voices>
-            // (CI screenshots, Shortcuts, widgets).
-            switch url.pathComponents.dropFirst().first?.lowercased() {
-            case "speak", "home": selectedTab = .speak
+            let route = url.pathComponents.dropFirst().first?.lowercased()
+            switch route {
+            case "home", "today": selectedTab = .home
             case "library": selectedTab = .library
-            case "add": selectedTab = .add
-            case "stats": selectedTab = .stats
-            case "about", "settings": selectedTab = .about
+            case "create", "speak", "add", "capture": selectedTab = .speak
+            case "voices", "voice": selectedTab = .voices
             case "clone": selectedTab = .clone
-            case "voices": selectedTab = .voices
+            case "stats", "insights": selectedTab = .stats
+            case "about", "settings": selectedTab = .about
             default: break
+            }
+        } else if host == "play" {
+            if !liveReader.isPlaying { presentLiveReader = false }
+            if let idString = components.queryItems?.first(where: { $0.name == "id" })?.value,
+               let uuid = UUID(uuidString: idString),
+               let clip = libraryStore.clips.first(where: { $0.id == uuid }) {
+                if clip.isDownloaded {
+                    player.play(
+                        url: libraryStore.url(for: clip),
+                        key: clip.id.uuidString,
+                        title: clip.displayTitle,
+                        subtitle: clip.voiceName,
+                        startAt: clip.lastPosition,
+                        text: clip.text,
+                        preferredRate: clip.preferredRate,
+                        paragraphTimings: clip.paragraphTimings
+                    )
+                    presentPlayer = true
+                } else {
+                    let second = PresetVoices.all.first { $0.presetID != selectedVoice.presetID }
+                        ?? PresetVoices.defaultVoice
+                    let settings = LiveReaderSettings(
+                        voice: selectedVoice,
+                        secondVoice: second,
+                        controls: VoiceControls(speed: clip.preferredRate ?? 1.0, pitchSemitones: 0),
+                        expressiveness: engine.expressiveness,
+                        dialogue: false
+                    )
+                    openLiveReader(text: clip.text, title: clip.displayTitle, settings: settings) { _ in }
+                }
+            } else {
+                selectedTab = .home
             }
         } else if host == "inbox" {
             if !liveReader.isPlaying { presentLiveReader = false }
@@ -525,8 +560,10 @@ final class AppState {
             if let raw = components.queryItems?.first(where: { $0.name == "text" })?.value,
                !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 pendingSpeakText = raw
+                selectedTab = .speak
+            } else {
+                selectedTab = .home
             }
-            selectedTab = .speak
         }
     }
 

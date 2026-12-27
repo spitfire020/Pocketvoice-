@@ -367,10 +367,201 @@ struct PageHeader: View {
 
 // MARK: - Background & cards
 
-/// Paper canvas (cream / charcoal). No glows, no decorative colour.
+/// User-selectable book-page surface texture.
+enum PaperTextureMode: String, CaseIterable, Identifiable {
+    case page
+    case linen
+    case subtle
+    case flat
+
+    static let storageKey = "paperTextureMode"
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .page: return "Page"
+        case .linen: return "Linen"
+        case .subtle: return "Subtle"
+        case .flat: return "Flat"
+        }
+    }
+}
+
+/// Generates seamless procedural paper grain tiles once and caches them in memory.
+enum PaperTextureCache {
+    private static let tileSize = 180
+
+    /// High-key warm-rag tile (base ~251) designed for `.multiply` on cream/sepia canvases
+    /// so text contrast and brightness stay crisp while showing authentic laid-paper grain.
+    static let pageLightTile: UIImage = makeTile(linen: false, darkMode: false)
+    static let linenLightTile: UIImage = makeTile(linen: true, darkMode: false)
+
+    /// Mid-grey centered tile (base 128) designed for `.softLight` on charcoal canvases
+    /// for matte book-cloth grain without shifting overall luminance.
+    static let pageDarkTile: UIImage = makeTile(linen: false, darkMode: true)
+    static let linenDarkTile: UIImage = makeTile(linen: true, darkMode: true)
+
+    private struct SeededRNG {
+        var state: UInt64
+        mutating func next() -> UInt64 {
+            var x = state
+            x ^= x << 13
+            x ^= x >> 7
+            x ^= x << 17
+            state = x
+            return x
+        }
+        mutating func nextUnit() -> Double {
+            Double(next() & 0xFFFF_FFFF) / Double(0xFFFF_FFFF)
+        }
+    }
+
+    private static func makeTile(linen: Bool, darkMode: Bool) -> UIImage {
+        let size = tileSize
+        let count = size * size
+        var values = [Double](repeating: darkMode ? 128.0 : 251.0, count: count)
+        var rng = SeededRNG(state: linen ? 0x9E37_79B9_7F4A_7C15 : 0xA076_1D64_78BD_642F)
+
+        // Base grain + laid-paper lines (and vertical weave for linen).
+        for y in 0..<size {
+            let laidLine: Double = (y % 6 == 0) ? (darkMode ? -7.0 : -5.5) : ((y % 6 == 3) ? (darkMode ? 4.0 : 2.0) : 0.0)
+            for x in 0..<size {
+                let n1 = (rng.nextUnit() - 0.5) * (darkMode ? 24.0 : 18.0)
+                let weave: Double = linen && (x % 6 == 0) ? (darkMode ? -5.5 : -4.5) : 0.0
+                let speck: Double = rng.nextUnit() < 0.018 ? (darkMode ? -14.0 : -20.0) : 0.0
+                values[y * size + x] += n1 + laidLine + weave + speck
+            }
+        }
+
+        // Wrapped rag fibers for organic paper character without tile seams.
+        let fiberCount = linen ? 10 : 14
+        for _ in 0..<fiberCount {
+            var fx = rng.nextUnit() * Double(size)
+            var fy = rng.nextUnit() * Double(size)
+            let angle = rng.nextUnit() * .pi * 2.0
+            let steps = 4 + Int(rng.nextUnit() * 7.0)
+            let delta = darkMode ? (rng.nextUnit() > 0.5 ? 16.0 : -18.0) : -(18.0 + rng.nextUnit() * 14.0)
+            for s in 0..<steps {
+                let wobble = sin(Double(s) * 0.9) * 0.35
+                fx = (fx + cos(angle + wobble)).truncatingRemainder(dividingBy: Double(size))
+                fy = (fy + sin(angle + wobble)).truncatingRemainder(dividingBy: Double(size))
+                if fx < 0 { fx += Double(size) }
+                if fy < 0 { fy += Double(size) }
+                let px = Int(fx) % size
+                let py = Int(fy) % size
+                values[py * size + px] += delta
+            }
+        }
+
+        // Convert to RGBA pixel buffer (warm tint for light paper, neutral charcoal for dark cloth).
+        var bytes = [UInt8](repeating: 255, count: count * 4)
+        for i in 0..<count {
+            let v = max(0.0, min(255.0, values[i]))
+            if darkMode {
+                let c = UInt8(v)
+                bytes[i * 4 + 0] = c
+                bytes[i * 4 + 1] = c
+                bytes[i * 4 + 2] = c
+                bytes[i * 4 + 3] = 255
+            } else {
+                bytes[i * 4 + 0] = UInt8(min(255.0, v + 2.0))
+                bytes[i * 4 + 1] = UInt8(v)
+                bytes[i * 4 + 2] = UInt8(max(0.0, v - 3.5))
+                bytes[i * 4 + 3] = 255
+            }
+        }
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let provider = CGDataProvider(data: Data(bytes) as CFData),
+              let cgImage = CGImage(
+                width: size,
+                height: size,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: size * 4,
+                space: colorSpace,
+                bitmapInfo: CGBitmapInfo(rawValue: bitmapInfo),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: true,
+                intent: .defaultIntent
+              ) else {
+            return UIImage()
+        }
+        return UIImage(cgImage: cgImage, scale: 2.0, orientation: .up)
+    }
+}
+
+/// Paper canvas (cream / sepia / charcoal) with optional cached rag-paper grain,
+/// subtle top-left reading light wash, and soft edge curvature vignette.
 struct AppBackground: View {
+    var baseColor: Color = Theme.backgroundColor
+    @AppStorage(PaperTextureMode.storageKey) private var textureModeRaw = PaperTextureMode.page.rawValue
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    private var mode: PaperTextureMode {
+        PaperTextureMode(rawValue: textureModeRaw) ?? .page
+    }
+
+    private var grainOpacity: Double {
+        switch (mode, colorScheme) {
+        case (.page, .dark): return 0.24
+        case (.linen, .dark): return 0.22
+        case (.subtle, .dark): return 0.12
+        case (.page, _): return 0.55
+        case (.linen, _): return 0.48
+        case (.subtle, _): return 0.26
+        case (.flat, _): return 0
+        }
+    }
+
+    private var tileImage: UIImage {
+        switch (mode, colorScheme) {
+        case (.linen, .dark): return PaperTextureCache.linenDarkTile
+        case (_, .dark): return PaperTextureCache.pageDarkTile
+        case (.linen, _): return PaperTextureCache.linenLightTile
+        default: return PaperTextureCache.pageLightTile
+        }
+    }
+
     var body: some View {
-        Theme.backgroundColor.ignoresSafeArea()
+        ZStack {
+            baseColor.ignoresSafeArea()
+            if !reduceTransparency && mode != .flat {
+                LinearGradient(
+                    colors: [
+                        Color.white.opacity(colorScheme == .dark ? 0.03 : 0.22),
+                        Color.clear
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .center
+                )
+                .ignoresSafeArea()
+
+                Image(uiImage: tileImage)
+                    .resizable(resizingMode: .tile)
+                    .ignoresSafeArea()
+                    .blendMode(colorScheme == .dark ? .softLight : .multiply)
+                    .opacity(grainOpacity)
+
+                RadialGradient(
+                    colors: [
+                        Color.clear,
+                        colorScheme == .dark
+                            ? Color.black.opacity(0.28)
+                            : Color(red: 0.38, green: 0.28, blue: 0.16).opacity(0.07)
+                    ],
+                    center: .center,
+                    startRadius: 140,
+                    endRadius: 560
+                )
+                .ignoresSafeArea()
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }
 

@@ -48,12 +48,12 @@ final class ShareViewController: UIViewController {
     }
 
     private func setupUI() {
-        titleLabel.text = "Read with PocketVoice"
+        titleLabel.text = "Read with Pocket Reader"
         titleLabel.font = .preferredFont(forTextStyle: .headline)
         titleLabel.adjustsFontForContentSizeCategory = true
         titleLabel.numberOfLines = 0
         titleLabel.textAlignment = .center
-        statusLabel.text = "Preparing page text for PocketVoice…"
+        statusLabel.text = "Preparing page text for Pocket Reader…"
         statusLabel.font = .preferredFont(forTextStyle: .subheadline)
         statusLabel.adjustsFontForContentSizeCategory = true
         statusLabel.textColor = .secondaryLabel
@@ -98,7 +98,7 @@ final class ShareViewController: UIViewController {
                 UIPasteboard.general.string = fallbackCopyValue
             }
         }
-        statusLabel.text = "Copied! Open PocketVoice to listen."
+        statusLabel.text = "Copied! Open Pocket Reader to listen."
     }
 
     @objc private func finish() {
@@ -131,16 +131,16 @@ final class ShareViewController: UIViewController {
                     sourceURL: page.url
                 )
                 statusLabel.text = storedInAppGroup
-                    ? "Saved page text. Opening PocketVoice…"
-                    : "Copied to clipboard. Opening PocketVoice…"
+                    ? "Saved page text. Opening Pocket Reader…"
+                    : "Copied to clipboard. Opening Pocket Reader…"
                 openApp(text: cleanText, title: page.title, storedInAppGroup: storedInAppGroup)
                 return
             }
             if let pageURL = page.url, Self.isHTTPURLString(pageURL) {
                 let storedInAppGroup = store(urlString: pageURL, text: nil, title: page.title, sourceURL: pageURL)
                 statusLabel.text = storedInAppGroup
-                    ? "Saved link. Opening PocketVoice…"
-                    : "Copied link. Opening PocketVoice…"
+                    ? "Saved link. Opening Pocket Reader…"
+                    : "Copied link. Opening Pocket Reader…"
                 openApp(urlString: pageURL, title: page.title, storedInAppGroup: storedInAppGroup)
                 return
             }
@@ -152,8 +152,8 @@ final class ShareViewController: UIViewController {
             guard !Task.isCancelled, !didFinish else { return }
             let storedInAppGroup = store(urlString: nil, text: htmlText, title: nil, sourceURL: fallbackURL)
             statusLabel.text = storedInAppGroup
-                ? "Saved page text. Opening PocketVoice…"
-                : "Copied to clipboard. Opening PocketVoice…"
+                ? "Saved page text. Opening Pocket Reader…"
+                : "Copied to clipboard. Opening Pocket Reader…"
             openApp(text: htmlText, title: nil, storedInAppGroup: storedInAppGroup)
             return
         }
@@ -167,12 +167,12 @@ final class ShareViewController: UIViewController {
                 guard !trimmed.isEmpty else { continue }
                 if Self.isHTTPURLString(trimmed) {
                     let storedInAppGroup = store(urlString: trimmed, text: nil, title: nil, sourceURL: trimmed)
-                    statusLabel.text = storedInAppGroup ? "Opening PocketVoice…" : "Copied link. Opening PocketVoice…"
+                    statusLabel.text = storedInAppGroup ? "Opening Pocket Reader…" : "Copied link. Opening Pocket Reader…"
                     openApp(urlString: trimmed, title: nil, storedInAppGroup: storedInAppGroup)
                     return
                 }
                 let storedInAppGroup = store(urlString: nil, text: trimmed, title: nil, sourceURL: nil)
-                statusLabel.text = storedInAppGroup ? "Opening PocketVoice…" : "Copied to clipboard. Opening PocketVoice…"
+                statusLabel.text = storedInAppGroup ? "Opening Pocket Reader…" : "Copied to clipboard. Opening Pocket Reader…"
                 openApp(text: trimmed, title: nil, storedInAppGroup: storedInAppGroup)
                 return
             }
@@ -186,12 +186,12 @@ final class ShareViewController: UIViewController {
             if !trimmedAttributed.isEmpty {
                 if let urlFallback, trimmedAttributed.count < 200 {
                     let storedInAppGroup = store(urlString: urlFallback, text: nil, title: trimmedAttributed, sourceURL: urlFallback)
-                    statusLabel.text = storedInAppGroup ? "Opening PocketVoice…" : "Copied link. Opening PocketVoice…"
+                    statusLabel.text = storedInAppGroup ? "Opening Pocket Reader…" : "Copied link. Opening Pocket Reader…"
                     openApp(urlString: urlFallback, title: trimmedAttributed, storedInAppGroup: storedInAppGroup)
                     return
                 }
                 let storedInAppGroup = store(urlString: nil, text: trimmedAttributed, title: nil, sourceURL: urlFallback)
-                statusLabel.text = storedInAppGroup ? "Opening PocketVoice…" : "Copied to clipboard. Opening PocketVoice…"
+                statusLabel.text = storedInAppGroup ? "Opening Pocket Reader…" : "Copied to clipboard. Opening Pocket Reader…"
                 openApp(text: trimmedAttributed, title: nil, storedInAppGroup: storedInAppGroup)
                 return
             }
@@ -200,7 +200,7 @@ final class ShareViewController: UIViewController {
         // 4. URL fallback (only when no readable text was provided).
         if let urlFallback {
             let storedInAppGroup = store(urlString: urlFallback, text: nil, title: nil, sourceURL: urlFallback)
-            statusLabel.text = storedInAppGroup ? "Opening PocketVoice…" : "Copied link. Opening PocketVoice…"
+            statusLabel.text = storedInAppGroup ? "Opening Pocket Reader…" : "Copied link. Opening Pocket Reader…"
             openApp(urlString: urlFallback, title: nil, storedInAppGroup: storedInAppGroup)
             return
         }
@@ -660,8 +660,8 @@ final class ShareViewController: UIViewController {
                     self?.postLaunchNotificationIfAuthorized(title: title) { notified in
                         DispatchQueue.main.async {
                             self?.statusLabel.text = notified
-                                ? "Page text saved. Tap the notification or open PocketVoice to listen."
-                                : "Page text saved. Open PocketVoice to listen (or use the Read Text Shortcut for 1-tap launch)."
+                                ? "Page text saved. Tap the notification or open Pocket Reader to listen."
+                                : "Page text saved. Open Pocket Reader to listen (or use the Read Text Shortcut for 1-tap launch)."
                         }
                     }
                 } else {
@@ -671,8 +671,8 @@ final class ShareViewController: UIViewController {
                     self?.postLaunchNotificationIfAuthorized(title: title) { notified in
                         DispatchQueue.main.async {
                             self?.statusLabel.text = notified
-                                ? "Copied. Tap the notification or open PocketVoice to listen."
-                                : "Copied. Open PocketVoice to listen."
+                                ? "Copied. Tap the notification or open Pocket Reader to listen."
+                                : "Copied. Open Pocket Reader to listen."
                         }
                     }
                 }
@@ -690,11 +690,11 @@ final class ShareViewController: UIViewController {
                 return
             }
             let content = UNMutableNotificationContent()
-            content.title = "Ready to read in PocketVoice"
+            content.title = "Ready to read in Pocket Reader"
             if let title, !title.isEmpty {
                 content.body = title
             } else {
-                content.body = "Tap to open PocketVoice with the copied page text."
+                content.body = "Tap to open Pocket Reader with the copied page text."
             }
             let request = UNNotificationRequest(
                 identifier: "pocketvoice-share-\(UUID().uuidString)",

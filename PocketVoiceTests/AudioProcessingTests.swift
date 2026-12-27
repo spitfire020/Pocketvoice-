@@ -208,4 +208,75 @@ final class AudioProcessingTests: XCTestCase {
         let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
         XCTAssertGreaterThan(size, 0)
     }
+
+    func testCloneSafetyDisclosureUsesPocketReaderAndIsIdempotent() {
+        let rate = 24_000
+        let tone = (0..<(rate / 4)).map { idx -> Int16 in
+            Int16(sin(2.0 * Double.pi * 440.0 * Double(idx) / Double(rate)) * 8_000.0)
+        }
+        let raw = makePCM16WAV(samples: tone, sampleRate: rate)
+        let disclosed = CloneSafety.addingDisclosure(to: raw, voiceName: "My Clone")
+        let disclosedText = String(decoding: disclosed, as: ISOLatin1.self)
+        XCTAssertTrue(disclosedText.contains("Pocket Reader"))
+        XCTAssertTrue(disclosedText.contains("My Clone"))
+        XCTAssertFalse(disclosedText.contains("PocketVoice"))
+        XCTAssertEqual(CloneSafety.addingDisclosure(to: disclosed, voiceName: "My Clone"), disclosed)
+    }
+
+    func testCloneSafetyWaveformEnvelopeAndBestCleanWindow() throws {
+        let rate = 24_000
+        // 0–4 s silence, 4–8 s heavily clipped square wave, 8–18 s clean speech-level tone
+        let silence = [Int16](repeating: 0, count: rate * 4)
+        let clipped = (0..<(rate * 4)).map { idx -> Int16 in
+            (idx / 24) % 2 == 0 ? Int16.max : Int16.min + 1
+        }
+        let clean = (0..<(rate * 10)).map { idx -> Int16 in
+            let envelope = 0.75 + 0.25 * sin(2.0 * Double.pi * 3.0 * Double(idx) / Double(rate))
+            let s = sin(2.0 * Double.pi * 220.0 * Double(idx) / Double(rate)) * envelope
+            return Int16(s * 10_000.0)
+        }
+        let wav = makePCM16WAV(samples: silence + clipped + clean, sampleRate: rate)
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("clone-best-\(UUID().uuidString).wav")
+        try wav.write(to: tempURL)
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        let envelope = CloneSafety.waveformEnvelope(url: tempURL, bins: 64)
+        XCTAssertEqual(envelope.count, 64)
+
+        let best = try XCTUnwrap(CloneSafety.bestCleanWindow(url: tempURL, windowSeconds: 10, stepSeconds: 0.5))
+        XCTAssertGreaterThanOrEqual(best.startSeconds, 7.5)
+        XCTAssertTrue(best.report.isUsable)
+        XCTAssertLessThan(best.report.clippingFraction, 0.01)
+    }
+
+    func testCloneSafetyExtractMono24kWAVAndSliceWAV() async throws {
+        let sourceRate = 44_100
+        let tone = (0..<(sourceRate * 12)).map { idx -> Int16 in
+            Int16(sin(2.0 * Double.pi * 330.0 * Double(idx) / Double(sourceRate)) * 9_000.0)
+        }
+        let wav = makePCM16WAV(samples: tone, sampleRate: sourceRate)
+        let dir = FileManager.default.temporaryDirectory
+        let sourceURL = dir.appendingPathComponent("clone-src-\(UUID().uuidString).wav")
+        let extractedURL = dir.appendingPathComponent("clone-ext-\(UUID().uuidString).wav")
+        let slicedURL = dir.appendingPathComponent("clone-slice-\(UUID().uuidString).wav")
+        defer {
+            try? FileManager.default.removeItem(at: sourceURL)
+            try? FileManager.default.removeItem(at: extractedURL)
+            try? FileManager.default.removeItem(at: slicedURL)
+        }
+        try wav.write(to: sourceURL)
+
+        let extractedDuration = try await CloneSafety.extractMono24kWAV(from: sourceURL, to: extractedURL)
+        XCTAssertEqual(extractedDuration, 12.0, accuracy: 0.15)
+
+        let slicedDuration = try CloneSafety.sliceWAV(
+            sourceURL: extractedURL,
+            destinationURL: slicedURL,
+            startSeconds: 2.0,
+            durationSeconds: 5.0
+        )
+        XCTAssertEqual(slicedDuration, 5.0, accuracy: 0.05)
+        XCTAssertEqual(WAVStitcher.duration(ofFileAt: slicedURL) ?? 0, 5.0, accuracy: 0.05)
+    }
 }

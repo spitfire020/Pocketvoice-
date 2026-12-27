@@ -54,7 +54,7 @@ final class LiveReaderPlayer {
     private(set) var isPlaying = false
     private(set) var isBuffering = false
     private(set) var isFinished = false
-    private(set) var title = "PocketVoice"
+    private(set) var title = "Pocket Reader"
     private(set) var sessionText = ""
     var errorMessage: String?
     /// Sleep timer: wall-clock end (nil = off). Volume fades over the
@@ -1085,7 +1085,7 @@ final class LiveReaderPlayer {
         guard !sentences.isEmpty else { return }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = [
             MPMediaItemPropertyTitle: title,
-            MPMediaItemPropertyArtist: settings?.voice.name ?? "PocketVoice",
+            MPMediaItemPropertyArtist: settings?.voice.name ?? "Pocket Reader",
             MPMediaItemPropertyPlaybackDuration: totalDuration,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: elapsedDuration,
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(playbackRate) : 0.0,

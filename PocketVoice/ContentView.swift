@@ -129,11 +129,11 @@ struct ContentView: View {
 
     private var tabPages: some View {
         ZStack {
-            SpeakView().tabPage(appState.selectedTab == .speak)
-            CloneView().tabPage(appState.selectedTab == .clone)
-            VoicesView().tabPage(appState.selectedTab == .voices)
+            HomeView().tabPage(appState.selectedTab == .home)
             LibraryView().tabPage(appState.selectedTab == .library)
-            AddHubView().tabPage(appState.selectedTab == .add)
+            SpeakView().tabPage(appState.selectedTab == .speak)
+            VoicesView().tabPage(appState.selectedTab == .voices)
+            CloneView().tabPage(appState.selectedTab == .clone)
             StatsView().tabPage(appState.selectedTab == .stats)
             AboutView().tabPage(appState.selectedTab == .about)
         }
@@ -144,17 +144,21 @@ struct ContentView: View {
         if horizontalSizeClass == .regular {
             NavigationSplitView {
                 List(selection: sidebarSelectionBinding) {
-                    Label("Home", systemImage: "house.fill").tag(AppTab.speak)
-                    Label("Library", systemImage: "books.vertical.fill").tag(AppTab.library)
-                    Label("Add", systemImage: "plus").tag(AppTab.add)
-                    Label("Clone", systemImage: "person.wave.2.fill").tag(AppTab.clone)
-                    Label("Voices", systemImage: "person.2.wave.2.fill").tag(AppTab.voices)
-                    Label("Stats", systemImage: "chart.bar.fill").tag(AppTab.stats)
-                    Label("Settings", systemImage: "gearshape.fill").tag(AppTab.about)
+                    Section {
+                        Label("Home", systemImage: "house.fill").tag(AppTab.home)
+                        Label("Library", systemImage: "books.vertical.fill").tag(AppTab.library)
+                        Label("Create", systemImage: "plus.circle.fill").tag(AppTab.speak)
+                        Label("Voices", systemImage: "waveform").tag(AppTab.voices)
+                    }
+                    Section("More") {
+                        Label("Clone a Voice", systemImage: "person.wave.2.fill").tag(AppTab.clone)
+                        Label("Listening Stats", systemImage: "chart.bar.fill").tag(AppTab.stats)
+                        Label("Settings", systemImage: "gearshape.fill").tag(AppTab.about)
+                    }
                 }
                 .scrollContentBackground(.hidden)
                 .background(Theme.backgroundColor)
-                .navigationTitle("PocketVoice")
+                .navigationTitle("Pocket Reader")
             } detail: {
                 ZStack {
                     AppBackground()
@@ -421,15 +425,18 @@ struct FloatingTabBar: View {
         var id: AppTab { tab }
     }
     private let items: [Item] = [
-        Item(tab: .speak, title: "Home", icon: "house"),
-        Item(tab: .library, title: "Library", icon: "book"),
-        Item(tab: .add, title: "Add", icon: "plus"),
-        Item(tab: .stats, title: "Stats", icon: "chart.bar"),
-        Item(tab: .about, title: "Settings", icon: "gearshape"),
+        Item(tab: .home, title: "Home", icon: "house"),
+        Item(tab: .library, title: "Library", icon: "books.vertical"),
+        Item(tab: .speak, title: "Create", icon: "plus.circle"),
+        Item(tab: .voices, title: "Voices", icon: "waveform"),
     ]
 
     private func isSelected(_ tab: AppTab) -> Bool {
-        appState.selectedTab == tab
+        switch appState.selectedTab {
+        case .stats, .about: return tab == .home
+        case .clone: return tab == .voices
+        default: return appState.selectedTab == tab
+        }
     }
 
     var body: some View {
@@ -469,16 +476,64 @@ struct FloatingTabBar: View {
     }
 }
 
-/// Add, corrected mockup: paste-a-link card, 2x2 bring-it-in tiles,
-/// recent imports. Every tile executes immediately via Home.
-struct AddHubView: View {
+/// Listening-first Home: greeting, Continue Listening / first-run welcome,
+/// visible Up Next queue, Quick Add link + chips, Recent shelf, and Streak summary.
+struct HomeView: View {
     @Environment(AppState.self) private var appState
-    @State private var linkText = ""
-    @State private var showShareHelp = false
-    @FocusState private var linkFocused: Bool
+    @AppStorage("dailyListeningGoalMinutes") private var dailyGoalMinutes = 30
+    @State private var quickLinkText = ""
+    @FocusState private var quickLinkFocused: Bool
+
+    private var greeting: String {
+        let hour = Calendar.current.component(.hour, from: Date())
+        if hour < 12 { return "Good morning" }
+        if hour < 18 { return "Good afternoon" }
+        return "Good evening"
+    }
 
     private var recentClips: [LibraryClip] {
-        Array(appState.libraryStore.clips.sorted { $0.createdAt > $1.createdAt }.prefix(3))
+        Array(appState.libraryStore.clips.prefix(8))
+    }
+
+    private var continueClip: LibraryClip? {
+        let clips = appState.libraryStore.clips
+        if let resumable = clips.first(where: { $0.lastPosition > 5 && !$0.isCompleted }) {
+            return resumable
+        }
+        if let downloaded = clips.first(where: { $0.isDownloaded && !$0.isCompleted }) {
+            return downloaded
+        }
+        return clips.first
+    }
+
+    private var streakDays: Int {
+        let days = appState.listeningDays
+        var count = 0
+        var date = Date()
+        if !days.contains(AppState.dayKey(for: date)) {
+            date = Calendar.current.date(byAdding: .day, value: -1, to: date) ?? date
+        }
+        while days.contains(AppState.dayKey(for: date)) {
+            count += 1
+            guard let prev = Calendar.current.date(byAdding: .day, value: -1, to: date) else { break }
+            date = prev
+        }
+        return count
+    }
+
+    private var todayMinutes: Double {
+        appState.listeningMinutes(onDayKey: AppState.dayKey())
+    }
+
+    private var goalFraction: Double {
+        guard dailyGoalMinutes > 0 else { return 0 }
+        return min(1, todayMinutes / Double(dailyGoalMinutes))
+    }
+
+    private var hasContinueSource: Bool {
+        appState.hasLiveReaderSession
+            || appState.lastDocumentSummary != nil
+            || continueClip != nil
     }
 
     var body: some View {
@@ -486,31 +541,22 @@ struct AddHubView: View {
             ZStack {
                 AppBackground()
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        PageHeader(eyebrow: "PocketVoice · Share-first", title: "Add",
-                                   showAppearanceToggle: true)
-                        pasteLinkCard
-                        tileGrid
-                        SectionHeaderRow(title: "Recent imports") {
-                            appState.selectedTab = .library
-                        }
-                        if recentClips.isEmpty {
-                            Card(style: .standard) {
-                                Text("Nothing imported yet. Paste a link above, or share an article from Safari.")
-                                    .font(.subheadline)
-                                    .foregroundStyle(Theme.textSecondary)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
+                    VStack(alignment: .leading, spacing: 16) {
+                        homeHeader
+                        ModelStatusView()
+                        if hasContinueSource {
+                            continueListeningHero
                         } else {
-                            ForEach(recentClips) { clip in
-                                recentRow(clip)
-                            }
+                            firstRunWelcomeCard
                         }
-                        ViewThatFits(in: .horizontal) {
-                            HStack(spacing: 18) { secondaryLinks }
-                            VStack(alignment: .leading, spacing: 2) { secondaryLinks }
+                        if !appState.player.queue.isEmpty {
+                            upNextCard
                         }
-                        .padding(.top, 4)
+                        quickAddCard
+                        if !recentClips.isEmpty {
+                            recentShelf
+                        }
+                        streakSummaryCard
                     }
                     .padding(.horizontal, Theme.screenMargin)
                     .padding(.top, 8)
@@ -518,240 +564,519 @@ struct AddHubView: View {
                 }
                 .scrollDismissesKeyboard(.interactively)
             }
-            .navigationTitle("Add")
+            .navigationTitle("Pocket Reader")
             .toolbar(.hidden, for: .navigationBar)
             .toolbar {
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
-                    Button("Done") { linkFocused = false }
+                    Button("Done") { quickLinkFocused = false }
                 }
             }
             .onChange(of: appState.selectedTab) { _, tab in
-                if tab != .add { linkFocused = false }
-            }
-            .alert("Share from any app", isPresented: $showShareHelp) {
-                Button("Got it", role: .cancel) {}
-            } message: {
-                Text("In Safari or any app, tap Share → PocketVoice. The article arrives ready — tap Listen.")
+                if tab != .home { quickLinkFocused = false }
             }
         }
     }
 
-    @ViewBuilder private var secondaryLinks: some View {
-        secondaryLink("Feed / Podcast", icon: "antenna.radiowaves.left.and.right") { go(.feed) }
-        secondaryLink("Clone a voice", icon: "person.wave.2.fill") {
-            linkFocused = false
-            appState.selectedTab = .clone
-        }
-        secondaryLink("Voices", icon: "person.2.wave.2.fill") {
-            linkFocused = false
-            appState.selectedTab = .voices
-        }
-    }
+    // MARK: - Header
 
-    @State private var addNotice: String?
-
-    private var pasteLinkCard: some View {
-        Card(style: .standard, padding: 16) {
-            VStack(alignment: .leading, spacing: 12) {
-                Text("Paste a link")
+    private var homeHeader: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Image(systemName: "book.fill")
                     .font(.subheadline.weight(.bold))
+                    .foregroundStyle(Theme.backgroundColor)
+                    .frame(width: 36, height: 36)
+                    .background(Theme.textPrimary, in: Circle())
+                    .accessibilityHidden(true)
+                Text("Pocket Reader")
+                    .font(.system(size: 21, weight: .semibold, design: .serif))
                     .foregroundStyle(Theme.textPrimary)
-                HStack(spacing: 8) {
-                    TextField("https://…", text: $linkText)
-                        .focused($linkFocused)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .submitLabel(.go)
-                        .onSubmit { submitLink() }
-                        .font(.subheadline)
-                        .foregroundStyle(Theme.textPrimary)
-                    Button("Paste") {
-                        if let pasted = UIPasteboard.general.string,
-                           !pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            linkText = pasted.trimmingCharacters(in: .whitespacesAndNewlines)
-                            addNotice = nil
-                        } else {
-                            addNotice = "Clipboard is empty — copy a link first."
-                        }
-                    }
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(Theme.textPrimary)
-                    .padding(.horizontal, 14)
-                    .frame(minHeight: Theme.minTouchTarget)
-                    .background(Theme.surfaceColor, in: Capsule())
-                    .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
-                    .accessibilityLabel("Paste link from clipboard")
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                Spacer(minLength: 4)
+                AppearanceToggleButton()
+                Button { appState.selectedTab = .voices } label: {
+                    VoiceAvatar(name: appState.selectedVoice.name, size: 36,
+                                isCloned: appState.selectedVoice.isCloned)
+                        .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
+                        .contentShape(Circle())
                 }
-                .padding(.horizontal, 14)
-                .frame(minHeight: 48)
-                .background(Theme.elevatedColor,
-                            in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
+                .buttonStyle(.plain)
+                .accessibilityLabel("Voices, current narrator \(appState.selectedVoice.name)")
 
-                Button { submitLink() } label: {
-                    Text("Extract article  →")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Theme.backgroundColor)
-                        .frame(maxWidth: .infinity)
-                        .frame(minHeight: 48)
-                        .background(Theme.textPrimary, in: Capsule())
-                        .contentShape(Capsule())
+                Button { appState.selectedTab = .about } label: {
+                    Image(systemName: "gearshape")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                        .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
+                        .background(Theme.surfaceColor, in: Circle())
+                        .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                        .contentShape(Circle())
                 }
                 .buttonStyle(PressableButtonStyle())
-                .accessibilityLabel("Extract article from link")
-                if let addNotice {
-                    Text(addNotice)
-                        .font(.caption)
-                        .foregroundStyle(Theme.danger)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityLabel("Settings")
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(Date().formatted(.dateTime.weekday(.wide).month(.wide).day()).uppercased())
+                    .font(.caption2.weight(.bold)).tracking(1.3)
+                    .foregroundStyle(Theme.accentText)
+                Text(greeting)
+                    .font(.system(size: 34, weight: .semibold, design: .serif))
+                    .foregroundStyle(Theme.textPrimary)
+            }
+        }
+    }
+
+    // MARK: - Continue Listening Hero
+
+    @ViewBuilder
+    private var continueListeningHero: some View {
+        if appState.hasLiveReaderSession {
+            let reader = appState.liveReader
+            let title = appState.liveReaderTitle.isEmpty ? "Current Reading" : appState.liveReaderTitle
+            let subtitle = "Sentence \(reader.currentIndex + 1) of \(max(1, reader.sentences.count)) · \(appState.selectedVoice.name)"
+            heroCard(
+                eyebrow: reader.isPlaying ? "NOW READING" : "CONTINUE LISTENING",
+                title: title,
+                subtitle: subtitle,
+                progress: reader.playedFraction,
+                buttonTitle: reader.isPlaying ? "Open" : "Resume"
+            ) {
+                appState.presentLiveReader = true
+            }
+        } else if let last = appState.lastDocumentSummary {
+            heroCard(
+                eyebrow: "CONTINUE LISTENING",
+                title: last.title,
+                subtitle: "Sentence \(last.sentence + 1) · \(appState.selectedVoice.name)",
+                progress: nil,
+                buttonTitle: "Resume"
+            ) {
+                _ = appState.resumeLastDocumentIfNeeded(autoplay: true)
+            }
+        } else if let clip = continueClip {
+            let progress: Double? = clip.durationSeconds.flatMap { d in
+                d > 0 ? min(1, max(0, clip.lastPosition / d)) : nil
+            }
+            heroCard(
+                eyebrow: clip.lastPosition > 5 ? "CONTINUE LISTENING" : "READY TO LISTEN",
+                title: clip.displayTitle,
+                subtitle: continueClipSubtitle(clip),
+                progress: progress,
+                buttonTitle: clip.lastPosition > 5 ? "Resume" : "Listen"
+            ) {
+                openClip(clip)
+            }
+        }
+    }
+
+    private func heroCard(
+        eyebrow: String,
+        title: String,
+        subtitle: String,
+        progress: Double?,
+        buttonTitle: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Card(style: .hero, padding: 16) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .top, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(title.uppercased())
+                            .font(.system(size: 10, weight: .semibold, design: .serif))
+                            .foregroundStyle(Theme.onCover)
+                            .lineLimit(4)
+                        Spacer(minLength: 0)
+                        Image(systemName: "book.fill")
+                            .font(.caption)
+                            .foregroundStyle(Theme.onCover.opacity(0.85))
+                    }
+                    .padding(10)
+                    .frame(width: 78, height: 110, alignment: .topLeading)
+                    .background(Theme.coverGradient(seed: title),
+                                in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .accessibilityHidden(true)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(eyebrow)
+                            .font(.caption2.weight(.bold)).tracking(1.1)
+                            .foregroundStyle(Theme.accentText)
+                        Text(title)
+                            .font(.system(.title3, design: .serif).weight(.semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                            .lineLimit(2)
+                        Text(subtitle)
+                            .font(.caption)
+                            .foregroundStyle(Theme.textSecondary)
+                            .lineLimit(2)
+                        Spacer(minLength: 2)
+                        Button(action: action) {
+                            Label(buttonTitle, systemImage: "play.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Theme.onAccent)
+                                .padding(.horizontal, 16)
+                                .frame(minHeight: 40)
+                                .background(Theme.accentColor, in: Capsule())
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(PressableButtonStyle())
+                    }
+                    Spacer(minLength: 0)
+                }
+                if let progress, progress > 0.01 {
+                    PaperProgressBar(fraction: progress, height: 3)
                 }
             }
         }
     }
 
-    private func submitLink() {
-        let trimmed = linkText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            addNotice = "Paste a link first, then tap Extract article."
-            linkFocused = true
-            return
-        }
-        let candidate = trimmed.contains("://") ? trimmed : "https://" + trimmed
-        guard let url = URL(string: candidate), url.host != nil else {
-            addNotice = "That doesn't look like a link. Check it and try again."
-            linkFocused = true
-            return
-        }
-        addNotice = nil
-        linkFocused = false
-        linkText = ""
-        appState.pendingAddAction = .link(candidate)
-        appState.selectedTab = .speak
-    }
+    // MARK: - First-Run Empty State
 
-    private var tileGrid: some View {
-        LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)],
-                  spacing: 12) {
-            tile(icon: "pencil", title: "Paste text", subtitle: "Type or paste") { go(.paste) }
-            if DocumentScanView.isAvailable {
-                tile(icon: "doc.viewfinder", title: "Scan page", subtitle: "Camera OCR") { go(.scan) }
-            }
-            tile(icon: "doc.text", title: "Import file", subtitle: "PDF · EPUB · TXT") { go(.file) }
-            tile(icon: "square.and.arrow.up", title: "Share sheet", subtitle: "From any app") {
-                showShareHelp = true
-            }
-        }
-    }
-
-    private func tile(icon: String, title: String, subtitle: String,
-                      action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            VStack(alignment: .leading, spacing: 6) {
-                Image(systemName: icon)
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(Theme.accentColor)
-                    .accessibilityHidden(true)
-                Spacer(minLength: 10)
-                Text(title)
-                    .font(.subheadline.weight(.bold))
+    private var firstRunWelcomeCard: some View {
+        let columns = [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
+        return Card(style: .hero, padding: 16) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("START HERE")
+                    .font(.caption2.weight(.bold)).tracking(1.2)
+                    .foregroundStyle(Theme.accentText)
+                Text("Your calm listening shelf")
+                    .font(.system(.title2, design: .serif).weight(.semibold))
                     .foregroundStyle(Theme.textPrimary)
-                Text(subtitle)
+                Text("Everything runs privately on this phone — no account, no cloud.")
                     .font(.caption)
                     .foregroundStyle(Theme.textSecondary)
-            }
-            .padding(14)
-            .frame(maxWidth: .infinity, minHeight: 92, alignment: .leading)
-            .background(Theme.surfaceColor,
-                        in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
-                .strokeBorder(Theme.hairline, lineWidth: 0.75))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(PressableButtonStyle())
-        .accessibilityLabel("\(title). \(subtitle)")
-    }
 
-    private func recentRow(_ clip: LibraryClip) -> some View {
-        Button {
-            linkFocused = false
-            if clip.isDownloaded {
-                if appState.player.playingKey != clip.id.uuidString {
-                    appState.player.play(
-                        url: appState.libraryStore.url(for: clip),
-                        key: clip.id.uuidString,
-                        title: clip.displayTitle,
-                        subtitle: clip.voiceName,
-                        startAt: clip.lastPosition,
-                        text: clip.text,
-                        preferredRate: clip.preferredRate,
-                        paragraphTimings: clip.paragraphTimings)
+                LazyVGrid(columns: columns, spacing: 10) {
+                    welcomeTile(title: "Paste link or text", icon: "link") {
+                        appState.pendingAddAction = .paste
+                        appState.selectedTab = .speak
+                    }
+                    welcomeTile(title: "Import EPUB / PDF", icon: "book.closed") {
+                        appState.pendingAddAction = .file
+                        appState.selectedTab = .speak
+                    }
+                    welcomeTile(title: "Scan a page", icon: "camera.viewfinder") {
+                        appState.pendingAddAction = .scan
+                        appState.selectedTab = .speak
+                    }
+                    welcomeTile(title: "Clone a voice", icon: "waveform.badge.plus") {
+                        appState.pendingCloneUpload = true
+                        appState.selectedTab = .clone
+                    }
                 }
-                appState.presentPlayer = true
-            } else {
-                appState.selectedTab = .library
-            }
-        } label: {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(clip.displayTitle)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Theme.textPrimary)
-                        .lineLimit(1)
-                    Text(recentMeta(clip))
+
+                HStack(spacing: 8) {
+                    Image(systemName: "safari")
+                        .font(.caption)
+                        .foregroundStyle(Theme.accentText)
+                        .accessibilityHidden(true)
+                    Text("Tip: In Safari, tap Share → Read with Pocket Reader.")
                         .font(.caption)
                         .foregroundStyle(Theme.textSecondary)
-                        .lineLimit(1)
                 }
-                Spacer(minLength: 0)
-                Image(systemName: clip.isDownloaded ? "play.fill" : "arrow.down.circle")
-                    .font(.caption.weight(.bold))
+                .padding(.top, 2)
+            }
+        }
+    }
+
+    private func welcomeTile(title: String, icon: String, action: @escaping () -> Void) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        return Button(action: action) {
+            VStack(alignment: .leading, spacing: 8) {
+                Image(systemName: icon)
+                    .font(.body.weight(.semibold))
                     .foregroundStyle(Theme.accentText)
                     .accessibilityHidden(true)
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
             }
-            .padding(.horizontal, 16)
-            .frame(minHeight: 60)
-            .background(Theme.surfaceColor,
-                        in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
-                .strokeBorder(Theme.hairline, lineWidth: 0.75))
-            .contentShape(Rectangle())
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12)
+            .background(Theme.elevatedColor, in: shape)
+            .contentShape(shape)
         }
         .buttonStyle(PressableButtonStyle())
-        .accessibilityLabel("\(clip.displayTitle), \(recentMeta(clip))")
-        .accessibilityHint(clip.isDownloaded ? "Plays this clip" : "Opens Library to regenerate this clip")
     }
 
-    private func recentMeta(_ clip: LibraryClip) -> String {
-        var parts: [String] = []
-        if let domain = PocketFormatters.cleanDomain(from: clip.sourceURL) {
-            parts.append(domain)
-        } else {
-            parts.append(clip.voiceName)
+    // MARK: - Up Next Queue
+
+    private var upNextCard: some View {
+        Card(style: .standard, padding: 14) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Up Next")
+                        .font(.system(.title3, design: .serif).weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                    Spacer()
+                    Button("Clear") {
+                        appState.player.clearQueue()
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.accentText)
+                    .frame(minHeight: 36)
+                }
+                ForEach(appState.player.queue.prefix(4)) { item in
+                    HStack(spacing: 10) {
+                        Button {
+                            appState.player.jumpToQueueItem(item)
+                            appState.presentPlayer = true
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "play.circle.fill")
+                                    .foregroundStyle(Theme.accentColor)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(item.title)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(Theme.textPrimary)
+                                        .lineLimit(1)
+                                    if let sub = item.subtitle {
+                                        Text(sub)
+                                            .font(.caption2)
+                                            .foregroundStyle(Theme.textSecondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            appState.player.removeFromQueue(item)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Theme.textSecondary)
+                                .frame(width: 34, height: 34)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Remove \(item.title) from Up Next")
+                    }
+                }
+            }
         }
-        if let duration = clip.durationSeconds {
-            parts.append(PocketFormatters.time(duration))
-        }
-        parts.append(clip.isDownloaded ? "ready" : "not downloaded")
-        return parts.joined(separator: " · ")
     }
 
-    private func secondaryLink(_ title: String, icon: String,
-                               action: @escaping () -> Void) -> some View {
+    // MARK: - Quick Add
+
+    private var quickAddCard: some View {
+        Card(style: .standard, padding: 14) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Quick add")
+                    .font(.system(.title3, design: .serif).weight(.semibold))
+                    .foregroundStyle(Theme.textPrimary)
+                HStack(spacing: 8) {
+                    TextField("Paste an article or feed link…", text: $quickLinkText)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                        .submitLabel(.go)
+                        .focused($quickLinkFocused)
+                        .onSubmit { submitQuickLink() }
+                        .paperField()
+                    Button("Read") { submitQuickLink() }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.onAccent)
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: Theme.minTouchTarget)
+                        .background(Theme.accentColor, in: Capsule())
+                        .disabled(quickLinkText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .opacity(quickLinkText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.45 : 1)
+                }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        quickChip("Paste", icon: "doc.on.clipboard") {
+                            appState.pendingAddAction = .paste
+                            appState.selectedTab = .speak
+                        }
+                        quickChip("File / Book", icon: "book.closed") {
+                            appState.pendingAddAction = .file
+                            appState.selectedTab = .speak
+                        }
+                        quickChip("Scan Page", icon: "camera.viewfinder") {
+                            appState.pendingAddAction = .scan
+                            appState.selectedTab = .speak
+                        }
+                        quickChip("Podcast", icon: "dot.radiowaves.up.forward") {
+                            appState.pendingAddAction = .feed
+                            appState.selectedTab = .speak
+                        }
+                        quickChip("Audio / Video Voice", icon: "waveform.badge.plus") {
+                            appState.pendingCloneUpload = true
+                            appState.selectedTab = .clone
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func quickChip(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Label(title, systemImage: icon)
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(Theme.textSecondary)
-                .frame(minHeight: Theme.minTouchTarget)
-                .contentShape(Rectangle())
+                .foregroundStyle(Theme.textPrimary)
+                .padding(.horizontal, 12)
+                .frame(minHeight: 38)
+                .background(Theme.elevatedColor, in: Capsule())
+                .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
     }
 
-    private func go(_ action: AppState.PendingAddAction) {
-        linkFocused = false
-        appState.pendingAddAction = action
+    // MARK: - Recent Shelf
+
+    private var recentShelf: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Recent shelf")
+                    .font(.system(size: 22, weight: .semibold, design: .serif))
+                    .foregroundStyle(Theme.textPrimary)
+                Spacer()
+                Button("Library ›") {
+                    appState.selectedTab = .library
+                }
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(Theme.accentText)
+                .frame(minHeight: Theme.minTouchTarget)
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: 12) {
+                    ForEach(recentClips) { clip in
+                        Button { openClip(clip) } label: {
+                            VStack(alignment: .leading, spacing: 6) {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text(clip.displayTitle.uppercased())
+                                        .font(.system(size: 10, weight: .semibold, design: .serif))
+                                        .foregroundStyle(Theme.onCover)
+                                        .lineLimit(4)
+                                    Spacer()
+                                    Image(systemName: clip.isDownloaded ? "headphones" : "book.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(Theme.onCover.opacity(0.85))
+                                }
+                                .padding(10)
+                                .frame(width: 98, height: 138, alignment: .topLeading)
+                                .background(Theme.coverGradient(seed: clip.displayTitle),
+                                            in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                Text(clip.displayTitle)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Theme.textPrimary)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+                                Text(clip.voiceName)
+                                    .font(.caption2)
+                                    .foregroundStyle(Theme.textSecondary)
+                                    .lineLimit(1)
+                            }
+                            .frame(width: 98, alignment: .leading)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Listening Streak Card
+
+    private var streakSummaryCard: some View {
+        Button {
+            appState.selectedTab = .stats
+        } label: {
+            Card(style: .standard, padding: 14) {
+                HStack(spacing: 14) {
+                    VStack(spacing: 0) {
+                        Text("\(streakDays)")
+                            .font(.system(size: 26, weight: .semibold, design: .serif))
+                            .foregroundStyle(Theme.accentText)
+                        Text("days")
+                            .font(.caption2)
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                    .frame(width: 52, height: 52)
+                    .background(Theme.elevatedColor, in: Circle())
+
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack {
+                            Text("Today's listening")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Theme.textPrimary)
+                            Spacer()
+                            Text("See stats ›")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Theme.accentText)
+                        }
+                        PaperProgressBar(fraction: goalFraction, height: 4)
+                        Text("\(Int(todayMinutes.rounded())) of \(dailyGoalMinutes) min daily goal")
+                            .font(.caption)
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Listening stats: \(streakDays) day streak, \(Int(todayMinutes.rounded())) of \(dailyGoalMinutes) minutes today")
+    }
+
+    // MARK: - Helpers
+
+    private func submitQuickLink() {
+        let trimmed = quickLinkText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        quickLinkFocused = false
+        quickLinkText = ""
+        appState.pendingAddAction = .link(trimmed)
         appState.selectedTab = .speak
+    }
+
+    private func continueClipSubtitle(_ clip: LibraryClip) -> String {
+        var parts = [clip.voiceName]
+        if let duration = clip.durationSeconds, duration > 0 {
+            let remaining = max(0, duration - clip.lastPosition)
+            parts.append(clip.lastPosition > 5
+                ? "\(PocketFormatters.time(remaining)) left"
+                : PocketFormatters.time(duration))
+        } else if !clip.isDownloaded {
+            parts.append("Live page reader")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func openClip(_ clip: LibraryClip) {
+        if clip.isDownloaded {
+            if appState.player.playingKey != clip.id.uuidString {
+                appState.player.play(
+                    url: appState.libraryStore.url(for: clip),
+                    key: clip.id.uuidString,
+                    title: clip.displayTitle,
+                    subtitle: clip.voiceName,
+                    startAt: clip.lastPosition,
+                    text: clip.text,
+                    preferredRate: clip.preferredRate,
+                    paragraphTimings: clip.paragraphTimings
+                )
+            }
+            appState.presentPlayer = true
+        } else {
+            let second = PresetVoices.all.first { $0.presetID != appState.selectedVoice.presetID }
+                ?? PresetVoices.defaultVoice
+            let settings = LiveReaderSettings(
+                voice: appState.selectedVoice,
+                secondVoice: second,
+                controls: VoiceControls(speed: clip.preferredRate ?? 1.0, pitchSemitones: 0),
+                expressiveness: appState.engine.expressiveness,
+                dialogue: false
+            )
+            appState.openLiveReader(text: clip.text, title: clip.displayTitle, settings: settings) { _ in }
+        }
     }
 }
 
@@ -759,6 +1084,7 @@ struct AddHubView: View {
 /// this-week bars — all from real listening data.
 struct StatsView: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @AppStorage("dailyListeningGoalMinutes") private var dailyGoalMinutes = 30
 
     private var streak: Int {
@@ -830,7 +1156,20 @@ struct StatsView: View {
                 AppBackground()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
-                        PageHeader(eyebrow: "PocketVoice · This week", title: "Stats",
+                        if horizontalSizeClass != .regular {
+                            Button {
+                                appState.selectedTab = .home
+                            } label: {
+                                Label("Home", systemImage: "chevron.left")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Theme.accentText)
+                                    .frame(minHeight: Theme.minTouchTarget)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Back to Home")
+                        }
+                        PageHeader(eyebrow: "Pocket Reader · This week", title: "Stats",
                                    showAppearanceToggle: true)
                         streakCard
                         HStack(spacing: 12) {
@@ -851,7 +1190,7 @@ struct StatsView: View {
                                     message: "Listen to your first article and your stats will appear here.",
                                     actionTitle: "Add something to listen to"
                                 ) {
-                                    appState.selectedTab = .add
+                                    appState.selectedTab = .speak
                                 }
                             }
                         }
@@ -1031,11 +1370,12 @@ struct StatsView: View {
     }
 }
 
-/// First launch: hear a sample, choose notifications, model downloads
-/// in the background — then straight in.
+/// First launch (3 pages): Welcome & sample, Add from anywhere & notifications,
+/// Pick your narrator & offline model download.
 struct OnboardingView: View {
     @Environment(AppState.self) private var appState
     var onFinish: () -> Void
+    @State private var page = 0
     @State private var downloadStartedAt: Date?
     @State private var downloadStartProgress: Double = 0
     @State private var sampleState: SampleState = .idle
@@ -1051,54 +1391,234 @@ struct OnboardingView: View {
     var body: some View {
         ZStack {
             AppBackground()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    Spacer(minLength: 12)
-                    HStack(alignment: .top) {
-                        VStack(alignment: .leading, spacing: 6) {
-                        Text("POCKETVOICE · WELCOME")
-                            .font(.caption2.weight(.bold)).tracking(1.2)
-                            .foregroundStyle(Theme.accentText)
-                        Text("PocketVoice")
-                            .font(Theme.titleFont(.largeTitle))
-                            .foregroundStyle(Theme.textPrimary)
-                        Text("Private on-device speech and voice cloning. "
-                             + "Share an article, tap Listen, done.")
-                            .font(.subheadline)
-                            .foregroundStyle(Theme.textSecondary)
-                        }
-                        Spacer()
-                        AppearanceToggleButton()
-                    }
-
-                    sampleCard
-                    notificationCard
-                    modelCard
-                        .onChange(of: appState.engine.downloadProgress) { _, newValue in
-                            if let newValue, downloadStartedAt == nil {
-                                downloadStartedAt = Date()
-                                downloadStartProgress = newValue
-                            }
-                            if newValue == nil { downloadStartedAt = nil }
-                        }
-
-                    PrimaryButton(
-                        title: appState.engine.isReady ? "Get started" : "Continue while it downloads",
-                        systemImage: "arrow.right",
-                        action: {
-                            stopOnboardingSample()
-                            onFinish()
-                        }
-                    )
-                    .accessibilityLabel("Continue to PocketVoice")
-                    Spacer(minLength: 12)
+            VStack(spacing: 0) {
+                topBar
+                TabView(selection: $page) {
+                    welcomePage.tag(0)
+                    addFromAnywherePage.tag(1)
+                    narratorAndModelPage.tag(2)
                 }
-                .padding(.horizontal, Theme.screenMargin)
+                .tabViewStyle(.page(indexDisplayMode: .never))
+                .animation(.easeInOut(duration: 0.25), value: page)
+                bottomControls
             }
+        }
+        .onChange(of: appState.engine.downloadProgress) { _, newValue in
+            if let newValue, downloadStartedAt == nil {
+                downloadStartedAt = Date()
+                downloadStartProgress = newValue
+            }
+            if newValue == nil { downloadStartedAt = nil }
         }
         .onDisappear {
             stopOnboardingSample()
         }
+    }
+
+    private var topBar: some View {
+        HStack {
+            Text("POCKET READER")
+                .font(.caption2.weight(.bold)).tracking(1.4)
+                .foregroundStyle(Theme.accentText)
+            Spacer()
+            AppearanceToggleButton()
+            if page < 2 {
+                Button("Skip") {
+                    stopOnboardingSample()
+                    onFinish()
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(Theme.textSecondary)
+                .frame(minWidth: 44, minHeight: Theme.minTouchTarget)
+                .accessibilityLabel("Skip onboarding")
+            }
+        }
+        .padding(.horizontal, Theme.screenMargin)
+        .padding(.top, 8)
+    }
+
+    private var welcomePage: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                Spacer(minLength: 10)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Turn anything into calm, natural audio")
+                        .font(.system(size: 34, weight: .semibold, design: .serif))
+                        .foregroundStyle(Theme.textPrimary)
+                    Text("Articles, books, scanned pages, and podcasts — read aloud on-device on warm book paper.")
+                        .font(.subheadline)
+                        .foregroundStyle(Theme.textSecondary)
+                }
+
+                Card(style: .standard, padding: 16) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        promiseRow(icon: "lock.shield.fill",
+                                   title: "100% on-device & private",
+                                   detail: "No account, no cloud uploads, works completely offline.")
+                        promiseRow(icon: "book.pages.fill",
+                                   title: "Karaoke book-page reader",
+                                   detail: "Follow every sentence on textured rag paper or listen eyes-free.")
+                        promiseRow(icon: "waveform.badge.plus",
+                                   title: "Clone any voice in 10 seconds",
+                                   detail: "Record aloud or upload any audio or video clip.")
+                    }
+                }
+
+                sampleCard
+                Spacer(minLength: 12)
+            }
+            .padding(.horizontal, Theme.screenMargin)
+        }
+    }
+
+    private var addFromAnywherePage: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                Spacer(minLength: 10)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Add reading from anywhere")
+                        .font(.system(size: 32, weight: .semibold, design: .serif))
+                        .foregroundStyle(Theme.textPrimary)
+                    Text("Bring long articles and books straight to your shelf in one tap.")
+                        .font(.subheadline)
+                        .foregroundStyle(Theme.textSecondary)
+                }
+
+                Card(style: .standard, padding: 16) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        promiseRow(icon: "safari",
+                                   title: "Share from Safari",
+                                   detail: "Tap Share → Read with Pocket Reader on any web article.")
+                        promiseRow(icon: "books.vertical.fill",
+                                   title: "Import EPUB, PDF & Docs",
+                                   detail: "Read entire chapters with bookmarks and progress saved.")
+                        promiseRow(icon: "camera.viewfinder",
+                                   title: "Scan printed pages",
+                                   detail: "Use your camera for instant offline OCR into speech.")
+                        promiseRow(icon: "dot.radiowaves.up.forward",
+                                   title: "Podcasts & RSS feeds",
+                                   detail: "Follow feeds and import episode transcripts or show notes.")
+                    }
+                }
+
+                notificationCard
+                Spacer(minLength: 12)
+            }
+            .padding(.horizontal, Theme.screenMargin)
+        }
+    }
+
+    private var narratorAndModelPage: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Spacer(minLength: 8)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Pick your narrator")
+                        .font(.system(size: 32, weight: .semibold, design: .serif))
+                        .foregroundStyle(Theme.textPrimary)
+                    Text("Choose a built-in voice to start. You can clone a voice from audio or video anytime.")
+                        .font(.subheadline)
+                        .foregroundStyle(Theme.textSecondary)
+                }
+
+                narratorGrid
+                modelCard
+                Spacer(minLength: 12)
+            }
+            .padding(.horizontal, Theme.screenMargin)
+        }
+    }
+
+    private var narratorGrid: some View {
+        let columns = [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
+        return LazyVGrid(columns: columns, spacing: 10) {
+            ForEach(PresetVoices.all) { voice in
+                let selected = appState.isSelected(voice)
+                let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+                Button {
+                    appState.select(voice)
+                } label: {
+                    HStack(spacing: 10) {
+                        VoiceAvatar(name: voice.name, size: 36, isCloned: false)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(voice.name)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Theme.textPrimary)
+                                .lineLimit(1)
+                            Text(selected ? "Selected" : "Narrator")
+                                .font(.caption2)
+                                .foregroundStyle(selected ? Theme.accentText : Theme.textSecondary)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(10)
+                    .background(Theme.surfaceColor, in: shape)
+                    .overlay(
+                        shape.strokeBorder(
+                            selected ? Theme.accentColor : Theme.hairline,
+                            lineWidth: selected ? 1.5 : 0.75
+                        )
+                    )
+                    .contentShape(shape)
+                }
+                .buttonStyle(PressableButtonStyle())
+                .accessibilityLabel("\(voice.name)\(selected ? ", selected" : "")")
+            }
+        }
+    }
+
+    private func promiseRow(icon: String, title: String, detail: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: icon)
+                .font(.body.weight(.semibold))
+                .foregroundStyle(Theme.accentText)
+                .frame(width: 34, height: 34)
+                .background(Theme.elevatedColor, in: Circle())
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.textPrimary)
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(Theme.textSecondary)
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private var bottomControls: some View {
+        VStack(spacing: 14) {
+            HStack(spacing: 8) {
+                ForEach(0..<3, id: \.self) { index in
+                    Capsule()
+                        .fill(index == page ? Theme.accentColor : Theme.hairline)
+                        .frame(width: index == page ? 24 : 8, height: 6)
+                        .animation(.spring(response: 0.3, dampingFraction: 0.8), value: page)
+                }
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Page \(page + 1) of 3")
+
+            PrimaryButton(
+                title: page < 2
+                    ? "Continue"
+                    : (appState.engine.isReady ? "Start listening" : "Enter Pocket Reader"),
+                systemImage: page < 2 ? "arrow.right" : "headphones",
+                action: {
+                    if page < 2 {
+                        withAnimation { page += 1 }
+                    } else {
+                        stopOnboardingSample()
+                        onFinish()
+                    }
+                }
+            )
+            .accessibilityLabel(page < 2 ? "Next onboarding page" : "Continue to Pocket Reader")
+        }
+        .padding(.horizontal, Theme.screenMargin)
+        .padding(.top, 10)
+        .padding(.bottom, 16)
     }
 
     private func stopOnboardingSample() {
@@ -1134,9 +1654,9 @@ struct OnboardingView: View {
                     Text("Hear it first")
                         .font(Theme.headlineFont).foregroundStyle(Theme.textPrimary)
                     Text(sampleState == .failed
-                         ? "Sample needs the model below — try again once it's ready."
+                         ? "Sample needs the offline model on step 3."
                          : appState.engine.isReady
-                            ? "A few seconds of \(PresetVoices.defaultVoice.name), generated on this phone."
+                            ? "A few seconds of \(appState.selectedVoice.name), generated on this phone."
                             : "Downloads the model, then plays a short sample.")
                         .font(.subheadline).foregroundStyle(Theme.textSecondary)
                 }
@@ -1194,10 +1714,10 @@ struct OnboardingView: View {
                 return
             }
             do {
-                let voice = PresetVoices.defaultVoice
+                let voice = appState.selectedVoice
                 let data = try await appState.engine.synthesize(
-                    text: "Welcome to PocketVoice. Share any article, and I'll read it aloud — "
-                        + "entirely on this phone, no account and no cloud.",
+                    text: "Welcome to Pocket Reader. Share any article or book, and I'll read it aloud — "
+                        + "privately on this phone.",
                     voice: voice)
                 try Task.checkCancellation()
                 let url = FileManager.default.temporaryDirectory
@@ -1209,7 +1729,7 @@ struct OnboardingView: View {
                 }
                 sampleState = .idle
                 appState.player.play(url: url, key: "onboarding-sample",
-                                     title: "PocketVoice sample", subtitle: voice.name)
+                                     title: "Pocket Reader sample", subtitle: voice.name)
             } catch is CancellationError {
                 sampleState = .idle
             } catch {
