@@ -928,9 +928,24 @@ final class AudioPlayer: NSObject {
 
     private func updateNowPlayingInfo() {
         updateRemoteCommandAvailability()
+        let currentChapterTitle: String?
+        if let activeText, !activeText.isEmpty, duration.isFinite, duration > 0 {
+            let fraction = min(1.0, max(0.0, currentTime / duration))
+            currentChapterTitle = DocumentNavigation.chapters(in: activeText)
+                .last(where: { $0.fraction <= fraction })?.title
+        } else {
+            currentChapterTitle = nil
+        }
         NowPlayingActivity.shared.update(
-            title: nowPlayingTitle, isPlaying: isPlaying,
-            elapsed: currentTime, duration: duration, clipKey: playingKey)
+            title: nowPlayingTitle,
+            isPlaying: isPlaying,
+            elapsed: currentTime,
+            duration: duration,
+            clipKey: playingKey,
+            subtitle: nowPlayingSubtitle,
+            chapterTitle: currentChapterTitle,
+            upNextTitles: Array(queue.prefix(3).map(\.title))
+        )
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: nowPlayingTitle ?? "Pocket Reader",
             MPMediaItemPropertyArtist: nowPlayingSubtitle ?? "Pocket Reader",

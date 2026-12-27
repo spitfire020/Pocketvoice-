@@ -6,27 +6,55 @@ import WidgetKit
 struct NowPlayingEntry: TimelineEntry {
     var date: Date
     var title: String?
+    var subtitle: String?
+    var chapter: String?
+    var progress: Double
     var isPlaying: Bool
+    var upNext: [String]
 }
 
 struct NowPlayingProvider: TimelineProvider {
     func placeholder(in context: Context) -> NowPlayingEntry {
-        NowPlayingEntry(date: .now, title: "Pocket Reader", isPlaying: false)
+        NowPlayingEntry(
+            date: .now,
+            title: "Pocket Reader",
+            subtitle: "Alba",
+            chapter: "Chapter 1",
+            progress: 0.38,
+            isPlaying: false,
+            upNext: ["Morning Essays", "Design Notes"]
+        )
     }
+
     func getSnapshot(in context: Context, completion: @escaping (NowPlayingEntry) -> Void) {
         completion(entry())
     }
+
     func getTimeline(in context: Context, completion: @escaping (Timeline<NowPlayingEntry>) -> Void) {
         completion(Timeline(entries: [entry()], policy: .never))
     }
+
     private func entry() -> NowPlayingEntry {
         guard let defaults = AppGroupResolver.defaults else {
-            return NowPlayingEntry(date: .now, title: nil, isPlaying: false)
+            return NowPlayingEntry(
+                date: .now,
+                title: nil,
+                subtitle: nil,
+                chapter: nil,
+                progress: 0,
+                isPlaying: false,
+                upNext: []
+            )
         }
         return NowPlayingEntry(
             date: .now,
             title: defaults.string(forKey: "widgetNowPlayingTitle"),
-            isPlaying: defaults.bool(forKey: "widgetNowPlayingIsPlaying"))
+            subtitle: defaults.string(forKey: "widgetNowPlayingSubtitle"),
+            chapter: defaults.string(forKey: "widgetNowPlayingChapter"),
+            progress: min(1.0, max(0.0, defaults.double(forKey: "widgetNowPlayingProgress"))),
+            isPlaying: defaults.bool(forKey: "widgetNowPlayingIsPlaying"),
+            upNext: defaults.stringArray(forKey: "widgetUpNextTitles") ?? []
+        )
     }
 }
 
@@ -35,36 +63,190 @@ struct NowPlayingWidgetView: View {
     @Environment(\.colorScheme) private var colorScheme
     var entry: NowPlayingEntry
 
+    private var paperBackground: Color {
+        colorScheme == .dark
+            ? Color(red: 23 / 255, green: 20 / 255, blue: 17 / 255)
+            : Color(red: 246 / 255, green: 239 / 255, blue: 226 / 255)
+    }
+
+    private var cardSurface: Color {
+        colorScheme == .dark
+            ? Color(red: 34 / 255, green: 31 / 255, blue: 27 / 255)
+            : Color.white
+    }
+
+    private var inkPrimary: Color {
+        colorScheme == .dark
+            ? Color(red: 245 / 255, green: 239 / 255, blue: 230 / 255)
+            : Color(red: 28 / 255, green: 25 / 255, blue: 23 / 255)
+    }
+
+    private var inkMuted: Color {
+        colorScheme == .dark
+            ? Color(red: 168 / 255, green: 162 / 255, blue: 158 / 255)
+            : Color(red: 120 / 255, green: 113 / 255, blue: 108 / 255)
+    }
+
     var body: some View {
         let accent = WidgetPalette.accentColor(for: colorScheme)
         Group {
-            if family == .accessoryRectangular {
+            switch family {
+            case .accessoryRectangular:
                 HStack(spacing: 6) {
-                    Image(systemName: entry.isPlaying ? "waveform" : "text.bubble.fill")
+                    Image(systemName: entry.isPlaying ? "waveform" : "book.fill")
                     VStack(alignment: .leading, spacing: 1) {
                         Text(entry.title ?? "Pocket Reader")
                             .font(.caption.weight(.semibold)).lineLimit(1)
-                        Text(entry.isPlaying ? "Now playing" : "Tap to open")
+                        Text(entry.chapter ?? (entry.isPlaying ? "Now playing" : "Tap to open"))
                             .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                     }
                 }
-            } else {
-                VStack(alignment: .leading, spacing: 6) {
-                    Image(systemName: entry.isPlaying ? "waveform" : "text.bubble.fill")
-                        .foregroundStyle(accent)
-                    Text(entry.title ?? "Read with Pocket Reader")
-                        .font(.headline).lineLimit(2)
-                    Text(entry.isPlaying ? "Now playing" : "Tap to open")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
+            case .systemMedium:
+                mediumView(accent: accent)
+            case .systemLarge:
+                largeView(accent: accent)
+            default:
+                smallView(accent: accent)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(entry.title.map {
-            "\($0), \(entry.isPlaying ? "now playing" : "paused")"
-        } ?? "Pocket Reader, tap to open")
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .containerBackground(paperBackground, for: .widget)
+        .accessibilityElement(children: .contain)
         .widgetURL(URL(string: "pocketvoice://tab/home"))
+    }
+
+    private func smallView(accent: Color) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Image(systemName: entry.isPlaying ? "waveform" : "book.fill")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(accent)
+                Spacer()
+                if entry.title != nil {
+                    Button(intent: TogglePlaybackIntent()) {
+                        Image(systemName: entry.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 28, height: 28)
+                            .background(accent, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            Spacer(minLength: 0)
+            Text(entry.title ?? "Pocket Reader")
+                .font(.system(.subheadline, design: .serif).weight(.semibold))
+                .foregroundStyle(inkPrimary)
+                .lineLimit(2)
+            Text(entry.chapter ?? entry.subtitle ?? (entry.isPlaying ? "Now playing" : "Tap to listen"))
+                .font(.caption2)
+                .foregroundStyle(inkMuted)
+                .lineLimit(1)
+            if entry.progress > 0.01 {
+                ProgressView(value: entry.progress)
+                    .tint(accent)
+            }
+        }
+    }
+
+    private func mediumView(accent: Color) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("POCKET READER")
+                    .font(.system(size: 9, weight: .bold))
+                    .tracking(1.1)
+                    .foregroundStyle(accent)
+                Text(entry.title ?? "Your calm listening shelf")
+                    .font(.system(.headline, design: .serif).weight(.semibold))
+                    .foregroundStyle(inkPrimary)
+                    .lineLimit(2)
+                if let detail = entry.chapter ?? entry.subtitle {
+                    Text(detail)
+                        .font(.caption)
+                        .foregroundStyle(inkMuted)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+                if entry.title != nil {
+                    ProgressView(value: entry.progress)
+                        .tint(accent)
+                } else {
+                    Text("Tap to open your library")
+                        .font(.caption2)
+                        .foregroundStyle(inkMuted)
+                }
+            }
+            Spacer(minLength: 4)
+            if entry.title != nil {
+                Button(intent: TogglePlaybackIntent()) {
+                    Image(systemName: entry.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.title3.weight(.bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 50, height: 50)
+                        .background(accent, in: Circle())
+                }
+                .buttonStyle(.plain)
+            } else {
+                Image(systemName: "book.pages.fill")
+                    .font(.title2)
+                    .foregroundStyle(accent)
+                    .frame(width: 50, height: 50)
+                    .background(cardSurface, in: Circle())
+            }
+        }
+    }
+
+    private func largeView(accent: Color) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            mediumView(accent: accent)
+                .padding(12)
+                .background(cardSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+
+            Text("UP NEXT")
+                .font(.system(size: 10, weight: .bold))
+                .tracking(1.2)
+                .foregroundStyle(inkMuted)
+
+            if entry.upNext.isEmpty {
+                Text("Queue articles from your Library to see them here.")
+                    .font(.caption)
+                    .foregroundStyle(inkMuted)
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(Array(entry.upNext.prefix(3).enumerated()), id: \.offset) { idx, title in
+                        HStack(spacing: 8) {
+                            Text("\(idx + 1)")
+                                .font(.caption2.weight(.bold).monospacedDigit())
+                                .foregroundStyle(accent)
+                                .frame(width: 16)
+                            Text(title)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(inkPrimary)
+                                .lineLimit(1)
+                            Spacer()
+                        }
+                    }
+                }
+            }
+
+            Spacer(minLength: 0)
+
+            HStack(spacing: 8) {
+                quickLink("Home", url: "pocketvoice://tab/home", icon: "house.fill", accent: accent)
+                quickLink("Library", url: "pocketvoice://tab/library", icon: "books.vertical.fill", accent: accent)
+                quickLink("Create", url: "pocketvoice://tab/create", icon: "plus.circle.fill", accent: accent)
+            }
+        }
+    }
+
+    private func quickLink(_ title: String, url: String, icon: String, accent: Color) -> some View {
+        Link(destination: URL(string: url)!) {
+            Label(title, systemImage: icon)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(inkPrimary)
+                .frame(maxWidth: .infinity, minHeight: 36)
+                .background(cardSurface, in: Capsule())
+        }
     }
 }
 
@@ -72,11 +254,10 @@ struct PocketVoiceNowPlayingWidget: Widget {
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: "PocketVoiceNowPlaying", provider: NowPlayingProvider()) { entry in
             NowPlayingWidgetView(entry: entry)
-                .containerBackground(.background, for: .widget)
         }
         .configurationDisplayName("Now Playing")
         .description("See what's playing in Pocket Reader.")
-        .supportedFamilies([.systemSmall, .systemMedium, .accessoryRectangular])
+        .supportedFamilies([.systemSmall, .systemMedium, .systemLarge, .accessoryRectangular])
     }
 }
 
@@ -88,13 +269,18 @@ struct PocketVoiceLiveActivity: Widget {
                 Image(systemName: context.state.isPlaying ? "waveform" : "pause.circle.fill")
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(accent)
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text(context.state.title)
                         .font(.headline)
                         .foregroundStyle(.white)
                         .lineLimit(1)
+                    if let sub = context.state.chapterTitle ?? context.state.subtitle, !sub.isEmpty {
+                        Text(sub)
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.75))
+                            .lineLimit(1)
+                    }
                     if context.state.safeDuration > 0 {
-                        // Self-ticking while playing; static when paused.
                         if let interval = context.state.progressInterval() {
                             ProgressView(timerInterval: interval, countsDown: false)
                                 .tint(accent)
@@ -117,7 +303,7 @@ struct PocketVoiceLiveActivity: Widget {
                 .accessibilityLabel(context.state.isPlaying ? "Pause" : "Play")
             }
             .padding()
-            .widgetURL(URL(string: "pocketvoice://speak"))
+            .widgetURL(URL(string: "pocketvoice://tab/home"))
             .activityBackgroundTint(.black.opacity(0.88))
             .activitySystemActionForegroundColor(.white)
         } dynamicIsland: { context in
@@ -127,9 +313,17 @@ struct PocketVoiceLiveActivity: Widget {
                         .foregroundStyle(WidgetPalette.accentColor(for: .dark))
                 }
                 DynamicIslandExpandedRegion(.center) {
-                    Text(context.state.title)
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
+                    VStack(spacing: 1) {
+                        Text(context.state.title)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                        if let sub = context.state.chapterTitle ?? context.state.subtitle, !sub.isEmpty {
+                            Text(sub)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
                 }
                 DynamicIslandExpandedRegion(.trailing) {
                     Button(intent: TogglePlaybackIntent()) {
@@ -151,7 +345,7 @@ struct PocketVoiceLiveActivity: Widget {
                 Image(systemName: context.state.isPlaying ? "waveform" : "pause.fill")
                     .foregroundStyle(WidgetPalette.accentColor(for: .dark))
             }
-            .widgetURL(URL(string: "pocketvoice://speak"))
+            .widgetURL(URL(string: "pocketvoice://tab/home"))
         }
     }
 }

@@ -29,7 +29,10 @@ final class ShareViewController: UIViewController {
     private static let maxStoredCharacters = 60_000
     private static let maxAttachmentBytes = 12_000_000
 
+    private let cardView = UIView()
+    private let badgeImageView = UIImageView()
     private let titleLabel = UILabel()
+    private let metaLabel = UILabel()
     private let statusLabel = UILabel()
     private let copyButton = UIButton(type: .system)
     private let doneButton = UIButton(type: .system)
@@ -40,7 +43,11 @@ final class ShareViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemBackground
+        view.backgroundColor = UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 23 / 255, green: 20 / 255, blue: 17 / 255, alpha: 1)
+                : UIColor(red: 246 / 255, green: 239 / 255, blue: 226 / 255, alpha: 1)
+        }
         setupUI()
         inputTask = Task { [weak self] in
             await self?.handleInputItems()
@@ -48,41 +55,138 @@ final class ShareViewController: UIViewController {
     }
 
     private func setupUI() {
+        let accentColor = UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 245 / 255, green: 158 / 255, blue: 11 / 255, alpha: 1)
+                : UIColor(red: 217 / 255, green: 119 / 255, blue: 6 / 255, alpha: 1)
+        }
+        let inkColor = UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 245 / 255, green: 239 / 255, blue: 230 / 255, alpha: 1)
+                : UIColor(red: 28 / 255, green: 25 / 255, blue: 23 / 255, alpha: 1)
+        }
+        let mutedColor = UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 168 / 255, green: 162 / 255, blue: 158 / 255, alpha: 1)
+                : UIColor(red: 120 / 255, green: 113 / 255, blue: 108 / 255, alpha: 1)
+        }
+
+        cardView.translatesAutoresizingMaskIntoConstraints = false
+        cardView.layer.cornerRadius = 22
+        cardView.layer.cornerCurve = .continuous
+        cardView.layer.borderWidth = 0.75
+        cardView.layer.borderColor = UIColor.separator.withAlphaComponent(0.35).cgColor
+        cardView.backgroundColor = UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 34 / 255, green: 31 / 255, blue: 27 / 255, alpha: 1)
+                : UIColor.white
+        }
+        view.addSubview(cardView)
+
+        let badgeContainer = UIView()
+        badgeContainer.translatesAutoresizingMaskIntoConstraints = false
+        badgeContainer.backgroundColor = accentColor
+        badgeContainer.layer.cornerRadius = 26
+        badgeImageView.translatesAutoresizingMaskIntoConstraints = false
+        badgeImageView.image = UIImage(systemName: "book.fill")
+        badgeImageView.tintColor = .white
+        badgeImageView.contentMode = .scaleAspectFit
+        badgeContainer.addSubview(badgeImageView)
+
         titleLabel.text = "Read with Pocket Reader"
-        titleLabel.font = .preferredFont(forTextStyle: .headline)
+        if let serif = UIFontDescriptor.preferredFontDescriptor(withTextStyle: .title3).withDesign(.serif) {
+            titleLabel.font = UIFont(descriptor: serif, size: 22)
+        } else {
+            titleLabel.font = .preferredFont(forTextStyle: .headline)
+        }
         titleLabel.adjustsFontForContentSizeCategory = true
+        titleLabel.textColor = inkColor
         titleLabel.numberOfLines = 0
         titleLabel.textAlignment = .center
+
+        metaLabel.font = .preferredFont(forTextStyle: .caption1)
+        metaLabel.adjustsFontForContentSizeCategory = true
+        metaLabel.textColor = accentColor
+        metaLabel.textAlignment = .center
+        metaLabel.numberOfLines = 2
+        metaLabel.isHidden = true
+
         statusLabel.text = "Preparing page text for Pocket Reader…"
         statusLabel.font = .preferredFont(forTextStyle: .subheadline)
         statusLabel.adjustsFontForContentSizeCategory = true
-        statusLabel.textColor = .secondaryLabel
+        statusLabel.textColor = mutedColor
         statusLabel.textAlignment = .center
         statusLabel.numberOfLines = 0
+
         copyButton.setTitle("Copy text", for: .normal)
-        copyButton.titleLabel?.font = .preferredFont(forTextStyle: .body)
+        copyButton.titleLabel?.font = .preferredFont(forTextStyle: .subheadline)
         copyButton.titleLabel?.adjustsFontForContentSizeCategory = true
+        copyButton.setTitleColor(inkColor, for: .normal)
+        copyButton.backgroundColor = UIColor.secondarySystemFill
+        copyButton.layer.cornerRadius = 22
         copyButton.isHidden = true
         copyButton.addTarget(self, action: #selector(copyFallback), for: .touchUpInside)
+
         doneButton.setTitle("Done", for: .normal)
-        doneButton.titleLabel?.font = .preferredFont(forTextStyle: .body)
+        doneButton.titleLabel?.font = .preferredFont(forTextStyle: .headline)
         doneButton.titleLabel?.adjustsFontForContentSizeCategory = true
+        doneButton.setTitleColor(.white, for: .normal)
+        doneButton.backgroundColor = accentColor
+        doneButton.layer.cornerRadius = 22
         doneButton.addTarget(self, action: #selector(finish), for: .touchUpInside)
-        let stack = UIStackView(arrangedSubviews: [titleLabel, statusLabel, copyButton, doneButton])
+
+        let stack = UIStackView(arrangedSubviews: [badgeContainer, titleLabel, metaLabel, statusLabel, copyButton, doneButton])
         stack.axis = .vertical
-        stack.spacing = 16
+        stack.alignment = .fill
+        stack.spacing = 14
         stack.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(stack)
+        cardView.addSubview(stack)
+
         let safe = view.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
+            cardView.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 20),
+            cardView.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -20),
+            cardView.centerYAnchor.constraint(equalTo: safe.centerYAnchor),
+            cardView.topAnchor.constraint(greaterThanOrEqualTo: safe.topAnchor, constant: 20),
+            cardView.bottomAnchor.constraint(lessThanOrEqualTo: safe.bottomAnchor, constant: -20),
+
+            badgeContainer.widthAnchor.constraint(equalToConstant: 52),
+            badgeContainer.heightAnchor.constraint(equalToConstant: 52),
+            badgeContainer.centerXAnchor.constraint(equalTo: stack.centerXAnchor),
+            badgeImageView.centerXAnchor.constraint(equalTo: badgeContainer.centerXAnchor),
+            badgeImageView.centerYAnchor.constraint(equalTo: badgeContainer.centerYAnchor),
+            badgeImageView.widthAnchor.constraint(equalToConstant: 24),
+            badgeImageView.heightAnchor.constraint(equalToConstant: 24),
+
             copyButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
             doneButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
-            stack.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 24),
-            stack.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -24),
-            stack.centerYAnchor.constraint(equalTo: safe.centerYAnchor),
-            stack.topAnchor.constraint(greaterThanOrEqualTo: safe.topAnchor, constant: 16),
-            stack.bottomAnchor.constraint(lessThanOrEqualTo: safe.bottomAnchor, constant: -16)
+            stack.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: 22),
+            stack.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -22),
+            stack.topAnchor.constraint(equalTo: cardView.topAnchor, constant: 24),
+            stack.bottomAnchor.constraint(equalTo: cardView.bottomAnchor, constant: -22)
         ])
+    }
+
+    private func updatePreviewMeta(title: String?, sourceURL: String?, text: String?) {
+        var parts: [String] = []
+        if let title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            parts.append(title.trimmingCharacters(in: .whitespacesAndNewlines))
+        } else if let sourceURL, let host = URL(string: sourceURL)?.host {
+            parts.append(host.hasPrefix("www.") ? String(host.dropFirst(4)) : host)
+        }
+        if let text {
+            let words = text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).count
+            if words > 20 {
+                let minutes = max(1, Int((Double(words) / 155.0).rounded()))
+                parts.append("~\(minutes) min listen")
+            }
+        }
+        if parts.isEmpty {
+            metaLabel.isHidden = true
+        } else {
+            metaLabel.text = parts.joined(separator: " · ")
+            metaLabel.isHidden = false
+        }
     }
 
     @objc private func copyFallback() {
@@ -543,6 +647,9 @@ final class ShareViewController: UIViewController {
 
     @discardableResult
     private func store(urlString: String?, text: String?, title: String?, sourceURL: String?) -> Bool {
+        DispatchQueue.main.async { [weak self] in
+            self?.updatePreviewMeta(title: title, sourceURL: sourceURL ?? urlString, text: text)
+        }
         let storedText = text.map { String($0.prefix(Self.maxStoredCharacters)) }
         var storedInAppGroup = false
         var didAutoCopy = false

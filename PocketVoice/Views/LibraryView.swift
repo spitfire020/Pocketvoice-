@@ -9,7 +9,9 @@ struct LibraryView: View {
 
     enum Filter: String, CaseIterable {
         case all = "All"
+        case unplayed = "Unplayed"
         case inProgress = "In progress"
+        case offline = "Offline"
         case finished = "Finished"
         case favourites = "Favourites"
     }
@@ -29,13 +31,24 @@ struct LibraryView: View {
     @State private var clipToExport: LibraryClip?
     @State private var regeneratingID: UUID?
     @State private var clipToDelete: LibraryClip?
+    @State private var selectedCollectionID: UUID?
+    @State private var editingCollection: LibraryCollection?
+    @State private var showCollectionSheet = false
+    @State private var collectionNameDraft = ""
+    @State private var collectionIconDraft = "folder.fill"
+    @State private var collectionDomainsDraft = ""
     @State private var errorMessage: String?
     @State private var noticeMessage: String?
 
     private var visibleClips: [LibraryClip] {
         var clips = appState.libraryStore.clips
+        if let selectedCollectionID {
+            clips = clips.filter { $0.collectionID == selectedCollectionID }
+        }
         switch filter {
         case .all: break
+        case .unplayed:
+            clips = clips.filter { !$0.isCompleted && $0.lastPosition <= 5 }
         case .inProgress:
             clips = clips.filter { clip in
                 guard clip.lastPosition > 5 else { return false }
@@ -44,6 +57,8 @@ struct LibraryView: View {
                 }
                 return true
             }
+        case .offline:
+            clips = clips.filter(\.isDownloaded)
         case .finished:
             clips = clips.filter { clip in
                 if clip.isCompleted { return true }
@@ -136,6 +151,7 @@ struct LibraryView: View {
                                    showAppearanceToggle: true)
                         searchField
                         filterChips
+                        collectionsShelf
 
                         if let noticeMessage {
                             noticeBanner(noticeMessage, accent: accent)
@@ -146,7 +162,7 @@ struct LibraryView: View {
 
                         if visibleClips.isEmpty {
                             Card(style: .standard) {
-                                if filter != .all || !searchText.isEmpty {
+                                if filter != .all || !searchText.isEmpty || selectedCollectionID != nil {
                                     EmptyStateView(
                                         systemImage: !searchText.isEmpty ? "magnifyingglass" : (filter == .favourites ? "heart" : "books.vertical"),
                                         title: emptyTitle,
@@ -155,6 +171,7 @@ struct LibraryView: View {
                                     ) {
                                         filter = .all
                                         searchText = ""
+                                        selectedCollectionID = nil
                                     }
                                 } else {
                                     EmptyStateView(
@@ -183,12 +200,27 @@ struct LibraryView: View {
                             if showAllClips {
                                 storageLine(accent: accent)
                                 ForEach(shelfClips) { clip in
-                                    clipRow(clip, accent: accent)
-                                        .contextMenu {
-                                            clipMenuContent(clip: clip,
-                                                            url: appState.libraryStore.url(for: clip),
-                                                            isBusy: isBusy(clip), isConverting: appState.libraryStore.convertingIDs.contains(clip.id))
+                                    SwipeableClipRow(
+                                        onPlayNext: {
+                                            if clip.isDownloaded {
+                                                enqueuePlayNext(clip)
+                                                noticeMessage = "Queued next: \(clip.displayTitle)"
+                                            }
+                                        },
+                                        onToggleFavourite: {
+                                            appState.libraryStore.toggleFavourite(clip)
+                                        },
+                                        onDelete: {
+                                            clipToDelete = clip
                                         }
+                                    ) {
+                                        clipRow(clip, accent: accent)
+                                            .contextMenu {
+                                                clipMenuContent(clip: clip,
+                                                                url: appState.libraryStore.url(for: clip),
+                                                                isBusy: isBusy(clip), isConverting: appState.libraryStore.convertingIDs.contains(clip.id))
+                                            }
+                                    }
                                 }
                             } else {
                                 bookshelfGrid
@@ -250,6 +282,9 @@ struct LibraryView: View {
                     errorMessage = "Could not save file: \(error.localizedDescription)"
                 }
                 clipToExport = nil
+            }
+            .sheet(isPresented: $showCollectionSheet) {
+                collectionEditorSheet
             }
         }
     }
@@ -319,6 +354,156 @@ struct LibraryView: View {
             }
         }
         .sensoryFeedback(.selection, trigger: filter)
+    }
+
+    private var collectionsShelf: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                collectionChip(
+                    title: "All shelves",
+                    icon: "tray.full",
+                    count: appState.libraryStore.clips.count,
+                    isSelected: selectedCollectionID == nil
+                ) {
+                    selectedCollectionID = nil
+                }
+                ForEach(appState.libraryStore.collections) { col in
+                    let count = appState.libraryStore.clips.filter { $0.collectionID == col.id }.count
+                    collectionChip(
+                        title: col.name,
+                        icon: col.icon,
+                        count: count,
+                        isSelected: selectedCollectionID == col.id
+                    ) {
+                        selectedCollectionID = (selectedCollectionID == col.id) ? nil : col.id
+                    }
+                    .contextMenu {
+                        Button {
+                            beginEditCollection(col)
+                        } label: {
+                            Label("Edit collection & rules", systemImage: "pencil")
+                        }
+                        Button(role: .destructive) {
+                            if selectedCollectionID == col.id { selectedCollectionID = nil }
+                            appState.libraryStore.deleteCollection(col)
+                        } label: {
+                            Label("Delete collection", systemImage: "trash")
+                        }
+                    }
+                }
+                Button {
+                    editingCollection = nil
+                    collectionNameDraft = ""
+                    collectionIconDraft = "folder.fill"
+                    collectionDomainsDraft = ""
+                    showCollectionSheet = true
+                } label: {
+                    Label("Collection", systemImage: "plus")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.accentText)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 36)
+                        .background(Theme.surfaceColor, in: Capsule())
+                        .overlay(Capsule().strokeBorder(Theme.accentColor.opacity(0.45), lineWidth: 0.8))
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func collectionChip(
+        title: String,
+        icon: String,
+        count: Int,
+        isSelected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.caption2.weight(.semibold))
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                Text("\(count)")
+                    .font(.caption2.monospacedDigit())
+                    .opacity(0.72)
+            }
+            .foregroundStyle(isSelected ? Theme.onAccent : Theme.textPrimary)
+            .padding(.horizontal, 12)
+            .frame(minHeight: 36)
+            .background(isSelected ? Theme.accentColor : Theme.surfaceColor, in: Capsule())
+            .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func beginEditCollection(_ col: LibraryCollection) {
+        editingCollection = col
+        collectionNameDraft = col.name
+        collectionIconDraft = col.icon
+        collectionDomainsDraft = col.autoAddDomains.joined(separator: ", ")
+        showCollectionSheet = true
+    }
+
+    private var collectionEditorSheet: some View {
+        let icons = ["folder.fill", "newspaper.fill", "graduationcap.fill", "sparkles", "briefcase.fill", "book.closed.fill"]
+        return NavigationStack {
+            Form {
+                Section("Collection") {
+                    TextField("Name (e.g. Morning Brief)", text: $collectionNameDraft)
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 46), spacing: 8)], spacing: 8) {
+                        ForEach(icons, id: \.self) { icon in
+                            let selected = collectionIconDraft == icon
+                            Button {
+                                collectionIconDraft = icon
+                            } label: {
+                                Image(systemName: icon)
+                                    .font(.body)
+                                    .foregroundStyle(selected ? Theme.onAccent : Theme.textPrimary)
+                                    .frame(width: 44, height: 44)
+                                    .background(selected ? Theme.accentColor : Theme.elevatedColor, in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+                Section {
+                    TextField("e.g. nytimes.com, substack.com", text: $collectionDomainsDraft)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                } header: {
+                    Text("Auto-add domain rules")
+                } footer: {
+                    Text("Articles imported from these domains are automatically filed into this collection.")
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(Theme.backgroundColor)
+            .navigationTitle(editingCollection != nil ? "Edit Collection" : "New Collection")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { showCollectionSheet = false }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        appState.libraryStore.saveCollection(
+                            id: editingCollection?.id,
+                            name: collectionNameDraft,
+                            icon: collectionIconDraft,
+                            rawDomains: collectionDomainsDraft
+                        )
+                        showCollectionSheet = false
+                    }
+                    .disabled(collectionNameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+        .presentationDetents([.medium])
+        .paperSheet()
     }
 
     private func noticeBanner(_ message: String, accent: Color) -> some View {
@@ -551,9 +736,12 @@ struct LibraryView: View {
 
     private var emptyTitle: String {
         if !searchText.isEmpty { return "No matching clips" }
+        if selectedCollectionID != nil && filter == .all { return "Collection is empty" }
         switch filter {
         case .all: return "Nothing saved yet"
+        case .unplayed: return "All caught up"
         case .inProgress: return "Nothing in progress"
+        case .offline: return "No offline audio yet"
         case .finished: return "Nothing finished yet"
         case .favourites: return "No favourites yet"
         }
@@ -561,9 +749,14 @@ struct LibraryView: View {
 
     private var emptyMessage: String {
         if !searchText.isEmpty { return "Try a different search term or clear your filter." }
+        if selectedCollectionID != nil && filter == .all {
+            return "Assign clips from the ••• menu or add matching domains to auto-file them here."
+        }
         switch filter {
-        case .all: return "Listen to something from Add, then save it here for offline listening."
+        case .all: return "Listen to something from Create, then save it here for offline listening."
+        case .unplayed: return "Unstarted clips will appear here."
         case .inProgress: return "Clips you have started but not finished appear here."
+        case .offline: return "Downloaded WAV and M4A clips ready for airplane mode appear here."
         case .finished: return "Clips you listen to the end appear here."
         case .favourites: return "Long-press a clip and choose Favourite to keep it close."
         }
@@ -669,9 +862,23 @@ struct LibraryView: View {
                         }
                     } label: {
                         ZStack {
+                            let ringProgress = clip.isCompleted ? 1.0 : fraction(of: clip)
+                            if ringProgress > 0.01 {
+                                Circle()
+                                    .stroke(Theme.hairline.opacity(0.6), lineWidth: 2.5)
+                                    .frame(width: 54, height: 54)
+                                Circle()
+                                    .trim(from: 0, to: CGFloat(min(1, max(0, ringProgress))))
+                                    .stroke(
+                                        clip.isCompleted ? Theme.success(for: colorScheme) : accent,
+                                        style: StrokeStyle(lineWidth: 2.5, lineCap: .round)
+                                    )
+                                    .rotationEffect(.degrees(-90))
+                                    .frame(width: 54, height: 54)
+                            }
                             Circle()
                                 .fill(isPlayingThis ? Theme.accentColor : Theme.coverColor(seed: clip.displayTitle))
-                                .frame(width: 48, height: 48)
+                                .frame(width: 46, height: 46)
                                 .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
                             if isBusy {
                                 ProgressView().controlSize(.small).tint(isPlayingThis ? Theme.onAccent : Theme.onCover)
@@ -831,6 +1038,32 @@ struct LibraryView: View {
             }
             .disabled(isBusy)
         }
+        if !appState.libraryStore.collections.isEmpty {
+            Menu {
+                Button {
+                    appState.libraryStore.setCollection(nil, for: clip)
+                } label: {
+                    if clip.collectionID == nil {
+                        Label("None", systemImage: "checkmark")
+                    } else {
+                        Text("None")
+                    }
+                }
+                ForEach(appState.libraryStore.collections) { col in
+                    Button {
+                        appState.libraryStore.setCollection(col.id, for: clip)
+                    } label: {
+                        if clip.collectionID == col.id {
+                            Label(col.name, systemImage: "checkmark")
+                        } else {
+                            Label(col.name, systemImage: col.icon)
+                        }
+                    }
+                }
+            } label: {
+                Label("Move to collection", systemImage: "folder")
+            }
+        }
         Button {
             renameText = clip.displayTitle
             clipToRename = clip
@@ -954,5 +1187,91 @@ struct WAVFileDocument: FileDocument {
             throw CocoaError(.fileNoSuchFile)
         }
         return try FileWrapper(url: url, options: .immediate)
+    }
+}
+
+/// Horizontal swipe-action wrapper for ScrollView cards (does not block vertical scroll).
+private struct SwipeableClipRow<Content: View>: View {
+    var onPlayNext: () -> Void
+    var onToggleFavourite: () -> Void
+    var onDelete: () -> Void
+    @ViewBuilder var content: Content
+
+    @State private var offsetX: CGFloat = 0
+
+    var body: some View {
+        ZStack {
+            HStack {
+                if offsetX > 12 {
+                    Label("Play next", systemImage: "text.line.first.and.arrowtriangle.forward")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(Theme.onAccent)
+                        .padding(.horizontal, 14)
+                        .frame(maxHeight: .infinity)
+                        .background(Theme.accentColor, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+                }
+                Spacer(minLength: 0)
+                if offsetX < -12 {
+                    HStack(spacing: 8) {
+                        Button {
+                            withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) { offsetX = 0 }
+                            onToggleFavourite()
+                        } label: {
+                            Image(systemName: "heart.fill")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 52)
+                                .frame(maxHeight: .infinity)
+                                .background(Theme.accentColor, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Toggle favourite")
+
+                        Button {
+                            withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) { offsetX = 0 }
+                            onDelete()
+                        } label: {
+                            Image(systemName: "trash.fill")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 52)
+                                .frame(maxHeight: .infinity)
+                                .background(Theme.danger, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Delete clip")
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+
+            content
+                .offset(x: offsetX)
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 24)
+                        .onChanged { value in
+                            let dx = value.translation.width
+                            let dy = value.translation.height
+                            guard abs(dx) > abs(dy) * 1.3 else { return }
+                            offsetX = max(-130, min(96, dx))
+                        }
+                        .onEnded { value in
+                            let dx = value.translation.width
+                            let dy = value.translation.height
+                            guard abs(dx) > abs(dy) * 1.3 else {
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) { offsetX = 0 }
+                                return
+                            }
+                            if dx > 64 {
+                                onPlayNext()
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) { offsetX = 0 }
+                            } else if dx < -54 {
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) { offsetX = -124 }
+                            } else {
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) { offsetX = 0 }
+                            }
+                        }
+                )
+        }
     }
 }

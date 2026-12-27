@@ -21,6 +21,8 @@ struct VoicePickerGrid: View {
     var onPreviewStart: (() -> Void)? = nil
     /// Optional delete action for cloned voices (Voices tab).
     var onDelete: ((VoiceProfile) -> Void)? = nil
+    /// Optional Voice Studio trigger (Voices tab).
+    var onOpenStudio: ((VoiceProfile) -> Void)? = nil
     /// Hide the "Voices" title where a navigation title already shows it.
     var showsTitle = true
 
@@ -542,6 +544,13 @@ struct VoicePickerGrid: View {
             handleUseVoice(voice)
         } label: {
             Label("Use voice", systemImage: "checkmark.circle")
+        }
+        if let onOpenStudio {
+            Button {
+                onOpenStudio(voice)
+            } label: {
+                Label("Voice Studio…", systemImage: "slider.horizontal.3")
+            }
         }
         Button {
             appState.voiceStore.toggleFavourite(voice)
