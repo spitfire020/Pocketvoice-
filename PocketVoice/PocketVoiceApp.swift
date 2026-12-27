@@ -540,7 +540,7 @@ final class AppState {
                     let settings = LiveReaderSettings(
                         voice: selectedVoice,
                         secondVoice: second,
-                        controls: VoiceControls(speed: clip.preferredRate ?? 1.0, pitchSemitones: 0),
+                        controls: VoiceControls(speed: Double(clip.preferredRate ?? 1.0), pitchSemitones: 0),
                         expressiveness: engine.expressiveness,
                         dialogue: false
                     )
