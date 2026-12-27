@@ -805,6 +805,39 @@ final class LibraryStore {
         if changed { save() }
     }
 
+    /// Updates the text of an existing clip and persists `clips.json`.
+    /// If the clip had downloaded audio, removes the stale audio file and marks
+    /// it not downloaded so fresh audio can be generated for the edited text.
+    @discardableResult
+    func updateText(clipID: UUID, text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let index = clips.firstIndex(where: { $0.id == clipID }) else {
+            return false
+        }
+        let existing = clips[index]
+        if existing.text == trimmed {
+            return true
+        }
+        let staleAudioURL = existing.isDownloaded ? url(for: existing) : nil
+        let ok = update(clipID) { clip in
+            clip.text = trimmed
+            if clip.isDownloaded {
+                clip.isDownloaded = false
+                clip.durationSeconds = nil
+                clip.lastPosition = 0
+                clip.isCompleted = false
+                clip.paragraphTimings = nil
+            }
+        }
+        if ok, let staleAudioURL {
+            try? FileManager.default.removeItem(at: staleAudioURL)
+            fileSizes.removeValue(forKey: clipID)
+            recomputeDownloadedBytes()
+        }
+        return ok
+    }
+
     @discardableResult
     private func update(_ id: UUID, _ mutate: (inout LibraryClip) -> Void) -> Bool {
         guard let index = clips.firstIndex(where: { $0.id == id }) else { return false }

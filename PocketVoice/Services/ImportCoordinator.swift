@@ -1,0 +1,612 @@
+import Foundation
+import Observation
+import UIKit
+import UniformTypeIdentifiers
+
+struct ComposeSeed: Equatable, Identifiable {
+    let id: UUID
+    var text: String?
+    var editingClipID: UUID?
+
+    init(id: UUID = UUID(), text: String? = nil, editingClipID: UUID? = nil) {
+        self.id = id
+        self.text = text
+        self.editingClipID = editingClipID
+    }
+}
+
+enum ImportRequest: Equatable {
+    case addPicker
+    case paste
+    case write
+    case edit(clipID: UUID, text: String)
+    case url(prefill: String?)
+    case file(subtitlesOnly: Bool = false)
+    case scan
+    case feed(initialURL: String?)
+}
+
+/// Shared ingestion pipeline owned by `AppState`.
+/// Handles file/EPUB/PDF/DOCX/TXT/subtitle imports, clipboard paste, URL/article
+/// extraction, camera scans, RSS/Podcast feeds, and Safari Share / Shortcuts
+/// handoffs — saving directly to `LibraryStore` without passing through an editor.
+@Observable
+@MainActor
+final class ImportCoordinator {
+    enum ActiveSheet: Identifiable, Equatable {
+        case addPicker
+        case scan
+        case feed(initialURL: String?)
+        case urlEntry(prefill: String?)
+        case composer(ComposeSeed)
+
+        var id: String {
+            switch self {
+            case .addPicker: return "addPicker"
+            case .scan: return "scan"
+            case .feed(let url): return "feed-\(url ?? "")"
+            case .urlEntry(let prefill): return "urlEntry-\(prefill ?? "")"
+            case .composer(let seed): return "composer-\(seed.id.uuidString)"
+            }
+        }
+    }
+
+    static let maxImportBytes = 2_000_000
+    static var maxCharacters: Int { ArticleExtractor.maxCharacters }
+
+    @ObservationIgnored weak var appState: AppState?
+
+    var activeSheet: ActiveSheet?
+    var isPresentingFileImporter = false
+    var subtitleImportOnly = false
+    var showYouTubeHelp = false
+    var isScanProcessing = false
+
+    var isExtracting = false
+    var isImportingDocument = false
+    var isWorking: Bool { isExtracting || isImportingDocument }
+    var progressMessage: String?
+
+    var notice: String?
+    var errorMessage: String?
+    var retryAction: (() -> Void)?
+
+    /// Set when an incoming share/deep-link import runs during launch so
+    /// `resumeLastDocumentIfNeeded` does not clobber it.
+    @ObservationIgnored var didHandleImportOnLaunch = false
+
+    @ObservationIgnored private var extractTask: Task<Void, Never>?
+    @ObservationIgnored private var activeExtractID: UUID?
+    @ObservationIgnored private var importTask: Task<Void, Never>?
+    @ObservationIgnored private var activeImportID: UUID?
+    @ObservationIgnored private var pendingAfterOnboarding: [() -> Void] = []
+    @ObservationIgnored private var deferredPresentationTask: Task<Void, Never>?
+
+    var importContentTypes: [UTType] {
+        subtitleImportOnly
+            ? [
+                UTType(filenameExtension: "srt") ?? .plainText,
+                UTType(filenameExtension: "vtt") ?? .plainText,
+                .plainText,
+            ]
+            : [
+                .plainText, .text, .pdf, .image,
+                UTType(filenameExtension: "docx") ?? .data,
+                UTType(filenameExtension: "srt") ?? .plainText,
+                UTType(filenameExtension: "vtt") ?? .plainText,
+            ] + DocumentImporter.epubContentTypes
+    }
+
+    // MARK: - Onboarding deferral
+
+    private var isOnboardingActive: Bool {
+        !UserDefaults.standard.bool(forKey: "hasSeenOnboarding")
+    }
+
+    func flushPendingAfterOnboarding() {
+        guard !isOnboardingActive else { return }
+        let actions = pendingAfterOnboarding
+        pendingAfterOnboarding.removeAll()
+        for action in actions {
+            action()
+        }
+    }
+
+    private func runOrDeferForOnboarding(_ action: @escaping () -> Void) {
+        if isOnboardingActive {
+            pendingAfterOnboarding.append(action)
+        } else {
+            action()
+        }
+    }
+
+    // MARK: - Presentation helpers
+
+    private var hasAnyPresentation: Bool {
+        activeSheet != nil || isPresentingFileImporter || showYouTubeHelp
+    }
+
+    func dismissAllPresentations() {
+        deferredPresentationTask?.cancel()
+        deferredPresentationTask = nil
+        activeSheet = nil
+        isPresentingFileImporter = false
+        showYouTubeHelp = false
+    }
+
+    /// Presents a new sheet, file importer, or alert cleanly. If another
+    /// presentation is currently visible, dismisses it first so SwiftUI does
+    /// not drop the second presentation on the same presenter.
+    private func presentAfterDismissingIfNeeded(_ present: @escaping () -> Void) {
+        deferredPresentationTask?.cancel()
+        if hasAnyPresentation {
+            activeSheet = nil
+            isPresentingFileImporter = false
+            showYouTubeHelp = false
+            deferredPresentationTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                guard !Task.isCancelled, self != nil else { return }
+                present()
+            }
+        } else {
+            present()
+        }
+    }
+
+    // MARK: - Entry points
+
+    func request(_ request: ImportRequest) {
+        runOrDeferForOnboarding { [weak self] in
+            self?.performRequest(request)
+        }
+    }
+
+    private func performRequest(_ request: ImportRequest) {
+        switch request {
+        case .addPicker:
+            presentAfterDismissingIfNeeded { [weak self] in
+                self?.activeSheet = .addPicker
+            }
+        case .paste:
+            dismissAllPresentations()
+            importPastedClipboard()
+        case .write:
+            presentAfterDismissingIfNeeded { [weak self] in
+                self?.activeSheet = .composer(ComposeSeed())
+            }
+        case .edit(let clipID, let text):
+            presentAfterDismissingIfNeeded { [weak self] in
+                self?.activeSheet = .composer(ComposeSeed(text: text, editingClipID: clipID))
+            }
+        case .url(let prefill):
+            presentAfterDismissingIfNeeded { [weak self] in
+                self?.activeSheet = .urlEntry(prefill: prefill)
+            }
+        case .file(let subtitlesOnly):
+            presentAfterDismissingIfNeeded { [weak self] in
+                self?.subtitleImportOnly = subtitlesOnly
+                self?.isPresentingFileImporter = true
+            }
+        case .scan:
+            guard DocumentScanView.isAvailable else {
+                errorMessage = "Camera document scanning isn't available on this device."
+                return
+            }
+            presentAfterDismissingIfNeeded { [weak self] in
+                self?.activeSheet = .scan
+            }
+        case .feed(let initialURL):
+            presentAfterDismissingIfNeeded { [weak self] in
+                self?.activeSheet = .feed(initialURL: initialURL)
+            }
+        }
+    }
+
+    func clearMessages() {
+        notice = nil
+        errorMessage = nil
+        retryAction = nil
+    }
+
+    func cancel() {
+        cancelExtraction()
+        importTask?.cancel()
+        importTask = nil
+        activeImportID = nil
+        isImportingDocument = false
+        progressMessage = nil
+    }
+
+    private func cancelExtraction() {
+        extractTask?.cancel()
+        extractTask = nil
+        activeExtractID = nil
+        isExtracting = false
+        if !isImportingDocument {
+            progressMessage = nil
+        }
+    }
+
+    // MARK: - Clipboard paste
+
+    func importPastedClipboard() {
+        guard !isExtracting else { return }
+        guard UIPasteboard.general.hasStrings,
+              let rawPasted = UIPasteboard.general.string else {
+            retryAction = nil
+            errorMessage = "Clipboard is empty — copy some text or a link first."
+            return
+        }
+        importPastedString(rawPasted)
+    }
+
+    /// Processes a raw pasted string (Share payload, subtitles, single URL, or plain text).
+    /// Separated from `UIPasteboard.general` so routing can be unit-tested directly.
+    func importPastedString(_ rawPasted: String) {
+        switch ClipboardSharePayload.parse(rawPasted) {
+        case .valid(let payload):
+            if payload.isURLBody {
+                let url = payload.body.trimmingCharacters(in: .whitespacesAndNewlines)
+                extractURL(url, shared: true)
+            } else {
+                accept(
+                    ImportedText(
+                        title: payload.title,
+                        text: payload.body,
+                        sourceURL: payload.sourceURL.flatMap { URL(string: $0) }
+                    ),
+                    shared: true
+                )
+            }
+            return
+        case .expired:
+            retryAction = nil
+            errorMessage = "That shared text has expired — share it again from Safari, or paste the text directly."
+            return
+        case .empty, .notSharePayload:
+            break
+        }
+
+        let pasted = rawPasted.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !pasted.isEmpty else {
+            retryAction = nil
+            errorMessage = "Clipboard is empty — copy some text or a link first."
+            return
+        }
+
+        errorMessage = nil
+        retryAction = nil
+        notice = nil
+
+        if SubtitleParser.looksLikeSubtitles(pasted) {
+            let parsed = SubtitleParser.parse(pasted)
+            if parsed.text.isEmpty {
+                retryAction = nil
+                errorMessage = "No readable text was found in those subtitles."
+            } else {
+                accept(ImportedText(text: parsed.text, warnings: parsed.warnings))
+            }
+        } else if ArticleExtractor.looksLikeSingleURL(pasted) {
+            extractURL(pasted, shared: false)
+        } else {
+            cancelExtraction()
+            let wasTruncated = pasted.count > Self.maxCharacters
+            let finalText = String(pasted.prefix(Self.maxCharacters))
+            var warnings: [String] = []
+            if wasTruncated {
+                warnings.append("Pasted text was shortened to \(Self.maxCharacters.formatted()) characters.")
+            }
+            accept(ImportedText(text: finalText, warnings: warnings))
+        }
+    }
+
+    // MARK: - File & document import
+
+    func handleFileImport(_ result: Result<[URL], Error>) {
+        errorMessage = nil
+        retryAction = nil
+        notice = nil
+        switch result {
+        case .success(let urls):
+            guard let picked = urls.first else { return }
+            cancelExtraction()
+            let accessed = picked.startAccessingSecurityScopedResource()
+            let ext = picked.pathExtension.lowercased()
+            if ext == "docx" || ext == "pdf" || ext == "zip" || DocumentImporter.isDocument(picked) {
+                importDocument(picked, accessed: accessed)
+                return
+            }
+            defer { if accessed { picked.stopAccessingSecurityScopedResource() } }
+            if let fileType = UTType(filenameExtension: ext),
+               fileType.conforms(to: .image) || fileType.conforms(to: .audiovisualContent) || fileType.conforms(to: .archive) {
+                errorMessage = "That file type isn't supported for text import."
+                return
+            }
+            do {
+                let maybeEPUBData: Result<String?, Error> = try DocumentImporter.withCoordinatedAccess(to: picked) { coordinatedURL in
+                    if ext.isEmpty && DocumentImporter.looksLikeEPUBContainer(at: coordinatedURL) {
+                        return .success(nil)
+                    }
+                    if let size = (try? coordinatedURL.resourceValues(forKeys: [.fileSizeKey]).fileSize),
+                       size > Self.maxImportBytes {
+                        throw NSError(
+                            domain: "PocketVoice",
+                            code: 10,
+                            userInfo: [NSLocalizedDescriptionKey: "That file is too large to import (maximum 2 MB)."]
+                        )
+                    }
+                    let handle = try FileHandle(forReadingFrom: coordinatedURL)
+                    defer { try? handle.close() }
+                    let data = try handle.read(upToCount: Self.maxImportBytes + 1) ?? Data()
+                    guard data.count <= Self.maxImportBytes else {
+                        throw NSError(
+                            domain: "PocketVoice",
+                            code: 10,
+                            userInfo: [NSLocalizedDescriptionKey: "That file is too large to import (maximum 2 MB)."]
+                        )
+                    }
+                    let decoded: String?
+                    if data.count >= 2 && ((data[0] == 0xFF && data[1] == 0xFE) || (data[0] == 0xFE && data[1] == 0xFF)) {
+                        decoded = String(data: data, encoding: .utf16)
+                    } else if let utf8 = String(data: data, encoding: .utf8) {
+                        decoded = utf8
+                    } else if data.contains(0) {
+                        decoded = nil
+                    } else {
+                        decoded = String(data: data, encoding: .isoLatin1)
+                    }
+                    guard let content = decoded else {
+                        throw NSError(
+                            domain: "PocketVoice",
+                            code: 11,
+                            userInfo: [NSLocalizedDescriptionKey: "Couldn't decode that file as text."]
+                        )
+                    }
+                    return .success(content)
+                }
+                if case .success(let maybeContent) = maybeEPUBData, maybeContent == nil {
+                    let reAccessed = picked.startAccessingSecurityScopedResource()
+                    importDocument(picked, accessed: reAccessed)
+                    return
+                }
+                guard case .success(let content?) = maybeEPUBData else { return }
+                let subtitleFormat: SubtitleFormat? = ext == "srt" ? .srt
+                    : ext == "vtt" ? .vtt
+                    : SubtitleParser.detectFormat(in: content)
+                if let subtitleFormat {
+                    let parsed = SubtitleParser.parse(content, format: subtitleFormat)
+                    guard !parsed.text.isEmpty else {
+                        errorMessage = "No readable text was found in that subtitle file."
+                        return
+                    }
+                    accept(ImportedText(
+                        title: ImportedText.title(fromFileURL: picked),
+                        text: parsed.text,
+                        warnings: parsed.warnings
+                    ))
+                    return
+                }
+                accept(ImportedText(
+                    title: ImportedText.title(fromFileURL: picked),
+                    text: content
+                ))
+            } catch {
+                errorMessage = "Couldn't read that file as text: \(error.localizedDescription)"
+            }
+        case .failure(let error):
+            if !(error is CancellationError) {
+                errorMessage = "Import failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func importDocument(_ picked: URL, accessed: Bool) {
+        importTask?.cancel()
+        let importID = UUID()
+        activeImportID = importID
+        isImportingDocument = true
+        progressMessage = "Importing \(picked.lastPathComponent)…"
+        if let appState {
+            appState.selectedTab = .library
+        }
+        importTask = Task { @MainActor [weak self] in
+            defer {
+                if accessed { picked.stopAccessingSecurityScopedResource() }
+                if let self, self.activeImportID == importID {
+                    self.isImportingDocument = false
+                    self.importTask = nil
+                    self.activeImportID = nil
+                    if !self.isExtracting {
+                        self.progressMessage = nil
+                    }
+                }
+            }
+            do {
+                let ext = picked.pathExtension.lowercased()
+                let imported: ImportedText
+                if ext == "docx" || ext == "pdf" {
+                    imported = try await AdvancedImporter.extractImportedText(from: picked)
+                } else {
+                    imported = try await DocumentImporter.extractImportedText(from: picked)
+                }
+                try Task.checkCancellation()
+                guard let self, self.activeImportID == importID else { return }
+                self.accept(imported)
+            } catch is CancellationError {
+                return
+            } catch {
+                guard let self, !Task.isCancelled, self.activeImportID == importID else { return }
+                self.retryAction = nil
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    // MARK: - URL & feed extraction
+
+    func extractURL(_ raw: String, shared: Bool = false) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if shared {
+            didHandleImportOnLaunch = true
+        }
+
+        switch FeedImporter.classify(trimmed) {
+        case .youtube:
+            cancelExtraction()
+            errorMessage = nil
+            retryAction = nil
+            appState?.selectedTab = .library
+            runOrDeferForOnboarding { [weak self] in
+                self?.presentAfterDismissingIfNeeded { [weak self] in
+                    self?.showYouTubeHelp = true
+                }
+            }
+            return
+        case .spotify:
+            cancelExtraction()
+            if case .urlEntry = activeSheet {
+                activeSheet = nil
+            }
+            retryAction = nil
+            appState?.selectedTab = .library
+            errorMessage = "Spotify doesn't publish podcast RSS feeds or transcripts for other apps, "
+                + "so Pocket Reader can't read that link. Paste the podcast's RSS feed URL or its "
+                + "Apple Podcasts link (Add → RSS / Podcast), or paste the episode text."
+            return
+        case .feed, .applePodcasts:
+            cancelExtraction()
+            errorMessage = nil
+            retryAction = nil
+            appState?.selectedTab = .library
+            runOrDeferForOnboarding { [weak self] in
+                self?.presentAfterDismissingIfNeeded { [weak self] in
+                    self?.activeSheet = .feed(initialURL: trimmed)
+                }
+            }
+            return
+        case .article, .invalid:
+            break
+        }
+
+        cancelExtraction()
+        appState?.liveStream.stop()
+        errorMessage = nil
+        retryAction = nil
+        notice = nil
+        if case .urlEntry = activeSheet {
+            activeSheet = nil
+        }
+        appState?.selectedTab = .library
+
+        let extractID = UUID()
+        activeExtractID = extractID
+        isExtracting = true
+        progressMessage = "Extracting article…"
+
+        extractTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.activeExtractID == extractID {
+                    self.isExtracting = false
+                    self.extractTask = nil
+                    self.activeExtractID = nil
+                    if !self.isImportingDocument {
+                        self.progressMessage = nil
+                    }
+                }
+            }
+            do {
+                let article = try await ArticleExtractor.extract(from: trimmed)
+                try Task.checkCancellation()
+                guard let self, self.activeExtractID == extractID else { return }
+                self.accept(article.importedText, shared: shared)
+            } catch is CancellationError {
+                return
+            } catch {
+                guard let self, !Task.isCancelled, self.activeExtractID == extractID else { return }
+                if let extractionError = error as? ArticleExtractionError,
+                   case .notHTML = extractionError,
+                   let url = ArticleExtractor.validatedURL(from: trimmed),
+                   let feed = try? await FeedImporter().loadFeed(from: url) {
+                    guard !Task.isCancelled, self.activeExtractID == extractID else { return }
+                    self.notice = "\(feed.title) is a podcast/RSS feed — pick an episode to import."
+                    self.runOrDeferForOnboarding { [weak self] in
+                        self?.presentAfterDismissingIfNeeded { [weak self] in
+                            self?.activeSheet = .feed(initialURL: url.absoluteString)
+                        }
+                    }
+                    return
+                }
+                if let extractionError = error as? ArticleExtractionError {
+                    self.errorMessage = extractionError.errorDescription
+                    self.retryAction = extractionError.isPaywallRelated
+                        ? nil
+                        : { [weak self] in self?.extractURL(trimmed, shared: shared) }
+                    TTSEngine.logError(extractionError.errorDescription ?? "Extraction failed")
+                } else {
+                    let message = TTSEngine.friendlyMessage(for: error)
+                    self.errorMessage = message
+                    self.retryAction = { [weak self] in self?.extractURL(trimmed, shared: shared) }
+                    TTSEngine.logError(message)
+                }
+            }
+        }
+    }
+
+    // MARK: - Save & open
+
+    func acceptSharedText(_ text: String, title: String?, sourceURL: String?) {
+        didHandleImportOnLaunch = true
+        let imported = ImportedText(
+            title: title,
+            text: text,
+            sourceURL: sourceURL.flatMap { URL(string: $0) }
+        )
+        accept(imported, shared: true)
+    }
+
+    @discardableResult
+    func accept(_ imported: ImportedText, shared: Bool = false, openReader: Bool = true) -> (clip: LibraryClip, isNew: Bool)? {
+        guard let appState else { return nil }
+        cancelExtraction()
+        let capped = imported.capped(at: Self.maxCharacters)
+        guard let result = appState.libraryStore.addOrFindText(
+            text: capped.text,
+            voice: appState.selectedVoice,
+            sourceURL: capped.sourceURL?.absoluteString,
+            sourceTitle: capped.title
+        ) else {
+            errorMessage = "Couldn't save that item to Library."
+            return nil
+        }
+
+        var notices = capped.warnings
+        if result.isNew {
+            notices.append("Added to Library.")
+        } else {
+            notices.append("Already in Library.")
+        }
+        errorMessage = nil
+        retryAction = nil
+        notice = notices.isEmpty ? nil : notices.joined(separator: " ")
+        appState.selectedTab = .library
+
+        if openReader {
+            let clipToOpen = result.clip
+            runOrDeferForOnboarding { [weak self] in
+                guard let self, let appState = self.appState else { return }
+                // Dismiss any active import sheet before opening the reader cover.
+                if self.hasAnyPresentation {
+                    self.dismissAllPresentations()
+                    Task { @MainActor [weak appState] in
+                        try? await Task.sleep(nanoseconds: 200_000_000)
+                        appState?.openLibraryClip(clipToOpen)
+                    }
+                } else {
+                    appState.openLibraryClip(clipToOpen)
+                }
+            }
+        }
+        return result
+    }
+}

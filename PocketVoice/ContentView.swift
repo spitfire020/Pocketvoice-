@@ -18,6 +18,7 @@ struct ContentView: View {
 
     var body: some View {
         tabContainer
+            .modifier(ImportHostModifier())
             .tint(Theme.accentColor)
             .preferredColorScheme(appearanceMode.colorScheme)
             .background(Theme.backgroundColor)
@@ -151,15 +152,17 @@ struct ContentView: View {
     }
 
     private var onboardingCoverContent: some View {
-        OnboardingView { hasSeenOnboarding = true }
-            .environment(appState)
+        OnboardingView {
+            hasSeenOnboarding = true
+            appState.importCoordinator.flushPendingAfterOnboarding()
+        }
+        .environment(appState)
     }
 
     private var tabPages: some View {
         ZStack {
             HomeView().tabPage(appState.selectedTab == .home)
             LibraryView().tabPage(appState.selectedTab == .library)
-            SpeakView().tabPage(appState.selectedTab == .speak)
             VoicesView().tabPage(appState.selectedTab == .voices)
             CloneView().tabPage(appState.selectedTab == .clone)
             StatsView().tabPage(appState.selectedTab == .stats)
@@ -175,7 +178,6 @@ struct ContentView: View {
                     Section {
                         Label("Home", systemImage: "house.fill").tag(AppTab.home)
                         Label("Library", systemImage: "books.vertical.fill").tag(AppTab.library)
-                        Label("Create", systemImage: "plus.circle.fill").tag(AppTab.speak)
                         Label("Voices", systemImage: "waveform").tag(AppTab.voices)
                     }
                     Section("More") {
@@ -243,7 +245,7 @@ struct ContentView: View {
         } else if appState.player.playingKey != nil {
             appState.presentPlayer = true
         } else if appState.liveStream.isActive {
-            appState.selectedTab = .speak
+            appState.importCoordinator.request(.write)
         }
     }
 }
@@ -269,7 +271,7 @@ private struct NowPlayingBarInset: ViewModifier {
                         } else if appState.player.playingKey != nil {
                             appState.presentPlayer = true
                         } else if appState.liveStream.isActive {
-                            appState.selectedTab = .speak
+                            appState.importCoordinator.request(.write)
                         }
                     })
                     .padding(.horizontal, 12)
@@ -464,7 +466,6 @@ struct FloatingTabBar: View {
     private let items: [Item] = [
         Item(tab: .home, title: "Home", icon: "house"),
         Item(tab: .library, title: "Library", icon: "books.vertical"),
-        Item(tab: .speak, title: "Create", icon: "plus.circle"),
         Item(tab: .voices, title: "Voices", icon: "waveform"),
     ]
 
@@ -938,22 +939,18 @@ struct HomeView: View {
     private func quickActionsRow(verticalTiles: Bool) -> some View {
         HStack(spacing: 6) {
             quickActionButton("Paste", icon: "doc.on.clipboard", vertical: verticalTiles) {
-                appState.pendingAddAction = .paste
-                appState.selectedTab = .speak
+                appState.importCoordinator.request(.paste)
             }
             quickActionButton("Book", icon: "book.closed", vertical: verticalTiles) {
-                appState.pendingAddAction = .file
-                appState.selectedTab = .speak
+                appState.importCoordinator.request(.file(subtitlesOnly: false))
             }
             if DocumentScanView.isAvailable {
                 quickActionButton("Scan", icon: "camera.viewfinder", vertical: verticalTiles) {
-                    appState.pendingAddAction = .scan
-                    appState.selectedTab = .speak
+                    appState.importCoordinator.request(.scan)
                 }
             }
             quickActionButton("Feed", icon: "dot.radiowaves.up.forward", vertical: verticalTiles) {
-                appState.pendingAddAction = .feed
-                appState.selectedTab = .speak
+                appState.importCoordinator.request(.feed(initialURL: nil))
             }
             quickActionButton("Clone", icon: "waveform.badge.plus", vertical: verticalTiles) {
                 appState.pendingCloneUpload = true
@@ -1089,8 +1086,7 @@ struct HomeView: View {
         guard !trimmed.isEmpty else { return }
         quickLinkFocused = false
         quickLinkText = ""
-        appState.pendingAddAction = .link(trimmed)
-        appState.selectedTab = .speak
+        appState.importCoordinator.extractURL(trimmed, shared: false)
     }
 
     private func continueClipSubtitle(_ clip: LibraryClip) -> String {
@@ -1107,32 +1103,7 @@ struct HomeView: View {
     }
 
     private func openClip(_ clip: LibraryClip) {
-        if clip.isDownloaded {
-            if appState.player.playingKey != clip.id.uuidString {
-                appState.player.play(
-                    url: appState.libraryStore.url(for: clip),
-                    key: clip.id.uuidString,
-                    title: clip.displayTitle,
-                    subtitle: clip.voiceName,
-                    startAt: clip.lastPosition,
-                    text: clip.text,
-                    preferredRate: clip.preferredRate,
-                    paragraphTimings: clip.paragraphTimings
-                )
-            }
-            appState.presentPlayer = true
-        } else {
-            let second = PresetVoices.all.first { $0.presetID != appState.selectedVoice.presetID }
-                ?? PresetVoices.defaultVoice
-            let settings = LiveReaderSettings(
-                voice: appState.selectedVoice,
-                secondVoice: second,
-                controls: VoiceControls(speed: Double(clip.preferredRate ?? 1.0), pitchSemitones: 0),
-                expressiveness: appState.engine.expressiveness,
-                dialogue: false
-            )
-            appState.openLiveReader(text: clip.text, title: clip.displayTitle, settings: settings) { _ in }
-        }
+        appState.openLibraryClip(clip)
     }
 }
 
@@ -1276,7 +1247,8 @@ struct StatsView: View {
                                 message: "Listen to your first article and your stats will appear here.",
                                 actionTitle: "Add something to listen to"
                             ) {
-                                appState.selectedTab = .speak
+                                appState.selectedTab = .library
+                                appState.importCoordinator.request(.addPicker)
                             }
                             .padding(.top, 8)
                         }

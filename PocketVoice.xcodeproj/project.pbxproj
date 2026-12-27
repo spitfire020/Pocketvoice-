@@ -75,6 +75,9 @@
 		CC30000130A749A8FD887921 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = CC30000230A749A8FD887922 /* PrivacyInfo.xcprivacy */; };
 		CC30000330A749A8FD887923 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = CC30000230A749A8FD887922 /* PrivacyInfo.xcprivacy */; };
 		CC30000430A749A8FD887924 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = CC30000230A749A8FD887922 /* PrivacyInfo.xcprivacy */; };
+		F1A0000130A749A8FD887901 /* ImportCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A0000230A749A8FD887902 /* ImportCoordinator.swift */; };
+		F1A0000330A749A8FD887903 /* ImportHostModifier.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A0000430A749A8FD887904 /* ImportHostModifier.swift */; };
+		F1A0000530A749A8FD887905 /* AddToLibrarySheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A0000630A749A8FD887906 /* AddToLibrarySheet.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -187,6 +190,9 @@
 		BB20000430A749A8FD887914 /* TranscriptHighlightView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptHighlightView.swift; sourceTree = "<group>"; };
 		BB20000630A749A8FD887916 /* ExtractPage.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = ExtractPage.js; sourceTree = "<group>"; };
 		CC30000230A749A8FD887922 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		F1A0000230A749A8FD887902 /* ImportCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImportCoordinator.swift; sourceTree = "<group>"; };
+		F1A0000430A749A8FD887904 /* ImportHostModifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImportHostModifier.swift; sourceTree = "<group>"; };
+		F1A0000630A749A8FD887906 /* AddToLibrarySheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddToLibrarySheet.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -268,6 +274,7 @@
 				AA10000230A749A8FD887902 /* BackgroundGeneration.swift */,
 				D0C1A0022B3C4D5E6F700002 /* DocumentImporter.swift */,
 				BB20000230A749A8FD887912 /* SpeechTextNormalizer.swift */,
+				F1A0000230A749A8FD887902 /* ImportCoordinator.swift */,
 			);
 			path = Services;
 			sourceTree = "<group>";
@@ -276,6 +283,8 @@
 			isa = PBXGroup;
 			children = (
 				EE50000B30A749A8FD88790B /* Speak */,
+				F1A0000730A749A8FD887907 /* Import */,
+				F1A0000830A749A8FD887908 /* Library */,
 				776542092AF75B4030212856 /* CloneView.swift */,
 				1282F844F2A999F49D8CE24F /* VoicesView.swift */,
 				CC10000630A749A8FD887965 /* VoicePickerGrid.swift */,
@@ -359,6 +368,22 @@
 				C3A0000630A749A8FD8879E6 /* FeedImporterTests.swift */,
 			);
 			path = PocketVoiceTests;
+			sourceTree = "<group>";
+		};
+		F1A0000730A749A8FD887907 /* Import */ = {
+			isa = PBXGroup;
+			children = (
+				F1A0000430A749A8FD887904 /* ImportHostModifier.swift */,
+			);
+			path = Import;
+			sourceTree = "<group>";
+		};
+		F1A0000830A749A8FD887908 /* Library */ = {
+			isa = PBXGroup;
+			children = (
+				F1A0000630A749A8FD887906 /* AddToLibrarySheet.swift */,
+			);
+			path = Library;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -574,6 +599,9 @@
 				4E6126F2265B6954EFD930CE /* PlatformIntents.swift in Sources */,
 				EE60000130A749A8FD8879A1 /* AppGroupResolver.swift in Sources */,
 				EE60000730A749A8FD8879A7 /* SpeakDraftStore.swift in Sources */,
+				F1A0000130A749A8FD887901 /* ImportCoordinator.swift in Sources */,
+				F1A0000330A749A8FD887903 /* ImportHostModifier.swift in Sources */,
+				F1A0000530A749A8FD887905 /* AddToLibrarySheet.swift in Sources */,
 				EE70000130A749A8FD8879B1 /* ReaderSupport.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

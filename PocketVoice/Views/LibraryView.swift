@@ -131,6 +131,7 @@ struct LibraryView: View {
     }
 
     @State private var showAllClips = false
+    @State private var hasSavedDraft = false
 
     private var heroClip: LibraryClip? {
         continueClips.first ?? visibleClips.first(where: \.isDownloaded) ?? visibleClips.first
@@ -147,16 +148,62 @@ struct LibraryView: View {
                 AppBackground()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        PageHeader(eyebrow: "Pocket Reader · Your shelf", title: "Library",
-                                   actionIcon: "gearshape", actionLabel: "Settings") {
-                            appState.presentSettings = true
+                        HStack(alignment: .center, spacing: 8) {
+                            PageHeader(eyebrow: "Pocket Reader · Your shelf", title: "Library")
+                            Button {
+                                appState.importCoordinator.request(.addPicker)
+                            } label: {
+                                Image(systemName: "plus")
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(Theme.palette.primaryButtonForeground(for: colorScheme))
+                                    .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
+                                    .background(Theme.accentColor, in: Circle())
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(PressableButtonStyle())
+                            .accessibilityLabel("Add to Library")
+                            .accessibilityHint("Opens import and writing options")
+
+                            Button {
+                                appState.presentSettings = true
+                            } label: {
+                                Image(systemName: "gearshape")
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(Theme.textPrimary)
+                                    .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
+                                    .background(Theme.surfaceColor, in: Circle())
+                                    .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(PressableButtonStyle())
+                            .accessibilityLabel("Settings")
                         }
                         searchField
                         filterChips
                         collectionsShelf
 
+                        if appState.importCoordinator.isWorking {
+                            importProgressBanner(accent: accent)
+                        }
+                        if hasSavedDraft {
+                            draftContinueBanner(accent: accent)
+                        }
+                        if let coordNotice = appState.importCoordinator.notice {
+                            noticeBanner(coordNotice, accent: accent) {
+                                appState.importCoordinator.notice = nil
+                            }
+                        }
                         if let noticeMessage {
-                            noticeBanner(noticeMessage, accent: accent)
+                            noticeBanner(noticeMessage, accent: accent) {
+                                self.noticeMessage = nil
+                            }
+                        }
+                        if let coordError = appState.importCoordinator.errorMessage {
+                            ErrorBanner(
+                                message: coordError,
+                                actionTitle: appState.importCoordinator.retryAction == nil ? nil : "Try again",
+                                action: appState.importCoordinator.retryAction
+                            )
                         }
                         if let errorMessage {
                             ErrorBanner(message: errorMessage)
@@ -184,12 +231,10 @@ struct LibraryView: View {
                                     )
                                     VStack(spacing: 10) {
                                         PrimaryButton(title: "Import EPUB or PDF", systemImage: "book.closed") {
-                                            appState.pendingAddAction = .file
-                                            appState.selectedTab = .speak
+                                            appState.importCoordinator.request(.file(subtitlesOnly: false))
                                         }
                                         Button {
-                                            appState.pendingAddAction = .paste
-                                            appState.selectedTab = .speak
+                                            appState.importCoordinator.request(.paste)
                                         } label: {
                                             Label("Paste link or text", systemImage: "link")
                                                 .font(.subheadline.weight(.semibold))
@@ -303,6 +348,14 @@ struct LibraryView: View {
             }
             .onAppear { consumePendingFilter() }
             .onChange(of: appState.pendingLibraryFilter) { _, _ in consumePendingFilter() }
+            .onAppear {
+                hasSavedDraft = SpeakDraftStore().load() != nil
+            }
+            .onChange(of: appState.importCoordinator.activeSheet) { _, newSheet in
+                if newSheet == nil {
+                    hasSavedDraft = SpeakDraftStore().load() != nil
+                }
+            }
             .navigationTitle("Library")
             .toolbar(.hidden, for: .navigationBar)
             .alert("Rename clip", isPresented: Binding(
@@ -643,12 +696,12 @@ struct LibraryView: View {
         .paperSheet()
     }
 
-    private func noticeBanner(_ message: String, accent: Color) -> some View {
+    private func noticeBanner(_ message: String, accent: Color, onDismiss: @escaping () -> Void) -> some View {
         HStack(spacing: 10) {
             Image(systemName: "info.circle.fill").foregroundStyle(accent)
             Text(message).font(.subheadline).foregroundStyle(Theme.textPrimary)
             Spacer()
-            Button { noticeMessage = nil } label: {
+            Button(action: onDismiss) {
                 Image(systemName: "xmark")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Theme.textSecondary)
@@ -656,6 +709,50 @@ struct LibraryView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Dismiss notice")
+        }
+        .padding(12)
+        .background(Theme.surfaceColor,
+                    in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
+            .strokeBorder(Theme.hairline, lineWidth: 0.75))
+    }
+
+    private func importProgressBanner(accent: Color) -> some View {
+        HStack(spacing: 10) {
+            ProgressView()
+                .tint(accent)
+            Text(appState.importCoordinator.progressMessage ?? "Importing…")
+                .font(.subheadline)
+                .foregroundStyle(Theme.textPrimary)
+                .lineLimit(1)
+            Spacer()
+            Button("Cancel") {
+                appState.importCoordinator.cancel()
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(Theme.textSecondary)
+        }
+        .padding(12)
+        .background(Theme.surfaceColor,
+                    in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
+            .strokeBorder(Theme.hairline, lineWidth: 0.75))
+    }
+
+    private func draftContinueBanner(accent: Color) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "doc.text")
+                .foregroundStyle(accent)
+                .accessibilityHidden(true)
+            Text("You have an unfinished draft.")
+                .font(.subheadline)
+                .foregroundStyle(Theme.textPrimary)
+            Spacer()
+            Button("Continue") {
+                appState.importCoordinator.request(.write)
+            }
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(Theme.accentText)
         }
         .padding(12)
         .background(Theme.surfaceColor,
@@ -681,56 +778,7 @@ struct LibraryView: View {
     }
 
     private func openClip(_ clip: LibraryClip) {
-        guard !appState.libraryStore.convertingIDs.contains(clip.id) else { return }
-        guard clip.isDownloaded else {
-            // Text-only imports and deleted downloads open instantly in
-            // LiveReaderView (~1s start) instead of blocking on a full
-            // batch synthesis; saving inside the reader attaches audio
-            // back to this same library entry.
-            let resolved = resolveVoice(for: clip)
-            let second = PresetVoices.all.first { $0.presetID != resolved.voice.presetID }
-                ?? PresetVoices.defaultVoice
-            appState.openLiveReader(
-                text: clip.text,
-                title: clip.displayTitle,
-                settings: LiveReaderSettings(
-                    voice: resolved.voice,
-                    secondVoice: second,
-                    controls: VoiceControls(speed: Double(clip.preferredRate ?? 1.0), pitchSemitones: 0),
-                    expressiveness: appState.engine.expressiveness,
-                    dialogue: false
-                ),
-                onSave: { fileURL in
-                    Task { @MainActor in
-                        defer { try? FileManager.default.removeItem(at: fileURL) }
-                        do {
-                            try await appState.libraryStore.attachAudioAsync(
-                                to: clip.id,
-                                wavFileURL: fileURL,
-                                voice: resolved.voice
-                            )
-                            noticeMessage = "Saved offline audio for “\(clip.displayTitle)”."
-                        } catch {
-                            errorMessage = "Couldn't save audio: \(error.localizedDescription)"
-                        }
-                    }
-                }
-            )
-            return
-        }
-        let url = appState.libraryStore.url(for: clip)
-        if appState.player.playingKey != clip.id.uuidString {
-            appState.player.play(
-                url: url, key: clip.id.uuidString, title: clip.displayTitle,
-                subtitle: clip.voiceName, startAt: clip.lastPosition, text: clip.text,
-                preferredRate: clip.preferredRate, paragraphTimings: clip.paragraphTimings)
-            Task { await fillDurationIfNeeded(clip) }
-        }
-        if appState.player.playingKey == clip.id.uuidString {
-            appState.presentPlayer = true
-        } else if let playerError = appState.player.errorMessage {
-            errorMessage = playerError
-        }
+        appState.openLibraryClip(clip)
     }
 
     private func coverTile(_ clip: LibraryClip, width: CGFloat, height: CGFloat, showDuration: Bool = false) -> some View {
@@ -1147,6 +1195,12 @@ struct LibraryView: View {
             }
             .disabled(isBusy)
         } else {
+            Button {
+                appState.importCoordinator.request(.edit(clipID: clip.id, text: clip.text))
+            } label: {
+                Label("Edit text", systemImage: "square.and.pencil")
+            }
+            .disabled(isBusy)
             Button {
                 Task { await regenerate(clip) }
             } label: {

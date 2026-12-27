@@ -52,18 +52,10 @@ struct SpeakEditorCard: View {
     var activeSourceTitle: String?
     var activeSourceDomain: String?
     var hasExtractedSource: Bool
-    var isExtracting: Bool
-    var isImportingDocument: Bool
     var isResultMatchingText: Bool
     var maxCharacters: Int
     var starterPrompts: [SpeakStarterPrompt]
     var onPaste: () -> Void
-    var onOpenFileImporter: () -> Void
-    var onOpenFeedImport: () -> Void
-    var onOpenSubtitleImporter: () -> Void
-    var onOpenScanner: () -> Void
-    var onShowURLField: () -> Void
-    var onToggleURLField: () -> Void
     var onClear: () -> Void
     var onApplyStarter: (SpeakStarterPrompt) -> Void
 
@@ -77,39 +69,16 @@ struct SpeakEditorCard: View {
                         .foregroundStyle(Theme.secondaryText(for: colorScheme))
                         .lineLimit(1)
                     Spacer()
-                    Menu {
-                        Button(action: onPaste) {
-                            Label("Paste from clipboard", systemImage: "doc.on.clipboard")
-                        }
-                        .disabled(isExtracting)
-                        Button(action: onOpenFileImporter) {
-                            Label("File (.txt, .md, .pdf, .docx, .epub, image)", systemImage: "doc.badge.plus")
-                        }
-                        if DocumentScanView.isAvailable {
-                            Button(action: onOpenScanner) {
-                                Label("Scan pages with camera", systemImage: "doc.viewfinder")
-                            }
-                        }
-                        Button(action: onShowURLField) {
-                            Label("Extract from URL", systemImage: "link")
-                        }
-                        Button(action: onOpenFeedImport) {
-                            Label("Feed / Podcast (RSS, Apple Podcasts)", systemImage: "antenna.radiowaves.left.and.right")
-                        }
-                        Button(action: onOpenSubtitleImporter) {
-                            Label("Subtitles (.srt, .vtt)", systemImage: "captions.bubble")
-                        }
-                    } label: {
-                        Label(isImportingDocument ? "Importing…" : "Import", systemImage: "plus.circle.fill")
+                    Button(action: onPaste) {
+                        Label("Paste", systemImage: "doc.on.clipboard")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(Theme.textPrimary)
                             .padding(.horizontal, 6)
                             .frame(minHeight: Theme.minTouchTarget)
                             .contentShape(Rectangle())
                     }
-                    .disabled(isImportingDocument)
-                    .accessibilityLabel("Import text from clipboard, file, scan, URL, podcast feed, or subtitles")
-                    .accessibilityHint("Opens import options")
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Paste from clipboard")
 
                     if !text.isEmpty {
                         Button(action: onClear) {
@@ -184,15 +153,7 @@ struct SpeakEditorCard: View {
                         }
                     }
 
-                    HStack(spacing: 6) {
-                        compactChip("Paste", icon: "doc.on.clipboard", action: onPaste)
-                        compactChip("URL", icon: "link", action: onToggleURLField)
-                        compactChip("Book", icon: "book.closed", action: onOpenFileImporter)
-                        if DocumentScanView.isAvailable {
-                            compactChip("Scan", icon: "doc.viewfinder", action: onOpenScanner)
-                        }
-                        compactChip("Feed", icon: "antenna.radiowaves.left.and.right", action: onOpenFeedImport)
-                    }
+
                 } else {
                     HStack {
                         if isResultMatchingText {
@@ -215,27 +176,6 @@ struct SpeakEditorCard: View {
         }
     }
 
-    private func compactChip(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            VStack(spacing: 3) {
-                Image(systemName: icon)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Theme.accentText)
-                Text(title)
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(Theme.textPrimary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 8)
-            .background(Theme.elevatedColor, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.75))
-            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        }
-        .buttonStyle(PressableButtonStyle())
-        .accessibilityLabel(title)
-    }
 }
 
 struct SpeakURLCard: View {
