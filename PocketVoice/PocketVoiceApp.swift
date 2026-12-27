@@ -3,13 +3,13 @@ import SwiftUI
 import UIKit
 
 enum AppTab: Hashable {
-    case speak
-    case clone
-    case voices
+    case home
     case library
-    case add
-    case stats
-    case about
+    case speak   // "Create" tab in v2 UI
+    case voices
+    case clone   // utility route from Voices / Home
+    case stats   // utility route from Home streak card / iPad sidebar
+    case about   // utility route from Home gear button / iPad sidebar
 }
 
 /// Shared app state: the TTS engine, voice/library stores, player, and the
@@ -17,6 +17,9 @@ enum AppTab: Hashable {
 @Observable
 @MainActor
 final class AppState {
+    /// Weak reference for system extensions / CarPlay scenes.
+    static weak var shared: AppState?
+
     let engine = TTSEngine()
     let voiceStore = VoiceStore()
     let libraryStore = LibraryStore()
@@ -24,16 +27,17 @@ final class AppState {
     let liveStream = LiveStreamPlayer()
     let pronunciationStore = PronunciationStore()
 
-    var selectedTab: AppTab = .speak
+    var selectedTab: AppTab = .home
     var presentPlayer = false
 
-    /// Direct action chosen on the Add tab; SpeakView executes it
-    /// immediately on arrival (paste / URL / file / scan / feed), so
-    /// Add never lands the user on a second menu.
+    /// Direct action chosen from Home Quick Add; SpeakView executes it
+    /// immediately on arrival (paste / URL / link / file / scan / feed).
     enum PendingAddAction: Equatable {
         case paste, url, link(String), file, scan, feed
     }
     var pendingAddAction: PendingAddAction?
+    /// When true, CloneView opens the audio/video file importer immediately on arrival.
+    var pendingCloneUpload = false
 
     /// Filter chosen from Home Browse chips; Library consumes it.
     var pendingLibraryFilter: String?

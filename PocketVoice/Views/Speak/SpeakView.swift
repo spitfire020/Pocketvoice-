@@ -569,7 +569,7 @@ struct SpeakView: View {
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("YouTube doesn't offer video transcripts to other apps, so PocketVoice "
+                Text("YouTube doesn't offer video transcripts to other apps, so Pocket Reader "
                     + "can't fetch this one directly. Copy the transcript text (on YouTube: "
                     + "… → Open transcript) and paste it here, or import a subtitle "
                     + "(.srt/.vtt) file you already have.")

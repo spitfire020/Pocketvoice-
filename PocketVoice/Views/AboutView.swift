@@ -531,7 +531,7 @@ struct AboutView: View {
                         .font(.caption)
                         .foregroundStyle(Theme.textSecondary)
                 }
-                Text("On iOS 18+, Share Extensions cannot force-open their app. PocketVoice posts a tappable notification when allowed. For 1-tap Safari launch, build a Shortcut: Get Details of Safari Web Page (Body) → PocketVoice: Read Text.")
+                Text("On iOS 18+, Share Extensions cannot force-open their app. Pocket Reader posts a tappable notification when allowed. For 1-tap Safari launch, build a Shortcut: Get Details of Safari Web Page (Body) → Pocket Reader: Read Text.")
                     .font(.caption)
                     .foregroundStyle(Theme.textSecondary)
             }

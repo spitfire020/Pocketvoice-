@@ -219,7 +219,7 @@ struct LiveReaderView: View {
     @ViewBuilder
     private var readerBackground: some View {
         if isSepia {
-            Theme.sepiaBackground.ignoresSafeArea()
+            AppBackground(baseColor: Theme.sepiaBackground)
         } else {
             AppBackground()
         }
