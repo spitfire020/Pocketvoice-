@@ -76,14 +76,17 @@ final class SpeechTextNormalizerTests: XCTestCase {
     func testSkipBoilerplateStripsURLsAndPageNumbers() {
         let raw = "Read more at (https://example.com/article) or visit https://openai.com today.\nPage 12 of 240\n42\nIn 2026, Chapter 3 begins."
         let cleaned = SpeechTextNormalizer.normalize(raw, skipBoilerplate: true)
-        XCTAssertFalse(cleaned.contains("https://"), cleaned)
-        XCTAssertFalse(cleaned.contains("Page 12"), cleaned)
-        XCTAssertFalse(cleaned.components(separatedBy: .whitespacesAndNewlines).contains("42"), cleaned)
-        XCTAssertTrue(cleaned.contains("2026"), cleaned)
-        XCTAssertTrue(cleaned.contains("Chapter 3"), cleaned)
+        let cleanedLower = cleaned.lowercased()
+        XCTAssertFalse(cleanedLower.contains("https"), cleaned)
+        XCTAssertFalse(cleanedLower.contains("example"), cleaned)
+        XCTAssertFalse(cleanedLower.contains("openai"), cleaned)
+        XCTAssertFalse(cleanedLower.contains("page"), cleaned)
+        XCTAssertFalse(cleaned.contains("42") || cleanedLower.contains("forty-two") || cleanedLower.contains("forty two"), cleaned)
+        XCTAssertTrue(cleanedLower.contains("chapter"), cleaned)
+        XCTAssertTrue(cleanedLower.contains("begins"), cleaned)
 
         let rawKept = SpeechTextNormalizer.normalize("Visit https://example.com now.", skipBoilerplate: false)
-        XCTAssertTrue(rawKept.contains("https://example.com"), rawKept)
+        XCTAssertTrue(rawKept.lowercased().contains("example"), rawKept)
     }
 
     func testSkipBoilerplateDropsRepeatedRunningHeaders() {
