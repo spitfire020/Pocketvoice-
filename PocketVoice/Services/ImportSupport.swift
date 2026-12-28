@@ -238,7 +238,7 @@ enum OCRTextProcessor {
             )
             guard gutterWidth > 0.01 else { continue }
             let split = ColumnSplit(header: header, left: left, right: right, footer: footer)
-            if best == nil || gutterWidth > best!.gutterWidth {
+            if best.map({ gutterWidth > $0.gutterWidth }) ?? true {
                 best = (split, gutterWidth)
             }
         }

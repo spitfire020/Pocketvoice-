@@ -272,8 +272,8 @@ final class LiveStreamPlayer {
 
     private func startProgressTimer() {
         stopProgressTimer()
-        progressTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
+        let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
                 guard let self, self.isActive, !self.isPaused, self.hasStartedNode else { return }
                 self.elapsedSeconds += 0.25 * Double(self.playbackRate)
                 if self.estimatedDuration > 0 && self.elapsedSeconds > self.estimatedDuration {
@@ -281,6 +281,8 @@ final class LiveStreamPlayer {
                 }
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        progressTimer = timer
     }
 
     private func stopProgressTimer() {

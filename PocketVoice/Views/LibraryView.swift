@@ -950,7 +950,7 @@ struct LibraryView: View {
                         }
                         Text(downloadProgress?.clipID == clip.id
                              ? (downloadStatusText(for: clip) ?? "Downloading…")
-                             : (clip.author?.isEmpty == false ? clip.author! : shortDur))
+                             : (clip.author.flatMap { $0.isEmpty ? nil : $0 } ?? shortDur))
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(Theme.textSecondary)
                             .lineLimit(1)
@@ -1260,7 +1260,7 @@ struct LibraryView: View {
                         }
                     }
                 } label: {
-                    Label(isConverting ? "Converting…" : "Convert to M4A (compact)", systemImage: "arrow.down.circle")
+                    Label(isConverting ? "Converting…" : "Convert to M4A", systemImage: "arrow.down.circle")
                 }
                 .disabled(isBusy)
             }

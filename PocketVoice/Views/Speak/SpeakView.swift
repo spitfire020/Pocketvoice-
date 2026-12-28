@@ -885,7 +885,7 @@ struct SpeakView: View {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.count > maxCharacters {
             let cleanTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let chapterPrefix = (cleanTitle?.isEmpty == false ? cleanTitle! : "Part")
+            let chapterPrefix = cleanTitle.flatMap { $0.isEmpty ? nil : $0 } ?? "Part"
             let chapters = DocumentImporter.splitOversizedChapter(
                 title: chapterPrefix,
                 text: trimmed,

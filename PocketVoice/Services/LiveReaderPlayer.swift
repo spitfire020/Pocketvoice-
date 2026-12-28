@@ -644,8 +644,8 @@ final class LiveReaderPlayer {
         guard let minutes, minutes > 0 else { return }
         let ends = Date().addingTimeInterval(TimeInterval(minutes * 60))
         sleepTimerEndsAt = ends
-        sleepTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
                 guard let self, self.sleepTimerEndsAt == ends else { return }
                 self.updateSleepFade()
                 if Date() >= ends {
@@ -654,6 +654,8 @@ final class LiveReaderPlayer {
                 }
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        sleepTimer = timer
     }
 
     /// Pause when playback reaches `index` (end of chapter / document).
@@ -1476,11 +1478,13 @@ final class LiveReaderPlayer {
 
     private func startPositionTimer() {
         positionTimer?.invalidate()
-        positionTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
+        let timer = Timer(timeInterval: 0.08, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
                 self?.updatePositionFromNode()
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        positionTimer = timer
     }
 
     /// Position inside the current sentence from the play/resume anchor,
@@ -1601,11 +1605,13 @@ final class LiveReaderPlayer {
 
     private func startOfflineTimer() {
         offlineTimer?.invalidate()
-        offlineTimer = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
+        let timer = Timer(timeInterval: 0.12, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
                 self?.syncOfflinePosition()
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        offlineTimer = timer
     }
 
     private func syncOfflinePosition() {

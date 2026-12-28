@@ -291,7 +291,7 @@ enum SentenceTiming {
         let duration = max(0.0001, span.end - span.start)
         let localProgress = progress.isFinite
             ? min(1, max(0, (progress - span.start) / duration)) : 0
-        let timing = (cachedTiming?.sentenceID == span.id) ? cachedTiming! : wordTiming(for: span)
+        let timing = cachedTiming.flatMap { $0.sentenceID == span.id ? $0 : nil } ?? wordTiming(for: span)
         guard !timing.ranges.isEmpty else {
             return segment(span.text, color: Theme.textPrimary)
                 .customAttribute(SentenceHighlightAttribute())
@@ -371,7 +371,7 @@ enum SentenceTiming {
                     current.append(chars[i])
                 }
                 let nextChar: Character? = (i + 1 < chars.count) ? chars[i + 1] : nil
-                let isEndOrWhitespace = nextChar == nil || nextChar!.isWhitespace
+                let isEndOrWhitespace = nextChar?.isWhitespace ?? true
                 let trailingWord = current
                     .dropLast(current.reversed().prefix(while: { ".!?\"'”’)]".contains($0) }).count)
                     .split(whereSeparator: { $0.isWhitespace })

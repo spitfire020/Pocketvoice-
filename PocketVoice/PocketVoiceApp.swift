@@ -530,6 +530,21 @@ final class AppState {
         UserDefaults.standard.set(sorted, forKey: Self.listeningDaysKey)
     }
 
+    /// Consecutive days listened ending today (or yesterday if not yet listened today).
+    var currentStreakDays: Int {
+        var count = 0
+        var date = Date()
+        if !listeningDays.contains(Self.dayKey(for: date)) {
+            date = Calendar.current.date(byAdding: .day, value: -1, to: date) ?? date
+        }
+        while listeningDays.contains(Self.dayKey(for: date)) {
+            count += 1
+            guard let previous = Calendar.current.date(byAdding: .day, value: -1, to: date) else { break }
+            date = previous
+        }
+        return count
+    }
+
     /// Real listened minutes across all recorded days (clip + live reader + background).
     var totalListeningMinutes: Double {
         listeningSecondsByDay.values.reduce(0, +) / 60
@@ -675,6 +690,11 @@ final class AppState {
             guard let self, let uuid = UUID(uuidString: key) else { return }
             self.lastSavedPositions[uuid] = 0
             self.libraryStore.updatePosition(clipID: uuid, position: 0, completed: true)
+            self.convertWAVClipIfIdle(clipID: uuid)
+        }
+        player.onClipStopped = { [weak self] key in
+            guard let self, let uuid = UUID(uuidString: key) else { return }
+            self.convertWAVClipIfIdle(clipID: uuid)
         }
 
         togglePlaybackObserver = NotificationCenter.default.addObserver(
@@ -1037,6 +1057,24 @@ final class AppState {
         }
     }
 
+    func convertWAVClipIfIdle(clipID: UUID) {
+        let key = clipID.uuidString
+        guard player.playingKey != key,
+              !libraryStore.convertingIDs.contains(clipID),
+              let clip = libraryStore.clip(withID: clipID),
+              clip.isDownloaded,
+              clip.filename.lowercased().hasSuffix(".wav") else { return }
+        Task { @MainActor [weak self] in
+            guard let self,
+                  self.player.playingKey != key,
+                  !self.libraryStore.convertingIDs.contains(clipID),
+                  let fresh = self.libraryStore.clip(withID: clipID),
+                  fresh.isDownloaded,
+                  fresh.filename.lowercased().hasSuffix(".wav") else { return }
+            try? await self.convertClipToM4A(fresh)
+        }
+    }
+
     var activeServiceError: String? {
         player.errorMessage
             ?? liveStream.errorMessage
@@ -1068,9 +1106,7 @@ struct PocketVoiceApp: App {
         let appearance = UINavigationBarAppearance()
         appearance.configureWithOpaqueBackground()
         appearance.backgroundColor = UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 23 / 255, green: 21 / 255, blue: 18 / 255, alpha: 1)
-                : UIColor(red: 250 / 255, green: 246 / 255, blue: 239 / 255, alpha: 1)
+            PaperPalette.canvas(dark: traits.userInterfaceStyle == .dark).uiColor
         }
         appearance.shadowColor = .clear
         let serif = UIFontDescriptor.preferredFontDescriptor(withTextStyle: .largeTitle)
@@ -1079,9 +1115,7 @@ struct PocketVoiceApp: App {
             appearance.largeTitleTextAttributes = [
                 .font: UIFont(descriptor: serif, size: 34),
                 .foregroundColor: UIColor { traits in
-                    traits.userInterfaceStyle == .dark
-                        ? UIColor(red: 245 / 255, green: 239 / 255, blue: 230 / 255, alpha: 1)
-                        : UIColor(red: 28 / 255, green: 25 / 255, blue: 23 / 255, alpha: 1)
+                    PaperPalette.ink(dark: traits.userInterfaceStyle == .dark).uiColor
                 },
             ]
         }
@@ -1091,9 +1125,7 @@ struct PocketVoiceApp: App {
             appearance.titleTextAttributes = [
                 .font: UIFont(descriptor: titleSerif, size: 17),
                 .foregroundColor: UIColor { traits in
-                    traits.userInterfaceStyle == .dark
-                        ? UIColor(red: 245 / 255, green: 239 / 255, blue: 230 / 255, alpha: 1)
-                        : UIColor(red: 28 / 255, green: 25 / 255, blue: 23 / 255, alpha: 1)
+                    PaperPalette.ink(dark: traits.userInterfaceStyle == .dark).uiColor
                 },
             ]
         }
@@ -1103,9 +1135,7 @@ struct PocketVoiceApp: App {
         ReaderFontRegistrar.registerBundledFonts()
         // Forms/Lists (sheets, Library) sit on the same paper canvas.
         let paper = UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 23 / 255, green: 21 / 255, blue: 18 / 255, alpha: 1)
-                : UIColor(red: 250 / 255, green: 246 / 255, blue: 239 / 255, alpha: 1)
+            PaperPalette.canvas(dark: traits.userInterfaceStyle == .dark).uiColor
         }
         UITableView.appearance().backgroundColor = paper
         UICollectionView.appearance().backgroundColor = paper

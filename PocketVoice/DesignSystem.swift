@@ -182,7 +182,7 @@ enum Theme {
     /// light #156534 (6.6/7.1/6.1:1), dark #4ADE80 (10.5/9.4/8.6:1).
     static let successColor = dynamic(light: (21, 101, 52), dark: (74, 222, 128))
     /// Sepia reader paper (light-only theme, forces .light scheme).
-    static let sepiaBackground = Color(red: 0.96, green: 0.91, blue: 0.82)
+    static let sepiaBackground = PaperPalette.sepiaBackground.color
 
     static let screenMargin: CGFloat = 20
     static let cardRadius: CGFloat = 20
