@@ -54,8 +54,20 @@ final class LiveReaderPlayer {
     private(set) var isPlaying = false
     private(set) var isBuffering = false
     private(set) var isFinished = false
+    struct ChapterContext: Equatable {
+        var clipID: UUID
+        var chapterIndex: Int
+        var chapterCount: Int
+    }
+
     private(set) var title = "Pocket Reader"
     private(set) var sessionText = ""
+    private(set) var chapterContext: ChapterContext?
+    @ObservationIgnored var onChapterFinished: (() -> Void)?
+
+    func setChapterContext(_ context: ChapterContext?) {
+        chapterContext = context
+    }
     var errorMessage: String?
     /// Sleep timer: wall-clock end (nil = off). Volume fades over the
     /// last `ReaderSleepFade.fadeDuration` seconds, then playback pauses.
@@ -85,6 +97,96 @@ final class LiveReaderPlayer {
 
     /// Sentences generated ahead of (and including) the playhead.
     static let maxLookaheadSentences = 8
+
+    /// Segments text into sentences using the same `SentenceTiming` spans as playback.
+    nonisolated static func sentences(for text: String) -> [Sentence] {
+        SentenceTiming.spans(for: text).map {
+            Sentence(
+                id: $0.id,
+                text: $0.text,
+                paragraphIndex: $0.paragraphIndex,
+                blockKind: $0.blockKind,
+                estimatedDuration: max(0.6, Double($0.text.count) / 14.0)
+            )
+        }
+    }
+
+    /// Maps a normalized audio playback fraction (`0...1`) to the exact sentence
+    /// index, using measured `ParagraphTiming` bounds when available and
+    /// character-length proportions otherwise.
+    nonisolated static func sentenceIndex(
+        forAudioFraction fraction: Double,
+        in sentences: [Sentence],
+        paragraphTimings: [ParagraphTiming]?
+    ) -> Int {
+        guard !sentences.isEmpty else { return 0 }
+        let clamped = min(max(fraction, 0.0), 1.0)
+        if clamped <= 0 { return 0 }
+        if clamped >= 1 { return sentences.count - 1 }
+
+        if let timings = paragraphTimings, !timings.isEmpty {
+            let timing = timings.first(where: { clamped >= $0.startFraction && clamped <= $0.endFraction })
+                ?? timings.min(by: { abs($0.startFraction - clamped) < abs($1.startFraction - clamped) })
+            if let timing {
+                let matchingIndices = sentences.indices.filter { sentences[$0].paragraphIndex == timing.paragraphIndex }
+                if !matchingIndices.isEmpty {
+                    let span = max(0.0001, timing.endFraction - timing.startFraction)
+                    let localFraction = min(max((clamped - timing.startFraction) / span, 0.0), 1.0)
+                    let weights = matchingIndices.map { max(1, sentences[$0].text.count) }
+                    let totalWeight = Double(weights.reduce(0, +))
+                    var cumulative = 0.0
+                    for (offset, idx) in matchingIndices.enumerated() {
+                        cumulative += Double(weights[offset]) / totalWeight
+                        if localFraction <= cumulative {
+                            return idx
+                        }
+                    }
+                    return matchingIndices.last ?? 0
+                }
+            }
+        }
+
+        let totalChars = Double(sentences.reduce(0) { $0 + max(1, $1.text.count) })
+        var cumulative = 0.0
+        for (idx, sentence) in sentences.enumerated() {
+            cumulative += Double(max(1, sentence.text.count)) / totalChars
+            if clamped <= cumulative {
+                return idx
+            }
+        }
+        return sentences.count - 1
+    }
+
+    /// Inverse of `sentenceIndex(forAudioFraction:in:paragraphTimings:)`: maps a
+    /// sentence index to a normalized audio fraction (`0...1`).
+    nonisolated static func audioFraction(
+        forSentenceIndex index: Int,
+        in sentences: [Sentence],
+        paragraphTimings: [ParagraphTiming]?
+    ) -> Double {
+        guard !sentences.isEmpty else { return 0 }
+        let clampedIdx = min(max(index, 0), sentences.count - 1)
+        if clampedIdx == 0 { return 0 }
+
+        if let timings = paragraphTimings, !timings.isEmpty {
+            let paragraphIdx = sentences[clampedIdx].paragraphIndex
+            if let timing = timings.first(where: { $0.paragraphIndex == paragraphIdx }) {
+                let matchingIndices = sentences.indices.filter { sentences[$0].paragraphIndex == paragraphIdx }
+                let totalWeight = Double(matchingIndices.reduce(0) { $0 + max(1, sentences[$1].text.count) })
+                let beforeWeight = Double(
+                    matchingIndices
+                        .prefix(while: { $0 < clampedIdx })
+                        .reduce(0) { $0 + max(1, sentences[$1].text.count) }
+                )
+                let localFraction = totalWeight > 0 ? beforeWeight / totalWeight : 0
+                return min(max(timing.startFraction + localFraction * (timing.endFraction - timing.startFraction), 0.0), 1.0)
+            }
+        }
+
+        let totalChars = Double(sentences.reduce(0) { $0 + max(1, $1.text.count) })
+        let beforeChars = Double(sentences.prefix(clampedIdx).reduce(0) { $0 + max(1, $1.text.count) })
+        return totalChars > 0 ? min(max(beforeChars / totalChars, 0.0), 1.0) : 0
+    }
 
     /// Window of sentence indices generation may work on for a playhead.
     static func generationWindow(
@@ -277,6 +379,7 @@ final class LiveReaderPlayer {
         states = [:]
         sessionText = ""
         settings = nil
+        chapterContext = nil
         currentIndex = 0
         positionInSentence = 0
         isFinished = false
@@ -588,10 +691,12 @@ final class LiveReaderPlayer {
     }
 
     private func generationLoop(token: Int, id: Int) async {
+        BackgroundGeneration.shared.beginKeepalive(title: title)
         defer {
             if generationID == id {
                 generationTask = nil
                 generatingIndex = nil
+                BackgroundGeneration.shared.endKeepalive()
             }
         }
         while !Task.isCancelled, sessionToken == token {
@@ -745,6 +850,54 @@ final class LiveReaderPlayer {
         sentenceFiles[currentIndex]
     }
 
+    /// Async variant of `assembledWAVFileURL()` that stitches per-sentence
+    /// WAV files on a background task so saving never blocks the main actor.
+    func assembledWAVFileURLAsync() async -> URL? {
+        guard allGenerated else { return nil }
+        var entries: [(file: URL, sampleCount: Int)] = []
+        entries.reserveCapacity(sentences.count)
+        var totalSamples = 0
+        for i in sentences.indices {
+            guard let file = sentenceFiles[i],
+                  let count = sampleCounts[i],
+                  hasCachedAudio(i) else { return nil }
+            entries.append((file: file, sampleCount: count))
+            totalSamples += count
+        }
+        let rate = Int(sampleRate)
+        return await Task.detached(priority: .userInitiated) {
+            let destination = FileManager.default.temporaryDirectory
+                .appendingPathComponent("LiveReaderSave-\(UUID().uuidString).wav")
+            guard FileManager.default.createFile(atPath: destination.path, contents: nil),
+                  let writer = try? FileHandle(forWritingTo: destination) else {
+                return nil
+            }
+            do {
+                try writer.write(contentsOf: Self.wavHeader(sampleCount: totalSamples, sampleRate: rate))
+                for entry in entries {
+                    let reader = try FileHandle(forReadingFrom: entry.file)
+                    defer { try? reader.close() }
+                    try reader.seek(toOffset: 44)
+                    var remaining = entry.sampleCount * 2
+                    while remaining > 0 {
+                        guard let chunk = try reader.read(
+                            upToCount: min(256 * 1024, remaining)), !chunk.isEmpty else {
+                            throw CocoaError(.fileReadCorruptFile)
+                        }
+                        try writer.write(contentsOf: chunk)
+                        remaining -= chunk.count
+                    }
+                }
+                try writer.close()
+                return destination
+            } catch {
+                try? writer.close()
+                try? FileManager.default.removeItem(at: destination)
+                return nil
+            }
+        }.value
+    }
+
     func assembledWAVFileURL() -> URL? {
         guard allGenerated else { return nil }
         var totalSamples = 0
@@ -788,7 +941,7 @@ final class LiveReaderPlayer {
         }
     }
 
-    private static func wavHeader(sampleCount: Int, sampleRate: Int) -> Data {
+    private nonisolated static func wavHeader(sampleCount: Int, sampleRate: Int) -> Data {
         let dataBytes = sampleCount * 2
         var data = Data(capacity: 44)
         func append32(_ value: UInt32) {
@@ -1009,7 +1162,7 @@ final class LiveReaderPlayer {
         kickGeneration()
     }
 
-    private func advanceAfterSentence(_ index: Int) {
+    func advanceAfterSentence(_ index: Int) {
         flushListeningClock(keepRunning: false)
         guard index == currentIndex else { return }
         if let stopAt = sleepStopAtSentence, index + 1 >= stopAt {
@@ -1020,7 +1173,8 @@ final class LiveReaderPlayer {
                 currentIndex = index + 1
                 positionInSentence = 0
             } else {
-                isFinished = true
+                let hasMoreChapters = chapterContext.map { $0.chapterIndex + 1 < $0.chapterCount } ?? false
+                isFinished = !hasMoreChapters
                 positionInSentence = duration(of: index)
             }
             wantsPlayback = false
@@ -1035,6 +1189,18 @@ final class LiveReaderPlayer {
             currentIndex = index + 1
             positionInSentence = 0
             playCurrentIfReady()
+        } else if let ctx = chapterContext,
+                  ctx.chapterIndex + 1 < ctx.chapterCount,
+                  let onChapterFinished {
+            isPlaying = false
+            isBuffering = false
+            wantsPlayback = false
+            positionInSentence = duration(of: index)
+            positionTimer?.invalidate()
+            positionTimer = nil
+            updateNowPlaying()
+            onChapterFinished()
+            return
         } else {
             isPlaying = false
             isBuffering = false
@@ -1044,6 +1210,20 @@ final class LiveReaderPlayer {
             positionTimer = nil
         }
         updateNowPlaying()
+    }
+
+    /// Configures a lightweight sentence list for unit testing chapter-boundary
+    /// advance and sleep-timer behavior without requiring AVAudioEngine hardware.
+    func loadSentencesForTesting(_ rawSentences: [String], chapterContext: ChapterContext? = nil) {
+        sentences = rawSentences.enumerated().map { idx, text in
+            Sentence(id: idx, text: text, paragraphIndex: idx, estimatedDuration: 1.0)
+        }
+        self.chapterContext = chapterContext
+        currentIndex = 0
+        positionInSentence = 0
+        isFinished = false
+        isPlaying = true
+        wantsPlayback = true
     }
 
     private func startPositionTimer() {

@@ -166,10 +166,17 @@ struct SpeakEditorCard: View {
                                 .foregroundStyle(Theme.secondaryText(for: colorScheme))
                         }
                         Spacer()
-                        Text("\(text.count.formatted()) / \(maxCharacters.formatted())")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(text.count > maxCharacters ? Theme.danger : Theme.secondaryText(for: colorScheme))
-                            .accessibilityLabel("\(text.count) of \(maxCharacters) characters")
+                        if text.count > maxCharacters {
+                            Text("\(text.count.formatted()) chars · saves as book")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(text.count > ArticleExtractor.maxArticleCharacters ? Theme.danger : Theme.secondaryText(for: colorScheme))
+                                .accessibilityLabel("\(text.count) characters, will save as a multi-chapter book")
+                        } else {
+                            Text("\(text.count.formatted()) / \(maxCharacters.formatted())")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(Theme.secondaryText(for: colorScheme))
+                                .accessibilityLabel("\(text.count) of \(maxCharacters) characters")
+                        }
                     }
                 }
             }

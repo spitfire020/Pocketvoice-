@@ -57,6 +57,28 @@ struct ImportedText: Equatable {
     }
 }
 
+/// One chapter produced by an EPUB or PDF book import.
+struct ImportedChapter: Equatable, Sendable {
+    var title: String
+    var text: String
+    var sourceRef: String? = nil
+    var needsOCR: Bool = false
+}
+
+/// Multi-chapter book produced by `DocumentImporter.extractEPUBBook` or
+/// `AdvancedImporter.extractPDFBook`.
+struct ImportedBook: Equatable, Sendable {
+    var title: String?
+    var chapters: [ImportedChapter]
+    var warnings: [String] = []
+    var sourceKind: BookSourceKind
+    /// Original source URL when an article or web page was auto-chaptered.
+    var sourceURL: URL? = nil
+    /// Original PDF file URL when any chapter has `needsOCR == true`,
+    /// so `LibraryStore.addBook` can copy it into the book folder for lazy OCR.
+    var sourcePDFURL: URL? = nil
+}
+
 /// One recognised OCR line, decoupled from Vision so the ordering and
 /// cleanup logic can be unit-tested without an image.
 ///

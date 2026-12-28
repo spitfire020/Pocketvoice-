@@ -26,7 +26,7 @@ final class ShareViewController: UIViewController {
     /// Deep-link payloads stay short: full text travels via the App Group.
     private static let maxDeepLinkCharacters = 2_000
     private static let maxDeepLinkEncodedLength = 6_000
-    private static let maxStoredCharacters = 60_000
+    private static let maxStoredCharacters = 2_000_000
     private static let maxAttachmentBytes = 12_000_000
 
     private let cardView = UIView()
@@ -733,24 +733,22 @@ final class ShareViewController: UIViewController {
     private func openApp(urlString: String, title: String?, storedInAppGroup: Bool) {
         var components = URLComponents()
         components.scheme = "pocketvoice"
-        if storedInAppGroup {
-            components.host = "inbox"
-        } else {
-            components.host = "extract"
-            components.queryItems = [URLQueryItem(name: "url", value: urlString)]
-        }
+        // Without an App Group, `store(...)` already placed the full
+        // ClipboardSharePayload on the pasteboard. Opening `paste-share`
+        // avoids importing the same share twice (once from the deep link and
+        // once from `consumeClipboardShare`).
+        components.host = storedInAppGroup ? "inbox" : "paste-share"
         open(components, title: title, storedInAppGroup: storedInAppGroup)
     }
 
     private func openApp(text: String, title: String?, storedInAppGroup: Bool) {
         var components = URLComponents()
         components.scheme = "pocketvoice"
-        if storedInAppGroup {
-            components.host = "inbox"
-        } else {
-            components.host = "speak"
-            components.queryItems = [URLQueryItem(name: "text", value: Self.cappedForDeepLink(text))]
-        }
+        // Without an App Group, `store(...)` already placed the full text
+        // (up to 2M chars) in ClipboardSharePayload on the pasteboard. Using
+        // `paste-share` prevents a truncated 2,000-char deep-link import
+        // alongside the full clipboard payload.
+        components.host = storedInAppGroup ? "inbox" : "paste-share"
         open(components, title: title, storedInAppGroup: storedInAppGroup)
     }
 

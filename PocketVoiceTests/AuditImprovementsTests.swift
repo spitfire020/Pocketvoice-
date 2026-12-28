@@ -1,0 +1,260 @@
+import XCTest
+import UIKit
+@testable import PocketVoice
+
+final class AuditImprovementsTests: XCTestCase {
+
+    private func makeTempDir(prefix: String = "AuditTests") throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: dir)
+        }
+        return dir
+    }
+
+    // MARK: - 1. Auto-chapter >60k text instead of truncating
+
+    @MainActor
+    func testAutoChapterLongArticleAndText() throws {
+        let dir = try makeTempDir(prefix: "AutoChapter")
+        let store = LibraryStore(libraryRoot: dir)
+        let longParagraph = String(repeating: "This is a long paragraph for auto-chapter testing. ", count: 25)
+        let longText = (0..<110).map { "Section \($0). \(longParagraph)" }.joined(separator: "\n\n")
+        XCTAssertGreaterThan(longText.count, ArticleExtractor.maxCharacters)
+
+        let chapters = DocumentImporter.splitOversizedChapter(
+            title: "Deep Dive Article",
+            text: longText,
+            sourceRef: nil,
+            limit: ArticleExtractor.maxCharacters
+        )
+        XCTAssertGreaterThanOrEqual(chapters.count, 2)
+        for chapter in chapters {
+            XCTAssertLessThanOrEqual(chapter.text.count, ArticleExtractor.maxCharacters)
+        }
+
+        let added = try store.addBook(
+            title: "Deep Dive Article",
+            sourceURL: "https://example.com/deep-dive",
+            sourceKind: .article,
+            chapters: chapters,
+            voice: PresetVoices.defaultVoice
+        )
+        XCTAssertTrue(added.isNew)
+        XCTAssertTrue(added.clip.isBook)
+        XCTAssertEqual(added.clip.bookSourceKind, .article)
+        XCTAssertEqual(added.clip.chapters?.count, chapters.count)
+
+        let restoredTotalChars = try (0..<chapters.count).reduce(0) { acc, idx in
+            acc + (try store.chapterText(clipID: added.clip.id, chapterIndex: idx).count)
+        }
+        XCTAssertGreaterThan(restoredTotalChars, ArticleExtractor.maxCharacters)
+    }
+
+    // MARK: - 2. Safari Share clipboard payload deduplication
+
+    @MainActor
+    func testPendingClipboardSharePayloadGuard() {
+        let pasteboard = UIPasteboard.withUniqueName()
+        let suiteName = "AuditTests-\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            XCTFail("Could not create isolated UserDefaults suite")
+            return
+        }
+        addTeardownBlock {
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+
+        let appState = AppState()
+        defaults.set(pasteboard.changeCount, forKey: "lastClipboardChangeCount")
+        XCTAssertFalse(appState.hasPendingClipboardSharePayload(pasteboard: pasteboard, defaults: defaults))
+
+        let payload = ClipboardSharePayload(
+            title: "Shared Story",
+            sourceURL: "https://example.com/story",
+            body: "Full article body from Safari Share Extension.",
+            expiresAt: nil
+        )
+        if let data = payload.encodedString().data(using: .utf8) {
+            pasteboard.setData(data, forPasteboardType: ClipboardSharePayload.pasteboardType)
+        }
+        XCTAssertTrue(appState.hasPendingClipboardSharePayload(pasteboard: pasteboard, defaults: defaults))
+
+        // Once marked seen, pending guard returns false so legacy deep links still work.
+        defaults.set(pasteboard.changeCount, forKey: "lastClipboardChangeCount")
+        XCTAssertFalse(appState.hasPendingClipboardSharePayload(pasteboard: pasteboard, defaults: defaults))
+    }
+
+    // MARK: - 3. Book progress filters & chapter search
+
+    @MainActor
+    func testBookProgressFiltersAndChapterSearch() throws {
+        let dir = try makeTempDir(prefix: "BookFilters")
+        let store = LibraryStore(libraryRoot: dir)
+        let chapters = [
+            ImportedChapter(title: "Introduction", text: String(repeating: "Opening preview words. ", count: 60)),
+            ImportedChapter(title: "The Hidden Observatory", text: "Deep inside chapter two lies the unique keyword xylophonequartet."),
+            ImportedChapter(title: "Epilogue", text: "Final chapter closing words.")
+        ]
+        let (book, _) = try store.addBook(
+            title: "Starlight Atlas",
+            sourceKind: .epub,
+            chapters: chapters,
+            voice: PresetVoices.defaultVoice
+        )
+
+        // Freshly imported book is unplayed
+        XCTAssertTrue(book.isClipUnplayed)
+        XCTAssertFalse(book.isClipInProgress)
+        XCTAssertFalse(book.isClipFinished)
+        XCTAssertEqual(book.bookProgressFraction, 0, accuracy: 0.001)
+
+        // Search matches chapter title and deep chapter text beyond 1,000-char preview
+        XCTAssertTrue(store.matchesSearch(book, query: "Hidden Observatory"))
+        XCTAssertTrue(store.matchesSearch(book, query: "xylophonequartet"))
+        XCTAssertFalse(store.matchesSearch(book, query: "nonexistenttokenxyz"))
+
+        // Advance progress into chapter 1 -> now inProgress
+        store.updateChapterProgress(clipID: book.id, chapterIndex: 0, sentence: 4, completed: nil, forceSave: true)
+        let inProg = try XCTUnwrap(store.clip(withID: book.id))
+        XCTAssertFalse(inProg.isClipUnplayed)
+        XCTAssertTrue(inProg.isClipInProgress)
+        XCTAssertFalse(inProg.isClipFinished)
+        XCTAssertGreaterThan(inProg.bookProgressFraction, 0)
+
+        // Complete all chapters -> finished
+        store.updateChapterProgress(clipID: book.id, chapterIndex: 0, sentence: 10, completed: true, forceSave: true)
+        store.updateChapterProgress(clipID: book.id, chapterIndex: 1, sentence: 10, completed: true, forceSave: true)
+        store.updateChapterProgress(clipID: book.id, chapterIndex: 2, sentence: 10, completed: true, forceSave: true)
+        let finished = try XCTUnwrap(store.clip(withID: book.id))
+        XCTAssertTrue(finished.isClipFinished)
+        XCTAssertFalse(finished.isClipInProgress)
+        XCTAssertEqual(finished.bookProgressFraction, 1.0, accuracy: 0.001)
+    }
+
+    // MARK: - 4. iCloud backup & restore includes books/
+
+    @MainActor
+    func testICloudBookBackupAndRestore() throws {
+        let localLib = try makeTempDir(prefix: "ICloudLocal")
+        let remoteSync = try makeTempDir(prefix: "ICloudRemote")
+        let store = LibraryStore(libraryRoot: localLib)
+        let chapters = [
+            ImportedChapter(title: "Ch 1", text: "Chapter one text for iCloud sync."),
+            ImportedChapter(title: "Ch 2", text: "Chapter two text for iCloud sync.")
+        ]
+        let (book, _) = try store.addBook(
+            title: "Cloud Novel",
+            sourceKind: .epub,
+            chapters: chapters,
+            voice: PresetVoices.defaultVoice
+        )
+
+        // Also save a dummy chapter audio file
+        let dummyWAV = localLib.appendingPathComponent("dummy.wav")
+        try Data([0x52, 0x49, 0x46, 0x46, 0x00, 0x00, 0x00, 0x00]).write(to: dummyWAV)
+        _ = try store.saveChapterAudio(wavFileURL: dummyWAV, clipID: book.id, chapterIndex: 0)
+
+        let backedUp = try ICloudBookSync.backupBooks(from: localLib, to: remoteSync)
+        XCTAssertEqual(backedUp, 3) // 2 chapter .txt + 1 chapter .wav
+
+        // Wipe local books folder and restore from remoteSync
+        try FileManager.default.removeItem(at: localLib.appendingPathComponent("books", isDirectory: true))
+        XCTAssertNil(try? store.chapterText(clipID: book.id, chapterIndex: 0))
+
+        let restored = try ICloudBookSync.restoreBooks(from: remoteSync, to: localLib)
+        XCTAssertEqual(restored, 3)
+        XCTAssertEqual(try store.chapterText(clipID: book.id, chapterIndex: 0), "Chapter one text for iCloud sync.")
+        XCTAssertEqual(try store.chapterText(clipID: book.id, chapterIndex: 1), "Chapter two text for iCloud sync.")
+        XCTAssertNotNil(store.savedChapterAudioURL(clipID: book.id, chapterIndex: 0))
+    }
+
+    // MARK: - 5. Compact clips.json, debounced save flush & addBookAsync
+
+    @MainActor
+    func testAsyncBookWriteAndDebouncedPositionFlush() async throws {
+        let dir = try makeTempDir(prefix: "AsyncSave")
+        let store = LibraryStore(libraryRoot: dir)
+
+        let added = try await store.addBookAsync(
+            title: "Async Book",
+            sourceKind: .text,
+            chapters: [
+                ImportedChapter(title: "Part 1", text: "First part written off MainActor."),
+                ImportedChapter(title: "Part 2", text: "Second part written off MainActor.")
+            ],
+            voice: PresetVoices.defaultVoice
+        )
+        XCTAssertTrue(added.isNew)
+        XCTAssertEqual(try store.chapterText(clipID: added.clip.id, chapterIndex: 1), "Second part written off MainActor.")
+
+        // Verify clips.json is compact (not pretty-printed with newlines/indentation)
+        let jsonString = try String(contentsOf: dir.appendingPathComponent("clips.json"), encoding: .utf8)
+        XCTAssertFalse(jsonString.contains("\n  \"id\""))
+
+        // Verify debounced position update flushes cleanly
+        let regular = try XCTUnwrap(store.addOrFindText(text: "Hello world.", voice: PresetVoices.defaultVoice))
+        store.updatePosition(clipID: regular.clip.id, position: 42.5)
+        store.flushPendingSave()
+
+        let reloaded = LibraryStore(libraryRoot: dir)
+        let reloadedClip = try XCTUnwrap(reloaded.clip(withID: regular.clip.id))
+        XCTAssertEqual(reloadedClip.lastPosition, 42.5, accuracy: 0.01)
+    }
+
+    // MARK: - 6. Exact clipID resolution & bidirectional sentence/audio timing sync
+
+    @MainActor
+    func testExactClipIDLookupAndBidirectionalTimingSync() throws {
+        let dir = try makeTempDir(prefix: "ClipIDSync")
+        let store = LibraryStore(libraryRoot: dir)
+        let first = try XCTUnwrap(store.addOrFindText(
+            text: "First version body.",
+            voice: PresetVoices.defaultVoice,
+            sourceTitle: "Same Title"
+        )).clip
+        let second = try XCTUnwrap(store.addOrFindText(
+            text: "Second version body.",
+            voice: PresetVoices.defaultVoice,
+            sourceTitle: "Same Title"
+        )).clip
+
+        XCTAssertEqual(store.clip(withID: first.id)?.text, "First version body.")
+        XCTAssertEqual(store.clip(withID: second.id)?.text, "Second version body.")
+        XCTAssertNil(store.clip(withID: nil))
+
+        // Bidirectional sentence <-> audio fraction mapping with paragraph timings
+        let sentences = [
+            LiveReaderPlayer.Sentence(id: 0, text: "Short one.", paragraphIndex: 0, blockKind: .paragraph, estimatedDuration: 1),
+            LiveReaderPlayer.Sentence(id: 1, text: "Second sentence in para zero.", paragraphIndex: 0, blockKind: .paragraph, estimatedDuration: 2),
+            LiveReaderPlayer.Sentence(id: 2, text: "Paragraph one starts here.", paragraphIndex: 1, blockKind: .paragraph, estimatedDuration: 2),
+            LiveReaderPlayer.Sentence(id: 3, text: "Paragraph two ends here.", paragraphIndex: 2, blockKind: .paragraph, estimatedDuration: 2),
+        ]
+        let timings = [
+            ParagraphTiming(paragraphIndex: 0, startFraction: 0.0, endFraction: 0.4),
+            ParagraphTiming(paragraphIndex: 1, startFraction: 0.4, endFraction: 0.7),
+            ParagraphTiming(paragraphIndex: 2, startFraction: 0.7, endFraction: 1.0),
+        ]
+
+        XCTAssertEqual(LiveReaderPlayer.sentenceIndex(forAudioFraction: 0.5, in: sentences, paragraphTimings: timings), 2)
+        XCTAssertEqual(LiveReaderPlayer.sentenceIndex(forAudioFraction: 0.85, in: sentences, paragraphTimings: timings), 3)
+
+        let fracForPara1 = LiveReaderPlayer.audioFraction(forSentenceIndex: 2, in: sentences, paragraphTimings: timings)
+        XCTAssertEqual(fracForPara1, 0.4, accuracy: 0.01)
+    }
+
+    // MARK: - 7. PDF book size cap & BookSourceKind round-trip
+
+    func testPDFBookLimitAndBookSourceKinds() throws {
+        XCTAssertEqual(AdvancedImporter.maxBookPDFBytes, 150_000_000)
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        for kind in [BookSourceKind.epub, .pdf, .article, .document, .text] {
+            let data = try encoder.encode(kind)
+            let decoded = try decoder.decode(BookSourceKind.self, from: data)
+            XCTAssertEqual(decoded, kind)
+        }
+    }
+}

@@ -328,7 +328,7 @@ final class DocumentScanModel: ObservableObject {
                 )
             }
             completedPages = index + 1
-            if total >= ArticleExtractor.maxCharacters {
+            if total >= ArticleExtractor.maxArticleCharacters {
                 stoppedAtCharacterLimit = index + 1 < pageLimit
                 break
             }
@@ -344,7 +344,7 @@ final class DocumentScanModel: ObservableObject {
         }
         if stoppedAtCharacterLimit {
             warnings.append(
-                "Import stopped at the \(ArticleExtractor.maxCharacters.formatted())-character limit; the remaining pages were not imported."
+                "Import stopped at the \(ArticleExtractor.maxArticleCharacters.formatted())-character limit; the remaining pages were not imported."
             )
         }
         phase = .finished
@@ -363,7 +363,7 @@ final class DocumentScanModel: ObservableObject {
             title: "Scanned document",
             text: text,
             warnings: warnings
-        ).capped(at: ArticleExtractor.maxCharacters)
+        ).capped(at: ArticleExtractor.maxArticleCharacters)
         if let onImported {
             onImported(imported)
         } else {

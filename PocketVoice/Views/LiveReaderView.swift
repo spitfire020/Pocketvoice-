@@ -36,6 +36,8 @@ struct LiveReaderView: View {
     let text: String
     let title: String
     let initialSettings: LiveReaderSettings
+    let bookClipID: UUID?
+    let initialChapterIndex: Int?
     /// Called with a streamed WAV file when the user taps Save (all generated).
     var onSave: ((URL) -> Void)? = nil
 
@@ -65,6 +67,7 @@ struct LiveReaderView: View {
     @State private var scrubPreviewIndex: Int?
     @GestureState private var isScrubbing = false
     @State private var saved = false
+    @State private var isSavingAudio = false
     @State private var cachedParagraphs: [(index: Int, sentences: [LiveReaderPlayer.Sentence])] = []
     @State private var cachedParagraphStarts: [Int] = []
     @State private var cachedStartFractions: [Double] = []
@@ -81,7 +84,14 @@ struct LiveReaderView: View {
     // Contents / bookmarks
     @State private var chapters: [ReaderChapter] = []
     @State private var bookmarkStore = ReaderBookmarkStore()
-    private let documentID: String
+    private let baseDocumentID: String
+
+    // Multi-chapter book state
+    @State private var currentChapterIndex: Int
+    @State private var activeChapterText: String
+    @State private var isRunningLazyOCR = false
+    @State private var lazyOCRError: String?
+    @State private var lazyOCRTask: Task<Void, Never>?
 
     // Pronunciation editing (reader settings)
     @State private var newPronunciationWord = ""
@@ -96,13 +106,40 @@ struct LiveReaderView: View {
     }
 
     init(text: String, title: String, initialSettings: LiveReaderSettings,
+         bookClipID: UUID? = nil,
+         initialChapterIndex: Int? = nil,
          onSave: ((URL) -> Void)? = nil) {
         self.text = text
         self.title = title
         self.initialSettings = initialSettings
+        self.bookClipID = bookClipID
+        self.initialChapterIndex = initialChapterIndex
         self.onSave = onSave
         _settings = State(initialValue: initialSettings)
-        documentID = ReaderBookmarkStore.documentID(title: title, text: text)
+        _currentChapterIndex = State(initialValue: max(0, initialChapterIndex ?? 0))
+        _activeChapterText = State(initialValue: text)
+        baseDocumentID = ReaderBookmarkStore.documentID(title: title, text: text)
+    }
+
+    private var bookClip: LibraryClip? {
+        guard let bookClipID else { return nil }
+        return appState.libraryStore.clips.first(where: { $0.id == bookClipID })
+    }
+    private var bookChapters: [BookChapter] {
+        bookClip?.chapters ?? []
+    }
+    private var isBookMode: Bool {
+        !bookChapters.isEmpty
+    }
+    private var currentBookChapter: BookChapter? {
+        guard bookChapters.indices.contains(currentChapterIndex) else { return nil }
+        return bookChapters[currentChapterIndex]
+    }
+    private var documentID: String {
+        if let bookClipID, isBookMode {
+            return "book-\(bookClipID.uuidString)-ch\(currentChapterIndex)"
+        }
+        return baseDocumentID
     }
 
     private var effectiveColorScheme: ColorScheme {
@@ -141,6 +178,8 @@ struct LiveReaderView: View {
         .onDisappear {
             chromeTask?.cancel()
             chromeTask = nil
+            lazyOCRTask?.cancel()
+            lazyOCRTask = nil
         }
         .onChange(of: searchQuery) { _, _ in recomputeSearchMatches() }
         .onChange(of: reader.currentIndex) { _, index in
@@ -156,7 +195,22 @@ struct LiveReaderView: View {
             rebuildCachedParagraphs()
         }
         .onChange(of: reader.isFinished) { _, finished in
-            if finished { appState.clearLastDocument() }
+            if finished {
+                if let bookClipID, isBookMode {
+                    appState.libraryStore.updateChapterProgress(
+                        clipID: bookClipID,
+                        chapterIndex: currentChapterIndex,
+                        sentence: max(0, reader.sentences.count - 1),
+                        completed: true,
+                        forceSave: true
+                    )
+                    if currentChapterIndex >= bookChapters.count - 1 {
+                        appState.clearLastDocument()
+                    }
+                } else {
+                    appState.clearLastDocument()
+                }
+            }
         }
         .onChange(of: reader.isPlaying) { _, playing in
             if playing && listeningMode != .focus { scheduleChromeFade() } else { showChrome() }
@@ -217,8 +271,43 @@ struct LiveReaderView: View {
         ZStack(alignment: .bottom) {
             readerBackground
             readerTextColumn(height: height)
+            lazyOCROverlay
             bottomControls
             zeroChromeOverlay
+        }
+    }
+
+    @ViewBuilder
+    private var lazyOCROverlay: some View {
+        if isRunningLazyOCR {
+            VStack(spacing: 12) {
+                ProgressView()
+                    .controlSize(.large)
+                Text("Recognising scanned pages…")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(Theme.textPrimary)
+            }
+            .padding(24)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if let lazyOCRError {
+            VStack(spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.title2)
+                    .foregroundStyle(.orange)
+                Text(lazyOCRError)
+                    .font(.subheadline)
+                    .foregroundStyle(Theme.textSecondary)
+                    .multilineTextAlignment(.center)
+                Button("Retry") {
+                    loadAndStartBookChapter(currentChapterIndex, autoplay: true)
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            .padding(24)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .padding(.horizontal, 24)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
@@ -269,9 +358,16 @@ struct LiveReaderView: View {
     }
 
     private var matchingOfflineClip: LibraryClip? {
-        appState.libraryStore.clips.first { clip in
-            clip.isDownloaded && (clip.displayTitle == title || clip.text == text)
-        }
+        guard let clip = appState.libraryStore.clip(withID: bookClipID),
+              !clip.isBook,
+              clip.isDownloaded else { return nil }
+        return clip
+    }
+
+    private var matchingSavedChapterAudioURL: URL? {
+        guard let clipID = bookClipID,
+              let chapterIndex = reader.chapterContext?.chapterIndex else { return nil }
+        return appState.libraryStore.savedChapterAudioURL(clipID: clipID, chapterIndex: chapterIndex)
     }
 
     private var liveAudioModeView: some View {
@@ -363,6 +459,17 @@ struct LiveReaderView: View {
 
                 if let matching = matchingOfflineClip {
                     Button {
+                        let startPosition: Double = {
+                            if let duration = matching.durationSeconds, duration > 0, !reader.sentences.isEmpty {
+                                let frac = LiveReaderPlayer.audioFraction(
+                                    forSentenceIndex: reader.currentIndex,
+                                    in: reader.sentences,
+                                    paragraphTimings: matching.paragraphTimings
+                                )
+                                return frac * duration
+                            }
+                            return matching.lastPosition
+                        }()
                         reader.stop()
                         appState.player.readerRemoteHandler = nil
                         appState.player.play(
@@ -370,7 +477,7 @@ struct LiveReaderView: View {
                             key: matching.id.uuidString,
                             title: matching.displayTitle,
                             subtitle: matching.voiceName,
-                            startAt: matching.lastPosition,
+                            startAt: startPosition,
                             text: matching.text,
                             preferredRate: matching.preferredRate,
                             paragraphTimings: matching.paragraphTimings
@@ -497,6 +604,35 @@ struct LiveReaderView: View {
     }
 
     private func handleAppear() {
+        if isBookMode, let bookClipID {
+            reader.onChapterFinished = { [self] in
+                advanceToNextChapter(autoplay: true)
+            }
+            let targetIndex = min(max(0, initialChapterIndex ?? currentChapterIndex), bookChapters.count - 1)
+            let resumeSentence = appState.liveReaderResumeSentence
+            let resumePaused = appState.liveReaderResumePaused
+            appState.liveReaderResumeSentence = 0
+            appState.liveReaderResumePaused = false
+            loadAndStartBookChapter(
+                targetIndex,
+                resumeSentence: resumeSentence > 0 ? resumeSentence : nil,
+                autoplay: !resumePaused,
+                onlyIfNewSession: true
+            )
+            // Keep remote command & chrome setup below.
+            let readerRef = reader
+            appState.player.readerRemoteHandler = { action in
+                readerRef.handleRemoteCommand(action)
+            }
+            if !hintSeen { showHint = true; DispatchQueue.main.asyncAfter(deadline: .now() + 4) { showHint = false; hintSeen = true } }
+            if listeningMode != .focus && reader.isPlaying { scheduleChromeFade() }
+            appState.markResumeAppeared()
+            _ = bookClipID
+            return
+        }
+
+        reader.setChapterContext(nil)
+        reader.onChapterFinished = nil
         let isNewSession = reader.sentences.isEmpty || reader.isFinished
             || reader.sessionText != text
         if isNewSession {
@@ -571,11 +707,171 @@ struct LiveReaderView: View {
 
     private func handleCurrentIndexChange(_ index: Int) {
         appState.persistLastDocument(sentence: index)
+        if let bookClipID, isBookMode {
+            appState.libraryStore.updateChapterProgress(
+                clipID: bookClipID,
+                chapterIndex: currentChapterIndex,
+                sentence: index
+            )
+        }
         if hapticTicks && reader.isPlaying {
             #if canImport(UIKit)
             UISelectionFeedbackGenerator().selectionChanged()
             #endif
         }
+    }
+
+    private func advanceToNextChapter(autoplay: Bool) {
+        guard let bookClipID, isBookMode else { return }
+        appState.libraryStore.updateChapterProgress(
+            clipID: bookClipID,
+            chapterIndex: currentChapterIndex,
+            sentence: max(0, reader.sentences.count - 1),
+            completed: true,
+            forceSave: true
+        )
+        let nextIndex = currentChapterIndex + 1
+        guard nextIndex < bookChapters.count else {
+            appState.clearLastDocument()
+            return
+        }
+        loadAndStartBookChapter(nextIndex, resumeSentence: 0, autoplay: autoplay)
+    }
+
+    private func loadAndStartBookChapter(
+        _ index: Int,
+        resumeSentence: Int? = nil,
+        autoplay: Bool = true,
+        onlyIfNewSession: Bool = false
+    ) {
+        guard let bookClipID, bookChapters.indices.contains(index) else { return }
+        lazyOCRTask?.cancel()
+        lazyOCRTask = nil
+        lazyOCRError = nil
+
+        if index != currentChapterIndex && !reader.sentences.isEmpty {
+            appState.libraryStore.updateChapterProgress(
+                clipID: bookClipID,
+                chapterIndex: currentChapterIndex,
+                sentence: reader.currentIndex,
+                forceSave: true
+            )
+        }
+
+        currentChapterIndex = index
+        appState.liveReaderClipID = bookClipID
+        appState.liveReaderChapterIndex = index
+        let chapterMeta = bookChapters[index]
+        let targetSentence = resumeSentence ?? chapterMeta.lastSentence
+
+        if chapterMeta.needsOCR, let sourceRef = chapterMeta.sourceRef {
+            let pdfURL = appState.libraryStore.bookSourcePDFURL(for: bookClipID)
+            if FileManager.default.fileExists(atPath: pdfURL.path) {
+                isRunningLazyOCR = true
+                lazyOCRTask = Task { @MainActor in
+                    defer { isRunningLazyOCR = false }
+                    do {
+                        let ocrText = try await AdvancedImporter.ocrPDFChapter(
+                            sourcePDFURL: pdfURL,
+                            sourceRef: sourceRef
+                        )
+                        try Task.checkCancellation()
+                        try appState.libraryStore.saveChapterText(
+                            ocrText,
+                            clipID: bookClipID,
+                            chapterIndex: index,
+                            clearNeedsOCR: true
+                        )
+                        startChapterSession(
+                            clipID: bookClipID,
+                            chapterIndex: index,
+                            chapterText: ocrText,
+                            targetSentence: targetSentence,
+                            autoplay: autoplay,
+                            onlyIfNewSession: false
+                        )
+                    } catch is CancellationError {
+                        return
+                    } catch {
+                        lazyOCRError = "Couldn't recognise scanned pages: \(error.localizedDescription)"
+                    }
+                }
+                return
+            }
+        }
+
+        let loadedText = (try? appState.libraryStore.chapterText(clipID: bookClipID, chapterIndex: index)) ?? ""
+        guard !loadedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            lazyOCRError = "Chapter \(index + 1) has no readable text."
+            return
+        }
+        startChapterSession(
+            clipID: bookClipID,
+            chapterIndex: index,
+            chapterText: loadedText,
+            targetSentence: targetSentence,
+            autoplay: autoplay,
+            onlyIfNewSession: onlyIfNewSession
+        )
+    }
+
+    private func startChapterSession(
+        clipID: UUID,
+        chapterIndex: Int,
+        chapterText: String,
+        targetSentence: Int,
+        autoplay: Bool,
+        onlyIfNewSession: Bool
+    ) {
+        activeChapterText = chapterText
+        appState.liveReaderText = chapterText
+        let chapterTitle = bookChapters.indices.contains(chapterIndex)
+            ? bookChapters[chapterIndex].title
+            : "Chapter \(chapterIndex + 1)"
+        let sessionTitle = "\(title) — \(chapterTitle)"
+        let ctx = LiveReaderPlayer.ChapterContext(
+            clipID: clipID,
+            chapterIndex: chapterIndex,
+            chapterCount: bookChapters.count
+        )
+        let isNewSession = !onlyIfNewSession
+            || reader.sentences.isEmpty
+            || reader.isFinished
+            || reader.sessionText != chapterText
+            || reader.chapterContext != ctx
+
+        reader.setChapterContext(ctx)
+        reader.onChapterFinished = { [self] in
+            advanceToNextChapter(autoplay: true)
+        }
+
+        if isNewSession {
+            appState.player.stop()
+            appState.liveStream.stop()
+            reader.start(text: chapterText, title: sessionTitle, settings: settings, engine: appState.engine)
+            let clampedSentence = min(max(0, targetSentence), max(0, reader.sentences.count - 1))
+            if clampedSentence > 0 {
+                reader.seek(toSentence: clampedSentence, autoplay: autoplay)
+            } else if !autoplay {
+                reader.pause()
+            }
+            appState.persistLastDocument(sentence: clampedSentence)
+            appState.libraryStore.updateChapterProgress(
+                clipID: clipID,
+                chapterIndex: chapterIndex,
+                sentence: clampedSentence,
+                forceSave: true
+            )
+            saved = false
+        } else if let liveSettings = reader.settings {
+            settings = liveSettings
+            appState.liveReaderSettings = liveSettings
+        }
+
+        rebuildCachedParagraphs()
+        chapters = ReaderContents.chapters(
+            text: chapterText, sentences: reader.sentences.map(\.text))
+        recomputeSearchMatches()
     }
 
     private var header: some View {
@@ -631,15 +927,21 @@ struct LiveReaderView: View {
             }
 
             if reader.allGenerated, let onSave {
-                Button(saved ? "Saved" : "Save") {
-                    if let fileURL = reader.assembledWAVFileURL() {
-                        onSave(fileURL)
-                        saved = true
+                Button(saved ? "Saved" : (isSavingAudio ? "Saving…" : "Save")) {
+                    guard !saved, !isSavingAudio else { return }
+                    isSavingAudio = true
+                    Task {
+                        let fileURL = await reader.assembledWAVFileURLAsync()
+                        isSavingAudio = false
+                        if let fileURL {
+                            onSave(fileURL)
+                            saved = true
+                        }
                     }
                 }
-                .disabled(saved)
+                .disabled(saved || isSavingAudio)
                 .font(.caption.weight(.bold))
-                .foregroundStyle(saved ? Theme.textSecondary : Theme.accentText)
+                .foregroundStyle((saved || isSavingAudio) ? Theme.textSecondary : Theme.accentText)
                 .padding(.horizontal, 8)
                 .frame(minHeight: 36)
             }
@@ -1027,9 +1329,74 @@ struct LiveReaderView: View {
 
     // MARK: - Editorial 2-Row Floating Dock (matches v2_g6_players.png)
 
+    @ViewBuilder
+    private var bookChapterBar: some View {
+        if isBookMode {
+            HStack(spacing: 8) {
+                Button {
+                    haptic()
+                    if currentChapterIndex > 0 {
+                        loadAndStartBookChapter(currentChapterIndex - 1, autoplay: reader.isPlaying)
+                    }
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(currentChapterIndex > 0 ? Theme.textPrimary : Theme.textSecondary.opacity(0.45))
+                        .frame(width: 28, height: 28)
+                        .background(Theme.surfaceColor, in: Circle())
+                        .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                }
+                .buttonStyle(.plain)
+                .disabled(currentChapterIndex <= 0 || isRunningLazyOCR)
+                .accessibilityLabel("Previous chapter")
+
+                Button {
+                    haptic()
+                    contentsTab = .contents
+                    activeSheet = .contents
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "book.pages")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(accent)
+                        Text("Ch \(currentChapterIndex + 1)/\(bookChapters.count) · \(currentBookChapter?.title ?? "Chapter")")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(maxWidth: .infinity, minHeight: 28)
+                    .background(Theme.surfaceColor, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Choose chapter")
+
+                Button {
+                    haptic()
+                    if currentChapterIndex + 1 < bookChapters.count {
+                        loadAndStartBookChapter(currentChapterIndex + 1, autoplay: reader.isPlaying)
+                    }
+                } label: {
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(currentChapterIndex + 1 < bookChapters.count ? Theme.textPrimary : Theme.textSecondary.opacity(0.45))
+                        .frame(width: 28, height: 28)
+                        .background(Theme.surfaceColor, in: Circle())
+                        .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                }
+                .buttonStyle(.plain)
+                .disabled(currentChapterIndex + 1 >= bookChapters.count || isRunningLazyOCR)
+                .accessibilityLabel("Next chapter")
+            }
+        }
+    }
+
     private var dock: some View {
         let isBookmarked = bookmarkedIndices.contains(reader.currentIndex)
         return VStack(spacing: 10) {
+            bookChapterBar
             scrubber
 
             HStack(spacing: 0) {
@@ -2016,10 +2383,96 @@ struct LiveReaderView: View {
         AccessibilityAnnouncer.announce(announcement)
     }
 
+    @ViewBuilder
+    private var bookChaptersSection: some View {
+        if isBookMode {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("BOOK CHAPTERS (\(bookChapters.count))")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(Theme.textSecondary)
+                    .padding(.horizontal, 4)
+
+                ForEach(bookChapters) { ch in
+                    let isCurrent = ch.index == currentChapterIndex
+                    Button {
+                        haptic()
+                        activeSheet = nil
+                        if ch.index != currentChapterIndex {
+                            loadAndStartBookChapter(ch.index, autoplay: true)
+                        }
+                    } label: {
+                        HStack(spacing: 12) {
+                            Text("\(ch.index + 1)")
+                                .font(.caption.weight(.bold).monospacedDigit())
+                                .foregroundStyle(isCurrent ? Theme.backgroundColor : Theme.textSecondary)
+                                .frame(width: 26, height: 26)
+                                .background(
+                                    isCurrent ? accent : Theme.surfaceColor,
+                                    in: Circle()
+                                )
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(ch.title)
+                                    .font(.subheadline.weight(isCurrent ? .semibold : .regular))
+                                    .foregroundStyle(Theme.textPrimary)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+                                HStack(spacing: 6) {
+                                    if ch.needsOCR {
+                                        Text("Scanned · OCR on open")
+                                            .font(.caption2)
+                                            .foregroundStyle(.orange)
+                                    } else {
+                                        Text("\(ch.characterCount.formatted()) chars")
+                                            .font(.caption2)
+                                            .foregroundStyle(Theme.textSecondary)
+                                    }
+                                    if ch.isCompleted {
+                                        Label("Done", systemImage: "checkmark.circle.fill")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(.green)
+                                    } else if isCurrent {
+                                        Text("Reading now")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(accent)
+                                    }
+                                }
+                            }
+                            Spacer()
+                            if isCurrent {
+                                Image(systemName: "speaker.wave.2.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(accent)
+                            }
+                        }
+                        .padding(12)
+                        .background(
+                            isCurrent ? accent.opacity(0.1) : Theme.surfaceColor,
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(isCurrent ? accent.opacity(0.4) : Theme.hairline, lineWidth: 0.75)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if !chapters.isEmpty {
+                    Text("IN THIS CHAPTER")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(Theme.textSecondary)
+                        .padding(.horizontal, 4)
+                        .padding(.top, 8)
+                }
+            }
+        }
+    }
+
     private var contentsList: some View {
         ScrollView {
             LazyVStack(spacing: 10) {
-                if chapters.first?.sentenceIndex != 0 {
+                bookChaptersSection
+                if !isBookMode && chapters.first?.sentenceIndex != 0 {
                     chapterCard(
                         title: "Beginning",
                         sentenceIndex: 0,

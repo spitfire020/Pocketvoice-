@@ -43,23 +43,36 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
             sections.append(CPListSection(items: queueItems, header: "Up Next", sectionIndexTitle: nil))
         }
 
-        let downloadedClips: [LibraryClip] = appState.map { Array($0.libraryStore.clips.filter(\.isDownloaded).prefix(25)) } ?? []
-        if !downloadedClips.isEmpty, let appState {
-            let clipItems = downloadedClips.map { clip -> CPListItem in
-                let durationText = PocketFormatters.time(clip.durationSeconds ?? 0)
-                let item = CPListItem(text: clip.displayTitle, detailText: "\(clip.voiceName) · \(durationText)")
+        let libraryClips: [LibraryClip] = appState.map { Array($0.libraryStore.clips.prefix(25)) } ?? []
+        if !libraryClips.isEmpty, let appState {
+            let clipItems = libraryClips.map { clip -> CPListItem in
+                let detail: String
+                if let chapters = clip.chapters, !chapters.isEmpty {
+                    let currentCh = min(max(0, clip.currentChapterIndex ?? 0), chapters.count - 1) + 1
+                    detail = "Book · Ch \(currentCh) of \(chapters.count)"
+                } else if clip.isDownloaded {
+                    let durationText = PocketFormatters.time(clip.durationSeconds ?? 0)
+                    detail = "\(clip.voiceName) · \(durationText)"
+                } else {
+                    detail = "\(clip.voiceName) · Stream"
+                }
+                let item = CPListItem(text: clip.displayTitle, detailText: detail)
                 item.handler = { [weak self] _, completion in
                     Task { @MainActor in
-                        appState.player.play(
-                            url: appState.libraryStore.url(for: clip),
-                            key: clip.id.uuidString,
-                            title: clip.displayTitle,
-                            subtitle: clip.voiceName,
-                            startAt: clip.lastPosition,
-                            text: clip.text,
-                            preferredRate: clip.preferredRate,
-                            paragraphTimings: clip.paragraphTimings
-                        )
+                        if clip.isDownloaded && !clip.isBook {
+                            appState.player.play(
+                                url: appState.libraryStore.url(for: clip),
+                                key: clip.id.uuidString,
+                                title: clip.displayTitle,
+                                subtitle: clip.voiceName,
+                                startAt: clip.lastPosition,
+                                text: clip.text,
+                                preferredRate: clip.preferredRate,
+                                paragraphTimings: clip.paragraphTimings
+                            )
+                        } else {
+                            appState.openLibraryClip(clip)
+                        }
                         self?.pushNowPlayingIfNeeded()
                         completion()
                     }
@@ -70,7 +83,7 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
         } else {
             let emptyItem = CPListItem(
                 text: "Pocket Reader Library",
-                detailText: "Download articles on iPhone for offline listening in the car"
+                detailText: "Add articles or books on iPhone to listen in the car"
             )
             sections.append(CPListSection(items: [emptyItem]))
         }

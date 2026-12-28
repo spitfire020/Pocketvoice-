@@ -66,7 +66,7 @@ enum PresetVoices {
     static var defaultVoice: VoiceProfile { all[0] }
 }
 
-struct ClipBookmark: Identifiable, Codable, Equatable {
+struct ClipBookmark: Identifiable, Codable, Equatable, Sendable {
     var id: UUID = UUID()
     var positionSeconds: Double
     var label: String
@@ -89,8 +89,57 @@ struct LibraryCollection: Identifiable, Codable, Equatable, Hashable {
     var createdAt: Date = Date()
 }
 
+/// One chapter of an imported multi-chapter book (EPUB or PDF).
+struct BookChapter: Codable, Equatable, Identifiable, Sendable {
+    var index: Int                 // 0-based, also the file name
+    var title: String
+    var characterCount: Int
+    var sourceRef: String?         // EPUB spine href, or "pdf:12-31"
+    var needsOCR: Bool = false     // PDF pages whose text layer was thin; OCR lazily on open
+    var lastSentence: Int = 0      // per-chapter resume
+    var isCompleted: Bool = false
+    var id: Int { index }
+
+    init(
+        index: Int,
+        title: String,
+        characterCount: Int,
+        sourceRef: String? = nil,
+        needsOCR: Bool = false,
+        lastSentence: Int = 0,
+        isCompleted: Bool = false
+    ) {
+        self.index = index
+        self.title = title
+        self.characterCount = characterCount
+        self.sourceRef = sourceRef
+        self.needsOCR = needsOCR
+        self.lastSentence = lastSentence
+        self.isCompleted = isCompleted
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        index = try container.decode(Int.self, forKey: .index)
+        title = try container.decode(String.self, forKey: .title)
+        characterCount = try container.decode(Int.self, forKey: .characterCount)
+        sourceRef = try container.decodeIfPresent(String.self, forKey: .sourceRef)
+        needsOCR = try container.decodeIfPresent(Bool.self, forKey: .needsOCR) ?? false
+        lastSentence = try container.decodeIfPresent(Int.self, forKey: .lastSentence) ?? 0
+        isCompleted = try container.decodeIfPresent(Bool.self, forKey: .isCompleted) ?? false
+    }
+}
+
+enum BookSourceKind: String, Codable, Equatable, Sendable {
+    case epub
+    case pdf
+    case article
+    case document
+    case text
+}
+
 /// One generated clip saved in the library.
-struct LibraryClip: Identifiable, Codable, Equatable {
+struct LibraryClip: Identifiable, Codable, Equatable, Sendable {
     var id: UUID
     var text: String
     var voiceName: String
@@ -123,6 +172,16 @@ struct LibraryClip: Identifiable, Codable, Equatable {
     var paragraphTimings: [ParagraphTiming]? = nil
     /// Assigned collection ID (manual or auto-assigned by domain rule).
     var collectionID: UUID? = nil
+    /// Non-nil for multi-chapter imported books (EPUB / PDF).
+    var chapters: [BookChapter]? = nil
+    var bookSourceKind: BookSourceKind? = nil
+    var currentChapterIndex: Int? = nil
+
+    var isBook: Bool { chapters?.isEmpty == false }
+
+    var totalChapterCharacters: Int {
+        chapters?.reduce(0) { $0 + $1.characterCount } ?? text.count
+    }
 
     init(
         id: UUID,
@@ -142,7 +201,10 @@ struct LibraryClip: Identifiable, Codable, Equatable {
         isCompleted: Bool = false,
         preferredRate: Float? = nil,
         paragraphTimings: [ParagraphTiming]? = nil,
-        collectionID: UUID? = nil
+        collectionID: UUID? = nil,
+        chapters: [BookChapter]? = nil,
+        bookSourceKind: BookSourceKind? = nil,
+        currentChapterIndex: Int? = nil
     ) {
         self.id = id
         self.text = text
@@ -162,6 +224,9 @@ struct LibraryClip: Identifiable, Codable, Equatable {
         self.preferredRate = preferredRate
         self.paragraphTimings = paragraphTimings
         self.collectionID = collectionID
+        self.chapters = chapters
+        self.bookSourceKind = bookSourceKind
+        self.currentChapterIndex = currentChapterIndex
     }
 
     init(from decoder: Decoder) throws {
@@ -185,6 +250,9 @@ struct LibraryClip: Identifiable, Codable, Equatable {
         bookmarks = try container.decodeIfPresent([ClipBookmark].self, forKey: .bookmarks) ?? []
         paragraphTimings = try container.decodeIfPresent([ParagraphTiming].self, forKey: .paragraphTimings)
         collectionID = try container.decodeIfPresent(UUID.self, forKey: .collectionID)
+        chapters = try container.decodeIfPresent([BookChapter].self, forKey: .chapters)
+        bookSourceKind = try container.decodeIfPresent(BookSourceKind.self, forKey: .bookSourceKind)
+        currentChapterIndex = try container.decodeIfPresent(Int.self, forKey: .currentChapterIndex)
     }
 
     var displayTitle: String {
@@ -193,6 +261,48 @@ struct LibraryClip: Identifiable, Codable, Equatable {
         let singleLine = text.split(whereSeparator: { $0.isNewline || $0.isWhitespace }).joined(separator: " ")
         let preview = singleLine.prefix(60)
         return preview.count < singleLine.count ? preview + "…" : String(preview)
+    }
+
+    var isBookFinished: Bool {
+        guard let chapters, !chapters.isEmpty else { return false }
+        return isCompleted || chapters.allSatisfy(\.isCompleted)
+    }
+
+    var isBookInProgress: Bool {
+        guard let chapters, !chapters.isEmpty, !isBookFinished else { return false }
+        if (currentChapterIndex ?? 0) > 0 { return true }
+        return chapters.contains { $0.isCompleted || $0.lastSentence > 0 }
+    }
+
+    var bookProgressFraction: Double {
+        guard let chapters, !chapters.isEmpty else { return 0 }
+        if isBookFinished { return 1.0 }
+        let completedCount = chapters.filter(\.isCompleted).count
+        let currentIdx = min(max(0, currentChapterIndex ?? 0), chapters.count - 1)
+        let base = max(completedCount, currentIdx)
+        let hasPartial = !chapters[currentIdx].isCompleted && chapters[currentIdx].lastSentence > 0
+        let numerator = Double(base) + (hasPartial ? 0.5 : 0.0)
+        return min(max(numerator / Double(chapters.count), 0), 0.99)
+    }
+
+    var isClipFinished: Bool {
+        if isBook { return isBookFinished }
+        if isCompleted { return true }
+        guard let duration = durationSeconds, duration > 5 else { return false }
+        return lastPosition >= duration - 5
+    }
+
+    var isClipInProgress: Bool {
+        if isBook { return isBookInProgress }
+        guard !isCompleted, lastPosition > 5 else { return false }
+        if let duration = durationSeconds, duration > 0 {
+            return lastPosition < duration - 5
+        }
+        return true
+    }
+
+    var isClipUnplayed: Bool {
+        !isClipFinished && !isClipInProgress
     }
 }
 
@@ -204,12 +314,44 @@ enum AppDirectories {
 
     static var voices: URL { documents.appendingPathComponent("Voices", isDirectory: true) }
     static var library: URL { documents.appendingPathComponent("Library", isDirectory: true) }
+    static var books: URL { library.appendingPathComponent("books", isDirectory: true) }
+
+    static func bookDirectory(for clipID: UUID, under libraryRoot: URL = library) -> URL {
+        libraryRoot
+            .appendingPathComponent("books", isDirectory: true)
+            .appendingPathComponent(clipID.uuidString, isDirectory: true)
+    }
+
+    static func bookChaptersDirectory(for clipID: UUID, under libraryRoot: URL = library) -> URL {
+        bookDirectory(for: clipID, under: libraryRoot)
+            .appendingPathComponent("chapters", isDirectory: true)
+    }
+
+    static func bookAudioDirectory(for clipID: UUID, under libraryRoot: URL = library) -> URL {
+        bookDirectory(for: clipID, under: libraryRoot)
+            .appendingPathComponent("audio", isDirectory: true)
+    }
+
+    static func chapterTextURL(clipID: UUID, index: Int, under libraryRoot: URL = library) -> URL {
+        bookChaptersDirectory(for: clipID, under: libraryRoot)
+            .appendingPathComponent("\(index).txt")
+    }
+
+    static func chapterAudioURL(clipID: UUID, index: Int, ext: String = "wav", under libraryRoot: URL = library) -> URL {
+        bookAudioDirectory(for: clipID, under: libraryRoot)
+            .appendingPathComponent("\(index).\(ext)")
+    }
+
+    static func bookSourcePDFURL(for clipID: UUID, under libraryRoot: URL = library) -> URL {
+        bookDirectory(for: clipID, under: libraryRoot)
+            .appendingPathComponent("source.pdf")
+    }
 
     static func ensureCreated() {
         let attributes: [FileAttributeKey: Any] = [
             .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication
         ]
-        for url in [voices, library] {
+        for url in [voices, library, books] {
             try? FileManager.default.createDirectory(
                 at: url,
                 withIntermediateDirectories: true,

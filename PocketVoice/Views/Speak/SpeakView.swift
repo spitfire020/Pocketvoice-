@@ -72,6 +72,7 @@ struct SpeakView: View {
     @State private var generatedSignature: GenerationSignature?
 
     private let maxCharacters = ArticleExtractor.maxCharacters
+    private let maxComposerCharacters = ArticleExtractor.maxArticleCharacters
     private let previewSpeeds: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 3.5, 4.0]
     private let starterPrompts = SpeakStarterPrompt.defaults
 
@@ -421,7 +422,7 @@ struct SpeakView: View {
                         Button("Save") { saveComposerTextAndDismiss() }
                             .fontWeight(.semibold)
                             .foregroundStyle(Theme.accentText)
-                            .disabled(trimmedText.isEmpty || text.count > maxCharacters)
+                            .disabled(trimmedText.isEmpty || text.count > maxComposerCharacters)
                     }
                 }
                 ToolbarItemGroup(placement: .keyboard) {
@@ -440,7 +441,7 @@ struct SpeakView: View {
             usesVoiceControls: usesVoiceControls,
             compactEstimate: compactEstimate,
             shortEstimate: shortEstimate,
-            canGenerate: !trimmedText.isEmpty && text.count <= maxCharacters,
+            canGenerate: !trimmedText.isEmpty && text.count <= maxComposerCharacters,
             onCancel: { generationTask?.cancel() },
             onGenerate: {
                 focusedField = nil
@@ -542,7 +543,7 @@ struct SpeakView: View {
     private func saveComposerTextAndDismiss() {
         focusedField = nil
         let finalText = trimmedText
-        guard !finalText.isEmpty, text.count <= maxCharacters else { return }
+        guard !finalText.isEmpty, text.count <= maxComposerCharacters else { return }
         if let editingID = seed?.editingClipID {
             if appState.libraryStore.updateText(clipID: editingID, text: finalText) {
                 appState.importCoordinator.notice = "Updated text in Library."
@@ -869,10 +870,10 @@ struct SpeakView: View {
             finalRaw = pasted
         }
 
-        let wasTruncated = finalRaw.count > maxCharacters
-        let finalText = String(finalRaw.prefix(maxCharacters))
+        let wasTruncated = finalRaw.count > maxComposerCharacters
+        let finalText = String(finalRaw.prefix(maxComposerCharacters))
         if wasTruncated {
-            notices.append("Pasted text was shortened to \(maxCharacters.formatted()) characters.")
+            notices.append("Pasted text was shortened to \(maxComposerCharacters.formatted()) characters.")
         }
         withAnimation {
             text = finalText
@@ -886,6 +887,29 @@ struct SpeakView: View {
         title: String?,
         sourceURL: String?
     ) -> (clip: LibraryClip, isNew: Bool)? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count > maxCharacters {
+            let cleanTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let chapterPrefix = (cleanTitle?.isEmpty == false ? cleanTitle! : "Part")
+            let chapters = DocumentImporter.splitOversizedChapter(
+                title: chapterPrefix,
+                text: trimmed,
+                sourceRef: nil,
+                limit: maxCharacters
+            )
+            guard let result = try? appState.libraryStore.addBook(
+                title: title,
+                sourceURL: sourceURL,
+                sourceKind: sourceURL != nil ? .article : .text,
+                chapters: chapters,
+                voice: appState.selectedVoice
+            ) else {
+                return nil
+            }
+            savedClipID = result.clip.id
+            savedToLibrary = result.clip.isDownloaded
+            return result
+        }
         guard let result = appState.libraryStore.addOrFindText(
             text: text,
             voice: appState.selectedVoice,
@@ -925,11 +949,12 @@ struct SpeakView: View {
         // Live mode is the sentence-level reader player: tap-to-seek,
         // highlighting from played position, settings apply to unplayed
         // sentences. Non-live generation keeps the batch path (Save/Share).
-        // Voice controls / dialogue / markup also take the batch path:
-        // the reader strips emphasis markers and relocates inline
-        // pauses, so it cannot honour them (matches generate()'s
-        // wantsStream and the "Generate" button label).
-        if streamWhileGenerating && !usesVoiceControls {
+        // Route streaming playback (including voice speed/pitch controls and
+        // dialogue mode, which `LiveReaderPlayer` applies per sentence) through
+        // the unified LiveReaderView. Only inline emphasis markup or explicit
+        // offline batch mode falls back to batch synthesis.
+        let hasInlineMarkup = SpeechMarkup.containsMarkup(trimmedText)
+        if streamWhileGenerating && !hasInlineMarkup {
             focusedField = nil
             generationTask?.cancel()
             appState.liveStream.stop()
@@ -948,16 +973,51 @@ struct SpeakView: View {
                 )?.clip
                 draftStore.clear()
             }
+            let readerSettings = LiveReaderSettings(
+                voice: appState.selectedVoice,
+                secondVoice: resolvedDialogueVoice,
+                controls: voiceControls,
+                expressiveness: appState.engine.expressiveness,
+                dialogue: dialogueMode
+            )
+            let openUnified: @MainActor () -> Void = { [appState] in
+                guard let clip = clipToOpen else { return }
+                if clip.isBook || (voiceControls.isDefault && !dialogueMode) {
+                    appState.openLibraryClip(clip)
+                } else {
+                    let voiceForSave = readerSettings.voice
+                    appState.openLiveReader(
+                        text: clip.text,
+                        title: clip.displayTitle,
+                        settings: readerSettings,
+                        clipID: clip.id,
+                        onSave: { fileURL in
+                            Task { @MainActor [weak appState] in
+                                defer { try? FileManager.default.removeItem(at: fileURL) }
+                                guard let appState else { return }
+                                do {
+                                    try await appState.libraryStore.attachAudioAsync(
+                                        to: clip.id,
+                                        wavFileURL: fileURL,
+                                        voice: voiceForSave
+                                    )
+                                    appState.importCoordinator.notice = "Saved offline audio for “\(clip.displayTitle)”."
+                                } catch {
+                                    appState.importCoordinator.errorMessage = "Couldn't save audio: \(error.localizedDescription)"
+                                }
+                            }
+                        }
+                    )
+                }
+            }
             if presentation == .composer {
                 dismiss()
-                if let clipToOpen {
-                    Task { @MainActor [appState] in
-                        try? await Task.sleep(nanoseconds: 200_000_000)
-                        appState.openLibraryClip(clipToOpen)
-                    }
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 200_000_000)
+                    openUnified()
                 }
-            } else if let clipToOpen {
-                appState.openLibraryClip(clipToOpen)
+            } else {
+                openUnified()
             }
             return
         }
@@ -1043,7 +1103,7 @@ struct SpeakView: View {
         guard !didRestoreDraft else { return }
         didRestoreDraft = true
         guard text.isEmpty, let draft = draftStore.load() else { return }
-        text = String(draft.text.prefix(maxCharacters))
+        text = String(draft.text.prefix(maxComposerCharacters))
         importedTitle = draft.importedTitle
         importedSourceURL = draft.importedSourceURL
         noticeMessage = "Restored your draft."

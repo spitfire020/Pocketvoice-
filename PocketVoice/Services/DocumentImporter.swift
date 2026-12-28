@@ -188,6 +188,275 @@ enum DocumentImporter {
 
     // MARK: - EPUB
 
+    static let maxChapterCharacters = 60_000
+    static let maxEPUBDecompressedBytes = 50_000_000
+
+    /// Extracts an EPUB as a structured multi-chapter `ImportedBook` without
+    /// the 60k whole-book character cap. Keeps DRM, file-size, and 50 MB
+    /// decompression budget guards intact, and splits oversized spine items
+    /// (> 60,000 chars) at paragraph boundaries.
+    static func extractEPUBBook(from url: URL) async throws -> ImportedBook {
+        try await Task.detached(priority: .userInitiated) {
+            try withCoordinatedAccess(to: url) { coordinatedURL in
+                try extractEPUBBookSync(from: coordinatedURL)
+            }
+        }.value
+    }
+
+    static func epubBook(from data: Data, title fallbackTitle: String? = nil) throws -> ImportedBook {
+        let reader = try EPUBDataReader(data: data)
+        return try extractEPUBBook(using: reader, fallbackTitle: fallbackTitle)
+    }
+
+    static func epubBook(fromDirectory url: URL, title fallbackTitle: String? = nil) throws -> ImportedBook {
+        let reader = try EPUBDirectoryReader(rootURL: url)
+        return try extractEPUBBook(using: reader, fallbackTitle: fallbackTitle)
+    }
+
+    private static func extractEPUBBookSync(from url: URL) throws -> ImportedBook {
+        var isDir: ObjCBool = false
+        let exists = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
+        guard exists else {
+            throw ImportError.unreadable("EPUB file could not be found")
+        }
+        let fallbackTitle = ImportedText.title(fromFileURL: url)
+        if isDir.boolValue {
+            return try epubBook(fromDirectory: url, title: fallbackTitle)
+        }
+        let reader = try EPUBFileReader.open(url: url, maxBytes: maxEPUBBytes)
+        defer { reader.close() }
+        return try extractEPUBBook(using: reader, fallbackTitle: fallbackTitle)
+    }
+
+    /// Splits a chapter exceeding `limit` characters on paragraph/line/word
+    /// boundaries into `"Title (1/N)"` parts.
+    static func splitOversizedChapter(
+        title: String,
+        text: String,
+        sourceRef: String?,
+        needsOCR: Bool = false,
+        limit: Int = maxChapterCharacters
+    ) -> [ImportedChapter] {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count > limit else {
+            return [ImportedChapter(title: title, text: trimmed, sourceRef: sourceRef, needsOCR: needsOCR)]
+        }
+
+        let paragraphs = trimmed.components(separatedBy: "\n\n")
+        var chunks: [String] = []
+        var current = ""
+
+        func flushCurrent() {
+            let clean = current.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty { chunks.append(clean) }
+            current = ""
+        }
+
+        for para in paragraphs {
+            let p = para.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !p.isEmpty else { continue }
+            if p.count > limit {
+                flushCurrent()
+                var start = p.startIndex
+                while start < p.endIndex {
+                    let remaining = p.distance(from: start, to: p.endIndex)
+                    if remaining <= limit {
+                        let tail = String(p[start...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !tail.isEmpty { chunks.append(tail) }
+                        break
+                    }
+                    let tentativeEnd = p.index(start, offsetBy: limit)
+                    let slice = p[start..<tentativeEnd]
+                    let splitAt = slice.lastIndex(where: { $0.isWhitespace }) ?? tentativeEnd
+                    let actualEnd = splitAt > start ? splitAt : tentativeEnd
+                    let piece = String(p[start..<actualEnd]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !piece.isEmpty { chunks.append(piece) }
+                    start = actualEnd
+                    while start < p.endIndex && p[start].isWhitespace {
+                        start = p.index(after: start)
+                    }
+                }
+                continue
+            }
+            if current.isEmpty {
+                current = p
+            } else if current.count + 2 + p.count <= limit {
+                current += "\n\n" + p
+            } else {
+                flushCurrent()
+                current = p
+            }
+        }
+        flushCurrent()
+
+        guard chunks.count > 1 else {
+            return [ImportedChapter(title: title, text: trimmed, sourceRef: sourceRef, needsOCR: needsOCR)]
+        }
+        return chunks.enumerated().map { idx, piece in
+            ImportedChapter(
+                title: "\(title) (\(idx + 1)/\(chunks.count))",
+                text: piece,
+                sourceRef: sourceRef,
+                needsOCR: needsOCR
+            )
+        }
+    }
+
+    private static func extractHTMLChapterTitle(from html: String, fallback: String) -> String {
+        for tag in ["h1", "h2", "title"] {
+            if let range = html.range(
+                of: "<\\s*\(tag)\\b[^>]*>([\\s\\S]*?)<\\s*/\\s*\(tag)\\s*>",
+                options: [.regularExpression, .caseInsensitive]
+            ) {
+                let raw = String(html[range])
+                let cleaned = stripHTML(raw)
+                    .split(whereSeparator: { $0.isNewline || $0.isWhitespace })
+                    .joined(separator: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty && cleaned.count <= 120 {
+                    return cleaned
+                }
+            }
+        }
+        return fallback
+    }
+
+    private static func extractEPUBBook(using reader: EPUBReadable, fallbackTitle: String?) throws -> ImportedBook {
+        let allEntries = reader.allEntryNames
+        guard !allEntries.isEmpty else {
+            throw ImportError.unreadable("not a valid EPUB archive")
+        }
+        let lowerLookup = Dictionary(
+            allEntries.map { (normalizeArchivePath($0).lowercased(), $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        func readTextEntry(_ path: String, maxBytes: Int) -> String? {
+            let normalized = normalizeArchivePath(path)
+            guard let actualName = lowerLookup[normalized.lowercased()],
+                  let data = try? reader.readEntry(named: actualName, maxOutputBytes: maxBytes)
+            else { return nil }
+            return decodeText(data)
+        }
+
+        var resolvedTitle: String?
+        var chapterNames: [String] = []
+        var skippedFrontMatter = 0
+
+        if let containerXML = readTextEntry("META-INF/container.xml", maxBytes: 1_000_000),
+           let opfPath = parseOPFPath(fromContainerXML: containerXML),
+           let opfXML = readTextEntry(opfPath, maxBytes: 5_000_000) {
+            let opf = parseOPF(opfXML, opfPath: opfPath)
+            resolvedTitle = opf.title
+
+            let spineEntries = resolveSpineEntries(
+                opf: opf,
+                lowerLookup: lowerLookup
+            )
+            chapterNames = spineEntries.chapters
+            skippedFrontMatter = spineEntries.skipped
+        }
+
+        if chapterNames.isEmpty {
+            let skipNames: Set<String> = ["nav", "cover", "toc", "titlepage"]
+            let htmlEntries = allEntries
+                .filter { name in
+                    let lower = name.lowercased()
+                    return lower.hasSuffix(".xhtml") || lower.hasSuffix(".html") || lower.hasSuffix(".htm")
+                }
+                .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+            let filtered = htmlEntries.filter { name in
+                let base = (name.lowercased() as NSString).lastPathComponent
+                let stem = (base as NSString).deletingPathExtension
+                return !skipNames.contains(stem)
+            }
+            if !filtered.isEmpty {
+                chapterNames = filtered
+                skippedFrontMatter = htmlEntries.count - filtered.count
+            } else {
+                chapterNames = htmlEntries
+                skippedFrontMatter = 0
+            }
+        }
+
+        guard !chapterNames.isEmpty else { throw ImportError.noTextFound }
+
+        var warnings: [String] = []
+        if skippedFrontMatter > 0 {
+            warnings.append(
+                "Skipped \(skippedFrontMatter) cover/navigation file\(skippedFrontMatter == 1 ? "" : "s") in the EPUB."
+            )
+        }
+
+        var chapters: [ImportedChapter] = []
+        var totalDecompressed = 0
+        var failedChapters: [String] = []
+        var emptyChapters = 0
+        var stoppedForBudget = false
+
+        for chapterName in chapterNames {
+            try Task.checkCancellation()
+            let remainingBudget = maxEPUBDecompressedBytes - totalDecompressed
+            guard remainingBudget > 0 else {
+                stoppedForBudget = true
+                break
+            }
+            let chapterData: Data
+            do {
+                chapterData = try reader.readEntry(named: chapterName, maxOutputBytes: remainingBudget)
+            } catch {
+                failedChapters.append((chapterName as NSString).lastPathComponent)
+                continue
+            }
+            totalDecompressed += chapterData.count
+            guard let html = decodeText(chapterData) else {
+                failedChapters.append((chapterName as NSString).lastPathComponent)
+                continue
+            }
+            let text = stripHTML(html).trimmingCharacters(in: .whitespacesAndNewlines)
+            if text.isEmpty {
+                emptyChapters += 1
+                continue
+            }
+            let fallbackChapterTitle = "Chapter \(chapters.count + 1)"
+            let chapterTitle = extractHTMLChapterTitle(from: html, fallback: fallbackChapterTitle)
+            let split = splitOversizedChapter(
+                title: chapterTitle,
+                text: text,
+                sourceRef: chapterName
+            )
+            chapters.append(contentsOf: split)
+        }
+
+        if !failedChapters.isEmpty {
+            let shown = failedChapters.prefix(3).joined(separator: ", ")
+            let extra = failedChapters.count > 3 ? " and \(failedChapters.count - 3) more" : ""
+            warnings.append(
+                "Skipped \(failedChapters.count) unreadable EPUB chapter\(failedChapters.count == 1 ? "" : "s") (\(shown)\(extra))."
+            )
+        }
+        if emptyChapters > 0 {
+            warnings.append(
+                "Skipped \(emptyChapters) empty EPUB chapter\(emptyChapters == 1 ? "" : "s")."
+            )
+        }
+        if stoppedForBudget {
+            warnings.append(
+                "EPUB import stopped early at the decompression budget; the remaining chapters were not imported."
+            )
+        }
+
+        guard !chapters.isEmpty else { throw ImportError.noTextFound }
+
+        let finalTitle = (resolvedTitle?.isEmpty == false ? resolvedTitle : nil) ?? fallbackTitle
+        return ImportedBook(
+            title: finalTitle,
+            chapters: chapters,
+            warnings: warnings,
+            sourceKind: .epub
+        )
+    }
+
     static func epubImportedText(from data: Data, title fallbackTitle: String? = nil) throws -> ImportedText {
         let reader = try EPUBDataReader(data: data)
         return try extractEPUB(using: reader, fallbackTitle: fallbackTitle)

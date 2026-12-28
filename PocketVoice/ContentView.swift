@@ -139,6 +139,8 @@ struct ContentView: View {
                 text: appState.liveReaderText,
                 title: appState.liveReaderTitle,
                 initialSettings: settings,
+                bookClipID: appState.liveReaderClipID,
+                initialChapterIndex: appState.liveReaderChapterIndex,
                 onSave: { url in
                     if let onSave = appState.onSaveLiveReader {
                         onSave(url)
