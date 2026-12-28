@@ -823,7 +823,7 @@ final class LiveReaderPlayer {
         kickGeneration()
     }
 
-    static func isVoiceOnlyChange(from current: LiveReaderSettings, to updated: LiveReaderSettings) -> Bool {
+    nonisolated static func isVoiceOnlyChange(from current: LiveReaderSettings, to updated: LiveReaderSettings) -> Bool {
         var normalized = current
         normalized.voice = updated.voice
         normalized.secondVoice = updated.secondVoice
