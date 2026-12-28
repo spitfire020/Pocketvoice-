@@ -316,7 +316,7 @@ struct CloneView: View {
                 switch currentStep {
                 case 1:
                     Text("Check & trim sample")
-                        .font(.system(size: 30, weight: .semibold, design: .serif))
+                        .font(.system(.largeTitle, design: .serif).weight(.semibold))
                         .foregroundStyle(Theme.textPrimary)
                         .accessibilityAddTraits(.isHeader)
                     Text("\(sampleName.isEmpty ? "Reference sample" : sampleName) · \(PocketFormatters.time(trimStart))–\(PocketFormatters.time(trimmedEnd)) selected")
@@ -325,12 +325,12 @@ struct CloneView: View {
                         .lineLimit(1)
                 case 2:
                     Text(lastCreatedVoice != nil ? "Voice ready" : "Name & confirm")
-                        .font(.system(size: 30, weight: .semibold, design: .serif))
+                        .font(.system(.largeTitle, design: .serif).weight(.semibold))
                         .foregroundStyle(Theme.textPrimary)
                         .accessibilityAddTraits(.isHeader)
                 default:
                     Text(replacingVoice != nil ? "Replace sample" : "Clone a voice")
-                        .font(.system(size: 30, weight: .semibold, design: .serif))
+                        .font(.system(.largeTitle, design: .serif).weight(.semibold))
                         .foregroundStyle(Theme.textPrimary)
                         .accessibilityAddTraits(.isHeader)
                     Text(replacingVoice != nil

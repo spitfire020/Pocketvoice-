@@ -2,6 +2,7 @@ import AVFoundation
 import Foundation
 import MediaPlayer
 import Observation
+import UIKit
 
 /// Settings that shape *generation*. Voice changes keep every finished
 /// sentence on disk and apply the new voice to remaining sentences.
@@ -67,6 +68,14 @@ final class LiveReaderPlayer {
     private(set) var title = "Pocket Reader"
     private(set) var sessionText = ""
     private(set) var chapterContext: ChapterContext?
+    /// True while this session is playing a saved WAV/M4A instead of live TTS.
+    private(set) var isOfflinePlayback = false
+    /// Peak amplitudes (0...1) sampled from the offline file for the waveform.
+    private(set) var waveformAmplitudes: [Float] = []
+    var nowPlayingArtwork: UIImage?
+    var nowPlayingAuthor: String?
+    @ObservationIgnored var onRemoteNextChapter: (() -> Void)?
+    @ObservationIgnored var onRemotePreviousChapter: (() -> Void)?
     @ObservationIgnored var onChapterFinished: (() -> Void)?
 
     func setChapterContext(_ context: ChapterContext?) {
@@ -91,6 +100,7 @@ final class LiveReaderPlayer {
             positionAnchorSeconds = positionInSentence
             positionAnchorDate = isPlaying ? Date() : nil
             timePitchNode?.rate = clamped
+            offlinePlayer?.rate = clamped
             updateNowPlaying()
         }
     }
@@ -251,6 +261,10 @@ final class LiveReaderPlayer {
     @ObservationIgnored private var sentenceGenerationTokens: [Int: Int] = [:]
     @ObservationIgnored private var sessionObservers: [NSObjectProtocol] = []
     @ObservationIgnored private var wasPlayingBeforeInterruption = false
+    @ObservationIgnored private var offlinePlayer: AVAudioPlayer?
+    @ObservationIgnored private var offlineTimer: Timer?
+    @ObservationIgnored private var offlineParagraphTimings: [ParagraphTiming]?
+    @ObservationIgnored private var offlineSentenceStarts: [Double] = []
 
     var activeCacheDirectoryURL: URL? {
         sentences.isEmpty ? nil : cacheDirectory
@@ -334,8 +348,11 @@ final class LiveReaderPlayer {
         persistenceIdentity: String? = nil,
         diskStore: LiveReaderDiskStore? = nil
     ) {
+        let preservedChapter = chapterContext
         stop(deactivateSession: false)
+        chapterContext = preservedChapter
         errorMessage = nil
+        isOfflinePlayback = false
         self.engine = engine
         self.sessionText = text
         self.title = title
@@ -393,9 +410,56 @@ final class LiveReaderPlayer {
         }
     }
 
+    /// Play a saved clip or chapter file inside the reader, with sentence
+    /// highlighting driven by measured paragraph timings when available.
+    func startOffline(
+        url: URL,
+        text: String,
+        title: String,
+        settings: LiveReaderSettings,
+        paragraphTimings: [ParagraphTiming]? = nil,
+        startAt: Double = 0,
+        autoplay: Bool = true
+    ) {
+        let preservedChapter = chapterContext
+        stop(deactivateSession: false)
+        chapterContext = preservedChapter
+        self.sessionText = text
+        self.title = title
+        self.settings = settings
+        persistenceIdentity = nil
+        isOfflinePlayback = true
+        offlineParagraphTimings = paragraphTimings
+        let spans = SentenceTiming.spans(for: text)
+        sentences = spans.map {
+            Sentence(id: $0.id, text: $0.text, paragraphIndex: $0.paragraphIndex, blockKind: $0.blockKind,
+                     estimatedDuration: max(0.6, Double($0.text.count) / 14.0))
+        }
+        do {
+            let player = try AVAudioPlayer(contentsOf: url)
+            player.enableRate = true
+            player.rate = playbackRate
+            player.prepareToPlay()
+            offlinePlayer = player
+            let duration = max(player.duration, 0.1)
+            applyOfflineDurations(total: duration)
+            waveformAmplitudes = Self.waveformAmplitudes(from: url, barCount: 48)
+            errorMessage = nil
+            isFinished = false
+            wantsPlayback = autoplay
+            let clampedStart = min(max(0, startAt), max(0, duration - 0.05))
+            seekOffline(toTime: clampedStart, autoplay: autoplay)
+        } catch {
+            isOfflinePlayback = false
+            sentences = []
+            states = [:]
+            errorMessage = "Couldn't play saved audio: \(error.localizedDescription)"
+        }
+    }
+
     func stop(deactivateSession: Bool = true) {
         flushListeningClock(keepRunning: false)
-        let hadActiveSession = !sentences.isEmpty || audioEngine != nil
+        let hadActiveSession = !sentences.isEmpty || audioEngine != nil || offlinePlayer != nil
         sessionToken += 1
         generationTask?.cancel()
         generationTask = nil
@@ -410,6 +474,14 @@ final class LiveReaderPlayer {
         positionTimer = nil
         playerNode?.stop()
         audioEngine?.stop()
+        offlineTimer?.invalidate()
+        offlineTimer = nil
+        offlinePlayer?.stop()
+        offlinePlayer = nil
+        isOfflinePlayback = false
+        waveformAmplitudes = []
+        offlineParagraphTimings = nil
+        offlineSentenceStarts = []
         playerNode = nil
         timePitchNode = nil
         audioEngine = nil
@@ -452,6 +524,18 @@ final class LiveReaderPlayer {
     }
 
     func pause() {
+        if isOfflinePlayback {
+            syncOfflinePosition()
+            flushListeningClock(keepRunning: false)
+            wantsPlayback = false
+            isPlaying = false
+            isBuffering = false
+            offlinePlayer?.pause()
+            offlineTimer?.invalidate()
+            offlineTimer = nil
+            updateNowPlaying()
+            return
+        }
         updatePositionFromNode()
         flushListeningClock(keepRunning: false)
         wantsPlayback = false
@@ -467,6 +551,15 @@ final class LiveReaderPlayer {
 
     func resume() {
         wantsPlayback = true
+        if isOfflinePlayback {
+            guard activateOfflineSession() else { return }
+            offlinePlayer?.play()
+            isPlaying = true
+            listeningAnchorDate = Date()
+            startOfflineTimer()
+            updateNowPlaying()
+            return
+        }
         if scheduledIndex == currentIndex, let playerNode {
             guard activateSession() else { return }
             playerNode.play()
@@ -485,6 +578,13 @@ final class LiveReaderPlayer {
     /// prioritises generation at the target sentence.
     func seek(toSentence index: Int, autoplay: Bool = true) {
         guard sentences.indices.contains(index) else { return }
+        if isOfflinePlayback {
+            let time = offlineSentenceStarts.indices.contains(index)
+                ? offlineSentenceStarts[index]
+                : 0
+            seekOffline(toTime: time, autoplay: autoplay)
+            return
+        }
         flushListeningClock(keepRunning: false)
         sessionToken += 1
         generationTask?.cancel()
@@ -526,6 +626,11 @@ final class LiveReaderPlayer {
     /// time (sentence granularity is the reader's seek unit).
     func skip(bySeconds seconds: Double) {
         guard !sentences.isEmpty, totalDuration > 0 else { return }
+        if isOfflinePlayback, let player = offlinePlayer {
+            let target = min(player.duration, max(0, player.currentTime + seconds))
+            seekOffline(toTime: target, autoplay: wantsPlayback)
+            return
+        }
         let target = min(totalDuration, max(0, elapsedDuration + seconds))
         seekPreservingPlayState(toSentence: sentenceIndex(forFraction: target / totalDuration))
     }
@@ -567,6 +672,7 @@ final class LiveReaderPlayer {
         sleepStopAtSentence = nil
         if restoreVolume {
             audioEngine?.mainMixerNode.outputVolume = 1
+            offlinePlayer?.volume = 1
         }
     }
 
@@ -574,6 +680,9 @@ final class LiveReaderPlayer {
         let volume = ReaderSleepFade.volume(endsAt: sleepTimerEndsAt)
         if let mixer = audioEngine?.mainMixerNode, mixer.outputVolume != volume {
             mixer.outputVolume = volume
+        }
+        if let offlinePlayer, offlinePlayer.volume != volume {
+            offlinePlayer.volume = volume
         }
     }
 
@@ -592,9 +701,17 @@ final class LiveReaderPlayer {
         case .togglePlayPause:
             togglePlayPause()
         case .nextTrack:
-            next()
+            if chapterContext != nil, let onRemoteNextChapter {
+                onRemoteNextChapter()
+            } else {
+                next()
+            }
         case .previousTrack:
-            previous()
+            if chapterContext != nil, let onRemotePreviousChapter {
+                onRemotePreviousChapter()
+            } else {
+                previous()
+            }
         case .skipForward(let seconds):
             skip(bySeconds: seconds)
         case .skipBackward(let seconds):
@@ -647,6 +764,10 @@ final class LiveReaderPlayer {
 
     func applySettings(_ newSettings: LiveReaderSettings) {
         guard let current = settings, newSettings != current else { return }
+        if isOfflinePlayback {
+            settings = newSettings
+            return
+        }
         let voiceOnlyChange = Self.isVoiceOnlyChange(from: current, to: newSettings)
         settings = newSettings
         settingsVersion += 1
@@ -763,7 +884,7 @@ final class LiveReaderPlayer {
     }
 
     private func kickGeneration() {
-        guard generationTask == nil, settings != nil, engine != nil else { return }
+        guard !isOfflinePlayback, generationTask == nil, settings != nil, engine != nil else { return }
         let token = sessionToken
         generationID += 1
         let id = generationID
@@ -1408,13 +1529,156 @@ final class LiveReaderPlayer {
             subtitle: settings?.voice.name ?? "Pocket Reader",
             chapterTitle: currentChapterTitle
         )
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = [
+        var info: [String: Any] = [
             MPMediaItemPropertyTitle: title,
-            MPMediaItemPropertyArtist: settings?.voice.name ?? "Pocket Reader",
+            MPMediaItemPropertyArtist: nowPlayingAuthor ?? settings?.voice.name ?? "Pocket Reader",
             MPMediaItemPropertyPlaybackDuration: totalDuration,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: elapsedDuration,
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(playbackRate) : 0.0,
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
         ]
+        if let image = nowPlayingArtwork {
+            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
+    // MARK: - Offline file playback
+
+    private func applyOfflineDurations(total: Double) {
+        let count = sentences.count
+        guard count > 0 else { return }
+        var starts: [Double] = []
+        starts.reserveCapacity(count)
+        if let timings = offlineParagraphTimings, !timings.isEmpty {
+            for sentence in sentences {
+                let frac = Self.audioFraction(
+                    forSentenceIndex: sentence.id,
+                    in: sentences,
+                    paragraphTimings: timings
+                )
+                starts.append(frac * total)
+            }
+        } else {
+            let chars = sentences.map { max(1, $0.text.count) }
+            let sum = Double(chars.reduce(0, +))
+            var cursor = 0.0
+            for c in chars {
+                starts.append(cursor)
+                cursor += (Double(c) / sum) * total
+            }
+        }
+        offlineSentenceStarts = starts
+        var newStates: [Int: SentenceState] = [:]
+        for i in sentences.indices {
+            let start = starts[i]
+            let end = i + 1 < starts.count ? starts[i + 1] : total
+            newStates[i] = .ready(duration: max(0.2, end - start))
+        }
+        states = newStates
+    }
+
+    private func seekOffline(toTime time: Double, autoplay: Bool) {
+        guard let player = offlinePlayer else { return }
+        let duration = max(player.duration, 0.1)
+        let clamped = min(max(0, time), duration)
+        player.currentTime = clamped
+        wantsPlayback = autoplay
+        isFinished = false
+        applyOfflineTime(clamped)
+        if autoplay {
+            guard activateOfflineSession() else { return }
+            player.play()
+            isPlaying = true
+            listeningAnchorDate = Date()
+            startOfflineTimer()
+        } else {
+            player.pause()
+            isPlaying = false
+        }
+        updateNowPlaying()
+    }
+
+    private func startOfflineTimer() {
+        offlineTimer?.invalidate()
+        offlineTimer = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.syncOfflinePosition()
+            }
+        }
+    }
+
+    private func syncOfflinePosition() {
+        guard isOfflinePlayback, let player = offlinePlayer else { return }
+        applyOfflineTime(player.currentTime)
+        flushListeningClock(keepRunning: isPlaying)
+        if !player.isPlaying, wantsPlayback, player.currentTime >= player.duration - 0.08 {
+            isPlaying = false
+            isFinished = true
+            wantsPlayback = false
+            offlineTimer?.invalidate()
+            offlineTimer = nil
+            onChapterFinished?()
+        }
+        updateNowPlaying()
+    }
+
+    private func applyOfflineTime(_ time: Double) {
+        guard !sentences.isEmpty else { return }
+        var index = 0
+        for i in offlineSentenceStarts.indices {
+            if offlineSentenceStarts[i] <= time { index = i } else { break }
+        }
+        currentIndex = index
+        let start = offlineSentenceStarts.indices.contains(index) ? offlineSentenceStarts[index] : 0
+        positionInSentence = max(0, time - start)
+    }
+
+    @discardableResult
+    private func activateOfflineSession() -> Bool {
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .spokenAudio)
+            try session.setActive(true)
+            return true
+        } catch {
+            errorMessage = "Audio playback could not start: \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    nonisolated static func waveformAmplitudes(from url: URL, barCount: Int) -> [Float] {
+        guard barCount > 0, let file = try? AVAudioFile(forReading: url) else {
+            return Array(repeating: 0.25, count: max(1, barCount))
+        }
+        let format = file.processingFormat
+        let totalFrames = Int(file.length)
+        guard totalFrames > 0 else { return Array(repeating: 0.2, count: barCount) }
+        let framesPerBar = max(1, totalFrames / barCount)
+        var peaks = Array(repeating: Float(0.12), count: barCount)
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(min(framesPerBar, 4096))) else {
+            return peaks
+        }
+        for bar in 0..<barCount {
+            let start = AVAudioFramePosition(bar * framesPerBar)
+            file.framePosition = min(start, file.length)
+            let remaining = Int(file.length - file.framePosition)
+            let toRead = min(framesPerBar, remaining, Int(buffer.frameCapacity))
+            guard toRead > 0 else { continue }
+            do {
+                try file.read(into: buffer, frameCount: AVAudioFrameCount(toRead))
+            } catch {
+                continue
+            }
+            var peak: Float = 0
+            if let channels = buffer.floatChannelData {
+                let frames = Int(buffer.frameLength)
+                for i in 0..<frames {
+                    peak = max(peak, abs(channels[0][i]))
+                }
+            }
+            peaks[bar] = min(1, max(0.08, peak))
+        }
+        return peaks
     }
 }

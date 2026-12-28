@@ -1,6 +1,20 @@
+import CoreText
 import Foundation
 import Observation
 import SwiftUI
+
+enum ReaderFontRegistrar {
+    static func registerBundledFonts() {
+        let candidates = [
+            Bundle.main.url(forResource: "OpenDyslexic-Regular", withExtension: "otf"),
+            Bundle.main.url(forResource: "OpenDyslexic-Regular", withExtension: "otf", subdirectory: "Fonts"),
+            Bundle.main.url(forResource: "OpenDyslexic-Regular", withExtension: "otf", subdirectory: "Resources/Fonts")
+        ].compactMap { $0 }
+        for url in candidates {
+            CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
+        }
+    }
+}
 
 /// Sprint B reader support: appearance, search, contents/chapters,
 /// bookmarks, pronunciation invalidation and sleep-fade maths. The pure
@@ -10,22 +24,24 @@ import SwiftUI
 
 struct ReaderAppearance: Equatable {
     enum FontDesign: String, Codable, CaseIterable, Identifiable {
-        case serif, sans, rounded
+        case serif, sans, rounded, dyslexia
         var id: String { rawValue }
         var title: String {
             switch self {
             case .serif: return "Serif"
             case .sans: return "Sans"
             case .rounded: return "Rounded"
+            case .dyslexia: return "Dyslexia"
             }
         }
         var swiftUIDesign: Font.Design {
             switch self {
             case .serif: return .serif
             case .sans: return .default
-            case .rounded: return .rounded
+            case .rounded, .dyslexia: return .rounded
             }
         }
+        var usesBundledDyslexiaFont: Bool { self == .dyslexia }
     }
 
     enum ReaderTheme: String, Codable, CaseIterable, Identifiable {
@@ -69,13 +85,24 @@ struct ReaderAppearance: Equatable {
     var theme: ReaderTheme = .system
     var highlightMode: HighlightMode = .word
     var dimPlayedSentences: Bool = true
+    /// Horizontal page margin in points (12...48). Default 24 matches the
+    /// previous fixed reader inset.
+    var sideMargin: Double = 24
 
     var clamped: ReaderAppearance {
         var copy = self
         copy.fontSize = fontSize.isFinite ? min(30, max(16, fontSize)) : 20
         copy.lineSpacingFactor = lineSpacingFactor.isFinite
             ? min(2.0, max(1.1, lineSpacingFactor)) : 1.32
+        copy.sideMargin = sideMargin.isFinite ? min(48, max(12, sideMargin)) : 24
         return copy
+    }
+
+    func readerFont(size: CGFloat) -> Font {
+        if clamped.fontDesign.usesBundledDyslexiaFont {
+            return .custom("OpenDyslexic-Regular", size: size)
+        }
+        return .system(size: size, design: clamped.fontDesign.swiftUIDesign)
     }
 
     /// SwiftUI `lineSpacing` (extra points between lines) for a rendered size.
@@ -86,7 +113,7 @@ struct ReaderAppearance: Equatable {
 
 extension ReaderAppearance: Codable {
     private enum CodingKeys: String, CodingKey {
-        case fontSize, lineSpacingFactor, fontDesign, theme, highlightMode, dimPlayedSentences
+        case fontSize, lineSpacingFactor, fontDesign, theme, highlightMode, dimPlayedSentences, sideMargin
     }
 
     init(from decoder: Decoder) throws {
@@ -97,6 +124,7 @@ extension ReaderAppearance: Codable {
         theme = try container.decodeIfPresent(ReaderTheme.self, forKey: .theme) ?? .system
         highlightMode = try container.decodeIfPresent(HighlightMode.self, forKey: .highlightMode) ?? .word
         dimPlayedSentences = try container.decodeIfPresent(Bool.self, forKey: .dimPlayedSentences) ?? true
+        sideMargin = try container.decodeIfPresent(Double.self, forKey: .sideMargin) ?? 24
     }
 
     func encode(to encoder: Encoder) throws {
@@ -107,6 +135,7 @@ extension ReaderAppearance: Codable {
         try container.encode(theme, forKey: .theme)
         try container.encode(highlightMode, forKey: .highlightMode)
         try container.encode(dimPlayedSentences, forKey: .dimPlayedSentences)
+        try container.encode(sideMargin, forKey: .sideMargin)
     }
 }
 
@@ -136,6 +165,8 @@ struct ReaderSearchMatch: Identifiable, Equatable {
     /// Character offsets inside the sentence text.
     let startOffset: Int
     let endOffset: Int
+    /// Book chapter this match belongs to; nil for single-document reads.
+    var chapterIndex: Int? = nil
 }
 
 enum ReaderSearch {
@@ -164,6 +195,28 @@ enum ReaderSearch {
                     : sentence.index(after: found.lowerBound)
                 guard next < sentence.endIndex else { break }
                 searchRange = next..<sentence.endIndex
+            }
+        }
+        return out
+    }
+
+    /// Whole-book search: walks every chapter's sentences in order and
+    /// stamps each hit with its chapter index.
+    static func matches(
+        query: String,
+        chapters: [(index: Int, sentences: [String])]
+    ) -> [ReaderSearchMatch] {
+        var out: [ReaderSearchMatch] = []
+        for chapter in chapters {
+            let local = matches(query: query, sentences: chapter.sentences)
+            for match in local {
+                out.append(ReaderSearchMatch(
+                    id: out.count,
+                    sentenceIndex: match.sentenceIndex,
+                    startOffset: match.startOffset,
+                    endOffset: match.endOffset,
+                    chapterIndex: chapter.index
+                ))
             }
         }
         return out
@@ -310,6 +363,20 @@ struct ReaderBookmark: Identifiable, Codable, Equatable {
     /// even if the same title is reused for different text.
     var snippet: String
     var createdAt: Date = Date()
+    /// Book chapter this bookmark belongs to; nil for single-document reads.
+    var chapterIndex: Int? = nil
+    /// Optional note attached to a highlight/bookmark.
+    var note: String? = nil
+}
+
+/// A highlighted sentence with an optional reader note.
+struct ReaderHighlight: Identifiable, Codable, Equatable {
+    var id: UUID = UUID()
+    var sentenceIndex: Int
+    var snippet: String
+    var note: String = ""
+    var createdAt: Date = Date()
+    var chapterIndex: Int? = nil
 }
 
 /// Bookmarks keyed by a stable document fingerprint (title + text), in
@@ -352,9 +419,17 @@ final class ReaderBookmarkStore {
 
     /// Adds or removes the bookmark at a sentence. Returns true if added.
     @discardableResult
-    func toggle(documentID: String, sentenceIndex: Int, snippet: String) -> Bool {
+    func toggle(
+        documentID: String,
+        sentenceIndex: Int,
+        snippet: String,
+        chapterIndex: Int? = nil,
+        note: String? = nil
+    ) -> Bool {
         var list = bookmarksByDocument[documentID] ?? []
-        if let existing = list.firstIndex(where: { $0.sentenceIndex == sentenceIndex }) {
+        if let existing = list.firstIndex(where: {
+            $0.sentenceIndex == sentenceIndex && $0.chapterIndex == chapterIndex
+        }) {
             list.remove(at: existing)
             bookmarksByDocument[documentID] = list.isEmpty ? nil : list
             save()
@@ -362,11 +437,19 @@ final class ReaderBookmarkStore {
         }
         list.append(ReaderBookmark(
             sentenceIndex: sentenceIndex,
-            snippet: String(snippet.prefix(140))
+            snippet: String(snippet.prefix(140)),
+            chapterIndex: chapterIndex,
+            note: note
         ))
         bookmarksByDocument[documentID] = list
         save()
         return true
+    }
+
+    func isBookmarked(documentID: String, sentenceIndex: Int, chapterIndex: Int?) -> Bool {
+        bookmarksByDocument[documentID]?.contains {
+            $0.sentenceIndex == sentenceIndex && $0.chapterIndex == chapterIndex
+        } ?? false
     }
 
     func remove(documentID: String, bookmarkID: UUID) {
@@ -414,6 +497,101 @@ final class ReaderBookmarkStore {
                 .write(to: fileURL, options: .atomic)
         } catch {
             errorMessage = "Bookmarks could not be saved: \(error.localizedDescription)"
+        }
+    }
+}
+
+/// Highlights with optional notes, keyed like bookmarks.
+@Observable
+@MainActor
+final class ReaderHighlightStore {
+    private(set) var highlightsByDocument: [String: [ReaderHighlight]] = [:]
+    var errorMessage: String?
+    @ObservationIgnored private var loadFailed = false
+    @ObservationIgnored private let fileURL: URL
+
+    init(fileURL: URL? = nil) {
+        self.fileURL = fileURL
+            ?? AppDirectories.documents.appendingPathComponent("reader-highlights.json")
+        load()
+    }
+
+    func highlights(for documentID: String) -> [ReaderHighlight] {
+        (highlightsByDocument[documentID] ?? [])
+            .sorted { lhs, rhs in
+                if lhs.chapterIndex != rhs.chapterIndex {
+                    return (lhs.chapterIndex ?? 0) < (rhs.chapterIndex ?? 0)
+                }
+                return lhs.sentenceIndex < rhs.sentenceIndex
+            }
+    }
+
+    func highlight(documentID: String, sentenceIndex: Int, chapterIndex: Int?) -> ReaderHighlight? {
+        highlightsByDocument[documentID]?.first {
+            $0.sentenceIndex == sentenceIndex && $0.chapterIndex == chapterIndex
+        }
+    }
+
+    @discardableResult
+    func upsert(
+        documentID: String,
+        sentenceIndex: Int,
+        snippet: String,
+        note: String,
+        chapterIndex: Int? = nil
+    ) -> ReaderHighlight {
+        var list = highlightsByDocument[documentID] ?? []
+        if let idx = list.firstIndex(where: {
+            $0.sentenceIndex == sentenceIndex && $0.chapterIndex == chapterIndex
+        }) {
+            list[idx].note = note
+            list[idx].snippet = String(snippet.prefix(140))
+            highlightsByDocument[documentID] = list
+            save()
+            return list[idx]
+        }
+        let created = ReaderHighlight(
+            sentenceIndex: sentenceIndex,
+            snippet: String(snippet.prefix(140)),
+            note: note,
+            chapterIndex: chapterIndex
+        )
+        list.append(created)
+        highlightsByDocument[documentID] = list
+        save()
+        return created
+    }
+
+    func remove(documentID: String, highlightID: UUID) {
+        var list = highlightsByDocument[documentID] ?? []
+        list.removeAll { $0.id == highlightID }
+        highlightsByDocument[documentID] = list.isEmpty ? nil : list
+        save()
+    }
+
+    private func load() {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
+        do {
+            let data = try Data(contentsOf: fileURL)
+            highlightsByDocument = try JSONDecoder()
+                .decode([String: [ReaderHighlight]].self, from: data)
+            loadFailed = false
+        } catch {
+            loadFailed = true
+            errorMessage = "Highlights could not be loaded: \(error.localizedDescription)"
+        }
+    }
+
+    private func save() {
+        if loadFailed {
+            errorMessage = "Highlights could not be saved because the existing file is unreadable."
+            return
+        }
+        do {
+            try JSONEncoder().encode(highlightsByDocument)
+                .write(to: fileURL, options: .atomic)
+        } catch {
+            errorMessage = "Highlights could not be saved: \(error.localizedDescription)"
         }
     }
 }

@@ -176,6 +176,10 @@ struct LibraryClip: Identifiable, Codable, Equatable, Sendable {
     var chapters: [BookChapter]? = nil
     var bookSourceKind: BookSourceKind? = nil
     var currentChapterIndex: Int? = nil
+    /// Bibliographic author / byline when the importer found one.
+    var author: String? = nil
+    /// File name inside Documents/Library/covers. Nil uses the Paper Reader gradient.
+    var coverFilename: String? = nil
 
     var isBook: Bool { chapters?.isEmpty == false }
 
@@ -204,7 +208,9 @@ struct LibraryClip: Identifiable, Codable, Equatable, Sendable {
         collectionID: UUID? = nil,
         chapters: [BookChapter]? = nil,
         bookSourceKind: BookSourceKind? = nil,
-        currentChapterIndex: Int? = nil
+        currentChapterIndex: Int? = nil,
+        author: String? = nil,
+        coverFilename: String? = nil
     ) {
         self.id = id
         self.text = text
@@ -227,6 +233,8 @@ struct LibraryClip: Identifiable, Codable, Equatable, Sendable {
         self.chapters = chapters
         self.bookSourceKind = bookSourceKind
         self.currentChapterIndex = currentChapterIndex
+        self.author = author
+        self.coverFilename = coverFilename
     }
 
     init(from decoder: Decoder) throws {
@@ -253,6 +261,8 @@ struct LibraryClip: Identifiable, Codable, Equatable, Sendable {
         chapters = try container.decodeIfPresent([BookChapter].self, forKey: .chapters)
         bookSourceKind = try container.decodeIfPresent(BookSourceKind.self, forKey: .bookSourceKind)
         currentChapterIndex = try container.decodeIfPresent(Int.self, forKey: .currentChapterIndex)
+        author = try container.decodeIfPresent(String.self, forKey: .author)
+        coverFilename = try container.decodeIfPresent(String.self, forKey: .coverFilename)
     }
 
     var displayTitle: String {
@@ -315,6 +325,7 @@ enum AppDirectories {
     static var voices: URL { documents.appendingPathComponent("Voices", isDirectory: true) }
     static var library: URL { documents.appendingPathComponent("Library", isDirectory: true) }
     static var books: URL { library.appendingPathComponent("books", isDirectory: true) }
+    static var covers: URL { library.appendingPathComponent("covers", isDirectory: true) }
 
     static func bookDirectory(for clipID: UUID, under libraryRoot: URL = library) -> URL {
         libraryRoot
@@ -351,7 +362,7 @@ enum AppDirectories {
         let attributes: [FileAttributeKey: Any] = [
             .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication
         ]
-        for url in [voices, library, books] {
+        for url in [voices, library, books, covers] {
             try? FileManager.default.createDirectory(
                 at: url,
                 withIntermediateDirectories: true,

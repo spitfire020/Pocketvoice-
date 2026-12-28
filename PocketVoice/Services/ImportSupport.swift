@@ -15,17 +15,26 @@ struct ImportedText: Equatable {
     var text: String
     var sourceURL: URL?
     var warnings: [String]
+    var author: String? = nil
+    var coverImageURL: URL? = nil
+    var coverImageData: Data? = nil
 
     init(
         title: String? = nil,
         text: String,
         sourceURL: URL? = nil,
-        warnings: [String] = []
+        warnings: [String] = [],
+        author: String? = nil,
+        coverImageURL: URL? = nil,
+        coverImageData: Data? = nil
     ) {
         self.title = title
         self.text = text
         self.sourceURL = sourceURL
         self.warnings = warnings
+        self.author = author
+        self.coverImageURL = coverImageURL
+        self.coverImageData = coverImageData
     }
 
     /// A display title derived from a picked file's name, without its
@@ -77,6 +86,8 @@ struct ImportedBook: Equatable, Sendable {
     /// Original PDF file URL when any chapter has `needsOCR == true`,
     /// so `LibraryStore.addBook` can copy it into the book folder for lazy OCR.
     var sourcePDFURL: URL? = nil
+    var author: String? = nil
+    var coverImageData: Data? = nil
 }
 
 /// One recognised OCR line, decoupled from Vision so the ordering and

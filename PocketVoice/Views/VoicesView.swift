@@ -107,7 +107,7 @@ struct VoicesView: View {
                     .font(.caption2.weight(.bold)).tracking(1.3)
                     .foregroundStyle(Theme.accentText)
                 Text(segment == .voices ? "Voices" : "Phrases")
-                    .font(.system(size: 32, weight: .semibold, design: .serif))
+                    .font(.system(.largeTitle, design: .serif).weight(.semibold))
                     .foregroundStyle(Theme.textPrimary)
             }
             Spacer(minLength: 4)

@@ -309,7 +309,15 @@ enum DocumentImporter {
                 options: [.regularExpression, .caseInsensitive]
             ) {
                 let raw = String(html[range])
-                let cleaned = stripHTML(raw)
+                // Chapter titles are plain picker labels. `stripHTML` is the
+                // wrong cleaner here: it prefixes headings with markdown
+                // markers (`# `, `## `), which would surface as "# Arrival".
+                let withoutTags = raw.replacingOccurrences(
+                    of: "<[^>]+>",
+                    with: " ",
+                    options: .regularExpression
+                )
+                let cleaned = decodeEntities(withoutTags)
                     .split(whereSeparator: { $0.isNewline || $0.isWhitespace })
                     .joined(separator: " ")
                     .trimmingCharacters(in: .whitespacesAndNewlines)

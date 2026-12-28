@@ -67,10 +67,42 @@ enum PlatformIntentInbox {
             NotificationCenter.default.post(name: .pocketVoiceSharedInboxDidUpdate, object: nil)
         }
     }
+
+    static let continueListeningKey = "pendingContinueListening"
+
+    static func storeContinueListening() {
+        let defaults = AppGroupResolver.defaults ?? .standard
+        defaults.set(true, forKey: continueListeningKey)
+        UserDefaults.standard.set(true, forKey: continueListeningKey)
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .pocketVoiceContinueListening, object: nil)
+        }
+    }
+
+    static func consumeContinueListening() -> Bool {
+        let group = AppGroupResolver.defaults
+        let pending = (group?.bool(forKey: continueListeningKey) ?? false)
+            || UserDefaults.standard.bool(forKey: continueListeningKey)
+        group?.removeObject(forKey: continueListeningKey)
+        UserDefaults.standard.removeObject(forKey: continueListeningKey)
+        return pending
+    }
 }
 
 extension Notification.Name {
     static let pocketVoiceSharedInboxDidUpdate = Notification.Name("com.vignesh.pocketvoice.sharedInboxDidUpdate")
+    static let pocketVoiceContinueListening = Notification.Name("com.vignesh.pocketvoice.continueListening")
+}
+
+struct ContinueListeningIntent: AppIntent {
+    static let title: LocalizedStringResource = "Continue Listening"
+    static let description = IntentDescription("Open Pocket Reader and continue the last book, article, or clip.")
+    static let openAppWhenRun = true
+
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        PlatformIntentInbox.storeContinueListening()
+        return .result(dialog: "Continuing in Pocket Reader.")
+    }
 }
 
 struct PocketVoiceShortcuts: AppShortcutsProvider {
@@ -85,5 +117,13 @@ struct PocketVoiceShortcuts: AppShortcutsProvider {
             phrases: ["Read a web page with \(.applicationName)"],
             shortTitle: "Read Web Page",
             systemImageName: "link")
+        AppShortcut(
+            intent: ContinueListeningIntent(),
+            phrases: [
+                "Continue listening with \(.applicationName)",
+                "Continue reading in \(.applicationName)"
+            ],
+            shortTitle: "Continue Listening",
+            systemImageName: "play.circle.fill")
     }
 }

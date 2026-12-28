@@ -406,8 +406,10 @@ final class ArticleExtractorTests: XCTestCase {
 
     // MARK: - Corpus: truncation and low content
 
-    func testTruncationProducesWarning() throws {
-        // Distinct paragraphs (dedupe key differs) totalling > 60k chars.
+    func testLongArticleAboveChapterThresholdIsKeptIntact() throws {
+        // Distinct paragraphs totalling > 60k chars. Phase 3 raised the
+        // extraction ceiling to 2M and auto-chapters longer imports later,
+        // so parse() must keep the full article and not warn about shortening.
         let paragraphs = (0..<400).map { index in
             "<p>Chapter \(index) recounts the voyage in detail, describing the "
                 + "weather, the crew, the cargo, and the ports visited along the "
@@ -415,7 +417,27 @@ final class ArticleExtractorTests: XCTestCase {
         }.joined()
         let html = page(title: "Long Read", body: "<article>\(paragraphs)</article>")
         let article = try ArticleExtractor.parse(html: html, sourceURL: sourceURL)
-        XCTAssertLessThanOrEqual(article.text.count, ArticleExtractor.maxCharacters)
+        XCTAssertGreaterThan(article.text.count, ArticleExtractor.maxCharacters)
+        XCTAssertLessThanOrEqual(article.text.count, ArticleExtractor.maxArticleCharacters)
+        XCTAssertFalse(
+            article.warnings.contains { $0.lowercased().contains("shortened") },
+            "warnings: \(article.warnings)"
+        )
+    }
+
+    func testTruncationProducesWarning() throws {
+        // Distinct long paragraphs totalling above the 2M safety ceiling.
+        let body = String(
+            repeating: "The harbour voyage continued past another town with notes on weather, crew, and cargo. ",
+            count: 600
+        )
+        let paragraphs = (0..<45).map { index in
+            "<p>Section \(index). \(body)</p>"
+        }.joined()
+        let html = page(title: "Very Long Read", body: "<article>\(paragraphs)</article>")
+        let article = try ArticleExtractor.parse(html: html, sourceURL: sourceURL)
+        XCTAssertLessThanOrEqual(article.text.count, ArticleExtractor.maxArticleCharacters)
+        XCTAssertGreaterThan(article.text.count, ArticleExtractor.maxCharacters)
         XCTAssertTrue(
             article.warnings.contains { $0.lowercased().contains("shortened") },
             "warnings: \(article.warnings)"
