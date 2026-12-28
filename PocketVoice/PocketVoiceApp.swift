@@ -129,10 +129,11 @@ final class AppState {
                     guard let self else { return }
                     let activeIndex = self.liveReaderChapterIndex ?? targetIndex
                     do {
-                        _ = try self.libraryStore.saveChapterAudio(
+                        _ = try await self.libraryStore.saveChapterAudioAsM4AAsync(
                             wavFileURL: fileURL,
                             clipID: clip.id,
-                            chapterIndex: activeIndex
+                            chapterIndex: activeIndex,
+                            disclosureVoiceName: resolved.voice.isCloned ? resolved.voice.name : nil
                         )
                         self.importCoordinator.notice = "Saved offline audio for Chapter \(activeIndex + 1)."
                     } catch {
@@ -323,7 +324,12 @@ final class AppState {
         Task { @MainActor in
             defer { try? FileManager.default.removeItem(at: fileURL) }
             if let clipID, let chapterIndex {
-                _ = try? libraryStore.saveChapterAudio(wavFileURL: fileURL, clipID: clipID, chapterIndex: chapterIndex)
+                _ = try? await libraryStore.saveChapterAudioAsM4AAsync(
+                    wavFileURL: fileURL,
+                    clipID: clipID,
+                    chapterIndex: chapterIndex,
+                    disclosureVoiceName: voice.isCloned ? voice.name : nil
+                )
             } else if let clipID {
                 if let saved = try? await libraryStore.attachAudioAsync(to: clipID, wavFileURL: fileURL, voice: voice),
                    player.playingKey != saved.id.uuidString {
@@ -356,8 +362,11 @@ final class AppState {
             Task { @MainActor in
                 guard let fileURL = await liveReader.assembledWAVFileURLAsync() else { return }
                 defer { try? FileManager.default.removeItem(at: fileURL) }
-                _ = try? libraryStore.saveChapterAudio(
-                    wavFileURL: fileURL, clipID: clipID, chapterIndex: chapterIndex
+                _ = try? await libraryStore.saveChapterAudioAsM4AAsync(
+                    wavFileURL: fileURL,
+                    clipID: clipID,
+                    chapterIndex: chapterIndex,
+                    disclosureVoiceName: voice.isCloned ? voice.name : nil
                 )
             }
             return

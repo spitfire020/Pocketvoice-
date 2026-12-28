@@ -949,6 +949,12 @@ struct VoicePickerGrid: View {
         synthesizingKey = nil
         errorMessage = nil
         onPreviewStart?()
+        if let bundledURL = PresetVoices.bundledPreviewURL(for: voice) {
+            appState.player.play(url: bundledURL, key: key, title: "\(voice.name) preview", text: previewSentence)
+            if appState.player.playingKey == key && appState.player.isPlaying {
+                return
+            }
+        }
         let cachedURL = previewCacheURL(for: key)
         if FileManager.default.fileExists(atPath: cachedURL.path) {
             appState.player.play(url: cachedURL, key: key, title: "\(voice.name) preview", text: previewSentence)

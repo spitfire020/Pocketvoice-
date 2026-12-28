@@ -923,7 +923,7 @@ struct AboutView: View {
             )
             attributionRow(
                 title: "Pocket TTS by Kyutai",
-                detail: "Model weights licensed CC BY 4.0 (kyutai.org). Preset voices are CC BY 4.0 or CC0 recordings."
+                detail: "Model weights licensed CC BY 4.0 (kyutai.org). Preset voices and bundled preview clips are CC BY 4.0 or CC0 recordings."
             )
             attributionRow(
                 title: "FluidAudio",

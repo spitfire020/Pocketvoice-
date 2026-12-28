@@ -213,7 +213,13 @@ struct VoicesView: View {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         AppDirectories.excludeFromBackup(dir)
         let cacheURL = dir.appendingPathComponent("\(key).wav")
-        let sentence = "Hello! This is how I sound reading your text aloud."
+        let sentence = PresetVoices.previewSentence
+        if let bundledURL = PresetVoices.bundledPreviewURL(for: voice) {
+            appState.player.play(url: bundledURL, key: key, title: "\(voice.name) preview", text: sentence)
+            if appState.player.playingKey == key && appState.player.isPlaying {
+                return
+            }
+        }
         if FileManager.default.fileExists(atPath: cacheURL.path) {
             appState.player.play(url: cacheURL, key: key, title: "\(voice.name) preview", text: sentence)
             if appState.player.playingKey == key && appState.player.isPlaying {
