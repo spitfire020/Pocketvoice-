@@ -734,6 +734,17 @@ final class AppState {
         }
     }
 
+    /// True when the pasteboard holds an unconsumed PocketVoice share payload
+    /// from the Share Extension (free-signing fallback without an App Group).
+    func hasPendingClipboardSharePayload(
+        pasteboard: UIPasteboard = .general,
+        defaults: UserDefaults = .standard
+    ) -> Bool {
+        let lastSeen = defaults.integer(forKey: "lastClipboardChangeCount")
+        guard pasteboard.changeCount != lastSeen else { return false }
+        return pasteboard.contains(pasteboardTypes: [ClipboardSharePayload.pasteboardType])
+    }
+
     func handleIncomingURL(_ url: URL) {
         guard let scheme = url.scheme?.lowercased(),
               scheme == "pocketvoice" || scheme == "pocketreader",
@@ -770,15 +781,26 @@ final class AppState {
             if !liveReader.isPlaying { presentLiveReader = false }
             selectedTab = .library
             consumeSharedInbox()
+        } else if host == "paste-share" {
+            if !liveReader.isPlaying { presentLiveReader = false }
+            selectedTab = .library
+            consumeClipboardShare()
         } else if host == "extract",
                   let raw = components.queryItems?.first(where: { $0.name == "url" })?.value,
                   !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             if !liveReader.isPlaying { presentLiveReader = false }
-            importCoordinator.extractURL(raw, shared: true)
+            if hasPendingClipboardSharePayload() {
+                consumeClipboardShare()
+            } else {
+                importCoordinator.extractURL(raw, shared: true)
+            }
         } else if host == "speak" {
             if !liveReader.isPlaying { presentLiveReader = false }
-            if let raw = components.queryItems?.first(where: { $0.name == "text" })?.value,
-               !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if hasPendingClipboardSharePayload() {
+                selectedTab = .library
+                consumeClipboardShare()
+            } else if let raw = components.queryItems?.first(where: { $0.name == "text" })?.value,
+                      !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 importCoordinator.acceptSharedText(raw, title: nil, sourceURL: nil)
             } else {
                 selectedTab = .library
