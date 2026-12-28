@@ -1421,7 +1421,7 @@ struct LibraryView: View {
             if restored {
                 appState.engine.discardCheckpoint(identity: checkpointID)
             }
-            if restored && LibraryAudioFormat.preferred == .m4a {
+            if restored {
                 try await appState.convertClipToM4A(clip)
             }
             if restored && resolved.usedFallback {

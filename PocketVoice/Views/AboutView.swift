@@ -6,7 +6,6 @@ struct AboutView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     var isSheet = false
-    @AppStorage("libraryAudioFormat") private var libraryAudioFormatRaw = LibraryAudioFormat.wav.rawValue
     @AppStorage("voicePolishPreset") private var voicePolishRaw = VoicePolishPreset.natural.rawValue
     @State private var autoCopySharedText = false
     @State private var cacheCleared = false
@@ -453,7 +452,6 @@ struct AboutView: View {
         let accent = Theme.adaptiveAccent(for: colorScheme)
         let cacheBytes = tempBytes + synthesisCacheBytes
         let selectedPolish = VoicePolishPreset(rawValue: voicePolishRaw) ?? .natural
-        let selectedFormat = LibraryAudioFormat(rawValue: libraryAudioFormatRaw) ?? .wav
         return Card(style: .standard, padding: 14) {
             VStack(alignment: .leading, spacing: 0) {
                 // Speech model (Full fp16 only)
@@ -513,22 +511,6 @@ struct AboutView: View {
                                 Label(preset.title, systemImage: "checkmark")
                             } else {
                                 Text(preset.title)
-                            }
-                        }
-                    }
-                }
-                Divider().overlay(Theme.hairline)
-
-                // Audio format (no truncation: shortTitle shows WAV / M4A)
-                settingsMenuRow(title: "Audio format", value: selectedFormat.shortTitle) {
-                    ForEach(LibraryAudioFormat.allCases) { format in
-                        Button {
-                            libraryAudioFormatRaw = format.rawValue
-                        } label: {
-                            if selectedFormat == format {
-                                Label(format.title, systemImage: "checkmark")
-                            } else {
-                                Text(format.title)
                             }
                         }
                     }
