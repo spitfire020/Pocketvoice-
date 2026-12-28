@@ -1189,7 +1189,11 @@ struct SpeakView: View {
                     } : nil,
                     onParagraphTimings: { timings in
                         measuredParagraphTimings = timings
-                    }
+                    },
+                    checkpointID: GenerationStorage.checkpointIdentity(
+                        clipID: nil, chapterIndex: nil, text: inputText
+                    ),
+                    voiceProvider: { appState.selectedVoice }
                 )
             }
             var moved = false

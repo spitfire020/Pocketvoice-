@@ -213,6 +213,9 @@ final class LibraryStore {
     private(set) var collections: [LibraryCollection] = []
     private(set) var downloadedBytes: Int64 = 0
     private(set) var convertingIDs: Set<UUID> = []
+    /// Active offline download, if any. Library rows read this for
+    /// percentage, chunk progress, and ETA.
+    private(set) var downloadProgress: LibraryDownloadProgress?
     var errorMessage: String?
 
     @ObservationIgnored private var fileSizes: [UUID: Int64] = [:]
@@ -243,6 +246,36 @@ final class LibraryStore {
         }
         load()
         loadCollections()
+        if libraryRoot == AppDirectories.library {
+            LiveReaderDiskStore().pruneOrphans(validClipIDs: Set(clips.map(\.id)))
+        }
+    }
+
+    func beginDownload(clipID: UUID, isResuming: Bool) {
+        downloadProgress = LibraryDownloadProgress(
+            clipID: clipID,
+            progress: TTSEngine.GenerationProgress(
+                fraction: 0, chunkDone: 0, chunkTotal: 1,
+                generatedAudioSeconds: 0, estimatedTotalAudioSeconds: 0,
+                elapsedSeconds: 0, etaSeconds: nil, speedRTFx: nil
+            ),
+            isResuming: isResuming
+        )
+    }
+
+    func updateDownloadProgress(clipID: UUID, progress: TTSEngine.GenerationProgress) {
+        guard downloadProgress?.clipID == clipID else { return }
+        downloadProgress?.progress = progress
+    }
+
+    func endDownload(clipID: UUID) {
+        if downloadProgress?.clipID == clipID {
+            downloadProgress = nil
+        }
+    }
+
+    func isDownloading(_ clip: LibraryClip) -> Bool {
+        downloadProgress?.clipID == clip.id
     }
 
     // MARK: - Collections & Auto-Add Domain Rules
@@ -938,6 +971,7 @@ final class LibraryStore {
         if previousURL.standardizedFileURL != destination.standardizedFileURL {
             try? FileManager.default.removeItem(at: previousURL)
         }
+        LiveReaderDiskStore().removeAll(clipID: clipID)
         return clips[idx]
     }
 
@@ -945,6 +979,8 @@ final class LibraryStore {
     func delete(_ clip: LibraryClip) {
         try? FileManager.default.removeItem(at: url(for: clip))
         try? FileManager.default.removeItem(at: AppDirectories.bookDirectory(for: clip.id, under: libraryRoot))
+        GenerationCheckpointStore().removeAll(clipID: clip.id)
+        LiveReaderDiskStore().removeAll(clipID: clip.id)
         CoverArt.deleteCover(filename: clip.coverFilename, under: libraryRoot)
         clips.removeAll { $0.id == clip.id }
         fileSizes.removeValue(forKey: clip.id)
@@ -957,6 +993,7 @@ final class LibraryStore {
     /// in the library so it can be regenerated for offline listening later.
     func deleteDownload(_ clip: LibraryClip) {
         try? FileManager.default.removeItem(at: url(for: clip))
+        GenerationCheckpointStore().removeAll(clipID: clip.id)
         fileSizes.removeValue(forKey: clip.id)
         update(clip.id) { $0.isDownloaded = false; $0.lastPosition = 0 }
         recomputeDownloadedBytes()
@@ -1162,6 +1199,7 @@ final class LibraryStore {
                 try? FileManager.default.removeItem(at: previousURL)
             }
             recomputeDownloadedBytes()
+            GenerationCheckpointStore().removeAll(clipID: stillPresent.id)
             return true
         } catch {
             try? FileManager.default.removeItem(at: staging)
@@ -1230,6 +1268,7 @@ final class LibraryStore {
                 try? FileManager.default.removeItem(at: previousURL)
             }
             recomputeDownloadedBytes()
+            GenerationCheckpointStore().removeAll(clipID: current.id)
             return true
         } catch {
             try? FileManager.default.removeItem(at: staging)
@@ -1300,6 +1339,8 @@ final class LibraryStore {
         for clip in clips where clip.voiceID == voiceID {
             try? FileManager.default.removeItem(at: url(for: clip))
             try? FileManager.default.removeItem(at: AppDirectories.bookDirectory(for: clip.id, under: libraryRoot))
+            GenerationCheckpointStore().removeAll(clipID: clip.id)
+            LiveReaderDiskStore().removeAll(clipID: clip.id)
             fileSizes.removeValue(forKey: clip.id)
             lastChapterProgressSaveAt.removeValue(forKey: clip.id)
         }
@@ -1369,6 +1410,10 @@ final class LibraryStore {
                 clip.isCompleted = false
                 clip.paragraphTimings = nil
             }
+        }
+        if ok {
+            GenerationCheckpointStore().removeAll(clipID: clipID)
+            LiveReaderDiskStore().removeAll(clipID: clipID)
         }
         if ok, let staleAudioURL {
             try? FileManager.default.removeItem(at: staleAudioURL)

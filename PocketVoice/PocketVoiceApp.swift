@@ -330,6 +330,37 @@ final class AppState {
         }
     }
 
+    /// When live-reader generation finishes, stitch the durable sentence
+    /// cache into saved offline audio for library items that are not
+    /// already downloaded.
+    func promoteLiveReaderAudioIfNeeded() {
+        guard liveReader.allGenerated else { return }
+        guard let clipID = liveReaderClipID,
+              let clip = libraryStore.clip(withID: clipID) else { return }
+        let voice = liveReader.settings?.voice ?? selectedVoice
+        if clip.isBook, let chapterIndex = liveReaderChapterIndex {
+            if libraryStore.savedChapterAudioURL(clipID: clipID, chapterIndex: chapterIndex) != nil {
+                return
+            }
+            Task { @MainActor in
+                guard let fileURL = await liveReader.assembledWAVFileURLAsync() else { return }
+                defer { try? FileManager.default.removeItem(at: fileURL) }
+                _ = try? libraryStore.saveChapterAudio(
+                    wavFileURL: fileURL, clipID: clipID, chapterIndex: chapterIndex
+                )
+            }
+            return
+        }
+        guard !clip.isDownloaded else { return }
+        Task { @MainActor in
+            guard let fileURL = await liveReader.assembledWAVFileURLAsync() else { return }
+            defer { try? FileManager.default.removeItem(at: fileURL) }
+            _ = try? await libraryStore.attachAudioAsync(
+                to: clipID, wavFileURL: fileURL, voice: voice
+            )
+        }
+    }
+
     func resolveVoice(for clip: LibraryClip) -> (voice: VoiceProfile, usedFallback: Bool) {
         if let presetID = clip.voicePresetID,
            let preset = PresetVoices.all.first(where: { $0.presetID == presetID }) {
@@ -518,6 +549,9 @@ final class AppState {
         }
         liveReader.onListeningSeconds = { [weak self] seconds in
             self?.recordListeningSeconds(seconds)
+        }
+        liveReader.onAllGenerated = { [weak self] in
+            self?.promoteLiveReaderAudioIfNeeded()
         }
         player.onListeningSeconds = { [weak self] seconds in
             self?.recordListeningSeconds(seconds)

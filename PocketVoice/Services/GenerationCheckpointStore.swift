@@ -1,0 +1,468 @@
+import CryptoKit
+import Foundation
+
+/// Durable paragraph/chunk checkpoint used by offline `synthesizeLong`
+/// generation. Completed chunks survive cancellation, backgrounding, and
+/// process death; resume skips any chunk whose file is still valid.
+struct GenerationChunkRecord: Codable, Equatable, Sendable {
+    var index: Int
+    var sampleCount: Int
+    var peak: Float
+    var voiceKey: String
+    var filename: String
+}
+
+struct GenerationCheckpointManifest: Codable, Equatable, Sendable {
+    var version: Int = 1
+    var identity: String
+    var textHash: String
+    var chunkTotal: Int
+    var chunks: [GenerationChunkRecord]
+
+    var mixedVoice: Bool {
+        Set(chunks.map(\.voiceKey)).count > 1
+    }
+
+    /// Highest contiguous completed prefix starting at chunk 0.
+    var completedPrefixCount: Int {
+        let byIndex = Dictionary(uniqueKeysWithValues: chunks.map { ($0.index, $0) })
+        var count = 0
+        while byIndex[count] != nil { count += 1 }
+        return count
+    }
+}
+
+/// Per-sentence live-reader persistence so generated audio survives
+/// switching items, minimising, and relaunching.
+struct LiveReaderSentenceRecord: Codable, Equatable, Sendable {
+    var index: Int
+    var sampleCount: Int
+    var duration: Double
+    var voiceKey: String
+    var filename: String
+}
+
+struct LiveReaderManifest: Codable, Equatable, Sendable {
+    var version: Int = 1
+    var identity: String
+    var textHash: String
+    var sentenceCount: Int
+    var sentences: [LiveReaderSentenceRecord]
+}
+
+enum GenerationStorage {
+    static var checkpointsRoot: URL {
+        AppDirectories.library.appendingPathComponent("generation-checkpoints", isDirectory: true)
+    }
+
+    static var liveReaderRoot: URL {
+        AppDirectories.library.appendingPathComponent("live-reader", isDirectory: true)
+    }
+
+    static func textHash(_ text: String) -> String {
+        let digest = SHA256.hash(data: Data(text.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func voiceKey(for voice: VoiceProfile) -> String {
+        voice.presetID ?? voice.id.uuidString
+    }
+
+    static func sanitizedIdentity(_ raw: String) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_."))
+        let cleaned = raw.unicodeScalars.map { allowed.contains($0) ? Character($0) : "-" }
+        let joined = String(cleaned)
+        return joined.isEmpty ? "anonymous" : String(joined.prefix(120))
+    }
+
+    static func liveReaderIdentity(clipID: UUID?, chapterIndex: Int?, text: String) -> String {
+        if let clipID, let chapterIndex {
+            return "\(clipID.uuidString)-ch\(chapterIndex)"
+        }
+        if let clipID {
+            return clipID.uuidString
+        }
+        return "text-\(textHash(text).prefix(24))"
+    }
+
+    static func checkpointIdentity(clipID: UUID?, chapterIndex: Int?, text: String) -> String {
+        if let clipID, let chapterIndex {
+            return "\(clipID.uuidString)-ch\(chapterIndex)"
+        }
+        if let clipID {
+            return clipID.uuidString
+        }
+        return "speak-\(textHash(text).prefix(24))"
+    }
+}
+
+/// Crash-safe on-disk paragraph checkpoints. All methods are safe to call
+/// off the main actor.
+final class GenerationCheckpointStore: @unchecked Sendable {
+    let root: URL
+    private let fileManager: FileManager
+
+    init(root: URL = GenerationStorage.checkpointsRoot, fileManager: FileManager = .default) {
+        self.root = root
+        self.fileManager = fileManager
+    }
+
+    func directory(for identity: String) -> URL {
+        root.appendingPathComponent(GenerationStorage.sanitizedIdentity(identity), isDirectory: true)
+    }
+
+    func manifestURL(for identity: String) -> URL {
+        directory(for: identity).appendingPathComponent("manifest.json")
+    }
+
+    func chunkURL(identity: String, filename: String) -> URL {
+        directory(for: identity).appendingPathComponent(filename)
+    }
+
+    /// Loads a matching checkpoint, dropping records whose files are missing
+    /// or truncated. A text-hash or chunk-count mismatch wipes the directory
+    /// so stale audio cannot be stitched into a different document.
+    func loadValidManifest(identity: String, textHash: String, chunkTotal: Int) -> GenerationCheckpointManifest? {
+        ensureRoot()
+        let url = manifestURL(for: identity)
+        guard fileManager.fileExists(atPath: url.path),
+              let data = try? Data(contentsOf: url),
+              var manifest = try? JSONDecoder().decode(GenerationCheckpointManifest.self, from: data)
+        else { return nil }
+
+        if manifest.textHash != textHash || manifest.chunkTotal != chunkTotal {
+            remove(identity: identity)
+            return nil
+        }
+
+        manifest.chunks = manifest.chunks.filter { record in
+            let file = chunkURL(identity: identity, filename: record.filename)
+            guard record.sampleCount > 0,
+                  let size = fileSize(at: file),
+                  size == Int64(record.sampleCount * MemoryLayout<Float>.size)
+            else { return false }
+            return true
+        }
+        return manifest
+    }
+
+    @discardableResult
+    func prepare(identity: String, textHash: String, chunkTotal: Int) throws -> GenerationCheckpointManifest {
+        ensureRoot()
+        if let existing = loadValidManifest(identity: identity, textHash: textHash, chunkTotal: chunkTotal) {
+            return existing
+        }
+        let dir = directory(for: identity)
+        try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+        AppDirectories.excludeFromBackup(dir)
+        let manifest = GenerationCheckpointManifest(
+            identity: identity,
+            textHash: textHash,
+            chunkTotal: chunkTotal,
+            chunks: []
+        )
+        try writeManifest(manifest)
+        return manifest
+    }
+
+    func saveChunk(
+        identity: String,
+        index: Int,
+        samples: [Float],
+        peak: Float,
+        voiceKey: String
+    ) throws -> GenerationChunkRecord {
+        guard !samples.isEmpty else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        let dir = directory(for: identity)
+        try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+        let filename = String(format: "%04d.f32", index)
+        let destination = dir.appendingPathComponent(filename)
+        let staging = dir.appendingPathComponent(".\(filename).\(UUID().uuidString).tmp")
+        try writeFloats(samples, to: staging)
+        if fileManager.fileExists(atPath: destination.path) {
+            _ = try fileManager.replaceItemAt(destination, withItemAt: staging)
+        } else {
+            try fileManager.moveItem(at: staging, to: destination)
+        }
+
+        var manifest = loadManifestIgnoringValidation(identity: identity) ?? GenerationCheckpointManifest(
+            identity: identity,
+            textHash: "",
+            chunkTotal: max(index + 1, 1),
+            chunks: []
+        )
+        let record = GenerationChunkRecord(
+            index: index,
+            sampleCount: samples.count,
+            peak: peak,
+            voiceKey: voiceKey,
+            filename: filename
+        )
+        manifest.chunks.removeAll { $0.index == index }
+        manifest.chunks.append(record)
+        manifest.chunks.sort { $0.index < $1.index }
+        try writeManifest(manifest)
+        return record
+    }
+
+    func loadChunkSamples(identity: String, record: GenerationChunkRecord) -> [Float]? {
+        let url = chunkURL(identity: identity, filename: record.filename)
+        return readFloats(from: url, sampleCount: record.sampleCount)
+    }
+
+    func remove(identity: String) {
+        try? fileManager.removeItem(at: directory(for: identity))
+    }
+
+    func removeAll(clipID: UUID) {
+        let prefix = clipID.uuidString
+        guard let items = try? fileManager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return }
+        for item in items where item.lastPathComponent == prefix || item.lastPathComponent.hasPrefix(prefix + "-ch") {
+            try? fileManager.removeItem(at: item)
+        }
+    }
+
+    func hasResumableProgress(identity: String, textHash: String, chunkTotal: Int) -> Bool {
+        guard let manifest = loadValidManifest(identity: identity, textHash: textHash, chunkTotal: chunkTotal) else {
+            return false
+        }
+        return manifest.completedPrefixCount > 0 && manifest.completedPrefixCount < chunkTotal
+    }
+
+    private func loadManifestIgnoringValidation(identity: String) -> GenerationCheckpointManifest? {
+        let url = manifestURL(for: identity)
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(GenerationCheckpointManifest.self, from: data)
+    }
+
+    private func writeManifest(_ manifest: GenerationCheckpointManifest) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(manifest)
+        try data.write(to: manifestURL(for: manifest.identity), options: .atomic)
+    }
+
+    private func ensureRoot() {
+        try? fileManager.createDirectory(at: root, withIntermediateDirectories: true)
+        AppDirectories.excludeFromBackup(root)
+    }
+
+    private func fileSize(at url: URL) -> Int64? {
+        (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize.map(Int64.init)
+    }
+}
+
+/// Durable per-sentence WAV cache for Live Reader.
+final class LiveReaderDiskStore: @unchecked Sendable {
+    let root: URL
+    private let fileManager: FileManager
+
+    init(root: URL = GenerationStorage.liveReaderRoot, fileManager: FileManager = .default) {
+        self.root = root
+        self.fileManager = fileManager
+    }
+
+    func directory(for identity: String) -> URL {
+        root.appendingPathComponent(GenerationStorage.sanitizedIdentity(identity), isDirectory: true)
+    }
+
+    func manifestURL(for identity: String) -> URL {
+        directory(for: identity).appendingPathComponent("manifest.json")
+    }
+
+    func sentenceURL(identity: String, index: Int) -> URL {
+        directory(for: identity).appendingPathComponent("sentence-\(index).wav")
+    }
+
+    func prepare(identity: String, textHash: String, sentenceCount: Int) throws -> LiveReaderManifest {
+        ensureRoot()
+        if let existing = loadValidManifest(identity: identity, textHash: textHash, sentenceCount: sentenceCount) {
+            return existing
+        }
+        remove(identity: identity)
+        let dir = directory(for: identity)
+        try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+        AppDirectories.excludeFromBackup(dir)
+        let manifest = LiveReaderManifest(
+            identity: identity,
+            textHash: textHash,
+            sentenceCount: sentenceCount,
+            sentences: []
+        )
+        try writeManifest(manifest)
+        return manifest
+    }
+
+    func loadValidManifest(identity: String, textHash: String, sentenceCount: Int) -> LiveReaderManifest? {
+        ensureRoot()
+        let url = manifestURL(for: identity)
+        guard fileManager.fileExists(atPath: url.path),
+              let data = try? Data(contentsOf: url),
+              var manifest = try? JSONDecoder().decode(LiveReaderManifest.self, from: data)
+        else { return nil }
+        if manifest.textHash != textHash || manifest.sentenceCount != sentenceCount {
+            return nil
+        }
+        manifest.sentences = manifest.sentences.filter { record in
+            let file = directory(for: identity).appendingPathComponent(record.filename)
+            guard record.sampleCount > 0,
+                  fileManager.fileExists(atPath: file.path),
+                  let size = fileSize(at: file),
+                  size > 44
+            else { return false }
+            return true
+        }
+        return manifest
+    }
+
+    func saveSentence(
+        identity: String,
+        index: Int,
+        wavData: Data,
+        sampleCount: Int,
+        duration: Double,
+        voiceKey: String
+    ) throws -> LiveReaderSentenceRecord {
+        let dir = directory(for: identity)
+        try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+        let filename = "sentence-\(index).wav"
+        let destination = dir.appendingPathComponent(filename)
+        try wavData.write(to: destination, options: .atomic)
+
+        var manifest = loadManifestIgnoringValidation(identity: identity) ?? LiveReaderManifest(
+            identity: identity,
+            textHash: "",
+            sentenceCount: max(index + 1, 1),
+            sentences: []
+        )
+        let record = LiveReaderSentenceRecord(
+            index: index,
+            sampleCount: sampleCount,
+            duration: duration,
+            voiceKey: voiceKey,
+            filename: filename
+        )
+        manifest.sentences.removeAll { $0.index == index }
+        manifest.sentences.append(record)
+        manifest.sentences.sort { $0.index < $1.index }
+        try writeManifest(manifest)
+        return record
+    }
+
+    func removeSentence(identity: String, index: Int) {
+        let file = sentenceURL(identity: identity, index: index)
+        try? fileManager.removeItem(at: file)
+        guard var manifest = loadManifestIgnoringValidation(identity: identity) else { return }
+        manifest.sentences.removeAll { $0.index == index }
+        try? writeManifest(manifest)
+    }
+
+    func remove(identity: String) {
+        try? fileManager.removeItem(at: directory(for: identity))
+    }
+
+    func removeAll(clipID: UUID) {
+        let prefix = clipID.uuidString
+        guard let items = try? fileManager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return }
+        for item in items where item.lastPathComponent == prefix || item.lastPathComponent.hasPrefix(prefix + "-ch") {
+            try? fileManager.removeItem(at: item)
+        }
+    }
+
+    func pruneOrphans(validClipIDs: Set<UUID>) {
+        prune(root: root, validClipIDs: validClipIDs)
+        prune(root: GenerationStorage.checkpointsRoot, validClipIDs: validClipIDs)
+    }
+
+    private func prune(root: URL, validClipIDs: Set<UUID>) {
+        guard let items = try? fileManager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return }
+        let valid = Set(validClipIDs.map(\.uuidString))
+        for item in items {
+            let name = item.lastPathComponent
+            if name.hasPrefix("text-") || name.hasPrefix("speak-") { continue }
+            let clipPart = name.components(separatedBy: "-ch").first ?? name
+            if UUID(uuidString: clipPart) != nil, !valid.contains(clipPart) {
+                try? fileManager.removeItem(at: item)
+            }
+        }
+    }
+
+    private func loadManifestIgnoringValidation(identity: String) -> LiveReaderManifest? {
+        let url = manifestURL(for: identity)
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(LiveReaderManifest.self, from: data)
+    }
+
+    private func writeManifest(_ manifest: LiveReaderManifest) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(manifest)
+        try data.write(to: manifestURL(for: manifest.identity), options: .atomic)
+    }
+
+    private func ensureRoot() {
+        try? fileManager.createDirectory(at: root, withIntermediateDirectories: true)
+        AppDirectories.excludeFromBackup(root)
+    }
+
+    private func fileSize(at url: URL) -> Int64? {
+        (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize.map(Int64.init)
+    }
+}
+
+enum GenerationAudioIO {
+    static func writeFloats(_ samples: [Float], to url: URL) throws {
+        try samples.withUnsafeBufferPointer { buffer in
+            try Data(buffer: buffer).write(to: url, options: .atomic)
+        }
+    }
+
+    static func readFloats(from url: URL, sampleCount: Int) -> [Float]? {
+        guard sampleCount > 0,
+              let data = try? Data(contentsOf: url),
+              data.count == sampleCount * MemoryLayout<Float>.size
+        else { return nil }
+        return data.withUnsafeBytes { raw in
+            Array(raw.bindMemory(to: Float.self))
+        }
+    }
+
+    static func peak(of samples: [Float]) -> Float {
+        var peak: Float = 0
+        for sample in samples where sample.isFinite {
+            let mag = abs(sample)
+            if mag > peak { peak = mag }
+        }
+        return peak
+    }
+}
+
+private extension GenerationCheckpointStore {
+    func writeFloats(_ samples: [Float], to url: URL) throws {
+        try GenerationAudioIO.writeFloats(samples, to: url)
+    }
+
+    func readFloats(from url: URL, sampleCount: Int) -> [Float]? {
+        GenerationAudioIO.readFloats(from: url, sampleCount: sampleCount)
+    }
+}
+
+/// Library offline-download progress snapshot. Lives on `LibraryStore` so
+/// rows can render percentage, chunk counts, and ETA without a second copy
+/// in view state.
+struct LibraryDownloadProgress: Equatable, Sendable {
+    var clipID: UUID
+    var progress: TTSEngine.GenerationProgress
+    var isResuming: Bool
+
+    var percent: Int {
+        Int((min(1, max(0, progress.fraction)) * 100).rounded())
+    }
+
+    var chunkLabel: String? {
+        guard progress.chunkTotal > 1 else { return nil }
+        return "Part \(min(progress.chunkDone + 1, progress.chunkTotal)) of \(progress.chunkTotal)"
+    }
+}

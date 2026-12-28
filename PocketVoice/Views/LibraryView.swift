@@ -31,6 +31,10 @@ struct LibraryView: View {
     @State private var renameText = ""
     @State private var clipToExport: LibraryClip?
     @State private var regeneratingID: UUID?
+
+    private var downloadProgress: LibraryDownloadProgress? {
+        appState.libraryStore.downloadProgress
+    }
     @State private var clipToDelete: LibraryClip?
     @State private var selectedCollectionID: UUID?
     @State private var editingCollection: LibraryCollection?
@@ -163,6 +167,10 @@ struct LibraryView: View {
 
                         if appState.importCoordinator.isWorking {
                             importProgressBanner(accent: accent)
+                        }
+                        if let downloadProgress,
+                           let clip = appState.libraryStore.clip(withID: downloadProgress.clipID) {
+                            libraryDownloadBanner(clip: clip, progress: downloadProgress, accent: accent)
                         }
                         if hasSavedDraft {
                             draftContinueBanner(accent: accent)
@@ -714,6 +722,48 @@ struct LibraryView: View {
             .strokeBorder(Theme.hairline, lineWidth: 0.75))
     }
 
+    private func libraryDownloadBanner(clip: LibraryClip, progress: LibraryDownloadProgress, accent: Color) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Text(progress.isResuming ? "Resuming download" : "Downloading audio")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.textPrimary)
+                Spacer()
+                Text("\(progress.percent)%")
+                    .font(.subheadline.weight(.bold).monospacedDigit())
+                    .foregroundStyle(Theme.accentText)
+            }
+            Text(clip.displayTitle)
+                .font(.caption)
+                .foregroundStyle(Theme.textSecondary)
+                .lineLimit(1)
+            ProgressView(value: min(1, max(0, progress.progress.fraction)), total: 1)
+                .tint(accent)
+            HStack {
+                if let chunk = progress.chunkLabel {
+                    Text(chunk)
+                }
+                Spacer()
+                if progress.progress.fraction >= 0.96 {
+                    Text("Finishing up…")
+                } else if let eta = progress.progress.etaSeconds {
+                    Text(PocketFormatters.eta(eta))
+                } else {
+                    Text("Estimating time…")
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(Theme.textSecondary)
+        }
+        .padding(12)
+        .background(Theme.surfaceColor,
+                    in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
+            .strokeBorder(Theme.hairline, lineWidth: 0.75))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Downloading \(clip.displayTitle), \(progress.percent) percent")
+    }
+
     private func draftContinueBanner(accent: Color) -> some View {
         HStack(spacing: 10) {
             Image(systemName: "doc.text")
@@ -789,7 +839,29 @@ struct LibraryView: View {
     }
 
     private func isBusy(_ clip: LibraryClip) -> Bool {
-        regeneratingID == clip.id || appState.libraryStore.convertingIDs.contains(clip.id)
+        regeneratingID == clip.id
+            || appState.libraryStore.isDownloading(clip)
+            || appState.libraryStore.convertingIDs.contains(clip.id)
+    }
+
+    private func downloadStatusText(for clip: LibraryClip) -> String? {
+        guard let downloadProgress, downloadProgress.clipID == clip.id else { return nil }
+        var parts: [String] = []
+        if downloadProgress.isResuming {
+            parts.append("Resuming")
+        }
+        parts.append("\(downloadProgress.percent)%")
+        if let chunk = downloadProgress.chunkLabel {
+            parts.append(chunk)
+        }
+        if downloadProgress.progress.fraction >= 0.96 {
+            parts.append("Finishing up…")
+        } else if let eta = downloadProgress.progress.etaSeconds {
+            parts.append(PocketFormatters.eta(eta))
+        } else {
+            parts.append("Estimating time…")
+        }
+        return parts.joined(separator: " · ")
     }
 
     private func continueCard(_ clip: LibraryClip) -> some View {
@@ -901,7 +973,9 @@ struct LibraryView: View {
                                     .font(.caption2.weight(.bold))
                                     .foregroundStyle(Theme.accentText)
                             }
-                            Text(shortDur)
+                            Text(downloadProgress?.clipID == clip.id
+                                 ? "\(downloadProgress?.percent ?? 0)%"
+                                 : shortDur)
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(Theme.textSecondary)
                                 .lineLimit(1)
@@ -1053,6 +1127,8 @@ struct LibraryView: View {
                 if clip.lastPosition > 1 {
                     parts.append("Resume \(PocketFormatters.time(clip.lastPosition))")
                 }
+            } else if let status = downloadStatusText(for: clip) {
+                parts.append(status)
             } else {
                 parts.append(clip.durationSeconds == nil ? "Ready to read · text only" : "Not downloaded")
             }
@@ -1099,7 +1175,13 @@ struct LibraryView: View {
                         .frame(width: 38, height: 38)
                         .overlay(Circle().strokeBorder(isPlayingThis ? Color.clear : Theme.hairline, lineWidth: 0.75))
                     if isBusy {
-                        ProgressView().controlSize(.small).tint(isPlayingThis ? Theme.onAccent : Theme.accentText)
+                        if let downloadProgress, downloadProgress.clipID == clip.id {
+                            Text("\(downloadProgress.percent)%")
+                                .font(.system(size: 9, weight: .bold).monospacedDigit())
+                                .foregroundStyle(Theme.accentText)
+                        } else {
+                            ProgressView().controlSize(.small).tint(isPlayingThis ? Theme.onAccent : Theme.accentText)
+                        }
                     } else if clip.isBook {
                         Image(systemName: "book.fill")
                             .font(.caption.weight(.bold))
@@ -1118,7 +1200,7 @@ struct LibraryView: View {
                 .frame(width: 44, height: 44)
             }
             .buttonStyle(PressableButtonStyle())
-            .disabled(isConverting || (!clip.isBook && !clip.isDownloaded && regeneratingID != nil))
+            .disabled(isConverting || (!clip.isBook && !clip.isDownloaded && (regeneratingID != nil || downloadProgress != nil)))
             .accessibilityLabel(
                 clip.isBook
                     ? "Read \(clip.displayTitle)"
@@ -1137,7 +1219,11 @@ struct LibraryView: View {
                     Text(metaLine)
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(Theme.textSecondary)
-                        .lineLimit(1)
+                        .lineLimit(2)
+                    if let downloadProgress, downloadProgress.clipID == clip.id {
+                        ProgressView(value: min(1, max(0, downloadProgress.progress.fraction)), total: 1)
+                            .tint(accent)
+                    }
                 }
                 .frame(maxWidth: .infinity, minHeight: Theme.minTouchTarget, alignment: .leading)
                 .contentShape(Rectangle())
@@ -1242,9 +1328,14 @@ struct LibraryView: View {
             Button {
                 Task { await regenerate(clip) }
             } label: {
-                Label(regeneratingID == clip.id ? "Downloading…" : "Download audio", systemImage: "arrow.down.circle")
+                Label(
+                    (regeneratingID == clip.id || downloadProgress?.clipID == clip.id)
+                        ? (downloadStatusText(for: clip) ?? "Downloading…")
+                        : "Download audio",
+                    systemImage: "arrow.down.circle"
+                )
             }
-            .disabled(isBusy || regeneratingID != nil)
+            .disabled(isBusy || regeneratingID != nil || downloadProgress != nil)
         }
         if !appState.libraryStore.collections.isEmpty {
             Menu {
@@ -1332,19 +1423,52 @@ struct LibraryView: View {
     }
 
     private func regenerate(_ clip: LibraryClip) async {
-        guard regeneratingID == nil, !clip.isBook else { return }
+        guard regeneratingID == nil, downloadProgress == nil, !clip.isBook else { return }
         errorMessage = nil
         regeneratingID = clip.id
-        defer { regeneratingID = nil }
         let resolved = resolveVoice(for: clip)
+        let checkpointID = GenerationStorage.checkpointIdentity(clipID: clip.id, chapterIndex: nil, text: clip.text)
+        let spoken = SpeechTextNormalizer.normalize(clip.text)
+        let paragraphs = SpeechTextNormalizer.paragraphs(from: spoken)
+        let chunkTotal = max(1, paragraphs.isEmpty ? 1 : paragraphs.count)
+        let isResuming = GenerationCheckpointStore().hasResumableProgress(
+            identity: checkpointID,
+            textHash: GenerationStorage.textHash(SpeechTextNormalizer.normalize(clip.text.trimmingCharacters(in: .whitespacesAndNewlines))),
+            chunkTotal: chunkTotal
+        )
+        appState.libraryStore.beginDownload(clipID: clip.id, isResuming: isResuming)
+        defer {
+            regeneratingID = nil
+            appState.libraryStore.endDownload(clipID: clip.id)
+        }
+        let startSelected = appState.selectedVoice
+        let startVoice = resolved.voice
         do {
-            let synthesis = try await appState.engine.synthesizeLong(text: clip.text, voice: resolved.voice) { _, _ in }
+            let synthesis = try await appState.engine.synthesizeLong(
+                text: clip.text,
+                voice: resolved.voice,
+                progress: { _, _ in },
+                onDetailedProgress: { progress in
+                    appState.libraryStore.updateDownloadProgress(clipID: clip.id, progress: progress)
+                },
+                checkpointID: checkpointID,
+                voiceProvider: {
+                    if appState.selectedVoice != startSelected {
+                        return appState.selectedVoice
+                    }
+                    return startVoice
+                },
+                discardCheckpointOnSuccess: false
+            )
             defer {
                 if !synthesis.fromCache {
                     try? FileManager.default.removeItem(at: synthesis.url)
                 }
             }
             let restored = try await appState.libraryStore.restoreDownloadAsync(clip, wavFileURL: synthesis.url)
+            if restored {
+                appState.engine.discardCheckpoint(identity: checkpointID)
+            }
             if restored && LibraryAudioFormat.preferred == .m4a {
                 try await appState.convertClipToM4A(clip)
             }

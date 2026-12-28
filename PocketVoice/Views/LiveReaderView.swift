@@ -677,7 +677,17 @@ struct LiveReaderView: View {
             installReaderRemoteHandler()
             return
         }
-        reader.start(text: text, title: title, settings: settings, engine: appState.engine)
+        reader.start(
+            text: text,
+            title: title,
+            settings: settings,
+            engine: appState.engine,
+            persistenceIdentity: GenerationStorage.liveReaderIdentity(
+                clipID: appState.liveReaderClipID,
+                chapterIndex: appState.liveReaderChapterIndex,
+                text: text
+            )
+        )
         if resumeSentence > 0 {
             reader.seek(
                 toSentence: min(resumeSentence, max(0, reader.sentences.count - 1)),
