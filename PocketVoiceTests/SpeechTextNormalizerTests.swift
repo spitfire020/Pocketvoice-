@@ -72,4 +72,55 @@ final class SpeechTextNormalizerTests: XCTestCase {
         let threeDecimals = SpeechTextNormalizer.normalize("Rate is ₹100.500 per unit.")
         XCTAssertFalse(threeDecimals.lowercased().contains("100 rupees.500"), threeDecimals)
     }
+
+    func testSkipBoilerplateStripsURLsAndPageNumbers() {
+        let raw = "Read more at (https://example.com/article) or visit https://openai.com today.\nPage 12 of 240\n42\nIn 2026, Chapter 3 begins."
+        let cleaned = SpeechTextNormalizer.normalize(raw, skipBoilerplate: true)
+        XCTAssertFalse(cleaned.contains("https://"), cleaned)
+        XCTAssertFalse(cleaned.contains("Page 12"), cleaned)
+        XCTAssertFalse(cleaned.components(separatedBy: .whitespacesAndNewlines).contains("42"), cleaned)
+        XCTAssertTrue(cleaned.contains("2026"), cleaned)
+        XCTAssertTrue(cleaned.contains("Chapter 3"), cleaned)
+
+        let rawKept = SpeechTextNormalizer.normalize("Visit https://example.com now.", skipBoilerplate: false)
+        XCTAssertTrue(rawKept.contains("https://example.com"), rawKept)
+    }
+
+    func testSkipBoilerplateDropsRepeatedRunningHeaders() {
+        let blocks = [
+            "Acme Annual Report\nFirst section prose sentence.",
+            "Acme Annual Report\nSecond section prose sentence.",
+            "Acme Annual Report\nThird section prose sentence.",
+            "Acme Annual Report\nFourth section prose sentence.",
+        ].joined(separator: "\n\n")
+        let cleaned = SpeechTextNormalizer.normalize(blocks, skipBoilerplate: true)
+        XCTAssertFalse(cleaned.contains("Acme Annual Report"), cleaned)
+        XCTAssertTrue(cleaned.contains("First section prose sentence."), cleaned)
+        XCTAssertTrue(cleaned.contains("Fourth section prose sentence."), cleaned)
+    }
+
+    func testMarkdownExporterSingleAndMultiChapter() {
+        let single = ReaderMarkdownExporter.export(
+            title: "Focus Notes",
+            author: "Jane Doe",
+            sourceURL: "https://example.com/post",
+            bookmarks: [ReaderBookmark(sentenceIndex: 4, snippet: "Keep things simple.")],
+            highlights: [ReaderHighlight(sentenceIndex: 1, snippet: "Clarity wins.", note: "Great opener")]
+        )
+        XCTAssertTrue(single.contains("# Focus Notes"))
+        XCTAssertTrue(single.contains("Author: Jane Doe"))
+        XCTAssertTrue(single.contains("## Highlights"))
+        XCTAssertTrue(single.contains("> Clarity wins."))
+        XCTAssertTrue(single.contains("_Note:_ Great opener"))
+        XCTAssertTrue(single.contains("## Bookmarks"))
+
+        let book = ReaderMarkdownExporter.export(
+            title: "My Book",
+            chapters: [BookChapter(index: 0, title: "Intro", characterCount: 100)],
+            bookmarks: [],
+            highlights: [ReaderHighlight(sentenceIndex: 2, snippet: "Line one.", note: "", chapterIndex: 0)]
+        )
+        XCTAssertTrue(book.contains("## Intro"))
+        XCTAssertTrue(book.contains("> Line one."))
+    }
 }

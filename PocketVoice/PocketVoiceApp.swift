@@ -97,9 +97,9 @@ final class AppState {
         presentLiveReader = true
     }
 
-    func openLibraryBook(_ clip: LibraryClip, chapter: Int? = nil, autoplay: Bool = true) {
+    func openLibraryBook(_ clip: LibraryClip, chapter: Int? = nil, sentence: Int? = nil, autoplay: Bool = true) {
         guard let chapters = clip.chapters, !chapters.isEmpty else {
-            openLibraryClip(clip)
+            openLibraryClip(clip, sentence: sentence)
             return
         }
         let targetIndex = min(max(0, chapter ?? clip.currentChapterIndex ?? 0), chapters.count - 1)
@@ -120,7 +120,7 @@ final class AppState {
             ),
             clipID: clip.id,
             chapterIndex: targetIndex,
-            resumeSentence: chapterMeta.lastSentence,
+            resumeSentence: max(0, sentence ?? chapterMeta.lastSentence),
             resumePaused: !autoplay,
             onSave: { [weak self] fileURL in
                 Task { @MainActor [weak self] in
@@ -390,16 +390,17 @@ final class AppState {
 
     /// Opens a Library clip in LiveReaderView. Shared by Library taps,
     /// Home taps, Play all, CarPlay, and ImportCoordinator.
-    func openLibraryClip(_ clip: LibraryClip) {
+    func openLibraryClip(_ clip: LibraryClip, sentence: Int? = nil) {
         guard !libraryStore.convertingIDs.contains(clip.id) else { return }
         if clip.isBook {
-            openLibraryBook(clip)
+            openLibraryBook(clip, sentence: sentence)
             return
         }
         let resolved = resolveVoice(for: clip)
         let second = PresetVoices.all.first { $0.presetID != resolved.voice.presetID }
             ?? PresetVoices.defaultVoice
         let resumeSentence: Int = {
+            if let sentence { return max(0, sentence) }
             guard clip.lastPosition > 0, let duration = clip.durationSeconds, duration > 0 else { return 0 }
             let sentences = LiveReaderPlayer.sentences(for: clip.text)
             return LiveReaderPlayer.sentenceIndex(
@@ -449,16 +450,30 @@ final class AppState {
         openLibraryClip(first)
     }
 
-    /// After a reader session finishes, open the next queued clip.
+    static let autoAdvanceDefaultsKey = "autoAdvanceUnread"
+
+    /// After a reader session finishes naturally, open the next queued clip,
+    /// or (when `autoAdvanceUnread` is enabled) the next uncompleted item.
     @discardableResult
-    func advanceReaderQueueIfNeeded() -> Bool {
+    func advanceReaderQueueIfNeeded(finishedClipID: UUID? = nil) -> Bool {
         while let nextID = readerQueue.first {
             readerQueue.removeFirst()
             guard let clip = libraryStore.clip(withID: nextID) else { continue }
             openLibraryClip(clip)
             return true
         }
-        return false
+        guard UserDefaults.standard.bool(forKey: Self.autoAdvanceDefaultsKey) else {
+            return false
+        }
+        let candidates = libraryStore.clips.filter { clip in
+            !clip.isCompleted && clip.id != finishedClipID && !libraryStore.convertingIDs.contains(clip.id)
+        }
+        let finishedCollection = finishedClipID.flatMap { libraryStore.clip(withID: $0)?.collectionID }
+        let next = (finishedCollection.flatMap { cid in candidates.first(where: { $0.collectionID == cid }) })
+            ?? candidates.first
+        guard let next else { return false }
+        openLibraryClip(next)
+        return true
     }
 
     static let onboardingSampleTitle = "Welcome to Pocket Reader"
@@ -782,18 +797,54 @@ final class AppState {
     /// Group is not provisioned. The Share Extension copies a marked
     /// payload; we import it once.
     ///
+    /// Non-nil when `UIPasteboard.general.detectPatterns(for: [.probableWebURL])`
+    /// detected a web link that the user has not dismissed yet. Content is NEVER
+    /// read until the user explicitly taps the pill on Home.
+    private(set) var pendingClipboardURLChangeCount: Int?
+    private static let dismissedClipboardURLKey = "dismissedClipboardURLChangeCount"
+
+    func dismissPendingClipboardURL() {
+        if let count = pendingClipboardURLChangeCount {
+            UserDefaults.standard.set(count, forKey: Self.dismissedClipboardURLKey)
+        }
+        pendingClipboardURLChangeCount = nil
+    }
+
+    func importPendingClipboardURL() {
+        let pasteboard = UIPasteboard.general
+        let currentCount = pasteboard.changeCount
+        UserDefaults.standard.set(currentCount, forKey: Self.dismissedClipboardURLKey)
+        pendingClipboardURLChangeCount = nil
+        if let url = pasteboard.url,
+           let scheme = url.scheme?.lowercased(),
+           scheme == "http" || scheme == "https" {
+            importCoordinator.extractURL(url.absoluteString, shared: false)
+            return
+        }
+        if let raw = pasteboard.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty {
+            if let extracted = ArticleExtractor.validatedURL(from: raw) {
+                importCoordinator.extractURL(extracted.absoluteString, shared: false)
+            } else {
+                importCoordinator.request(.url(prefill: raw))
+            }
+        }
+    }
+
     /// Gating, so ordinary activations never raise the iOS paste prompt:
     /// the changeCount guard skips unchanged clipboards, then we check
     /// for the PocketVoice pasteboard type and run pattern detection (`detectPatterns`)
     /// (probable web URL) — neither reads clipboard content. Only a
-    /// recognised PocketVoice share payload is ever read; unrelated
-    /// copies (including copied URLs) are left unread and unprompted.
-    /// Expired payloads are dropped. See `ClipboardSharePayload`.
+    /// recognised PocketVoice share payload is ever read automatically;
+    /// copied web URLs only show a non-reading pill on Home until tapped.
     func consumeClipboardShare() {
         let pasteboard = UIPasteboard.general
         let defaults = UserDefaults.standard
         let lastSeen = defaults.integer(forKey: "lastClipboardChangeCount")
         let changeCount = pasteboard.changeCount
+        if let pendingCount = pendingClipboardURLChangeCount, pendingCount != changeCount {
+            pendingClipboardURLChangeCount = nil
+        }
         guard changeCount != lastSeen, !isCheckingClipboardShare else { return }
         let hasSharePayloadType = pasteboard.contains(
             pasteboardTypes: [ClipboardSharePayload.pasteboardType]
@@ -802,21 +853,12 @@ final class AppState {
         Task { @MainActor [self] in
             var handedOffToRecheck = false
             defer { if !handedOffToRecheck { isCheckingClipboardShare = false } }
-            // Pattern detection inspects without reading content and
-            // without prompting; it distinguishes a copied link from
-            // other unrelated copies, neither of which we read.
-            // `detectPatterns(for:completionHandler:)` is the
-            // DetectionPattern API; the async `detectedPatterns(for:)`
-            // takes DetectedValues keypaths instead.
             let detectedProbableWebURL: Bool = await withCheckedContinuation { continuation in
                 pasteboard.detectPatterns(for: [.probableWebURL]) { result in
                     let matched = (try? result.get()) ?? []
                     continuation.resume(returning: matched.contains(.probableWebURL))
                 }
             }
-            // The clipboard may have changed while detecting; if so,
-            // re-evaluate the new content instead of acting on stale
-            // signals or marking the new copy as seen.
             guard pasteboard.changeCount == changeCount else {
                 handedOffToRecheck = true
                 isCheckingClipboardShare = false
@@ -831,9 +873,18 @@ final class AppState {
             )
             guard decision == .readSharePayload else {
                 defaults.set(changeCount, forKey: "lastClipboardChangeCount")
+                if detectedProbableWebURL {
+                    let dismissed = defaults.integer(forKey: Self.dismissedClipboardURLKey)
+                    if dismissed != changeCount {
+                        pendingClipboardURLChangeCount = changeCount
+                    }
+                } else {
+                    pendingClipboardURLChangeCount = nil
+                }
                 return
             }
             defaults.set(changeCount, forKey: "lastClipboardChangeCount")
+            pendingClipboardURLChangeCount = nil
             let raw = pasteboard.data(forPasteboardType: ClipboardSharePayload.pasteboardType)
                 .flatMap { String(data: $0, encoding: .utf8) }
                 ?? pasteboard.string
