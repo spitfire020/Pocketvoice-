@@ -32,10 +32,21 @@ enum CoverArt {
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
+    private static let imageCache = NSCache<NSString, UIImage>()
+
     static func image(for clip: LibraryClip, under libraryRoot: URL = AppDirectories.library) -> UIImage? {
-        guard let url = coverURL(for: clip, under: libraryRoot),
-              let data = try? Data(contentsOf: url) else { return nil }
-        return UIImage(data: data)
+        guard let url = coverURL(for: clip, under: libraryRoot) else { return nil }
+        let key = url.path as NSString
+        if let cached = imageCache.object(forKey: key) { return cached }
+        guard let data = try? Data(contentsOf: url),
+              let image = UIImage(data: data) else { return nil }
+        imageCache.setObject(image, forKey: key)
+        return image
+    }
+
+    static func invalidateImageCache(for clip: LibraryClip, under libraryRoot: URL = AppDirectories.library) {
+        guard let filename = clip.coverFilename, !filename.isEmpty else { return }
+        imageCache.removeObject(forKey: coverURL(filename: filename, under: libraryRoot).path as NSString)
     }
 
     @discardableResult
@@ -57,12 +68,15 @@ enum CoverArt {
         let filename = "\(clipID.uuidString).\(ext)"
         let destination = dir.appendingPathComponent(filename)
         try data.write(to: destination, options: .atomic)
+        imageCache.removeObject(forKey: destination.path as NSString)
         return filename
     }
 
     static func deleteCover(filename: String?, under libraryRoot: URL = AppDirectories.library) {
         guard let filename, !filename.isEmpty else { return }
-        try? FileManager.default.removeItem(at: coverURL(filename: filename, under: libraryRoot))
+        let url = coverURL(filename: filename, under: libraryRoot)
+        imageCache.removeObject(forKey: url.path as NSString)
+        try? FileManager.default.removeItem(at: url)
     }
 
     static func imageExtension(for data: Data) -> String {

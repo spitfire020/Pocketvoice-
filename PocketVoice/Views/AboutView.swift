@@ -234,7 +234,7 @@ struct AboutView: View {
     @ViewBuilder
     private func appearanceThumbnail(for mode: AppearanceMode) -> some View {
         let cream = Color(red: 250/255, green: 246/255, blue: 239/255)
-        let charcoal = Color(red: 22/255, green: 20/255, blue: 17/255)
+        let charcoal = Color(red: 23/255, green: 21/255, blue: 18/255)
         let ink = Color(red: 28/255, green: 25/255, blue: 23/255)
         let creamInk = Color(red: 245/255, green: 239/255, blue: 230/255)
         let amber = Color(red: 217/255, green: 119/255, blue: 6/255)
@@ -268,7 +268,7 @@ struct AboutView: View {
     private func textureSwatch(for mode: PaperTextureMode) -> some View {
         let isDark = colorScheme == .dark
         let base = isDark
-            ? Color(red: 26/255, green: 23/255, blue: 20/255)
+            ? Color(red: 23/255, green: 21/255, blue: 18/255)
             : Color(red: 250/255, green: 246/255, blue: 239/255)
         return ZStack {
             base

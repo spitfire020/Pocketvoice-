@@ -79,8 +79,8 @@ struct ReaderAppearance: Equatable {
 
     /// Base point size before Dynamic Type scaling (16...30).
     var fontSize: Double = 20
-    /// Line-height factor (1.1...2.0); 1.32 matches the pre-Sprint-B look.
-    var lineSpacingFactor: Double = 1.32
+    /// Line-height factor (1.1...2.0); 1.38 is the long-read default.
+    var lineSpacingFactor: Double = 1.38
     var fontDesign: FontDesign = .serif
     var theme: ReaderTheme = .system
     var highlightMode: HighlightMode = .word
@@ -93,7 +93,7 @@ struct ReaderAppearance: Equatable {
         var copy = self
         copy.fontSize = fontSize.isFinite ? min(30, max(16, fontSize)) : 20
         copy.lineSpacingFactor = lineSpacingFactor.isFinite
-            ? min(2.0, max(1.1, lineSpacingFactor)) : 1.32
+            ? min(2.0, max(1.1, lineSpacingFactor)) : 1.38
         copy.sideMargin = sideMargin.isFinite ? min(48, max(12, sideMargin)) : 24
         return copy
     }

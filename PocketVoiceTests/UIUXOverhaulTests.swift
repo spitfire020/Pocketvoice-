@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 import UIKit
 @testable import PocketVoice
@@ -154,16 +155,21 @@ final class UIUXOverhaulTests: XCTestCase {
             highlightsReloaded.highlight(documentID: "book-1", sentenceIndex: 4, chapterIndex: 1)?.note,
             "Exam quote"
         )
+        XCTAssertEqual(highlightsReloaded.highlights(for: "book-1").count, 1)
+        highlightsReloaded.remove(documentID: "book-1", highlightID: saved.id)
+        XCTAssertTrue(highlightsReloaded.highlights(for: "book-1").isEmpty)
     }
 
     func testReaderAppearancePersistsMarginsAndDyslexiaFont() throws {
         var appearance = ReaderAppearance()
+        XCTAssertEqual(appearance.lineSpacingFactor, 1.38)
         appearance.sideMargin = 36
         appearance.fontDesign = .dyslexia
         let decoded = try XCTUnwrap(ReaderAppearance(rawValue: appearance.rawValue))
         XCTAssertEqual(decoded.sideMargin, 36)
         XCTAssertEqual(decoded.fontDesign, .dyslexia)
         XCTAssertEqual(decoded.clamped.sideMargin, 36)
+        XCTAssertEqual(decoded.lineSpacingFactor, 1.38)
 
         let legacy = """
         {"fontSize":20,"lineSpacingFactor":1.32,"fontDesign":"serif","theme":"system","highlightMode":"word","dimPlayedSentences":true}
@@ -239,6 +245,17 @@ final class UIUXOverhaulTests: XCTestCase {
     func testReadingTimeLabelUsesMinutesRatherThanRawCharacters() {
         XCTAssertEqual(CoverArt.readingTimeLabel(characterCount: 200), "Less than a minute")
         XCTAssertEqual(CoverArt.readingTimeLabel(characterCount: 14 * 60 * 5), "5 min read")
+    }
+
+    func testOnboardingSampleCopyIsLongEnoughToRead() {
+        XCTAssertFalse(AppState.onboardingSampleTitle.isEmpty)
+        XCTAssertGreaterThan(AppState.onboardingSampleText.split(separator: " ").count, 20)
+    }
+
+    func testWidgetPaletteMatchesPaperReaderCanvas() {
+        XCTAssertEqual(WidgetPalette.canvas(for: .light), Color(red: 250 / 255, green: 246 / 255, blue: 239 / 255))
+        XCTAssertEqual(WidgetPalette.canvas(for: .dark), Color(red: 23 / 255, green: 21 / 255, blue: 18 / 255))
+        XCTAssertEqual(WidgetPalette.muted(for: .light), Color(red: 107 / 255, green: 100 / 255, blue: 94 / 255))
     }
 
     // MARK: - App Intent

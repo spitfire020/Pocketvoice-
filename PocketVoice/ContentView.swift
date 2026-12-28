@@ -40,7 +40,6 @@ struct ContentView: View {
                     lastNonSettingsTab = tab
                 }
             }
-            .sheet(isPresented: playerPresentationBinding) { playerSheetContent }
             .sheet(isPresented: settingsPresentationBinding) { settingsSheetContent }
             // One cover only: two fullScreenCover modifiers on the same
             // view conflict in SwiftUI presentation. Onboarding and the
@@ -71,13 +70,6 @@ struct ContentView: View {
     // type-checks as its own expression instead of one long modifier
     // chain (the inline `Binding(get:set:)` closures plus cover content
     // in a single chain are a classic type-checker timeout / exit 65).
-
-    private var playerPresentationBinding: Binding<Bool> {
-        Binding(
-            get: { appState.presentPlayer },
-            set: { appState.presentPlayer = $0 }
-        )
-    }
 
     private var settingsPresentationBinding: Binding<Bool> {
         Binding(
@@ -121,12 +113,6 @@ struct ContentView: View {
         )
     }
 
-    private var playerSheetContent: some View {
-        PlayerView()
-            .environment(appState)
-            .presentationBackground(Theme.backgroundColor)
-    }
-
     private var settingsSheetContent: some View {
         AboutView(isSheet: true)
             .environment(appState)
@@ -152,6 +138,7 @@ struct ContentView: View {
                 }
             )
             .environment(appState)
+            .id(appState.liveReaderClipID?.uuidString ?? appState.liveReaderTitle)
             .navigationTransition(.zoom(sourceID: "playback", in: playbackZoom))
         }
     }
@@ -160,6 +147,11 @@ struct ContentView: View {
         OnboardingView {
             hasSeenOnboarding = true
             appState.importCoordinator.flushPendingAfterOnboarding()
+            if !appState.presentLiveReader,
+               appState.importCoordinator.activeSheet == nil,
+               !appState.importCoordinator.isWorking {
+                appState.openOnboardingSample()
+            }
         }
         .environment(appState)
     }
@@ -246,13 +238,7 @@ struct ContentView: View {
     }
 
     private func openNowPlaying() {
-        if appState.hasLiveReaderSession {
-            appState.presentLiveReader = true
-        } else if appState.player.playingKey != nil {
-            appState.switchPlayerToLiveReader()
-        } else if appState.liveStream.isActive {
-            appState.importCoordinator.request(.write)
-        }
+        appState.openNowPlayingInReader()
     }
 }
 
@@ -273,13 +259,7 @@ private struct NowPlayingBarInset: ViewModifier {
             .safeAreaInset(edge: .bottom) {
                 if hasActiveAudio && !appState.presentLiveReader && !isKeyboardVisible {
                     NowPlayingBar(onOpen: {
-                        if appState.hasLiveReaderSession {
-                            appState.presentLiveReader = true
-                        } else if appState.player.playingKey != nil {
-                            appState.switchPlayerToLiveReader()
-                        } else if appState.liveStream.isActive {
-                            appState.importCoordinator.request(.write)
-                        }
+                        appState.openNowPlayingInReader()
                     })
                     .matchedTransitionSource(id: "playback", in: playbackZoom)
                     .padding(.horizontal, 12)
@@ -496,6 +476,15 @@ struct FloatingTabBar: View {
         Item(tab: .voices, title: "Voices", icon: "waveform"),
     ]
 
+    private func tabIcon(_ icon: String, selected: Bool) -> String {
+        guard selected else { return icon }
+        switch icon {
+        case "house": return "house.fill"
+        case "books.vertical": return "books.vertical.fill"
+        default: return icon
+        }
+    }
+
     private func isSelected(_ tab: AppTab) -> Bool {
         switch appState.selectedTab {
         case .stats, .about: return tab == .home
@@ -512,8 +501,8 @@ struct FloatingTabBar: View {
                     appState.selectedTab = item.tab
                 } label: {
                     VStack(spacing: 3) {
-                        Image(systemName: item.icon)
-                            .font(.system(size: 21, weight: selected ? .semibold : .regular))
+                        Image(systemName: tabIcon(item.icon, selected: selected))
+                            .font(.title3.weight(selected ? .semibold : .regular))
                         Text(item.title)
                             .font(.caption2.weight(selected ? .semibold : .regular))
                             .lineLimit(1)
@@ -563,6 +552,10 @@ struct HomeView: View {
 
     private var continueClip: LibraryClip? {
         CoverArt.homeContinueClip(from: appState.libraryStore.clips)
+    }
+
+    private var continueShelfClips: [LibraryClip] {
+        CoverArt.continueClips(from: appState.libraryStore.clips)
     }
 
     private var continueHeroCover: UIImage? {
@@ -616,6 +609,15 @@ struct HomeView: View {
                         ModelStatusView()
                         if hasContinueSource {
                             continueListeningHero
+                            if continueShelfClips.count > 1 {
+                                ContinueCoverShelf(
+                                    clips: continueShelfClips,
+                                    downloadClipID: appState.libraryStore.downloadProgress?.clipID,
+                                    downloadPercent: appState.libraryStore.downloadProgress?.percent
+                                ) { clip in
+                                    openClip(clip)
+                                }
+                            }
                             quickAddCard(isHero: false)
                         } else {
                             quickAddCard(isHero: true)
@@ -623,7 +625,7 @@ struct HomeView: View {
                                 safariTipBanner
                             }
                         }
-                        if !appState.player.queue.isEmpty {
+                        if !appState.readerQueue.isEmpty || !appState.player.queue.isEmpty {
                             upNextCard
                         }
                         if !recentClips.isEmpty {
@@ -677,17 +679,7 @@ struct HomeView: View {
             if hasContinueSource {
                 narratorPill
             }
-            Button { appState.presentSettings = true } label: {
-                Image(systemName: "gearshape")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Theme.textPrimary)
-                    .frame(width: 40, height: 40)
-                    .background(Theme.surfaceColor, in: Circle())
-                    .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
-                    .contentShape(Circle())
-            }
-            .buttonStyle(PressableButtonStyle())
-            .accessibilityLabel("Settings")
+            SettingsGearButton { appState.presentSettings = true }
         }
     }
 
@@ -851,24 +843,64 @@ struct HomeView: View {
     // MARK: - Up Next Queue
 
     private var upNextCard: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let readerItems = appState.readerQueue.compactMap { appState.libraryStore.clip(withID: $0) }
+        let total = readerItems.count + appState.player.queue.count
+        return VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("UP NEXT · \(appState.player.queue.count)")
+                Text("UP NEXT · \(total)")
                     .font(.caption2.weight(.bold)).tracking(1.1)
                     .foregroundStyle(Theme.textSecondary)
                 Spacer()
                 Button("Clear") {
+                    appState.readerQueue = []
                     appState.player.clearQueue()
                 }
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(Theme.accentText)
             }
             .padding(.horizontal, 2)
+            ForEach(readerItems.prefix(3)) { clip in
+                HStack(spacing: 10) {
+                    Button {
+                        appState.readerQueue.removeAll { $0 == clip.id }
+                        appState.openLibraryClip(clip)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(clip.displayTitle)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Theme.textPrimary)
+                                .lineLimit(1)
+                            Text(clip.voiceName)
+                                .font(.caption2)
+                                .foregroundStyle(Theme.textSecondary)
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        appState.readerQueue.removeAll { $0 == clip.id }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Theme.textSecondary)
+                            .frame(width: 30, height: 30)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Remove \(clip.displayTitle) from Up Next")
+                }
+                .padding(.vertical, 6)
+                .overlay(alignment: .bottom) {
+                    Divider().overlay(Theme.hairline)
+                }
+            }
             ForEach(appState.player.queue.prefix(3)) { item in
                 HStack(spacing: 10) {
                     Button {
                         appState.player.jumpToQueueItem(item)
-                        appState.presentPlayer = true
+                        appState.openNowPlayingInReader()
                     } label: {
                         VStack(alignment: .leading, spacing: 1) {
                             Text(item.title)
@@ -1055,19 +1087,31 @@ struct HomeView: View {
                         d > 0 ? min(1, max(0, clip.lastPosition / d)) : nil
                     }
                     Button { openClip(clip) } label: {
-                        GeometryReader { geo in
-                            BookCoverArtwork(
-                                title: clip.displayTitle,
-                                badge: BookCoverArtwork.sourceBadge(sourceURL: clip.sourceURL, isDownloaded: clip.isDownloaded),
-                                durationLabel: dur,
-                                width: geo.size.width,
-                                height: 112,
-                                cornerRadius: 12,
-                                progress: frac,
-                                image: CoverArt.image(for: clip)
-                            )
+                        VStack(alignment: .leading, spacing: 6) {
+                            GeometryReader { geo in
+                                BookCoverArtwork(
+                                    title: clip.displayTitle,
+                                    badge: BookCoverArtwork.sourceBadge(sourceURL: clip.sourceURL, isDownloaded: clip.isDownloaded),
+                                    durationLabel: dur,
+                                    width: geo.size.width,
+                                    height: 132,
+                                    cornerRadius: 12,
+                                    progress: frac,
+                                    image: CoverArt.image(for: clip)
+                                )
+                            }
+                            .frame(height: 132)
+                            Text(clip.displayTitle)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Theme.textPrimary)
+                                .lineLimit(2)
+                            if let author = clip.author, !author.isEmpty {
+                                Text(author)
+                                    .font(.caption2)
+                                    .foregroundStyle(Theme.textSecondary)
+                                    .lineLimit(1)
+                            }
                         }
-                        .frame(height: 112)
                     }
                     .buttonStyle(PressableButtonStyle())
                     .accessibilityLabel("\(clip.displayTitle), \(clip.voiceName)")
@@ -1308,7 +1352,7 @@ struct StatsView: View {
                         .rotationEffect(.degrees(-90))
                     VStack(spacing: 0) {
                         Text("\(streak)")
-                            .font(.system(size: 26, weight: .semibold, design: .serif))
+                            .font(.system(.title2, design: .serif).weight(.semibold))
                             .foregroundStyle(Theme.textPrimary)
                         Text(streak == 1 ? "day" : "days")
                             .font(.caption2)
@@ -1355,7 +1399,7 @@ struct StatsView: View {
                 .foregroundStyle(Theme.accentText)
             HStack(alignment: .lastTextBaseline, spacing: 3) {
                 Text(value)
-                    .font(.system(size: 28, weight: .semibold, design: .serif).monospacedDigit())
+                    .font(.system(.title, design: .serif).weight(.semibold).monospacedDigit())
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)

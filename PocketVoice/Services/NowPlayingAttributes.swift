@@ -41,6 +41,34 @@ enum WidgetPalette {
     static var appGroupID: String? { AppGroupResolver.resolvedID }
     static let defaultsKey = "studioPalette"
 
+    /// Shared Paper Reader tokens for widgets, Live Activities, and the
+    /// Share Extension. Values match `Theme` in DesignSystem.swift.
+    static func canvas(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 23 / 255, green: 21 / 255, blue: 18 / 255)     // #171512
+            : Color(red: 250 / 255, green: 246 / 255, blue: 239 / 255)  // #FAF6EF
+    }
+    static func card(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 34 / 255, green: 31 / 255, blue: 27 / 255)     // #221F1B
+            : Color.white
+    }
+    static func ink(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 245 / 255, green: 239 / 255, blue: 230 / 255)  // #F5EFE6
+            : Color(red: 28 / 255, green: 25 / 255, blue: 23 / 255)     // #1C1917
+    }
+    static func muted(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 168 / 255, green: 162 / 255, blue: 158 / 255)  // #A8A29E
+            : Color(red: 107 / 255, green: 100 / 255, blue: 94 / 255)   // #6B645E
+    }
+    static func onAccent(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 23 / 255, green: 21 / 255, blue: 18 / 255)
+            : Color(red: 28 / 255, green: 25 / 255, blue: 23 / 255)
+    }
+
     /// Paper Reader amber — the single accent, for playing/interactive states.
     static func accentColor(for scheme: ColorScheme = .dark) -> Color {
         scheme == .dark

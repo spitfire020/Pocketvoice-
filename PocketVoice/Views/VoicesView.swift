@@ -129,17 +129,7 @@ struct VoicesView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(compareMode ? "Exit voice compare" : "Compare two voices")
             }
-            Button { appState.presentSettings = true } label: {
-                Image(systemName: "gearshape")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Theme.textPrimary)
-                    .frame(width: 40, height: 40)
-                    .background(Theme.surfaceColor, in: Circle())
-                    .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
-                    .contentShape(Circle())
-            }
-            .buttonStyle(PressableButtonStyle())
-            .accessibilityLabel("Settings")
+            SettingsGearButton { appState.presentSettings = true }
         }
     }
 
@@ -155,7 +145,7 @@ struct VoicesView: View {
                 VoiceAvatar(name: active.name, size: 42, isCloned: active.isCloned)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("ACTIVE NARRATOR")
-                        .font(.system(size: 9.5, weight: .bold)).tracking(0.8)
+                        .font(.caption2.weight(.bold)).tracking(0.8)
                         .foregroundStyle(Theme.accentText)
                         .lineLimit(1)
                     Text(active.name)
