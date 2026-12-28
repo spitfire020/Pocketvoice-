@@ -221,6 +221,16 @@ final class UIUXOverhaulTests: XCTestCase {
         )
         let shelf = CoverArt.continueClips(from: [book, article, audio, untouched])
         XCTAssertEqual(Set(shelf.map(\.id)), Set([book.id, article.id, audio.id]))
+        let unreadTextOnly = LibraryClip(
+            id: UUID(),
+            text: "Never opened",
+            voiceName: "Alba",
+            filename: "d.wav",
+            createdAt: Date(),
+            isDownloaded: false,
+            lastPosition: 0
+        )
+        XCTAssertFalse(CoverArt.continueClips(from: [unreadTextOnly]).contains(where: { $0.id == unreadTextOnly.id }))
         XCTAssertEqual(CoverArt.homeContinueClip(from: [untouched, book])?.id, book.id)
         XCTAssertTrue(book.isBookInProgress)
         XCTAssertFalse(untouched.isClipInProgress)

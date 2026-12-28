@@ -331,7 +331,9 @@ final class LiveReaderPlayer {
     // MARK: - Lifecycle
 
     func start(text: String, title: String, settings: LiveReaderSettings, engine: TTSEngine) {
+        let preservedChapter = chapterContext
         stop(deactivateSession: false)
+        chapterContext = preservedChapter
         self.engine = engine
         self.sessionText = text
         self.title = title
@@ -368,7 +370,9 @@ final class LiveReaderPlayer {
         startAt: Double = 0,
         autoplay: Bool = true
     ) {
+        let preservedChapter = chapterContext
         stop(deactivateSession: false)
+        chapterContext = preservedChapter
         self.sessionText = text
         self.title = title
         self.settings = settings
@@ -395,6 +399,8 @@ final class LiveReaderPlayer {
             seekOffline(toTime: clampedStart, autoplay: autoplay)
         } catch {
             isOfflinePlayback = false
+            sentences = []
+            states = [:]
             errorMessage = "Couldn't play saved audio: \(error.localizedDescription)"
         }
     }
@@ -613,6 +619,7 @@ final class LiveReaderPlayer {
         sleepStopAtSentence = nil
         if restoreVolume {
             audioEngine?.mainMixerNode.outputVolume = 1
+            offlinePlayer?.volume = 1
         }
     }
 
@@ -620,6 +627,9 @@ final class LiveReaderPlayer {
         let volume = ReaderSleepFade.volume(endsAt: sleepTimerEndsAt)
         if let mixer = audioEngine?.mainMixerNode, mixer.outputVolume != volume {
             mixer.outputVolume = volume
+        }
+        if let offlinePlayer, offlinePlayer.volume != volume {
+            offlinePlayer.volume = volume
         }
     }
 

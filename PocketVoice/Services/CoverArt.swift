@@ -174,7 +174,7 @@ enum CoverArt {
             if clip.isClipInProgress { return true }
             // Text-only imports the user has opened (sentence resume lives
             // on last-document keys; a non-zero chapter/sentence still counts).
-            if !clip.isDownloaded, !clip.isClipFinished { return true }
+            if !clip.isDownloaded, clip.lastPosition > 0 { return true }
             return false
         }
     }
@@ -479,11 +479,11 @@ private enum CoverZipParser {
         let destCount = min(max(expectedSize, 1), maxOutputBytes)
         var output = Data(count: destCount)
         var stream = z_stream()
-        let initStatus = inflateInit2_(&stream, -MAX_WBITS, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size))
+        let initStatus = zlib.inflateInit2_(&stream, -MAX_WBITS, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size))
         guard initStatus == Z_OK else {
             throw DocumentImporter.ImportError.unreadable("couldn't start EPUB decompressor")
         }
-        defer { inflateEnd(&stream) }
+        defer { zlib.inflateEnd(&stream) }
         let result: Int32 = data.withUnsafeBytes { src in
             output.withUnsafeMutableBytes { dst in
                 stream.next_in = UnsafeMutablePointer<Bytef>(mutating: src.bindMemory(to: Bytef.self).baseAddress)

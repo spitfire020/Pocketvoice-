@@ -248,6 +248,13 @@ struct LiveReaderView: View {
                         appState.clearLastDocument()
                     }
                 } else {
+                    if let clipID = bookClipID {
+                        appState.libraryStore.updatePosition(
+                            clipID: clipID,
+                            position: 0,
+                            completed: true
+                        )
+                    }
                     appState.clearLastDocument()
                 }
             }
@@ -661,6 +668,13 @@ struct LiveReaderView: View {
                 startAt: startAt,
                 autoplay: autoplay
             )
+            if resumeSentence > 0, reader.currentIndex != resumeSentence {
+                reader.seek(
+                    toSentence: min(resumeSentence, max(0, reader.sentences.count - 1)),
+                    autoplay: autoplay
+                )
+            }
+            installReaderRemoteHandler()
             return
         }
         reader.start(text: text, title: title, settings: settings, engine: appState.engine)
@@ -671,6 +685,14 @@ struct LiveReaderView: View {
             )
         } else if !autoplay {
             reader.pause()
+        }
+        installReaderRemoteHandler()
+    }
+
+    private func installReaderRemoteHandler() {
+        let readerRef = reader
+        appState.player.readerRemoteHandler = { action in
+            readerRef.handleRemoteCommand(action)
         }
     }
 
@@ -792,6 +814,11 @@ struct LiveReaderView: View {
                 clipID: bookClipID,
                 chapterIndex: currentChapterIndex,
                 sentence: index
+            )
+        } else if let clipID = bookClipID, reader.isOfflinePlayback {
+            appState.libraryStore.updatePosition(
+                clipID: clipID,
+                position: reader.elapsedDuration
             )
         }
         if hapticTicks && reader.isPlaying {
@@ -1073,7 +1100,7 @@ struct LiveReaderView: View {
 
     private var statusLine: String {
         if reader.errorMessage != nil { return "Something went wrong — see below" }
-        if !appState.engine.isReady {
+        if !appState.engine.isReady && !reader.isOfflinePlayback {
             return modelDownloadStatus
         }
         if reader.isFinished { return "Finished · \(reader.sentences.count) sentences" }

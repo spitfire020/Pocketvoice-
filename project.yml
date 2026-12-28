@@ -48,6 +48,8 @@ targets:
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         NSSupportsLiveActivities: true
+        UIAppFonts:
+          - OpenDyslexic-Regular.otf
         UIBackgroundModes:
           - audio
         NSCameraUsageDescription: Pocket Reader scans pages with the camera and reads them aloud on this device. Scans never leave your phone.
