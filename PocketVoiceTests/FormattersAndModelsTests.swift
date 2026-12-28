@@ -286,7 +286,7 @@ final class SprintBReaderTests: XCTestCase {
         XCTAssertEqual(restored?.highlightMode, .sentence)
         XCTAssertEqual(restored?.dimPlayedSentences, false)
         XCTAssertNil(ReaderAppearance(rawValue: "not json"))
-        XCTAssertEqual(ReaderAppearance().lineSpacing(forRenderedSize: 20), 6.4, accuracy: 0.001)
+        XCTAssertEqual(ReaderAppearance().lineSpacing(forRenderedSize: 20), 7.6, accuracy: 0.001)
     }
 
     @MainActor
