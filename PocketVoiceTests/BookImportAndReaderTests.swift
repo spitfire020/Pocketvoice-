@@ -174,6 +174,9 @@ final class BookImportAndReaderTests: XCTestCase {
         XCTAssertEqual(book.sourceKind, .epub)
         XCTAssertEqual(book.chapters.count, 3)
         XCTAssertEqual(book.chapters.map(\.title), ["Arrival", "Journey", "Return"])
+        XCTAssertTrue(book.chapters[0].text.contains("# Arrival"))
+        XCTAssertTrue(book.chapters[1].text.contains("# Journey"))
+        XCTAssertTrue(book.chapters[2].text.contains("# Return"))
         let totalChars = book.chapters.reduce(0) { $0 + $1.text.count }
         XCTAssertGreaterThan(totalChars, 60_000)
 
