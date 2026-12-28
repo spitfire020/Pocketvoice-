@@ -1009,19 +1009,17 @@ final class LibraryStore {
                     index: index,
                     title: chapter.title,
                     characterCount: chapter.text.count,
-                    needsOCR: chapter.needsOCR,
-                    sourceRef: chapter.sourceRef
+                    sourceRef: chapter.sourceRef,
+                    needsOCR: chapter.needsOCR
                 )
             }
-            let previewSource = nonEmpty.first(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?.text
-                ?? (resolvedTitle ?? "Book")
-            let preview = String(previewSource.prefix(Self.bookPreviewCharacters))
+            let preview = Self.bookPreviewText(from: chapters)
             let clip = LibraryClip(
                 id: clipID,
-                text: preview,
+                text: preview.isEmpty ? (resolvedTitle ?? "Book") : preview,
                 voiceName: voice.name,
-                voiceID: voice.isPreset ? nil : voice.id,
-                voicePresetID: voice.isPreset ? voice.presetIdentifier : nil,
+                voiceID: voice.isCloned ? voice.id : nil,
+                voicePresetID: voice.presetID,
                 filename: "",
                 createdAt: Date(),
                 sourceURL: resolvedSource,
