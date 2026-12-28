@@ -651,11 +651,15 @@ enum ReaderPronunciation {
     }
 }
 
-// MARK: - Sleep timer fade
+// MARK: - Sleep timer fade & pacing ramp
 
 enum ReaderSleepFade {
     /// Seconds over which volume fades to silence before pausing.
     static let fadeDuration: TimeInterval = 30
+    /// Seconds over which playback speed gently slows before pausing.
+    static let speedRampDuration: TimeInterval = 60
+    /// Lowest multiplier applied by the sleep-timer speed ramp.
+    static let minSpeedMultiplier: Float = 0.85
 
     /// Output volume (0...1) for a sleep timer ending at `endsAt`.
     /// Full volume until the fade window, then linear to 0 at the end.
@@ -665,6 +669,208 @@ enum ReaderSleepFade {
         if remaining >= fadeDuration { return 1 }
         if remaining <= 0 { return 0 }
         return Float(remaining / fadeDuration)
+    }
+
+    /// Smooth speed multiplier (`0.85...1.0`) over the final 60 seconds.
+    static func speedMultiplier(
+        endsAt: Date?,
+        now: Date = Date(),
+        enabled: Bool = true
+    ) -> Float {
+        guard enabled, let endsAt else { return 1 }
+        let remaining = endsAt.timeIntervalSince(now)
+        if remaining >= speedRampDuration { return 1 }
+        if remaining <= 0 { return minSpeedMultiplier }
+        let fraction = Float(remaining / speedRampDuration)
+        return minSpeedMultiplier + (1 - minSpeedMultiplier) * fraction
+    }
+
+    /// Effective rate after applying the gentle sleep-timer ramp-down.
+    /// Never speeds up playback and floors ramped rates at `0.75×` (unless `baseRate < 0.75`).
+    static func effectiveRate(
+        baseRate: Float,
+        endsAt: Date?,
+        now: Date = Date(),
+        enabled: Bool = true
+    ) -> Float {
+        let multiplier = speedMultiplier(endsAt: endsAt, now: now, enabled: enabled)
+        guard multiplier < 0.999 else { return baseRate }
+        return min(baseRate, max(0.75, baseRate * multiplier))
+    }
+}
+
+// MARK: - Prosody & pause controls
+
+enum ReaderProsodyPreset: String, CaseIterable, Identifiable, Sendable {
+    case tight
+    case natural
+    case relaxed
+    case custom
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .tight: return "Tight"
+        case .natural: return "Natural"
+        case .relaxed: return "Relaxed"
+        case .custom: return "Custom"
+        }
+    }
+
+    static var selectableCases: [ReaderProsodyPreset] {
+        [.tight, .natural, .relaxed]
+    }
+}
+
+struct ReaderProsodySettings: Codable, Equatable, Sendable {
+    static let defaultsKey = "readerProsodySettings"
+    static let sleepSpeedRampDefaultsKey = "sleepTimerSpeedRampEnabled"
+
+    /// Pause between adjacent sentences within the same paragraph (`0.0...0.8s`).
+    var sentenceGapSeconds: Double
+    /// Pause between paragraphs (`0.15...1.5s`).
+    var paragraphGapSeconds: Double
+    /// Pause when auto-advancing between chapters (`0.5...2.5s`).
+    var chapterGapSeconds: Double
+
+    static let tight = ReaderProsodySettings(
+        sentenceGapSeconds: 0.05,
+        paragraphGapSeconds: 0.20,
+        chapterGapSeconds: 0.60
+    )
+
+    static let natural = ReaderProsodySettings(
+        sentenceGapSeconds: 0.15,
+        paragraphGapSeconds: 0.32,
+        chapterGapSeconds: 1.00
+    )
+
+    static let relaxed = ReaderProsodySettings(
+        sentenceGapSeconds: 0.35,
+        paragraphGapSeconds: 0.65,
+        chapterGapSeconds: 1.60
+    )
+
+    init(
+        sentenceGapSeconds: Double = 0.15,
+        paragraphGapSeconds: Double = 0.32,
+        chapterGapSeconds: Double = 1.00
+    ) {
+        self.sentenceGapSeconds = min(0.8, max(0.0, sentenceGapSeconds))
+        self.paragraphGapSeconds = min(1.5, max(0.15, paragraphGapSeconds))
+        self.chapterGapSeconds = min(2.5, max(0.5, chapterGapSeconds))
+    }
+
+    var preset: ReaderProsodyPreset {
+        if matches(.tight) { return .tight }
+        if matches(.natural) { return .natural }
+        if matches(.relaxed) { return .relaxed }
+        return .custom
+    }
+
+    private func matches(_ other: ReaderProsodySettings) -> Bool {
+        abs(sentenceGapSeconds - other.sentenceGapSeconds) < 0.015
+            && abs(paragraphGapSeconds - other.paragraphGapSeconds) < 0.015
+            && abs(chapterGapSeconds - other.chapterGapSeconds) < 0.015
+    }
+
+    /// Number of 80 ms synthesis frames inserted between paragraphs in `TTSEngine.synthesizeLong`.
+    var paragraphPauseFrames: Int {
+        max(1, Int((paragraphGapSeconds / 0.08).rounded()))
+    }
+
+    static func settings(for preset: ReaderProsodyPreset) -> ReaderProsodySettings {
+        switch preset {
+        case .tight: return .tight
+        case .natural, .custom: return .natural
+        case .relaxed: return .relaxed
+        }
+    }
+
+    static func load(defaults: UserDefaults = .standard) -> ReaderProsodySettings {
+        guard let data = defaults.data(forKey: defaultsKey),
+              let decoded = try? JSONDecoder().decode(ReaderProsodySettings.self, from: data) else {
+            return .natural
+        }
+        return ReaderProsodySettings(
+            sentenceGapSeconds: decoded.sentenceGapSeconds,
+            paragraphGapSeconds: decoded.paragraphGapSeconds,
+            chapterGapSeconds: decoded.chapterGapSeconds
+        )
+    }
+
+    func save(defaults: UserDefaults = .standard) {
+        if let data = try? JSONEncoder().encode(self) {
+            defaults.set(data, forKey: Self.defaultsKey)
+        }
+    }
+
+    static var preferred: ReaderProsodySettings {
+        load(defaults: .standard)
+    }
+
+    static func isSleepSpeedRampEnabled(defaults: UserDefaults = .standard) -> Bool {
+        if defaults.object(forKey: sleepSpeedRampDefaultsKey) == nil { return true }
+        return defaults.bool(forKey: sleepSpeedRampDefaultsKey)
+    }
+}
+
+// MARK: - Voice & speed precedence resolver
+
+enum LibraryVoiceResolver {
+    /// Precedence: explicit clip override -> collection default -> stored clip voice -> fallback.
+    static func resolveVoice(
+        for clip: LibraryClip,
+        collection: LibraryCollection?,
+        presetVoices: [VoiceProfile],
+        clonedVoices: [VoiceProfile],
+        fallback: VoiceProfile = PresetVoices.defaultVoice
+    ) -> (voice: VoiceProfile, usedFallback: Bool) {
+        func lookup(presetID: String?, voiceID: UUID?, voiceName: String?) -> VoiceProfile? {
+            if let presetID,
+               let preset = presetVoices.first(where: { $0.presetID == presetID }) {
+                return preset
+            }
+            if let voiceID,
+               let cloned = clonedVoices.first(where: { $0.id == voiceID }) {
+                return cloned
+            }
+            if voiceID == nil && presetID == nil,
+               let voiceName,
+               let match = (presetVoices + clonedVoices).first(where: { $0.name == voiceName }) {
+                return match
+            }
+            return nil
+        }
+
+        if clip.hasCustomVoice,
+           let custom = lookup(presetID: clip.voicePresetID, voiceID: clip.voiceID, voiceName: clip.voiceName) {
+            return (custom, false)
+        }
+        if let collection,
+           (collection.preferredVoicePresetID != nil || collection.preferredVoiceID != nil),
+           let collectionVoice = lookup(
+               presetID: collection.preferredVoicePresetID,
+               voiceID: collection.preferredVoiceID,
+               voiceName: collection.preferredVoiceName
+           ) {
+            return (collectionVoice, false)
+        }
+        if let stored = lookup(presetID: clip.voicePresetID, voiceID: clip.voiceID, voiceName: clip.voiceName) {
+            return (stored, false)
+        }
+        return (fallback, true)
+    }
+
+    /// Precedence: clip preferredRate -> collection preferredRate -> fallback (default 1.0×).
+    static func resolveRate(
+        for clip: LibraryClip,
+        collection: LibraryCollection?,
+        fallback: Float = 1.0
+    ) -> Float {
+        let raw = clip.preferredRate ?? collection?.preferredRate ?? fallback
+        return raw.isFinite ? min(4.0, max(0.5, raw)) : fallback
     }
 }
 

@@ -37,6 +37,7 @@ struct AboutView: View {
     @State private var iCloudSyncing = false
     @State private var iCloudContainerURL: URL?
     @State private var iCloudChecked = false
+    @State private var prosodyVersion = 0
 
     private static let autoCopyKey = "autoCopySharedText"
 
@@ -559,6 +560,26 @@ struct AboutView: View {
                 }
                 .tint(accent)
                 .padding(.vertical, 10)
+
+                Divider().overlay(Theme.hairline)
+
+                // Pacing & pauses preset
+                let _ = prosodyVersion
+                let currentProsody = ReaderProsodySettings.load()
+                settingsMenuRow(title: "Pacing & pauses", value: currentProsody.preset.title) {
+                    ForEach(ReaderProsodyPreset.selectableCases) { preset in
+                        Button {
+                            ReaderProsodySettings.settings(for: preset).save()
+                            prosodyVersion += 1
+                        } label: {
+                            if currentProsody.preset == preset {
+                                Label(preset.title, systemImage: "checkmark")
+                            } else {
+                                Text(preset.title)
+                            }
+                        }
+                    }
+                }
 
                 Divider().overlay(Theme.hairline)
 

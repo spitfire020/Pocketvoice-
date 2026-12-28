@@ -311,7 +311,11 @@ final class LibraryStore {
         id: UUID? = nil,
         name: String,
         icon: String,
-        rawDomains: String
+        rawDomains: String,
+        preferredVoicePresetID: String? = nil,
+        preferredVoiceID: UUID? = nil,
+        preferredVoiceName: String? = nil,
+        preferredRate: Float? = nil
     ) -> LibraryCollection? {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else { return nil }
@@ -321,18 +325,27 @@ final class LibraryStore {
                 .map { Self.normalizeDomain($0) }
                 .filter { !$0.isEmpty }
         )).sorted()
+        let clampedRate = preferredRate.flatMap { $0.isFinite ? min(4.0, max(0.5, $0)) : nil }
 
         let saved: LibraryCollection
         if let id, let idx = collections.firstIndex(where: { $0.id == id }) {
             collections[idx].name = trimmedName
             collections[idx].icon = icon.isEmpty ? "folder.fill" : icon
             collections[idx].autoAddDomains = domains
+            collections[idx].preferredVoicePresetID = preferredVoicePresetID
+            collections[idx].preferredVoiceID = preferredVoiceID
+            collections[idx].preferredVoiceName = preferredVoiceName
+            collections[idx].preferredRate = clampedRate
             saved = collections[idx]
         } else {
             let created = LibraryCollection(
                 name: trimmedName,
                 icon: icon.isEmpty ? "folder.fill" : icon,
-                autoAddDomains: domains
+                autoAddDomains: domains,
+                preferredVoicePresetID: preferredVoicePresetID,
+                preferredVoiceID: preferredVoiceID,
+                preferredVoiceName: preferredVoiceName,
+                preferredRate: clampedRate
             )
             collections.append(created)
             saved = created
@@ -440,7 +453,8 @@ final class LibraryStore {
             durationSeconds: WAVStitcher.duration(ofFileAt: destination),
             preferredRate: preferredRate,
             paragraphTimings: paragraphTimings,
-            collectionID: matchingCollectionID(forSourceURL: sourceURL)
+            collectionID: matchingCollectionID(forSourceURL: sourceURL),
+            hasCustomVoice: true
         )
         clips.insert(clip, at: 0)
         fileSizes[id] = Self.fileSize(at: destination)
@@ -501,7 +515,8 @@ final class LibraryStore {
             durationSeconds: duration,
             preferredRate: preferredRate,
             paragraphTimings: paragraphTimings,
-            collectionID: matchingCollectionID(forSourceURL: sourceURL)
+            collectionID: matchingCollectionID(forSourceURL: sourceURL),
+            hasCustomVoice: true
         )
         clips.insert(clip, at: 0)
         fileSizes[id] = size
@@ -953,6 +968,7 @@ final class LibraryStore {
         clips[idx].voiceName = voice.name
         clips[idx].voiceID = voice.isCloned ? voice.id : nil
         clips[idx].voicePresetID = voice.presetID
+        clips[idx].hasCustomVoice = true
         if let paragraphTimings {
             clips[idx].paragraphTimings = paragraphTimings
         }
@@ -1278,6 +1294,15 @@ final class LibraryStore {
 
     func setPreferredRate(clipID: UUID, rate: Float) {
         update(clipID) { $0.preferredRate = rate }
+    }
+
+    func setPreferredVoice(clipID: UUID, voice: VoiceProfile) {
+        update(clipID) {
+            $0.voiceName = voice.name
+            $0.voiceID = voice.isCloned ? voice.id : nil
+            $0.voicePresetID = voice.presetID
+            $0.hasCustomVoice = true
+        }
     }
 
     /// Converts a stored WAV clip to compact M4A/AAC in place.

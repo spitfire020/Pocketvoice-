@@ -121,13 +121,56 @@ struct ParagraphTiming: Codable, Equatable, Sendable {
     var endFraction: Double
 }
 
-/// User-created Library collection with optional auto-add domain rules.
+/// User-created Library collection with optional auto-add domain rules and playback defaults.
 struct LibraryCollection: Identifiable, Codable, Equatable, Hashable {
     var id: UUID = UUID()
     var name: String
     var icon: String = "folder.fill"
     var autoAddDomains: [String] = []
     var createdAt: Date = Date()
+    /// Optional default narrator preset identifier applied to items without a custom voice override.
+    var preferredVoicePresetID: String? = nil
+    /// Optional default cloned voice UUID applied to items without a custom voice override.
+    var preferredVoiceID: UUID? = nil
+    /// Display name for the default narrator.
+    var preferredVoiceName: String? = nil
+    /// Optional default playback speed (`0.5...4.0`) for items without a per-item override.
+    var preferredRate: Float? = nil
+
+    init(
+        id: UUID = UUID(),
+        name: String,
+        icon: String = "folder.fill",
+        autoAddDomains: [String] = [],
+        createdAt: Date = Date(),
+        preferredVoicePresetID: String? = nil,
+        preferredVoiceID: UUID? = nil,
+        preferredVoiceName: String? = nil,
+        preferredRate: Float? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.icon = icon
+        self.autoAddDomains = autoAddDomains
+        self.createdAt = createdAt
+        self.preferredVoicePresetID = preferredVoicePresetID
+        self.preferredVoiceID = preferredVoiceID
+        self.preferredVoiceName = preferredVoiceName
+        self.preferredRate = preferredRate
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try container.decode(String.self, forKey: .name)
+        icon = try container.decodeIfPresent(String.self, forKey: .icon) ?? "folder.fill"
+        autoAddDomains = try container.decodeIfPresent([String].self, forKey: .autoAddDomains) ?? []
+        createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        preferredVoicePresetID = try container.decodeIfPresent(String.self, forKey: .preferredVoicePresetID)
+        preferredVoiceID = try container.decodeIfPresent(UUID.self, forKey: .preferredVoiceID)
+        preferredVoiceName = try container.decodeIfPresent(String.self, forKey: .preferredVoiceName)
+        preferredRate = try container.decodeIfPresent(Float.self, forKey: .preferredRate)
+    }
 }
 
 /// One chapter of an imported multi-chapter book (EPUB or PDF).
@@ -221,6 +264,9 @@ struct LibraryClip: Identifiable, Codable, Equatable, Sendable {
     var author: String? = nil
     /// File name inside Documents/Library/covers. Nil uses the Paper Reader gradient.
     var coverFilename: String? = nil
+    /// True once the clip has an explicit narrator (generated audio or user override in the reader).
+    /// When false, a clip inside a collection with a default narrator inherits that collection's voice.
+    var hasCustomVoice: Bool = false
 
     var isBook: Bool { chapters?.isEmpty == false }
 
@@ -251,7 +297,8 @@ struct LibraryClip: Identifiable, Codable, Equatable, Sendable {
         bookSourceKind: BookSourceKind? = nil,
         currentChapterIndex: Int? = nil,
         author: String? = nil,
-        coverFilename: String? = nil
+        coverFilename: String? = nil,
+        hasCustomVoice: Bool = false
     ) {
         self.id = id
         self.text = text
@@ -276,6 +323,7 @@ struct LibraryClip: Identifiable, Codable, Equatable, Sendable {
         self.currentChapterIndex = currentChapterIndex
         self.author = author
         self.coverFilename = coverFilename
+        self.hasCustomVoice = hasCustomVoice
     }
 
     init(from decoder: Decoder) throws {
@@ -304,6 +352,7 @@ struct LibraryClip: Identifiable, Codable, Equatable, Sendable {
         currentChapterIndex = try container.decodeIfPresent(Int.self, forKey: .currentChapterIndex)
         author = try container.decodeIfPresent(String.self, forKey: .author)
         coverFilename = try container.decodeIfPresent(String.self, forKey: .coverFilename)
+        hasCustomVoice = try container.decodeIfPresent(Bool.self, forKey: .hasCustomVoice) ?? false
     }
 
     var displayTitle: String {
