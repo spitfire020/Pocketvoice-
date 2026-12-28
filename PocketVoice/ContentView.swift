@@ -605,6 +605,9 @@ struct HomeView: View {
                         } else if hasContinueSource {
                             continueListeningHero
                         }
+                        if appState.pendingClipboardURLChangeCount != nil {
+                            clipboardURLPill
+                        }
                         quickAddSection
                         if !safariTipDismissed && appState.libraryStore.clips.isEmpty {
                             safariTipBanner
@@ -920,6 +923,58 @@ struct HomeView: View {
                 }
             }
         }
+    }
+
+    // MARK: - Smart Clipboard Link
+
+    private var clipboardURLPill: some View {
+        HStack(spacing: 10) {
+            Button {
+                appState.importPendingClipboardURL()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "link.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(Theme.accentColor)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Listen to copied link")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                        Text("Detected on your clipboard · tap to import")
+                            .font(.caption2)
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                    Spacer(minLength: 4)
+                    Image(systemName: "arrow.right")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(Theme.accentText)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Listen to copied link from clipboard")
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    appState.dismissPendingClipboardURL()
+                }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(Theme.textSecondary)
+                    .frame(width: 28, height: 28)
+                    .background(Theme.elevatedColor, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss copied link suggestion")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .background(Theme.surfaceColor, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Theme.accentColor.opacity(0.35), lineWidth: 1)
+        )
     }
 
     // MARK: - Quick Add

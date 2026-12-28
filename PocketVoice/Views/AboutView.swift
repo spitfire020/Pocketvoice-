@@ -29,6 +29,8 @@ struct AboutView: View {
     @AppStorage(AppearanceMode.storageKey) private var appearanceModeRaw = AppearanceMode.system.rawValue
     @AppStorage(PaperTextureMode.storageKey) private var paperTextureModeRaw = PaperTextureMode.page.rawValue
     @AppStorage("dailyListeningGoalMinutes") private var dailyGoalMinutes = 30
+    @AppStorage(AppState.autoAdvanceDefaultsKey) private var autoAdvanceUnread = false
+    @AppStorage(SpeechTextNormalizer.skipBoilerplateDefaultsKey) private var skipBoilerplate = true
     @AppStorage("iCloudSyncEnabled") private var iCloudSyncEnabled = false
     @AppStorage("iCloudLastSync") private var iCloudLastSync: Double = 0
     @State private var iCloudStatus: String?
@@ -406,32 +408,50 @@ struct AboutView: View {
             ? "\(streak)-day streak · \(today) / \(dailyGoalMinutes) min"
             : "\(today) / \(dailyGoalMinutes) min today"
         return Card(style: .standard, padding: 14) {
-            Button {
-                showStatsSheet = true
-            } label: {
-                HStack(spacing: 12) {
-                    Image(systemName: "flame.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Theme.accentColor)
-                        .frame(width: 30, height: 30)
-                        .background(Theme.accentColor.opacity(colorScheme == .dark ? 0.16 : 0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Listening stats")
+            VStack(spacing: 0) {
+                Button {
+                    showStatsSheet = true
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "flame.fill")
                             .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Theme.textPrimary)
-                        Text(summary)
-                            .font(.caption)
+                            .foregroundStyle(Theme.accentColor)
+                            .frame(width: 30, height: 30)
+                            .background(Theme.accentColor.opacity(colorScheme == .dark ? 0.16 : 0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Listening stats")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Theme.textPrimary)
+                            Text(summary)
+                                .font(.caption)
+                                .foregroundStyle(Theme.textSecondary)
+                        }
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
                             .foregroundStyle(Theme.textSecondary)
                     }
-                    Spacer(minLength: 4)
-                    Image(systemName: "chevron.right")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(Theme.textSecondary)
+                    .contentShape(Rectangle())
                 }
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                .padding(.bottom, 12)
+                .accessibilityLabel("Listening stats, \(summary)")
+
+                Divider().overlay(Theme.hairline)
+
+                Toggle(isOn: $autoAdvanceUnread) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Auto-play next unread")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(Theme.textPrimary)
+                        Text("Continue with the next clip when one finishes")
+                            .font(.caption2)
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                }
+                .tint(Theme.adaptiveAccent(for: colorScheme))
+                .padding(.top, 12)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Listening stats, \(summary)")
         }
     }
 
@@ -522,6 +542,22 @@ struct AboutView: View {
                 }
                 .tint(accent)
                 .disabled(appState.engine.modelState == .loading || appState.engine.modelState == .preparing)
+                .padding(.vertical, 10)
+
+                Divider().overlay(Theme.hairline)
+
+                // Skip URLs & page noise during reading
+                Toggle(isOn: $skipBoilerplate) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Skip URLs & page noise")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(Theme.textPrimary)
+                        Text("Drops bare links, page numbers, and repeated headers")
+                            .font(.caption2)
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                }
+                .tint(accent)
                 .padding(.vertical, 10)
 
                 Divider().overlay(Theme.hairline)

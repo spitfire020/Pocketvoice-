@@ -408,6 +408,20 @@ final class ReaderBookmarkStore {
         return String(format: "%016llx", hash)
     }
 
+    /// Matches `LiveReaderView.documentID` for library clips and multi-chapter books.
+    nonisolated static func documentID(for clip: LibraryClip) -> String {
+        if clip.isBook {
+            return "book-\(clip.id.uuidString)"
+        }
+        return documentID(title: clip.displayTitle, text: clip.text)
+    }
+
+    func allBookmarks() -> [(documentID: String, bookmark: ReaderBookmark)] {
+        bookmarksByDocument.flatMap { docID, list in
+            list.map { (documentID: docID, bookmark: $0) }
+        }
+    }
+
     func bookmarks(for documentID: String) -> [ReaderBookmark] {
         (bookmarksByDocument[documentID] ?? [])
             .sorted { $0.sentenceIndex < $1.sentenceIndex }
@@ -514,6 +528,12 @@ final class ReaderHighlightStore {
         self.fileURL = fileURL
             ?? AppDirectories.documents.appendingPathComponent("reader-highlights.json")
         load()
+    }
+
+    func allHighlights() -> [(documentID: String, highlight: ReaderHighlight)] {
+        highlightsByDocument.flatMap { docID, list in
+            list.map { (documentID: docID, highlight: $0) }
+        }
     }
 
     func highlights(for documentID: String) -> [ReaderHighlight] {
@@ -645,5 +665,133 @@ enum ReaderSleepFade {
         if remaining >= fadeDuration { return 1 }
         if remaining <= 0 { return 0 }
         return Float(remaining / fadeDuration)
+    }
+}
+
+// MARK: - Markdown Notes & Highlights Export
+
+enum ReaderMarkdownExporter {
+    private struct Entry {
+        let chapterIndex: Int?
+        let sentenceIndex: Int
+        let kind: String
+        let snippet: String
+        let note: String?
+    }
+
+    /// Builds clean, YAML-free Markdown suitable for Apple Notes, Notion, and Obsidian.
+    static func export(
+        title: String,
+        author: String? = nil,
+        sourceURL: String? = nil,
+        chapters: [BookChapter]? = nil,
+        bookmarks: [ReaderBookmark],
+        highlights: [ReaderHighlight],
+        exportedAt: Date = Date()
+    ) -> String {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        var lines: [String] = ["# \(cleanTitle.isEmpty ? "Pocket Reader Notes" : cleanTitle)"]
+
+        var meta: [String] = []
+        if let author = author?.trimmingCharacters(in: .whitespacesAndNewlines), !author.isEmpty {
+            meta.append("Author: \(author)")
+        }
+        if let sourceURL = sourceURL?.trimmingCharacters(in: .whitespacesAndNewlines), !sourceURL.isEmpty {
+            meta.append("Source: \(sourceURL)")
+        }
+        let dateFormatter = DateFormatter()
+        dateFormatter.dateStyle = .medium
+        dateFormatter.timeStyle = .none
+        meta.append("Exported: \(dateFormatter.string(from: exportedAt))")
+        lines.append("")
+        lines.append(meta.joined(separator: " · "))
+
+        if bookmarks.isEmpty && highlights.isEmpty {
+            lines.append("")
+            lines.append("_No highlights or bookmarks saved yet._")
+            return lines.joined(separator: "\n") + "\n"
+        }
+
+        var entries: [Entry] = []
+        for h in highlights {
+            let cleanNote = h.note.trimmingCharacters(in: .whitespacesAndNewlines)
+            entries.append(Entry(
+                chapterIndex: h.chapterIndex,
+                sentenceIndex: h.sentenceIndex,
+                kind: "Highlight",
+                snippet: h.snippet.trimmingCharacters(in: .whitespacesAndNewlines),
+                note: cleanNote.isEmpty ? nil : cleanNote
+            ))
+        }
+        for b in bookmarks {
+            let cleanNote = b.note?.trimmingCharacters(in: .whitespacesAndNewlines)
+            entries.append(Entry(
+                chapterIndex: b.chapterIndex,
+                sentenceIndex: b.sentenceIndex,
+                kind: "Bookmark",
+                snippet: b.snippet.trimmingCharacters(in: .whitespacesAndNewlines),
+                note: (cleanNote?.isEmpty == false) ? cleanNote : nil
+            ))
+        }
+
+        entries.sort { lhs, rhs in
+            if lhs.chapterIndex != rhs.chapterIndex {
+                return (lhs.chapterIndex ?? -1) < (rhs.chapterIndex ?? -1)
+            }
+            if lhs.sentenceIndex != rhs.sentenceIndex {
+                return lhs.sentenceIndex < rhs.sentenceIndex
+            }
+            return lhs.kind < rhs.kind
+        }
+
+        let hasChapters = entries.contains { $0.chapterIndex != nil }
+        if hasChapters {
+            let chapterTitleByIndex: [Int: String] = Dictionary(
+                uniqueKeysWithValues: (chapters ?? []).map { ($0.index, $0.title) }
+            )
+            var currentChapter: Int? = -999
+            for entry in entries {
+                if entry.chapterIndex != currentChapter {
+                    currentChapter = entry.chapterIndex
+                    lines.append("")
+                    if let idx = entry.chapterIndex {
+                        let chTitle = chapterTitleByIndex[idx] ?? "Chapter \(idx + 1)"
+                        lines.append("## \(chTitle)")
+                    } else {
+                        lines.append("## General")
+                    }
+                }
+                append(entry, to: &lines)
+            }
+        } else {
+            let hEntries = entries.filter { $0.kind == "Highlight" }
+            let bEntries = entries.filter { $0.kind == "Bookmark" }
+            if !hEntries.isEmpty {
+                lines.append("")
+                lines.append("## Highlights")
+                for entry in hEntries { append(entry, to: &lines) }
+            }
+            if !bEntries.isEmpty {
+                lines.append("")
+                lines.append("## Bookmarks")
+                for entry in bEntries { append(entry, to: &lines) }
+            }
+        }
+
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    private static func append(_ entry: Entry, to lines: inout [String]) {
+        let quoted = entry.snippet
+            .components(separatedBy: "\n")
+            .map { "> \($0)" }
+            .joined(separator: "\n")
+        lines.append("")
+        lines.append("**\(entry.kind)** · Sentence \(entry.sentenceIndex + 1)")
+        lines.append(quoted)
+        if let note = entry.note, !note.isEmpty {
+            lines.append("")
+            lines.append("_Note:_ \(note)")
+        }
     }
 }

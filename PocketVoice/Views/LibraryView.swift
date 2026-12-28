@@ -43,6 +43,30 @@ struct LibraryView: View {
     @State private var collectionIconDraft = "folder.fill"
     @State private var collectionDomainsDraft = ""
     @State private var errorMessage: String?
+    @State private var bookmarkStore = ReaderBookmarkStore()
+    @State private var highlightStore = ReaderHighlightStore()
+    @State private var chapterSearchHits: [ChapterSearchHit] = []
+    @State private var isSearchingChapters = false
+    @State private var chapterSearchTask: Task<Void, Never>?
+
+    private struct ChapterSearchHit: Identifiable {
+        let id = UUID()
+        let clip: LibraryClip
+        let chapterIndex: Int
+        let chapterTitle: String
+        let sentenceIndex: Int
+        let snippet: String
+    }
+
+    private struct NoteSearchHit: Identifiable {
+        let id: String
+        let clip: LibraryClip
+        let kind: String
+        let chapterIndex: Int?
+        let sentenceIndex: Int
+        let snippet: String
+        let note: String?
+    }
     @State private var noticeMessage: String?
 
     private var visibleClips: [LibraryClip] {
@@ -319,6 +343,9 @@ struct LibraryView: View {
                                 bookshelfGrid
                             }
                         }
+                        if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            unifiedSearchSection(accent: accent)
+                        }
                     }
                     .padding(.horizontal, Theme.screenMargin)
                     .padding(.top, 8)
@@ -326,7 +353,21 @@ struct LibraryView: View {
                 }
                 .scrollDismissesKeyboard(.interactively)
             }
-            .onAppear { consumePendingFilter() }
+            .onAppear {
+                consumePendingFilter()
+                bookmarkStore = ReaderBookmarkStore()
+                highlightStore = ReaderHighlightStore()
+            }
+            .onChange(of: searchText) { _, _ in
+                chapterSearchTask?.cancel()
+                chapterSearchTask = nil
+                isSearchingChapters = false
+                chapterSearchHits = []
+            }
+            .onDisappear {
+                chapterSearchTask?.cancel()
+                chapterSearchTask = nil
+            }
             .onChange(of: appState.pendingLibraryFilter) { _, _ in consumePendingFilter() }
             .onAppear {
                 hasSavedDraft = SpeakDraftStore().load() != nil
@@ -1289,6 +1330,24 @@ struct LibraryView: View {
             }
             .disabled(isBusy || regeneratingID != nil || downloadProgress != nil)
         }
+        let docID = ReaderBookmarkStore.documentID(for: clip)
+        let savedBookmarks = bookmarkStore.bookmarks(for: docID)
+        let savedHighlights = highlightStore.highlights(for: docID)
+        if !savedBookmarks.isEmpty || !savedHighlights.isEmpty {
+            ShareLink(
+                item: ReaderMarkdownExporter.export(
+                    title: clip.displayTitle,
+                    author: clip.author,
+                    sourceURL: clip.sourceURL,
+                    chapters: clip.chapters,
+                    bookmarks: savedBookmarks,
+                    highlights: savedHighlights
+                ),
+                subject: Text("\(clip.displayTitle) — Notes")
+            ) {
+                Label("Export notes (Markdown)", systemImage: "doc.richtext")
+            }
+        }
         if !appState.libraryStore.collections.isEmpty {
             Menu {
                 Button {
@@ -1431,6 +1490,184 @@ struct LibraryView: View {
             return
         } catch {
             errorMessage = "Couldn't regenerate this clip: \(error.localizedDescription)"
+        }
+    }
+
+    private var noteSearchHits: [NoteSearchHit] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return [] }
+        let clipsByDocID: [String: LibraryClip] = Dictionary(
+            appState.libraryStore.clips.map { (ReaderBookmarkStore.documentID(for: $0), $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        var hits: [NoteSearchHit] = []
+        for entry in highlightStore.allHighlights() {
+            guard let clip = clipsByDocID[entry.documentID] else { continue }
+            let h = entry.highlight
+            let matches = h.snippet.localizedCaseInsensitiveContains(query)
+                || h.note.localizedCaseInsensitiveContains(query)
+            guard matches else { continue }
+            hits.append(NoteSearchHit(
+                id: "h-\(h.id.uuidString)",
+                clip: clip,
+                kind: "Highlight",
+                chapterIndex: h.chapterIndex,
+                sentenceIndex: h.sentenceIndex,
+                snippet: h.snippet,
+                note: h.note.isEmpty ? nil : h.note
+            ))
+        }
+        for entry in bookmarkStore.allBookmarks() {
+            guard let clip = clipsByDocID[entry.documentID] else { continue }
+            let b = entry.bookmark
+            let noteText = b.note ?? ""
+            let matches = b.snippet.localizedCaseInsensitiveContains(query)
+                || noteText.localizedCaseInsensitiveContains(query)
+            guard matches else { continue }
+            hits.append(NoteSearchHit(
+                id: "b-\(b.id.uuidString)",
+                clip: clip,
+                kind: "Bookmark",
+                chapterIndex: b.chapterIndex,
+                sentenceIndex: b.sentenceIndex,
+                snippet: b.snippet,
+                note: noteText.isEmpty ? nil : noteText
+            ))
+        }
+        return Array(hits.prefix(20))
+    }
+
+    @ViewBuilder
+    private func unifiedSearchSection(accent: Color) -> some View {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let notes = noteSearchHits
+        let hasBooks = appState.libraryStore.clips.contains(where: \.isBook)
+        VStack(alignment: .leading, spacing: 12) {
+            if !notes.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("IN NOTES & HIGHLIGHTS")
+                        .font(.caption2.weight(.bold)).tracking(1.1)
+                        .foregroundStyle(Theme.textSecondary)
+                    ForEach(notes) { hit in
+                        Button {
+                            if let chapter = hit.chapterIndex, hit.clip.isBook {
+                                appState.openLibraryBook(hit.clip, chapter: chapter, sentence: hit.sentenceIndex)
+                            } else {
+                                appState.openLibraryClip(hit.clip, sentence: hit.sentenceIndex)
+                            }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("\(hit.clip.displayTitle) · \(hit.kind)")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(accent)
+                                    .lineLimit(1)
+                                Text(hit.snippet)
+                                    .font(.system(.subheadline, design: .serif))
+                                    .foregroundStyle(Theme.textPrimary)
+                                    .lineLimit(2)
+                                if let note = hit.note {
+                                    Text(note)
+                                        .font(.caption)
+                                        .foregroundStyle(Theme.textSecondary)
+                                        .lineLimit(2)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(12)
+                            .background(Theme.surfaceColor, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(Theme.hairline, lineWidth: 0.75))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            if hasBooks && query.count >= 3 {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("INSIDE BOOK CHAPTERS")
+                            .font(.caption2.weight(.bold)).tracking(1.1)
+                            .foregroundStyle(Theme.textSecondary)
+                        Spacer()
+                        if isSearchingChapters {
+                            ProgressView().controlSize(.small)
+                        } else if chapterSearchHits.isEmpty {
+                            Button("Search chapters") {
+                                runChapterSearch(query: query)
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(accent)
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    ForEach(chapterSearchHits) { hit in
+                        Button {
+                            appState.openLibraryBook(hit.clip, chapter: hit.chapterIndex, sentence: hit.sentenceIndex)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("\(hit.clip.displayTitle) · \(hit.chapterTitle)")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(accent)
+                                    .lineLimit(1)
+                                Text(hit.snippet)
+                                    .font(.system(.subheadline, design: .serif))
+                                    .foregroundStyle(Theme.textPrimary)
+                                    .lineLimit(2)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(12)
+                            .background(Theme.surfaceColor, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(Theme.hairline, lineWidth: 0.75))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .padding(.top, 8)
+    }
+
+    private func runChapterSearch(query: String) {
+        chapterSearchTask?.cancel()
+        let books = appState.libraryStore.clips.filter(\.isBook)
+        guard !books.isEmpty else { return }
+        isSearchingChapters = true
+        chapterSearchHits = []
+        let libraryRoot = AppDirectories.library
+        chapterSearchTask = Task {
+            let found = await Task.detached(priority: .utility) { () -> [ChapterSearchHit] in
+                var results: [ChapterSearchHit] = []
+                for book in books {
+                    if Task.isCancelled || results.count >= 20 { break }
+                    for chapter in (book.chapters ?? []) {
+                        if Task.isCancelled || results.count >= 20 { break }
+                        let chapterURL = AppDirectories.chapterTextURL(
+                            clipID: book.id,
+                            index: chapter.index,
+                            under: libraryRoot
+                        )
+                        guard let data = try? Data(contentsOf: chapterURL),
+                              let text = String(data: data, encoding: .utf8),
+                              text.localizedCaseInsensitiveContains(query) else { continue }
+                        let sentences = LiveReaderPlayer.sentences(for: text)
+                        if let idx = sentences.firstIndex(where: { $0.text.localizedCaseInsensitiveContains(query) }) {
+                            results.append(ChapterSearchHit(
+                                clip: book,
+                                chapterIndex: chapter.index,
+                                chapterTitle: chapter.title,
+                                sentenceIndex: idx,
+                                snippet: String(sentences[idx].text.prefix(180))
+                            ))
+                        }
+                    }
+                }
+                return results
+            }.value
+            guard !Task.isCancelled else { return }
+            chapterSearchHits = found
+            isSearchingChapters = false
         }
     }
 

@@ -31,6 +31,7 @@ struct LiveReaderView: View {
     /// Persisted reader appearance (JSON via RawRepresentable).
     @AppStorage("readerAppearance") private var appearance = ReaderAppearance()
     @AppStorage(PaperTextureMode.storageKey) private var paperTextureModeRaw = PaperTextureMode.page.rawValue
+    @AppStorage(SpeechTextNormalizer.skipBoilerplateDefaultsKey) private var skipBoilerplate = true
     @State private var showHint = false
     @Namespace private var rotorNamespace
 
@@ -261,7 +262,7 @@ struct LiveReaderView: View {
                         )
                     }
                     appState.clearLastDocument()
-                    _ = appState.advanceReaderQueueIfNeeded()
+                    _ = appState.advanceReaderQueueIfNeeded(finishedClipID: bookClipID)
                 }
             }
         }
@@ -831,7 +832,7 @@ struct LiveReaderView: View {
         let nextIndex = currentChapterIndex + 1
         guard nextIndex < bookChapters.count else {
             appState.clearLastDocument()
-            _ = appState.advanceReaderQueueIfNeeded()
+            _ = appState.advanceReaderQueueIfNeeded(finishedClipID: bookClipID)
             return
         }
         loadAndStartBookChapter(nextIndex, resumeSentence: 0, autoplay: autoplay)
@@ -2295,6 +2296,9 @@ struct LiveReaderView: View {
                             }
                         ))
                         .tint(Theme.accentColor)
+                        Toggle("Skip URLs & page noise", isOn: $skipBoilerplate)
+                            .tint(Theme.accentColor)
+                            .accessibilityHint("Drops bare links, page numbers, and repeated headers from speech")
                         if settings.dialogue {
                             Picker("Second voice", selection: Binding(
                                 get: { settings.secondVoice.presetID ?? settings.secondVoice.id.uuidString },
@@ -2718,6 +2722,24 @@ struct LiveReaderView: View {
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                if !bookmarks.isEmpty || !highlightStore.highlights(for: documentID).isEmpty {
+                    ToolbarItem(placement: .topBarLeading) {
+                        ShareLink(
+                            item: ReaderMarkdownExporter.export(
+                                title: title,
+                                author: bookClip?.author,
+                                sourceURL: bookClip?.sourceURL,
+                                chapters: bookClip?.chapters,
+                                bookmarks: bookmarks,
+                                highlights: highlightStore.highlights(for: documentID)
+                            ),
+                            subject: Text(title)
+                        ) {
+                            Label("Export Markdown", systemImage: "square.and.arrow.up")
+                        }
+                        .accessibilityLabel("Export highlights and bookmarks as Markdown")
+                    }
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { activeSheet = nil }
                 }

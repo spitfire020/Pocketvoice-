@@ -6,9 +6,28 @@ import Foundation
 /// abbreviations expanded via FluidAudio's `PhononTextNormalizer`).
 /// Original display text is never modified, keeping sentence highlighting exact.
 enum SpeechTextNormalizer {
+    static let skipBoilerplateDefaultsKey = "skipBoilerplateDuringReading"
+
+    static var skipBoilerplatePreferred: Bool {
+        get { UserDefaults.standard.object(forKey: skipBoilerplateDefaultsKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: skipBoilerplateDefaultsKey) }
+    }
+
     private static let linkRegex = try? NSRegularExpression(pattern: #"!?\[([^\]]*)\]\([^)]+\)"#)
     private static let footnoteRegex = try? NSRegularExpression(
         pattern: #"\[(?:\d{1,4}|citation needed|edit|verify|clarification needed)\]"#,
+        options: [.caseInsensitive]
+    )
+    private static let parenURLRegex = try? NSRegularExpression(
+        pattern: #"\(\s*(?:https?://|www\.)\S+\s*\)"#,
+        options: [.caseInsensitive]
+    )
+    private static let bareURLRegex = try? NSRegularExpression(
+        pattern: #"(?:https?://|www\.)\S+"#,
+        options: [.caseInsensitive]
+    )
+    private static let pageNumberLineRegex = try? NSRegularExpression(
+        pattern: #"^(?:[-–—·•]\s*)?(?:page\s+\d+(?:\s*(?:of|/)\s*\d+)?|\d{1,4})(?:\s*[-–—·•])?$"#,
         options: [.caseInsensitive]
     )
     private static let headingRegex = try? NSRegularExpression(pattern: #"(?m)^#{1,6}\s+"#)
@@ -22,12 +41,16 @@ enum SpeechTextNormalizer {
     private static let multiNewlineRegex = try? NSRegularExpression(pattern: #"\n{3,}"#)
 
     /// Normalizes full text into clean paragraphs ready for synthesis.
-    static func normalize(_ raw: String) -> String {
+    static func normalize(
+        _ raw: String,
+        skipBoilerplate: Bool = SpeechTextNormalizer.skipBoilerplatePreferred
+    ) -> String {
         let unified = raw
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
         let normalizedNewlines = replacing(multiNewlineRegex, in: unified, with: "\n\n")
         let blocks = normalizedNewlines.components(separatedBy: "\n\n")
+        let repeatedEdgeLines = skipBoilerplate ? detectRepeatedEdgeLines(in: blocks) : Set<String>()
         var output: [String] = []
         output.reserveCapacity(blocks.count)
 
@@ -35,11 +58,18 @@ enum SpeechTextNormalizer {
             var cleaned = block.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleaned.isEmpty else { continue }
 
-            cleaned = stripMarkdownAndNoise(cleaned)
+            cleaned = stripMarkdownAndNoise(cleaned, skipBoilerplate: skipBoilerplate)
             let lines = cleaned
                 .components(separatedBy: "\n")
                 .map { $0.trimmingCharacters(in: .whitespaces) }
-                .filter { !$0.isEmpty }
+                .filter { line in
+                    guard !line.isEmpty else { return false }
+                    if skipBoilerplate {
+                        if isStandalonePageNumber(line) { return false }
+                        if repeatedEdgeLines.contains(line.lowercased()) { return false }
+                    }
+                    return true
+                }
             guard !lines.isEmpty else { continue }
 
             var processedLines: [String] = []
@@ -72,11 +102,50 @@ enum SpeechTextNormalizer {
             .filter { !$0.isEmpty }
     }
 
-    private static func stripMarkdownAndNoise(_ text: String) -> String {
+    private static func isStandalonePageNumber(_ line: String) -> Bool {
+        guard let regex = pageNumberLineRegex else { return false }
+        let range = NSRange(line.startIndex..., in: line)
+        return regex.firstMatch(in: line, range: range) != nil
+    }
+
+    /// Detects short running headers/footers repeated at the start or end
+    /// of at least 3 blocks across longer multi-block documents.
+    private static func detectRepeatedEdgeLines(in blocks: [String]) -> Set<String> {
+        let nonEmptyBlocks = blocks
+            .map {
+                $0.components(separatedBy: "\n")
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                    .filter { !$0.isEmpty }
+            }
+            .filter { !$0.isEmpty }
+        guard nonEmptyBlocks.count >= 4 else { return [] }
+        var counts: [String: Int] = [:]
+        for lines in nonEmptyBlocks {
+            var seenInBlock = Set<String>()
+            for candidate in [lines.first, lines.last].compactMap({ $0 }) {
+                let lowered = candidate.lowercased()
+                guard candidate.count <= 80,
+                      !candidate.hasSuffix("."),
+                      !candidate.hasSuffix("!"),
+                      !candidate.hasSuffix("?"),
+                      seenInBlock.insert(lowered).inserted else { continue }
+                counts[lowered, default: 0] += 1
+            }
+        }
+        return Set(counts.compactMap { key, count in
+            count >= 3 ? key : nil
+        })
+    }
+
+    private static func stripMarkdownAndNoise(_ text: String, skipBoilerplate: Bool) -> String {
         var result = text
         result = replacing(hrRegex, in: result, with: "")
         result = replacing(linkRegex, in: result, with: "$1")
         result = replacing(footnoteRegex, in: result, with: "")
+        if skipBoilerplate {
+            result = replacing(parenURLRegex, in: result, with: "")
+            result = replacing(bareURLRegex, in: result, with: "")
+        }
         result = replacing(headingRegex, in: result, with: "")
         result = replacing(blockquoteRegex, in: result, with: "")
         result = replacing(bulletRegex, in: result, with: "")
