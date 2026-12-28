@@ -104,6 +104,14 @@ enum PresetVoices {
         return profile.short
     }
 
+    static let previewSentence = "Hello! This is how I sound reading your text aloud."
+
+    /// Looks up a pre-rendered AAC voice preview shipped inside `VoicePreviews/` in the app bundle.
+    static func bundledPreviewURL(for voice: VoiceProfile, bundle: Bundle = .main) -> URL? {
+        guard !voice.isCloned, let id = voice.presetID, !id.isEmpty else { return nil }
+        return bundle.url(forResource: "preview_\(id)", withExtension: "m4a", subdirectory: "VoicePreviews")
+    }
+
     static var defaultVoice: VoiceProfile { all[0] }
 }
 

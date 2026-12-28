@@ -35,3 +35,85 @@ workflows:
     artifacts:
       - PocketVoice-unsigned.ipa
       - /tmp/xcodebuild_logs/*.log
+
+  generate-voice-previews:
+    name: Generate bundled Pocket TTS voice previews
+    instance_type: mac_mini_m2
+    max_build_duration: 20
+    environment:
+      xcode: latest
+    scripts:
+      - name: Synthesize 19 preset voice previews to AAC M4A
+        script: |
+          set -euo pipefail
+          OUT_DIR="$(pwd)/voice-previews"
+          rm -rf "$OUT_DIR" /tmp/preview-gen
+          mkdir -p "$OUT_DIR" /tmp/preview-gen/Sources/PreviewGen
+
+          cat > /tmp/preview-gen/Package.swift <<'SWIFT'
+          // swift-tools-version: 6.0
+          import PackageDescription
+
+          let package = Package(
+              name: "PreviewGen",
+              platforms: [.macOS(.v14)],
+              dependencies: [
+                  .package(url: "https://github.com/FluidInference/FluidAudio.git", exact: "0.18.8"),
+              ],
+              targets: [
+                  .executableTarget(
+                      name: "PreviewGen",
+                      dependencies: [.product(name: "FluidAudio", package: "FluidAudio")]
+                  ),
+              ]
+          )
+          SWIFT
+
+          cat > /tmp/preview-gen/Sources/PreviewGen/main.swift <<'SWIFT'
+          import Foundation
+          import FluidAudio
+
+          let line = "Hello! This is how I sound reading your text aloud."
+          let presets = [
+              "alba", "anna", "azelma", "bill_boerst", "caro_davy",
+              "charles", "eponine", "eve", "fantine", "george",
+              "jane", "javert", "marius", "mary", "michael",
+              "paul", "peter_yearsley", "stuart_bell", "vera",
+          ]
+          let outDir = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+          let manager = PocketTtsManager(
+              language: .english,
+              precision: .fp16,
+              placement: .gpu,
+              computeUnits: .default
+          )
+          print("Downloading/loading Pocket TTS fp16 English models...", terminator: "\n")
+          _ = try await PocketTtsResourceDownloader.ensureModels(language: .english, precision: .fp16) { _ in }
+          try await manager.initialize()
+
+          for preset in presets {
+              print("Synthesizing \(preset)...", terminator: "\n")
+              let wavData = try await manager.synthesize(text: line, voice: preset, deEss: true)
+              let wavURL = outDir.appendingPathComponent("preview_\(preset).wav")
+              try wavData.write(to: wavURL, options: .atomic)
+              let m4aURL = outDir.appendingPathComponent("preview_\(preset).m4a")
+              let proc = Process()
+              proc.executableURL = URL(fileURLWithPath: "/usr/bin/afconvert")
+              proc.arguments = ["-f", "m4af", "-d", "aac", "-b", "48000", "-c", "1", wavURL.path, m4aURL.path]
+              try proc.run()
+              proc.waitUntilExit()
+              guard proc.terminationStatus == 0 else {
+                  throw NSError(domain: "PreviewGen", code: Int(proc.terminationStatus), userInfo: [NSLocalizedDescriptionKey: "afconvert failed for \(preset)"])
+              }
+              try FileManager.default.removeItem(at: wavURL)
+          }
+          print("Generated \(presets.count) M4A voice previews.", terminator: "\n")
+          SWIFT
+
+          swift run --package-path /tmp/preview-gen -c release PreviewGen "$OUT_DIR"
+          ls -lh "$OUT_DIR"
+          du -sh "$OUT_DIR"
+          cd "$OUT_DIR" && zip -r ../voice-previews.zip *.m4a
+          ls -lh "$(pwd)/../voice-previews.zip"
+    artifacts:
+      - voice-previews.zip

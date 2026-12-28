@@ -309,4 +309,59 @@ final class AudioProcessingTests: XCTestCase {
         XCTAssertEqual(slicedDuration, 5.0, accuracy: 0.05)
         XCTAssertEqual(WAVStitcher.duration(ofFileAt: slicedURL) ?? 0, 5.0, accuracy: 0.05)
     }
+
+    func testExportM4BCombinesChaptersAndMetadata() async throws {
+        let rate = 24_000
+        let ch1Samples = (0..<rate).map { idx -> Int16 in
+            Int16(sin(2.0 * Double.pi * 440.0 * Double(idx) / Double(rate)) * 8_000.0)
+        }
+        let ch2Samples = (0..<rate).map { idx -> Int16 in
+            Int16(sin(2.0 * Double.pi * 554.0 * Double(idx) / Double(rate)) * 8_000.0)
+        }
+        let dir = FileManager.default.temporaryDirectory
+        let ch1URL = dir.appendingPathComponent("m4b-ch1-\(UUID().uuidString).wav")
+        let ch2URL = dir.appendingPathComponent("m4b-ch2-\(UUID().uuidString).wav")
+        let outURL = dir.appendingPathComponent("m4b-out-\(UUID().uuidString).m4b")
+        defer {
+            try? FileManager.default.removeItem(at: ch1URL)
+            try? FileManager.default.removeItem(at: ch2URL)
+            try? FileManager.default.removeItem(at: outURL)
+        }
+        try makePCM16WAV(samples: ch1Samples, sampleRate: rate).write(to: ch1URL)
+        try makePCM16WAV(samples: ch2Samples, sampleRate: rate).write(to: ch2URL)
+
+        try await AudioProcessing.exportM4B(
+            chapters: [
+                .init(title: "Chapter One", url: ch1URL),
+                .init(title: "Chapter Two", url: ch2URL),
+            ],
+            title: "Test Audiobook",
+            author: "Pocket Author",
+            to: outURL
+        )
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: outURL.path)
+        XCTAssertGreaterThan((attrs[.size] as? NSNumber)?.int64Value ?? 0, 0)
+
+        let asset = AVURLAsset(url: outURL)
+        let duration = try await asset.load(.duration)
+        XCTAssertEqual(duration.seconds, 2.0, accuracy: 0.25)
+
+        let common = try await asset.load(.commonMetadata)
+        var values: [String] = []
+        for item in common {
+            if let v = try? await item.load(.stringValue) {
+                values.append(v)
+            }
+        }
+        let combined = values.joined(separator: " ")
+        XCTAssertTrue(combined.contains("Test Audiobook"), "Expected title metadata, got: \(combined)")
+        XCTAssertTrue(combined.contains("Pocket Author"), "Expected author metadata, got: \(combined)")
+
+        let locales = try await asset.load(.availableChapterLocales)
+        if let locale = locales.first {
+            let groups = try await asset.loadChapterMetadataGroups(bestMatchingPreferredLanguages: [locale.identifier])
+            XCTAssertEqual(groups.count, 2)
+        }
+    }
 }

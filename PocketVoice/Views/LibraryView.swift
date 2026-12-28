@@ -30,6 +30,9 @@ struct LibraryView: View {
     @State private var clipToRename: LibraryClip?
     @State private var renameText = ""
     @State private var clipToExport: LibraryClip?
+    @State private var audiobookToExport: (url: URL, title: String)?
+    @State private var exportingBookID: UUID?
+    @State private var compressingBookID: UUID?
     @State private var regeneratingID: UUID?
 
     private var downloadProgress: LibraryDownloadProgress? {
@@ -426,6 +429,30 @@ struct LibraryView: View {
                     errorMessage = "Could not save file: \(error.localizedDescription)"
                 }
                 clipToExport = nil
+            }
+            .fileExporter(
+                isPresented: Binding(
+                    get: { audiobookToExport != nil },
+                    set: { presented in
+                        if !presented {
+                            if let url = audiobookToExport?.url {
+                                try? FileManager.default.removeItem(at: url)
+                            }
+                            audiobookToExport = nil
+                        }
+                    }
+                ),
+                document: audiobookToExport.map { WAVFileDocument(url: $0.url) },
+                contentType: UTType(filenameExtension: "m4b") ?? .mpeg4Audio,
+                defaultFilename: sanitizedFilename(audiobookToExport?.title ?? "Pocket Reader audiobook")
+            ) { result in
+                if case .failure(let error) = result {
+                    errorMessage = "Could not export audiobook: \(error.localizedDescription)"
+                }
+                if let url = audiobookToExport?.url {
+                    try? FileManager.default.removeItem(at: url)
+                }
+                audiobookToExport = nil
             }
             .sheet(isPresented: $showCollectionSheet) {
                 collectionEditorSheet
@@ -1436,6 +1463,80 @@ struct LibraryView: View {
                 Label("Save to Files", systemImage: "folder")
             }
             .disabled(isBusy)
+        } else if clip.isBook {
+            let wavChapters = appState.libraryStore.wavChapterAudioURLs(for: clip.id)
+            let downloadedChapters = appState.libraryStore.downloadedChapterAudio(for: clip)
+            let totalChapters = clip.chapters?.count ?? 0
+            if !wavChapters.isEmpty {
+                Button {
+                    guard compressingBookID == nil else { return }
+                    errorMessage = nil
+                    noticeMessage = nil
+                    compressingBookID = clip.id
+                    Task {
+                        let result = await appState.libraryStore.compressBookChaptersToM4A(
+                            clipID: clip.id,
+                            disclosureVoiceName: clip.voiceID != nil ? clip.voiceName : nil
+                        )
+                        compressingBookID = nil
+                        if result.converted > 0 {
+                            noticeMessage = "Compressed \(result.converted) chapter\(result.converted == 1 ? "" : "s") to M4A (saved \(PocketFormatters.bytes(result.savedBytes)))."
+                        } else {
+                            errorMessage = "Could not compress chapter audio to M4A."
+                        }
+                    }
+                } label: {
+                    Label(
+                        compressingBookID == clip.id
+                            ? "Compressing chapters…"
+                            : "Compress offline chapters to M4A (\(wavChapters.count))",
+                        systemImage: "arrow.down.circle"
+                    )
+                }
+                .disabled(isBusy || compressingBookID != nil)
+            }
+            if !downloadedChapters.isEmpty {
+                Button {
+                    guard exportingBookID == nil else { return }
+                    errorMessage = nil
+                    noticeMessage = nil
+                    exportingBookID = clip.id
+                    Task {
+                        let outURL = FileManager.default.temporaryDirectory
+                            .appendingPathComponent("audiobook-\(UUID().uuidString).m4b")
+                        let inputs = downloadedChapters.map {
+                            AudioProcessing.AudioChapterInput(title: $0.chapter.title, url: $0.url)
+                        }
+                        let artworkData = CoverArt.coverURL(for: clip).flatMap { try? Data(contentsOf: $0) }
+                        do {
+                            try await AudioProcessing.exportM4B(
+                                chapters: inputs,
+                                title: clip.displayTitle,
+                                author: clip.author,
+                                artworkData: artworkData,
+                                to: outURL
+                            )
+                            exportingBookID = nil
+                            audiobookToExport = (url: outURL, title: clip.displayTitle)
+                        } catch {
+                            exportingBookID = nil
+                            try? FileManager.default.removeItem(at: outURL)
+                            errorMessage = "Audiobook export failed: \(error.localizedDescription)"
+                        }
+                    }
+                } label: {
+                    let countLabel = downloadedChapters.count < totalChapters
+                        ? " (\(downloadedChapters.count)/\(totalChapters) ch)"
+                        : ""
+                    Label(
+                        exportingBookID == clip.id
+                            ? "Exporting audiobook…"
+                            : "Export Audiobook (.m4b)\(countLabel)",
+                        systemImage: "headphones"
+                    )
+                }
+                .disabled(isBusy || exportingBookID != nil)
+            }
         } else if !clip.isBook {
             Button {
                 appState.importCoordinator.request(.edit(clipID: clip.id, text: clip.text))
@@ -1797,7 +1898,13 @@ struct LibraryView: View {
 
 /// FileDocument wrapper so clips (WAV or M4A) can be saved to Files via fileExporter.
 struct WAVFileDocument: FileDocument {
-    static var readableContentTypes: [UTType] { [.wav, .mpeg4Audio] }
+    static var readableContentTypes: [UTType] {
+        var types: [UTType] = [.wav, .mpeg4Audio]
+        if let m4b = UTType(filenameExtension: "m4b"), !types.contains(m4b) {
+            types.append(m4b)
+        }
+        return types
+    }
 
     var url: URL?
     var data: Data?

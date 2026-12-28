@@ -187,6 +187,254 @@ enum AudioProcessing {
         }
     }
 
+    struct AudioChapterInput: Sendable {
+        var title: String
+        var url: URL
+    }
+
+    /// Concatenates one or more chapter audio files into a single `.m4b` audiobook
+    /// container with embedded QuickTime chapter markers, title, author, and optional artwork.
+    static func exportM4B(
+        chapters: [AudioChapterInput],
+        title: String,
+        author: String? = nil,
+        artworkData: Data? = nil,
+        to destination: URL
+    ) async throws {
+        guard !chapters.isEmpty else {
+            throw NSError(
+                domain: "PocketVoice",
+                code: 10,
+                userInfo: [NSLocalizedDescriptionKey: "No offline chapters available to export."]
+            )
+        }
+        let composition = AVMutableComposition()
+        guard let compTrack = composition.addMutableTrack(
+            withMediaType: .audio,
+            preferredTrackID: kCMPersistentTrackID_Invalid
+        ) else {
+            throw NSError(
+                domain: "PocketVoice",
+                code: 11,
+                userInfo: [NSLocalizedDescriptionKey: "Could not create audiobook composition track."]
+            )
+        }
+
+        var cursor = CMTime.zero
+        var chapterRanges: [(title: String, start: CMTime, duration: CMTime)] = []
+        for chapter in chapters {
+            let asset = AVURLAsset(url: chapter.url)
+            let tracks = try await asset.loadTracks(withMediaType: .audio)
+            guard let sourceTrack = tracks.first else { continue }
+            let duration = try await asset.load(.duration)
+            guard duration.isNumeric && duration > .zero else { continue }
+            let range = CMTimeRange(start: .zero, duration: duration)
+            try compTrack.insertTimeRange(range, of: sourceTrack, at: cursor)
+            let cleanTitle = chapter.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            chapterRanges.append((
+                title: cleanTitle.isEmpty ? "Chapter \(chapterRanges.count + 1)" : cleanTitle,
+                start: cursor,
+                duration: duration
+            ))
+            cursor = CMTimeAdd(cursor, duration)
+        }
+
+        guard !chapterRanges.isEmpty else {
+            throw NSError(
+                domain: "PocketVoice",
+                code: 12,
+                userInfo: [NSLocalizedDescriptionKey: "No readable audio tracks were found for export."]
+            )
+        }
+
+        let staging = destination.deletingLastPathComponent()
+            .appendingPathComponent(".\(UUID().uuidString).tmp.m4a")
+        try? FileManager.default.removeItem(at: staging)
+        try? FileManager.default.removeItem(at: destination)
+
+        let reader = try AVAssetReader(asset: composition)
+        let readerSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: 24_000,
+            AVNumberOfChannelsKey: 1,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false,
+        ]
+        let readerOutput = AVAssetReaderTrackOutput(track: compTrack, outputSettings: readerSettings)
+        readerOutput.alwaysCopiesSampleData = false
+        guard reader.canAdd(readerOutput) else {
+            throw NSError(
+                domain: "PocketVoice",
+                code: 13,
+                userInfo: [NSLocalizedDescriptionKey: "Could not read chapter audio for audiobook export."]
+            )
+        }
+        reader.add(readerOutput)
+
+        let writer = try AVAssetWriter(outputURL: staging, fileType: .m4a)
+        let outputSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: 24_000,
+            AVNumberOfChannelsKey: 1,
+            AVEncoderBitRateKey: 64_000,
+        ]
+        let audioInput = AVAssetWriterInput(mediaType: .audio, outputSettings: outputSettings)
+        audioInput.expectsMediaDataInRealTime = false
+        guard writer.canAdd(audioInput) else {
+            throw NSError(
+                domain: "PocketVoice",
+                code: 14,
+                userInfo: [NSLocalizedDescriptionKey: "Could not configure AAC encoder for audiobook export."]
+            )
+        }
+        writer.add(audioInput)
+
+        // Common container metadata (title, author, encoding tool, optional cover).
+        var containerMeta: [AVMetadataItem] = []
+        let titleItem = AVMutableMetadataItem()
+        titleItem.identifier = .commonIdentifierTitle
+        titleItem.value = title as NSString
+        titleItem.dataType = kCMMetadataBaseDataType_UTF8 as String
+        containerMeta.append(titleItem)
+
+        if let author = author?.trimmingCharacters(in: .whitespacesAndNewlines), !author.isEmpty {
+            let artistItem = AVMutableMetadataItem()
+            artistItem.identifier = .commonIdentifierArtist
+            artistItem.value = author as NSString
+            artistItem.dataType = kCMMetadataBaseDataType_UTF8 as String
+            containerMeta.append(artistItem)
+        }
+
+        let software = AVMutableMetadataItem()
+        software.identifier = .iTunesMetadataEncodingTool
+        software.value = "Pocket Reader" as NSString
+        software.dataType = kCMMetadataBaseDataType_UTF8 as String
+        containerMeta.append(software)
+
+        if let artworkData, !artworkData.isEmpty {
+            let artItem = AVMutableMetadataItem()
+            artItem.identifier = .commonIdentifierArtwork
+            artItem.value = artworkData as NSData
+            let isPNG = artworkData.starts(with: [0x89, 0x50, 0x4E, 0x47])
+            artItem.dataType = (isPNG ? kCMMetadataBaseDataType_PNG : kCMMetadataBaseDataType_JPEG) as String
+            containerMeta.append(artItem)
+        }
+        writer.metadata = containerMeta
+
+        // QuickTime timed chapter track linked via `.chapterList`.
+        let chapterGroups: [AVTimedMetadataGroup] = chapterRanges.map { entry in
+            let item = AVMutableMetadataItem()
+            item.identifier = .commonIdentifierTitle
+            item.value = entry.title as NSString
+            item.dataType = kCMMetadataBaseDataType_UTF8 as String
+            return AVTimedMetadataGroup(items: [item], timeRange: CMTimeRange(start: entry.start, duration: entry.duration))
+        }
+        var metadataInput: AVAssetWriterInput?
+        var metadataAdaptor: AVAssetWriterInputMetadataAdaptor?
+        if let firstGroup = chapterGroups.first,
+           let formatDesc = firstGroup.copyFormatDescription() {
+            let metaIn = AVAssetWriterInput(mediaType: .metadata, outputSettings: nil, sourceFormatHint: formatDesc)
+            metaIn.expectsMediaDataInRealTime = false
+            if writer.canAdd(metaIn) {
+                let adaptor = AVAssetWriterInputMetadataAdaptor(assetWriterInput: metaIn)
+                writer.add(metaIn)
+                let assocType = AVAssetTrack.AssociationType.chapterList.rawValue
+                if audioInput.canAddTrackAssociation(withTrackOf: metaIn, type: assocType) {
+                    audioInput.addTrackAssociation(withTrackOf: metaIn, type: assocType)
+                }
+                metadataInput = metaIn
+                metadataAdaptor = adaptor
+            }
+        }
+
+        guard writer.startWriting() else {
+            try? FileManager.default.removeItem(at: staging)
+            throw writer.error ?? NSError(
+                domain: "PocketVoice",
+                code: 15,
+                userInfo: [NSLocalizedDescriptionKey: "Could not start audiobook writer."]
+            )
+        }
+        guard reader.startReading() else {
+            writer.cancelWriting()
+            try? FileManager.default.removeItem(at: staging)
+            throw reader.error ?? NSError(
+                domain: "PocketVoice",
+                code: 16,
+                userInfo: [NSLocalizedDescriptionKey: "Could not start reading audiobook chapters."]
+            )
+        }
+        writer.startSession(atSourceTime: .zero)
+
+        if let metadataInput, let metadataAdaptor {
+            for group in chapterGroups {
+                var spin = 0
+                while !metadataInput.isReadyForMoreMediaData && spin < 200 {
+                    try? await Task.sleep(nanoseconds: 5_000_000)
+                    spin += 1
+                }
+                if !metadataAdaptor.append(group) { break }
+            }
+            metadataInput.markAsFinished()
+        }
+
+        let transferQueue = DispatchQueue(label: "com.pocketvoice.m4b-export")
+        do {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                var didResume = false
+                func finish(_ result: Result<Void, Error>) {
+                    guard !didResume else { return }
+                    didResume = true
+                    continuation.resume(with: result)
+                }
+                audioInput.requestMediaDataWhenReady(on: transferQueue) {
+                    while audioInput.isReadyForMoreMediaData {
+                        if let sampleBuffer = readerOutput.copyNextSampleBuffer() {
+                            if !audioInput.append(sampleBuffer) {
+                                reader.cancelReading()
+                                finish(.failure(writer.error ?? NSError(
+                                    domain: "PocketVoice",
+                                    code: 17,
+                                    userInfo: [NSLocalizedDescriptionKey: "Failed while encoding audiobook audio."]
+                                )))
+                                return
+                            }
+                        } else {
+                            audioInput.markAsFinished()
+                            if reader.status == .failed {
+                                finish(.failure(reader.error ?? NSError(
+                                    domain: "PocketVoice",
+                                    code: 18,
+                                    userInfo: [NSLocalizedDescriptionKey: "Failed while reading audiobook chapters."]
+                                )))
+                            } else {
+                                finish(.success(()))
+                            }
+                            return
+                        }
+                    }
+                }
+            }
+            await writer.finishWriting()
+            guard writer.status == .completed else {
+                throw writer.error ?? NSError(
+                    domain: "PocketVoice",
+                    code: 19,
+                    userInfo: [NSLocalizedDescriptionKey: "Audiobook export did not complete cleanly."]
+                )
+            }
+            try FileManager.default.moveItem(at: staging, to: destination)
+        } catch {
+            writer.cancelWriting()
+            reader.cancelReading()
+            try? FileManager.default.removeItem(at: staging)
+            try? FileManager.default.removeItem(at: destination)
+            throw error
+        }
+    }
+
     // MARK: - WAV helpers
 
     private struct Parsed { var samples: [Int16]; var sampleRate: Int; var channels: Int }

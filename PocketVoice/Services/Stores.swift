@@ -908,6 +908,118 @@ final class LibraryStore {
         return dest
     }
 
+    /// Saves offline audio for one book chapter as compact M4A/AAC (`<index>.m4a`),
+    /// removing any stale `.wav` sibling and falling back to `.wav` if AAC encoding fails.
+    @discardableResult
+    func saveChapterAudioAsM4AAsync(
+        wavFileURL: URL,
+        clipID: UUID,
+        chapterIndex: Int,
+        disclosureVoiceName: String? = nil
+    ) async throws -> URL {
+        let dir = AppDirectories.bookAudioDirectory(for: clipID, under: libraryRoot)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let m4aDest = AppDirectories.chapterAudioURL(clipID: clipID, index: chapterIndex, ext: "m4a", under: libraryRoot)
+        let wavDest = AppDirectories.chapterAudioURL(clipID: clipID, index: chapterIndex, ext: "wav", under: libraryRoot)
+        let staging = dir.appendingPathComponent(".\(chapterIndex)-\(UUID().uuidString).tmp.m4a")
+        do {
+            try await AudioProcessing.exportM4A(
+                from: wavFileURL,
+                to: staging,
+                disclosureVoiceName: disclosureVoiceName
+            )
+            let size = Self.fileSize(at: staging)
+            guard size > 0 else {
+                try? FileManager.default.removeItem(at: staging)
+                throw NSError(
+                    domain: "PocketVoice",
+                    code: 23,
+                    userInfo: [NSLocalizedDescriptionKey: "Chapter M4A export produced an empty file."]
+                )
+            }
+            if FileManager.default.fileExists(atPath: m4aDest.path) {
+                _ = try FileManager.default.replaceItemAt(m4aDest, withItemAt: staging)
+            } else {
+                try FileManager.default.moveItem(at: staging, to: m4aDest)
+            }
+            try? FileManager.default.removeItem(at: wavDest)
+            recomputeDownloadedBytes()
+            return m4aDest
+        } catch {
+            try? FileManager.default.removeItem(at: staging)
+            return try saveChapterAudio(wavFileURL: wavFileURL, clipID: clipID, chapterIndex: chapterIndex)
+        }
+    }
+
+    /// Lists legacy `.wav` offline chapter audio files for a book.
+    func wavChapterAudioURLs(for clipID: UUID) -> [(chapterIndex: Int, url: URL)] {
+        let dir = AppDirectories.bookAudioDirectory(for: clipID, under: libraryRoot)
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.fileSizeKey]
+        ) else { return [] }
+        return files.compactMap { file in
+            guard file.pathExtension.lowercased() == "wav",
+                  !file.lastPathComponent.hasPrefix("."),
+                  let index = Int(file.deletingPathExtension().lastPathComponent) else {
+                return nil
+            }
+            return (chapterIndex: index, url: file)
+        }.sorted { $0.chapterIndex < $1.chapterIndex }
+    }
+
+    /// Returns downloaded offline chapters in reading order (`.m4a` preferred, `.wav` fallback).
+    func downloadedChapterAudio(for clip: LibraryClip) -> [(chapter: BookChapter, url: URL)] {
+        guard let chapters = clip.chapters, !chapters.isEmpty else { return [] }
+        return chapters.compactMap { chapter in
+            guard let audioURL = savedChapterAudioURL(clipID: clip.id, chapterIndex: chapter.index) else {
+                return nil
+            }
+            return (chapter: chapter, url: audioURL)
+        }
+    }
+
+    /// Converts all legacy `.wav` offline chapter files for a book to `.m4a`.
+    func compressBookChaptersToM4A(
+        clipID: UUID,
+        disclosureVoiceName: String? = nil
+    ) async -> (converted: Int, savedBytes: Int64) {
+        let wavChapters = wavChapterAudioURLs(for: clipID)
+        guard !wavChapters.isEmpty else { return (0, 0) }
+        var converted = 0
+        var savedBytes: Int64 = 0
+        for item in wavChapters {
+            let before = Self.fileSize(at: item.url)
+            let dest = AppDirectories.chapterAudioURL(clipID: clipID, index: item.chapterIndex, ext: "m4a", under: libraryRoot)
+            let staging = item.url.deletingLastPathComponent()
+                .appendingPathComponent(".\(item.chapterIndex)-\(UUID().uuidString).tmp.m4a")
+            do {
+                try await AudioProcessing.exportM4A(
+                    from: item.url,
+                    to: staging,
+                    disclosureVoiceName: disclosureVoiceName
+                )
+                let after = Self.fileSize(at: staging)
+                guard after > 0 else {
+                    try? FileManager.default.removeItem(at: staging)
+                    continue
+                }
+                if FileManager.default.fileExists(atPath: dest.path) {
+                    _ = try FileManager.default.replaceItemAt(dest, withItemAt: staging)
+                } else {
+                    try FileManager.default.moveItem(at: staging, to: dest)
+                }
+                try? FileManager.default.removeItem(at: item.url)
+                converted += 1
+                savedBytes += max(0, before - after)
+            } catch {
+                try? FileManager.default.removeItem(at: staging)
+            }
+        }
+        recomputeDownloadedBytes()
+        return (converted, savedBytes)
+    }
+
     /// Attaches generated WAV audio to an existing library entry (e.g. an
     /// auto-added import or LiveReader item) without creating a duplicate row.
     @discardableResult
