@@ -264,13 +264,17 @@ struct SpeakView: View {
 
     private var createHeader: some View {
         VStack(alignment: .leading, spacing: 4) {
-            PageHeader(
-                eyebrow: "Pocket Reader · Studio",
-                title: "Type Text",
-                actionIcon: "gearshape",
-                actionLabel: "Settings"
-            ) {
-                appState.presentSettings = true
+            HStack(alignment: .center, spacing: 8) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("COMPOSER")
+                        .font(.caption2.weight(.bold)).tracking(1.4)
+                        .foregroundStyle(Theme.accentText)
+                    Text("Write")
+                        .font(.system(size: 34, weight: .semibold, design: .serif))
+                        .foregroundStyle(Theme.textPrimary)
+                }
+                Spacer(minLength: 4)
+                SettingsGearButton { appState.presentSettings = true }
             }
             Text("Write from scratch, paste a note, or tap a starter below.")
                 .font(.subheadline)

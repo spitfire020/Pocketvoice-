@@ -226,7 +226,8 @@ struct SpeakStickyGenerateBar: View {
                             appState.liveStream.stop()
                             onCancel()
                         }
-                        .buttonStyle(.bordered)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.danger)
                         .frame(minHeight: Theme.minTouchTarget)
                     } else {
                         Button(action: onGenerate) {
@@ -237,10 +238,10 @@ struct SpeakStickyGenerateBar: View {
                                     .font(.subheadline.weight(.bold))
                                     .lineLimit(1)
                             }
-                            .foregroundStyle(canGenerate ? Theme.palette.primaryButtonForeground(for: colorScheme) : Theme.textSecondary)
+                            .foregroundStyle(canGenerate ? Theme.backgroundColor : Theme.textSecondary)
                             .padding(.horizontal, 18)
                             .frame(minHeight: 44)
-                            .background(canGenerate ? Theme.accentColor : Theme.elevatedColor,
+                            .background(canGenerate ? Theme.textPrimary : Theme.elevatedColor,
                                         in: Capsule())
                         }
                         .buttonStyle(PressableButtonStyle())

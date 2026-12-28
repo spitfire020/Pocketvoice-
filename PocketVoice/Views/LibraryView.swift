@@ -132,21 +132,18 @@ struct LibraryView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
                         HStack(alignment: .center, spacing: 8) {
-                            PageHeader(eyebrow: "Pocket Reader · Your shelf", title: "Library")
-                            Button {
-                                appState.importCoordinator.request(.addPicker)
-                            } label: {
-                                Image(systemName: "plus")
-                                    .font(.body.weight(.semibold))
-                                    .foregroundStyle(Theme.palette.primaryButtonForeground(for: colorScheme))
-                                    .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
-                                    .background(Theme.accentColor, in: Circle())
-                                    .contentShape(Circle())
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("YOUR SHELF")
+                                    .font(.caption2.weight(.bold)).tracking(1.4)
+                                    .foregroundStyle(Theme.accentText)
+                                Text("Library")
+                                    .font(.system(size: 34, weight: .semibold, design: .serif))
+                                    .foregroundStyle(Theme.textPrimary)
                             }
-                            .buttonStyle(PressableButtonStyle())
-                            .accessibilityLabel("Add to Library")
-                            .accessibilityHint("Opens import and writing options")
-
+                            Spacer(minLength: 4)
+                            PaperChromeButton(systemImage: "plus", label: "Add to Library") {
+                                appState.importCoordinator.request(.addPicker)
+                            }
                             SettingsGearButton { appState.presentSettings = true }
                         }
                         searchField
@@ -389,6 +386,7 @@ struct LibraryView: View {
             }
             .sheet(isPresented: $showCollectionSheet) {
                 collectionEditorSheet
+                    .paperSheet()
             }
         }
     }

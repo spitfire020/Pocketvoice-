@@ -126,7 +126,11 @@ final class ShareViewController: UIViewController {
                 : UIColor(red: 243 / 255, green: 237 / 255, blue: 226 / 255, alpha: 1)
         }
         copyButton.layer.borderWidth = 0.75
-        copyButton.layer.borderColor = UIColor.separator.withAlphaComponent(0.35).cgColor
+        copyButton.layer.borderColor = UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor.white.withAlphaComponent(0.10)
+                : UIColor(red: 28 / 255, green: 25 / 255, blue: 23 / 255, alpha: 0.10)
+        }.cgColor
         copyButton.layer.cornerRadius = 22
         copyButton.isHidden = true
         copyButton.addTarget(self, action: #selector(copyFallback), for: .touchUpInside)
@@ -135,11 +139,9 @@ final class ShareViewController: UIViewController {
         doneButton.titleLabel?.font = .preferredFont(forTextStyle: .headline)
         doneButton.titleLabel?.adjustsFontForContentSizeCategory = true
         doneButton.setTitleColor(UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 23 / 255, green: 21 / 255, blue: 18 / 255, alpha: 1)
-                : UIColor(red: 28 / 255, green: 25 / 255, blue: 23 / 255, alpha: 1)
+            PaperPalette.canvas(dark: traits.userInterfaceStyle == .dark).uiColor
         }, for: .normal)
-        doneButton.backgroundColor = accentColor
+        doneButton.backgroundColor = inkColor
         doneButton.layer.cornerRadius = 22
         doneButton.addTarget(self, action: #selector(finish), for: .touchUpInside)
 

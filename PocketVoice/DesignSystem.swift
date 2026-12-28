@@ -685,42 +685,47 @@ struct QuickActionChip: View {
     }
 }
 
-/// Minimal horizontal step indicator for multi-step flows (e.g. Clone).
+/// Numbered Paper Reader stepper: amber current circle, quiet upcoming
+/// circles, labels under each step (Clone studio mockup).
 struct StepIndicator: View {
     var steps: [String]
     var currentIndex: Int
 
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(alignment: .top, spacing: 0) {
             ForEach(Array(steps.enumerated()), id: \.offset) { index, title in
                 let isDone = index < currentIndex
                 let isCurrent = index == currentIndex
-                HStack(spacing: 5) {
+                VStack(spacing: 6) {
                     ZStack {
                         Circle()
-                            .fill(isDone || isCurrent ? Theme.accentColor : Theme.elevatedColor)
-                            .frame(width: 22, height: 22)
+                            .fill(isDone || isCurrent ? Theme.accentColor : Theme.surfaceColor)
+                            .frame(width: 26, height: 26)
+                        Circle()
+                            .strokeBorder(isDone || isCurrent ? Color.clear : Theme.hairline, lineWidth: 0.75)
+                            .frame(width: 26, height: 26)
                         if isDone {
                             Image(systemName: "checkmark")
-                                .font(.system(size: 10, weight: .bold))
+                                .font(.system(size: 11, weight: .bold))
                                 .foregroundStyle(Theme.onAccent)
                         } else {
                             Text("\(index + 1)")
-                                .font(.system(size: 11, weight: .bold))
+                                .font(.system(size: 12, weight: .bold))
                                 .foregroundStyle(isCurrent ? Theme.onAccent : Theme.textSecondary)
                         }
                     }
                     Text(title)
-                        .font(.caption.weight(isCurrent ? .bold : .medium))
-                        .foregroundStyle(isCurrent ? Theme.textPrimary : Theme.textSecondary)
+                        .font(.caption2.weight(isCurrent ? .bold : .medium))
+                        .foregroundStyle(isCurrent ? Theme.accentText : Theme.textSecondary)
                         .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
                 }
+                .frame(maxWidth: .infinity)
                 if index < steps.count - 1 {
                     Capsule()
-                        .fill(isDone ? Theme.accentColor.opacity(0.6) : Theme.hairline)
-                        .frame(minWidth: 10, maxWidth: .infinity)
-                        .frame(height: 2)
+                        .fill(isDone ? Theme.accentColor.opacity(0.55) : Theme.hairline)
+                        .frame(height: 1.5)
+                        .padding(.top, 12)
+                        .frame(maxWidth: 36)
                 }
             }
         }
@@ -1138,8 +1143,8 @@ struct BookCoverArtwork: View {
 /// accent wash. Radius stays compact so multi-line sentences read like
 /// calm book ink instead of chunky opaque bars.
 struct RoundedHighlightRenderer: TextRenderer {
-    var sentenceColor: Color = Theme.highlightColor.opacity(0.45)
-    var wordColor: Color = Theme.accentColor.opacity(0.32)
+    var sentenceColor: Color = Theme.highlightColor.opacity(0.82)
+    var wordColor: Color = Theme.accentColor.opacity(0.38)
     var searchColor: Color = Theme.accentColor.opacity(0.22)
 
     var displayPadding: EdgeInsets {
@@ -1320,6 +1325,13 @@ struct ContinueCoverShelf: View {
                                     .foregroundStyle(Theme.textPrimary)
                                     .lineLimit(2)
                                     .frame(width: 108, alignment: .leading)
+                                if let author = clip.author, !author.isEmpty {
+                                    Text(author)
+                                        .font(.caption2)
+                                        .foregroundStyle(Theme.textSecondary)
+                                        .lineLimit(1)
+                                        .frame(width: 108, alignment: .leading)
+                                }
                                 Text(subtitle(for: clip))
                                     .font(.caption2)
                                     .foregroundStyle(Theme.textSecondary)
@@ -1353,16 +1365,141 @@ struct ContinueCoverShelf: View {
         if downloadClipID == clip.id, let downloadPercent {
             return "Downloading · \(downloadPercent)%"
         }
-        if let author = clip.author, !author.isEmpty { return author }
-        if let chapters = clip.chapters, !chapters.isEmpty {
-            let current = min(max(0, clip.currentChapterIndex ?? 0), chapters.count - 1) + 1
-            return "Ch \(current) of \(chapters.count)"
-        }
         if let duration = clip.durationSeconds, duration > 0 {
             let remaining = max(0, duration - clip.lastPosition)
             if remaining < 60 { return "Less than a minute left" }
             return "\(Int((remaining / 60).rounded()))m left"
         }
-        return clip.voiceName
+        if let chapters = clip.chapters, !chapters.isEmpty {
+            let current = min(max(0, clip.currentChapterIndex ?? 0), chapters.count - 1) + 1
+            return "Ch \(current) of \(chapters.count)"
+        }
+        return CoverArt.readingTimeLabel(characterCount: clip.text.count)
+    }
+}
+
+/// 44pt circular chrome used on reader, Home, and sheets.
+struct PaperChromeButton: View {
+    var systemImage: String
+    var label: String
+    var action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.body.weight(.semibold))
+                .foregroundStyle(Theme.textPrimary)
+                .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
+                .background(Theme.surfaceColor, in: Circle())
+                .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                .contentShape(Circle())
+        }
+        .buttonStyle(PressableButtonStyle())
+        .accessibilityLabel(label)
+    }
+}
+
+/// Subtle LIVE / SAVED pill under the reader title.
+struct LiveStatusPill: View {
+    var title: String
+    var isLive: Bool
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(isLive ? Theme.accentColor : Theme.successColor)
+                .frame(width: 6, height: 6)
+            Text(title)
+                .font(.caption2.weight(.bold))
+                .tracking(0.8)
+                .foregroundStyle(isLive ? Theme.accentText : Theme.successColor)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(Theme.surfaceColor, in: Capsule())
+        .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
+        .accessibilityLabel(title)
+    }
+}
+
+/// Home Quick Add tile: white paper capsule, icon over label.
+struct QuickAddTile: View {
+    var title: String
+    var systemImage: String
+    var action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 8) {
+                Image(systemName: systemImage)
+                    .font(.title3.weight(.medium))
+                    .foregroundStyle(Theme.textPrimary)
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 16)
+            .background(Theme.surfaceColor, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(Theme.hairline, lineWidth: 0.75))
+            .shadow(color: Color.black.opacity(0.04), radius: 8, x: 0, y: 3)
+            .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        }
+        .buttonStyle(PressableButtonStyle())
+        .accessibilityLabel(title)
+    }
+}
+
+/// Paper section used instead of system Form grouped boxes.
+struct PaperSheetSection<Content: View>: View {
+    var title: String? = nil
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let title {
+                Text(title.uppercased())
+                    .font(.caption2.weight(.bold)).tracking(1.1)
+                    .foregroundStyle(Theme.textSecondary)
+            }
+            content
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.surfaceColor, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+            .strokeBorder(Theme.hairline, lineWidth: 0.75))
+    }
+}
+
+/// Separate sun / moon appearance buttons used on onboarding.
+struct OnboardingAppearanceButtons: View {
+    @AppStorage(AppearanceMode.storageKey) private var appearanceMode = AppearanceMode.system.rawValue
+
+    var body: some View {
+        HStack(spacing: 8) {
+            appearanceButton(mode: .light, icon: "sun.max")
+            appearanceButton(mode: .dark, icon: "moon")
+        }
+    }
+
+    private func appearanceButton(mode: AppearanceMode, icon: String) -> some View {
+        let selected = appearanceMode == mode.rawValue
+        return Button {
+            appearanceMode = mode.rawValue
+        } label: {
+            Image(systemName: selected ? "\(icon).fill" : icon)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(selected ? Theme.accentText : Theme.textPrimary)
+                .frame(width: 36, height: 36)
+                .background(Theme.surfaceColor, in: Circle())
+                .overlay(Circle().strokeBorder(selected ? Theme.accentColor.opacity(0.45) : Theme.hairline, lineWidth: 0.75))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(mode.title) appearance")
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
 }

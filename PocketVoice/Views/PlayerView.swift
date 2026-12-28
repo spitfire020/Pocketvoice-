@@ -94,14 +94,23 @@ struct PlayerView: View {
                 ScrollView {
                     VStack(spacing: showTranscript ? 14 : 18) {
                         if activeTranscript != nil {
-                            PaperSegmentedPicker(
-                                options: [
-                                    (value: false, title: "Audio", systemImage: "waveform"),
-                                    (value: true, title: "Page", systemImage: "book.pages")
-                                ],
-                                selection: $showTranscript
-                            )
-                            .accessibilityLabel("Switch between Audio player and Page transcript")
+                            HStack {
+                                Spacer()
+                                Button {
+                                    showTranscript.toggle()
+                                } label: {
+                                    Label(showTranscript ? "Show audio" : "Show page",
+                                          systemImage: showTranscript ? "waveform" : "book.pages")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(Theme.textPrimary)
+                                        .padding(.horizontal, 12)
+                                        .frame(minHeight: 36)
+                                        .background(Theme.surfaceColor, in: Capsule())
+                                        .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Switch between Audio player and Page transcript")
+                            }
                         }
 
                         if showTranscript, let transcript = activeTranscript {

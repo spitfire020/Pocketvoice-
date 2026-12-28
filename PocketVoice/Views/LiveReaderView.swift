@@ -390,21 +390,6 @@ struct LiveReaderView: View {
                 .opacity(chromeVisible ? 1 : 0)
                 .allowsHitTesting(chromeVisible)
                 .accessibilityHidden(!chromeVisible)
-            if !reader.sentences.isEmpty {
-                PaperSegmentedPicker(
-                    options: [
-                        (value: false, title: "Page", systemImage: "book.pages"),
-                        (value: true, title: "Audio", systemImage: "waveform")
-                    ],
-                    selection: $isAudioDisplayMode
-                )
-                .padding(.horizontal, 20)
-                .padding(.bottom, 6)
-                .opacity(chromeVisible ? 1 : 0)
-                .allowsHitTesting(chromeVisible)
-                .accessibilityHidden(!chromeVisible)
-                .accessibilityLabel("Switch between Page reading and Audio player view")
-            }
             readerText(height: height)
                 .frame(maxWidth: readerMeasure ?? .infinity, maxHeight: .infinity)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -989,153 +974,125 @@ struct LiveReaderView: View {
     }
 
     private var header: some View {
-        HStack(spacing: 8) {
-            Button { dismiss() } label: {
-                Image(systemName: "chevron.down")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Theme.textPrimary)
-                    .frame(width: 38, height: 38)
-                    .background(Theme.surfaceColor, in: Circle())
-                    .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Minimise reader")
-            .accessibilityHint("Playback continues in the mini-player")
+        VStack(spacing: 8) {
+            HStack(alignment: .center, spacing: 10) {
+                PaperChromeButton(systemImage: "chevron.down", label: "Minimise reader") {
+                    dismiss()
+                }
 
-            VStack(spacing: 1) {
-                Text(title)
-                    .font(.system(.subheadline, design: .serif).weight(.semibold))
-                    .foregroundStyle(Theme.textPrimary)
+                VStack(spacing: 6) {
+                    Text(title)
+                        .font(.system(size: 22, weight: .semibold, design: .serif))
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .accessibilityAddTraits(.isHeader)
+                    LiveStatusPill(
+                        title: reader.isOfflinePlayback ? "SAVED" : "LIVE",
+                        isLive: !reader.isOfflinePlayback
+                    )
+                    HStack(spacing: 4) {
+                        if reader.isBuffering { ProgressView().controlSize(.mini) }
+                        Text(statusLine)
+                    }
+                    .font(.caption)
+                    .foregroundStyle(Theme.textSecondary)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                    .accessibilityAddTraits(.isHeader)
-                HStack(spacing: 4) {
-                    if reader.isBuffering { ProgressView().controlSize(.mini) }
-                    Text(reader.isOfflinePlayback ? "SAVED" : "LIVE")
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(reader.isOfflinePlayback ? Theme.successColor : Theme.accentText)
-                    Text(statusLine)
                 }
-                .font(.caption2)
-                .foregroundStyle(Theme.textSecondary)
-                .lineLimit(1)
-                .truncationMode(.tail)
-            }
-            .frame(maxWidth: .infinity)
-            .layoutPriority(1)
+                .frame(maxWidth: .infinity)
 
-            if !followPlayback {
-                Button {
-                    haptic()
-                    followPlayback = true
-                    scrollRequest = reader.currentIndex
-                } label: {
-                    Image(systemName: "arrow.up.to.line")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(Theme.accentText)
-                        .frame(width: 36, height: 36)
-                        .background(Theme.accentColor.opacity(effectiveColorScheme == .dark ? 0.16 : 0.12), in: Circle())
-                        .overlay(Circle().strokeBorder(Theme.accentColor.opacity(0.4), lineWidth: 0.75))
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Return to playing sentence")
-            }
-
-            Button {
-                haptic()
-                showSearch = true
-                searchFieldFocused = true
-                showChrome()
-            } label: {
-                Image(systemName: "magnifyingglass")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Theme.textPrimary)
-                    .frame(width: 38, height: 38)
-                    .background(Theme.surfaceColor, in: Circle())
-                    .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Search in text")
-
-            if reader.allGenerated, let onSave {
-                Button(saved ? "Saved" : (isSavingAudio ? "Saving…" : "Save")) {
-                    guard !saved, !isSavingAudio else { return }
-                    isSavingAudio = true
-                    Task {
-                        let fileURL = await reader.assembledWAVFileURLAsync()
-                        isSavingAudio = false
-                        if let fileURL {
-                            onSave(fileURL)
-                            saved = true
-                        }
+                if !followPlayback {
+                    PaperChromeButton(systemImage: "arrow.up.to.line", label: "Return to playing sentence") {
+                        haptic()
+                        followPlayback = true
+                        scrollRequest = reader.currentIndex
                     }
                 }
-                .disabled(saved || isSavingAudio)
-                .font(.caption.weight(.bold))
-                .foregroundStyle((saved || isSavingAudio) ? Theme.textSecondary : Theme.accentText)
-                .padding(.horizontal, 8)
-                .frame(minHeight: 36)
-            }
 
-            Menu {
-                Button { followPlayback.toggle() } label: {
-                    Label(followPlayback ? "Stop auto-scroll" : "Follow playback",
-                          systemImage: followPlayback ? "hand.tap" : "arrow.down.to.line")
-                }
-                Button { activeSheet = .appearance } label: {
-                    Label("Appearance", systemImage: "textformat.size")
-                }
-                Button {
-                    contentsTab = .contents
-                    activeSheet = .contents
+                Menu {
+                    Button {
+                        isAudioDisplayMode.toggle()
+                    } label: {
+                        Label(isAudioDisplayMode ? "Show page" : "Audio view",
+                              systemImage: isAudioDisplayMode ? "book.pages" : "waveform")
+                    }
+                    Button {
+                        haptic()
+                        showSearch = true
+                        searchFieldFocused = true
+                        showChrome()
+                    } label: {
+                        Label("Search in text", systemImage: "magnifyingglass")
+                    }
+                    Button { followPlayback.toggle() } label: {
+                        Label(followPlayback ? "Stop auto-scroll" : "Follow playback",
+                              systemImage: followPlayback ? "hand.tap" : "arrow.down.to.line")
+                    }
+                    Button { activeSheet = .appearance } label: {
+                        Label("Appearance", systemImage: "textformat.size")
+                    }
+                    Button { activeSheet = .settings } label: {
+                        Label("Voice & settings", systemImage: "slider.horizontal.3")
+                    }
+                    Button {
+                        contentsTab = .contents
+                        activeSheet = .contents
+                    } label: {
+                        Label("Contents & bookmarks", systemImage: "list.bullet")
+                    }
+                    Button {
+                        contentsTab = .highlights
+                        activeSheet = .contents
+                    } label: {
+                        Label("Highlights & notes", systemImage: "highlighter")
+                    }
+                    Divider()
+                    Button { activeSheet = .shareSentence } label: {
+                        Label("Share current sentence", systemImage: "square.and.arrow.up")
+                    }
+                    if reader.allGenerated, let onSave {
+                        Button(saved ? "Saved" : (isSavingAudio ? "Saving…" : "Save audio")) {
+                            guard !saved, !isSavingAudio else { return }
+                            isSavingAudio = true
+                            Task {
+                                let fileURL = await reader.assembledWAVFileURLAsync()
+                                isSavingAudio = false
+                                if let fileURL {
+                                    onSave(fileURL)
+                                    saved = true
+                                }
+                            }
+                        }
+                        .disabled(saved || isSavingAudio)
+                    }
+                    Button { hapticTicks.toggle() } label: {
+                        Label(hapticTicks ? "Haptic ticks on" : "Haptic ticks off",
+                              systemImage: hapticTicks ? "checkmark" : "iphone.radiowaves.left.and.right")
+                    }
+                    Divider()
+                    Button(role: .destructive) {
+                        reader.stop()
+                        appState.player.readerRemoteHandler = nil
+                        dismiss()
+                    } label: {
+                        Label("Stop and close", systemImage: "xmark.circle")
+                    }
                 } label: {
-                    Label("Contents & bookmarks", systemImage: "list.bullet")
+                    Image(systemName: "ellipsis")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                        .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
+                        .background(Theme.surfaceColor, in: Circle())
+                        .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                        .contentShape(Circle())
                 }
-                Button {
-                    contentsTab = .highlights
-                    activeSheet = .contents
-                } label: {
-                    Label("Highlights & notes", systemImage: "highlighter")
-                }
-                Divider()
-                Button {
-                    contentsTab = .search
-                    activeSheet = .contents
-                } label: {
-                    Label("Search in text", systemImage: "magnifyingglass")
-                }
-                Button { activeSheet = .shareSentence } label: {
-                    Label("Share current sentence", systemImage: "square.and.arrow.up")
-                }
-                Button { hapticTicks.toggle() } label: {
-                    Label(hapticTicks ? "Haptic ticks on" : "Haptic ticks off",
-                          systemImage: hapticTicks ? "checkmark" : "iphone.radiowaves.left.and.right")
-                }
-                Divider()
-                Button(role: .destructive) {
-                    reader.stop()
-                    appState.player.readerRemoteHandler = nil
-                    dismiss()
-                } label: {
-                    Label("Stop and close", systemImage: "xmark.circle")
-                }
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Theme.textPrimary)
-                    .frame(width: 38, height: 38)
-                    .background(Theme.surfaceColor, in: Circle())
-                    .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
-                    .contentShape(Circle())
+                .accessibilityLabel("Reader options")
             }
-            .accessibilityLabel("Reader options")
         }
         .padding(.horizontal, 16)
-        .padding(.top, 10)
-        .padding(.bottom, 6)
+        .padding(.top, 8)
+        .padding(.bottom, 10)
     }
 
     private var statusLine: String {
@@ -1148,9 +1105,12 @@ struct LiveReaderView: View {
             return reader.isPlaying ? "Playing saved audio · \(settings.voice.name)" : "Saved audio · \(settings.voice.name)"
         }
         if reader.isBuffering {
-            return "Generating \(reader.currentIndex + 1)/\(reader.sentences.count)…"
+            return "Generating \(reader.currentIndex + 1)/\(reader.sentences.count) · \(settings.voice.name)"
         }
-        var line = "\(reader.generatedCount)/\(reader.sentences.count) ready · \(settings.voice.name)"
+        var line = "Generating \(reader.generatedCount)/\(reader.sentences.count) · \(settings.voice.name)"
+        if reader.allGenerated {
+            line = "\(reader.currentIndex + 1)/\(reader.sentences.count) · \(settings.voice.name)"
+        }
         if reader.sleepStopAtSentence != nil {
             line += " · Ch. end"
         }
@@ -1283,8 +1243,8 @@ struct LiveReaderView: View {
                     in: RoundedRectangle(cornerRadius: 6, style: .continuous)
                 )
                 .textRenderer(RoundedHighlightRenderer(
-                    sentenceColor: Theme.highlightColor.opacity(effectiveColorScheme == .dark ? 0.28 : 0.45),
-                    wordColor: accent.opacity(effectiveColorScheme == .dark ? 0.42 : 0.32),
+                    sentenceColor: Theme.highlightColor.opacity(effectiveColorScheme == .dark ? 0.42 : 0.88),
+                    wordColor: Theme.accentColor.opacity(effectiveColorScheme == .dark ? 0.48 : 0.36),
                     searchColor: accent.opacity(0.22)))
                 .lineSpacing(appearance.lineSpacing(forRenderedSize: renderedFontSize))
                 .multilineTextAlignment(.leading)
@@ -1297,7 +1257,8 @@ struct LiveReaderView: View {
                  || sentences.first?.blockKind == .quote ? 18 : 0)
         .overlay(alignment: .leading) {
             if sentences.first?.blockKind == .quote {
-                Capsule().fill(Theme.accentColor.opacity(0.55))
+                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                    .fill(Theme.accentColor)
                     .frame(width: 3)
             }
         }
@@ -1451,9 +1412,9 @@ struct LiveReaderView: View {
         if isPlayed {
             return appearance.dimPlayedSentences
                 ? Theme.textSecondary
-                : Theme.textPrimary.opacity(0.9)
+                : Theme.textPrimary
         }
-        return Theme.textPrimary.opacity(0.82)
+        return Theme.textPrimary
     }
 
     private func toggleBookmark(_ sentence: LiveReaderPlayer.Sentence) {
@@ -1486,8 +1447,11 @@ struct LiveReaderView: View {
         EmptyView()
     }
     private var emptyState: some View {
-        ContentUnavailableView("Nothing to read", systemImage: "text.book.closed",
-            description: Text(reader.isBuffering ? "Preparing your text…" : "Add some text and tap Generate."))
+        EmptyStateView(
+            systemImage: "text.book.closed",
+            title: "Nothing to read",
+            message: reader.isBuffering ? "Preparing your text…" : "Add some text and tap Generate."
+        )
     }
     private func showChrome() {
         chromeTask?.cancel()
@@ -1563,83 +1527,100 @@ struct LiveReaderView: View {
 
     @ViewBuilder
     private var bookChapterBar: some View {
-        if isBookMode {
-            HStack(spacing: 8) {
-                Button {
-                    haptic()
+        HStack(spacing: 8) {
+            Button {
+                haptic()
+                if isBookMode {
                     if currentChapterIndex > 0 {
                         loadAndStartBookChapter(currentChapterIndex - 1, autoplay: reader.isPlaying)
                     }
-                } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(currentChapterIndex > 0 ? Theme.textPrimary : Theme.textSecondary.opacity(0.45))
-                        .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
-                        .background(Theme.surfaceColor, in: Circle())
-                        .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
-                        .contentShape(Circle())
+                } else {
+                    reader.previous()
                 }
-                .buttonStyle(.plain)
-                .disabled(currentChapterIndex <= 0 || isRunningLazyOCR)
-                .accessibilityLabel("Previous chapter")
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(Theme.textPrimary)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .disabled(isBookMode ? (currentChapterIndex <= 0 || isRunningLazyOCR) : reader.currentIndex <= 0)
+            .accessibilityLabel(isBookMode ? "Previous chapter" : "Previous sentence")
 
-                Button {
-                    haptic()
-                    contentsTab = .contents
-                    activeSheet = .contents
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "book.pages")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(accent)
-                        Text("Ch \(currentChapterIndex + 1)/\(bookChapters.count) · \(currentBookChapter?.title ?? "Chapter")")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Theme.textPrimary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    }
-                    .padding(.horizontal, 10)
+            Button {
+                haptic()
+                contentsTab = .contents
+                activeSheet = .contents
+            } label: {
+                Text(chapterBarTitle)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                     .frame(maxWidth: .infinity, minHeight: 28)
-                    .background(Theme.surfaceColor, in: Capsule())
-                    .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Choose chapter")
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Choose chapter")
 
-                Button {
-                    haptic()
+            Button {
+                haptic()
+                if isBookMode {
                     if currentChapterIndex + 1 < bookChapters.count {
                         loadAndStartBookChapter(currentChapterIndex + 1, autoplay: reader.isPlaying)
                     }
-                } label: {
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(currentChapterIndex + 1 < bookChapters.count ? Theme.textPrimary : Theme.textSecondary.opacity(0.45))
-                        .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
-                        .background(Theme.surfaceColor, in: Circle())
-                        .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
-                        .contentShape(Circle())
+                } else {
+                    reader.next()
                 }
-                .buttonStyle(.plain)
-                .disabled(currentChapterIndex + 1 >= bookChapters.count || isRunningLazyOCR)
-                .accessibilityLabel("Next chapter")
+            } label: {
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(Theme.textPrimary)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Circle())
             }
+            .buttonStyle(.plain)
+            .disabled(isBookMode
+                      ? (currentChapterIndex + 1 >= bookChapters.count || isRunningLazyOCR)
+                      : reader.currentIndex >= max(0, reader.sentences.count - 1))
+            .accessibilityLabel(isBookMode ? "Next chapter" : "Next sentence")
         }
+    }
+
+    private var chapterBarTitle: String {
+        if isBookMode {
+            return "Ch \(currentChapterIndex + 1)/\(bookChapters.count) · \(currentBookChapter?.title ?? title)"
+        }
+        return "Sentence \(reader.currentIndex + 1)/\(max(1, reader.sentences.count)) · \(title)"
     }
 
     private var dock: some View {
         let isBookmarked = bookmarkedIndices.contains(reader.currentIndex)
         return VStack(spacing: 10) {
             bookChapterBar
-            if !isAudioDisplayMode {
-                liveSentenceWaveform(
-                    count: max(1, reader.sentences.count),
-                    currentIndex: min(max(0, reader.currentIndex), max(0, reader.sentences.count - 1)),
-                    generatedCount: reader.generatedCount
-                )
-                .frame(height: 28)
+            Divider().overlay(Theme.hairline)
+            liveSentenceWaveform(
+                count: max(1, reader.sentences.count),
+                currentIndex: min(max(0, reader.currentIndex), max(0, reader.sentences.count - 1)),
+                generatedCount: reader.generatedCount
+            )
+            .frame(height: 36)
+            if scrubPreviewIndex != nil {
+                scrubberPreview
             }
-            scrubber
+            HStack {
+                Text(PocketFormatters.time(reader.elapsedDuration))
+                Spacer()
+                if !reader.allGenerated {
+                    Text("\(reader.generatedCount)/\(reader.sentences.count) generated")
+                } else {
+                    Text("Sentence \(reader.currentIndex + 1)/\(max(1, reader.sentences.count))")
+                }
+                Spacer()
+                Text("−\(PocketFormatters.time(max(0, reader.totalDuration - reader.elapsedDuration)))")
+            }
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(Theme.textSecondary)
 
             HStack(spacing: 0) {
                 Menu {
@@ -1653,38 +1634,41 @@ struct LiveReaderView: View {
                         }
                     }
                 } label: {
-                    Text(PocketFormatters.speed(reader.playbackRate))
+                    Text(PocketFormatters.speed(reader.playbackRate).replacingOccurrences(of: "×", with: "x"))
                         .font(.caption.weight(.bold).monospacedDigit())
                         .foregroundStyle(Theme.textPrimary)
-                        .padding(.horizontal, 11)
-                        .frame(minHeight: 34)
-                        .background(Theme.surfaceColor, in: Capsule())
-                        .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                        .frame(width: 40, height: 40)
+                        .background(Theme.surfaceColor, in: Circle())
+                        .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
                 }
                 .accessibilityLabel("Playback speed, applies immediately")
                 .accessibilityValue(PocketFormatters.speed(reader.playbackRate))
 
                 Spacer(minLength: 4)
 
-                HStack(spacing: 18) {
+                HStack(spacing: 22) {
                     Button { haptic(); reader.skip(bySeconds: -15) } label: {
-                        Image(systemName: "gobackward.15")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Theme.textPrimary)
-                            .frame(width: 40, height: 40)
-                            .contentShape(Circle())
+                        HStack(spacing: 2) {
+                            Image(systemName: "chevron.left")
+                                .font(.caption2.weight(.bold))
+                            Text("15")
+                                .font(.caption.weight(.bold).monospacedDigit())
+                        }
+                        .foregroundStyle(Theme.textPrimary)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Back 15 seconds")
 
                     Button { haptic(); reader.togglePlayPause() } label: {
                         ZStack {
-                            Circle().fill(Theme.textPrimary).frame(width: 48, height: 48)
+                            Circle().fill(Theme.textPrimary).frame(width: 58, height: 58)
                             if reader.isBuffering {
                                 ProgressView().tint(Theme.backgroundColor)
                             } else {
                                 Image(systemName: reader.isPlaying ? "pause.fill" : "play.fill")
-                                    .font(.title3.weight(.bold))
+                                    .font(.title2.weight(.bold))
                                     .foregroundStyle(Theme.backgroundColor)
                                     .offset(x: reader.isPlaying ? 0 : 1)
                             }
@@ -1703,11 +1687,15 @@ struct LiveReaderView: View {
                     }
 
                     Button { haptic(); reader.skip(bySeconds: 15) } label: {
-                        Image(systemName: "goforward.15")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Theme.textPrimary)
-                            .frame(width: 40, height: 40)
-                            .contentShape(Circle())
+                        HStack(spacing: 2) {
+                            Text("15")
+                                .font(.caption.weight(.bold).monospacedDigit())
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.bold))
+                        }
+                        .foregroundStyle(Theme.textPrimary)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Forward 15 seconds")
@@ -1722,23 +1710,14 @@ struct LiveReaderView: View {
                     }
                 } label: {
                     Image(systemName: isBookmarked ? "bookmark.fill" : "bookmark")
-                        .font(.subheadline.weight(.semibold))
+                        .font(.body.weight(.semibold))
                         .foregroundStyle(isBookmarked ? Theme.accentText : Theme.textPrimary)
-                        .frame(width: 36, height: 34)
-                        .background(
-                            isBookmarked ? Theme.accentColor.opacity(effectiveColorScheme == .dark ? 0.16 : 0.12) : Theme.surfaceColor,
-                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(isBookmarked ? Theme.accentColor.opacity(0.4) : Theme.hairline, lineWidth: 0.75)
-                        )
+                        .frame(width: 40, height: 40)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(isBookmarked ? "Remove bookmark" : "Bookmark sentence")
             }
-
-            Divider().overlay(Theme.hairline)
 
             HStack {
                 Button {
@@ -1747,9 +1726,9 @@ struct LiveReaderView: View {
                     let next = all[(idx + 1) % all.count]
                     applyListeningMode(next)
                 } label: {
-                    Text(listeningMode == .focus ? "Focus · stays open" : listeningMode.title)
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(listeningMode == .focus ? Theme.accentText : Theme.textSecondary)
+                    Label(listeningMode.title, systemImage: listeningMode == .sleep ? "moon.zzz" : "sun.max")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.textSecondary)
                         .lineLimit(1)
                 }
                 .buttonStyle(.plain)
@@ -1762,11 +1741,11 @@ struct LiveReaderView: View {
                         settings.dialogue
                             ? "\(settings.voice.name) + \(settings.secondVoice.name)"
                             : settings.voice.name,
-                        systemImage: "slider.horizontal.3"
+                        systemImage: "leaf"
                     )
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(Theme.textSecondary)
-                        .lineLimit(1)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(1)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Voice \(settings.voice.name) and settings")
@@ -1790,10 +1769,10 @@ struct LiveReaderView: View {
                     }
                 } label: {
                     Label(
-                        reader.isSleepTimerActive ? sleepLabel(now: Date()) : "Ch. end",
-                        systemImage: reader.isSleepTimerActive ? "moon.zzz.fill" : "moon.zzz"
+                        reader.isSleepTimerActive ? sleepLabel(now: Date()) : "Off",
+                        systemImage: "moon"
                     )
-                    .font(.caption2.weight(.semibold))
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(reader.isSleepTimerActive ? Theme.accentText : Theme.textSecondary)
                     .lineLimit(1)
                 }
@@ -1801,14 +1780,44 @@ struct LiveReaderView: View {
             }
         }
         .frame(maxWidth: .infinity)
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 16)
         .padding(.top, 12)
-        .padding(.bottom, 10)
-        .background(Theme.elevatedColor,
-                    in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous)
+        .padding(.bottom, 12)
+        .background(Theme.surfaceColor,
+                    in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 28, style: .continuous)
             .strokeBorder(Theme.hairline, lineWidth: 0.75))
-        .shadow(color: .black.opacity(colorScheme == .dark ? 0.28 : 0.08), radius: 12, x: 0, y: 6)
+        .shadow(color: .black.opacity(colorScheme == .dark ? 0.32 : 0.10), radius: 18, x: 0, y: 8)
+        .accessibilityElement(children: .contain)
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment: reader.next()
+            case .decrement: reader.previous()
+            @unknown default: break
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var scrubberPreview: some View {
+        if let preview = scrubPreviewIndex, reader.sentences.indices.contains(preview) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(chapters.last(where: { $0.sentenceIndex <= preview })?.title
+                     ?? "Sentence \(preview + 1) of \(reader.sentences.count)")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(Theme.accentText)
+                    .lineLimit(1)
+                Text(reader.sentences[preview].text)
+                    .font(.system(.caption, design: .serif))
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(2)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Theme.elevatedColor,
+                        in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
+        }
     }
 
     private var sleepMenu: some View {
@@ -2198,183 +2207,179 @@ struct LiveReaderView: View {
 
     private var settingsSheet: some View {
         NavigationStack {
-            Form {
-                Section("Listening mode") {
-                    PaperSegmentedPicker(
-                        options: ListeningMode.allCases.map {
-                            (value: $0, title: $0.title, systemImage: $0.systemImage)
-                        },
-                        selection: Binding(
-                            get: { listeningMode },
-                            set: { applyListeningMode($0) }))
-                    .listRowBackground(Color.clear)
-                    Text(listeningMode.detail)
-                        .font(.caption).foregroundStyle(Theme.textSecondary)
-                    HStack {
-                        Label("Speed coach suggests \(PocketFormatters.speed(coachedRate))",
-                              systemImage: "gauge.with.dots.needle.50percent")
-                            .font(.subheadline)
-                        Spacer()
-                        if reader.playbackRate != coachedRate {
-                            Button("Apply") {
-                                reader.playbackRate = coachedRate
-                                AccessibilityAnnouncer.announce(
-                                    "Playback speed \(PocketFormatters.speed(coachedRate))")
-                            }
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Theme.accentText)
-                            .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
-                        } else {
-                            Image(systemName: "checkmark.circle.fill")
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    PaperSheetSection(title: "Listening mode") {
+                        PaperSegmentedPicker(
+                            options: ListeningMode.allCases.map {
+                                (value: $0, title: $0.title, systemImage: $0.systemImage)
+                            },
+                            selection: Binding(
+                                get: { listeningMode },
+                                set: { applyListeningMode($0) }))
+                        Text(listeningMode.detail)
+                            .font(.caption).foregroundStyle(Theme.textSecondary)
+                        HStack {
+                            Label("Speed coach suggests \(PocketFormatters.speed(coachedRate))",
+                                  systemImage: "gauge.with.dots.needle.50percent")
+                                .font(.subheadline)
+                            Spacer()
+                            if reader.playbackRate != coachedRate {
+                                Button("Apply") {
+                                    reader.playbackRate = coachedRate
+                                    AccessibilityAnnouncer.announce(
+                                        "Playback speed \(PocketFormatters.speed(coachedRate))")
+                                }
+                                .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(Theme.accentText)
-                                .accessibilityLabel("Suggested speed applied")
+                                .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
+                            } else {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(Theme.accentText)
+                                    .accessibilityLabel("Suggested speed applied")
+                            }
                         }
                     }
-                }
-                Section {
-                    Label(
-                        "Applies from sentence \(min(reader.sentences.count, reader.appliesFromIndex + 1)) — the current sentence keeps playing uninterrupted.",
-                        systemImage: "arrow.turn.down.right"
-                    )
-                    .font(.subheadline)
-                    .foregroundStyle(accent)
-                }
-                Section {
-                    VoicePickerGrid(
-                        selected: settings.voice,
-                        onSelect: { voice in
-                            // Second tap (after preview): applies from the
-                            // next unplayed sentence, sheet closes.
-                            var updated = settings
-                            updated.voice = voice
-                            appState.select(voice)
-                            applyReaderSettings(updated)
-                            activeSheet = nil
-                            // Stop the preview before resuming, or both
-                            // play at once.
-                            endVoicePreview(resumeReader: true)
-                        },
-                        onAddCustom: {
-                            endVoicePreview(resumeReader: false)
-                            activeSheet = nil
-                            dismiss()
-                            appState.selectedTab = .clone
-                        },
-                        onPreviewStart: {
-                            // The preview plays through appState.player;
-                            // flag it so starting it doesn't stop the
-                            // reader session it belongs to. Pause a
-                            // buffering reader too, or the sentence
-                            // landing mid-preview plays over it.
-                            appState.isReaderVoicePreviewActive = true
-                            if reader.isPlaying || reader.isBuffering {
-                                wasPlayingBeforeVoicePreview = true
-                                reader.pause()
+                    PaperSheetSection {
+                        Label(
+                            "Applies from sentence \(min(reader.sentences.count, reader.appliesFromIndex + 1)) — the current sentence keeps playing uninterrupted.",
+                            systemImage: "arrow.turn.down.right"
+                        )
+                        .font(.subheadline)
+                        .foregroundStyle(accent)
+                    }
+                    PaperSheetSection(title: "Narrator") {
+                        VoicePickerGrid(
+                            selected: settings.voice,
+                            onSelect: { voice in
+                                var updated = settings
+                                updated.voice = voice
+                                appState.select(voice)
+                                applyReaderSettings(updated)
+                                activeSheet = nil
+                                endVoicePreview(resumeReader: true)
+                            },
+                            onAddCustom: {
+                                endVoicePreview(resumeReader: false)
+                                activeSheet = nil
+                                dismiss()
+                                appState.selectedTab = .clone
+                            },
+                            onPreviewStart: {
+                                appState.isReaderVoicePreviewActive = true
+                                if reader.isPlaying || reader.isBuffering {
+                                    wasPlayingBeforeVoicePreview = true
+                                    reader.pause()
+                                }
                             }
-                        }
-                    )
-                    .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
-                    .listRowBackground(Color.clear)
-                }
-                Section("Delivery") {
-                    PaperSegmentedPicker(
-                        options: TTSEngine.Expressiveness.allCases.map {
-                            (value: $0, title: $0.title, systemImage: String?.none)
-                        },
-                        selection: Binding(
-                            get: { settings.expressiveness },
+                        )
+                    }
+                    PaperSheetSection(title: "Delivery") {
+                        PaperSegmentedPicker(
+                            options: TTSEngine.Expressiveness.allCases.map {
+                                (value: $0, title: $0.title, systemImage: String?.none)
+                            },
+                            selection: Binding(
+                                get: { settings.expressiveness },
+                                set: {
+                                    var updated = settings
+                                    updated.expressiveness = $0
+                                    applyReaderSettings(updated)
+                                }))
+                        Toggle("Dialogue mode (two voices)", isOn: Binding(
+                            get: { settings.dialogue },
                             set: {
                                 var updated = settings
-                                updated.expressiveness = $0
+                                updated.dialogue = $0
                                 applyReaderSettings(updated)
-                            }))
-                    .listRowBackground(Color.clear)
-                    Toggle("Dialogue mode (two voices)", isOn: Binding(
-                        get: { settings.dialogue },
-                        set: {
-                            var updated = settings
-                            updated.dialogue = $0
-                            applyReaderSettings(updated)
-                        }
-                    ))
-                    if settings.dialogue {
-                        Picker("Second voice", selection: Binding(
-                            get: { settings.secondVoice.presetID ?? settings.secondVoice.id.uuidString },
-                            set: { key in
-                                var updated = settings
-                                if let preset = PresetVoices.all.first(where: { $0.presetID == key }) {
-                                    updated.secondVoice = preset
-                                } else if let uuid = UUID(uuidString: key),
-                                          let cloned = appState.voiceStore.clonedVoices.first(where: { $0.id == uuid }) {
-                                    updated.secondVoice = cloned
+                            }
+                        ))
+                        .tint(Theme.accentColor)
+                        if settings.dialogue {
+                            Picker("Second voice", selection: Binding(
+                                get: { settings.secondVoice.presetID ?? settings.secondVoice.id.uuidString },
+                                set: { key in
+                                    var updated = settings
+                                    if let preset = PresetVoices.all.first(where: { $0.presetID == key }) {
+                                        updated.secondVoice = preset
+                                    } else if let uuid = UUID(uuidString: key),
+                                              let cloned = appState.voiceStore.clonedVoices.first(where: { $0.id == uuid }) {
+                                        updated.secondVoice = cloned
+                                    }
+                                    applyReaderSettings(updated)
                                 }
-                                applyReaderSettings(updated)
+                            )) {
+                                ForEach(PresetVoices.all.filter {
+                                    ($0.presetID ?? $0.id.uuidString) != (settings.voice.presetID ?? settings.voice.id.uuidString)
+                                }) { voice in
+                                    Text(voice.name).tag(voice.presetID ?? voice.id.uuidString)
+                                }
+                                ForEach(appState.voiceStore.clonedVoices.filter { $0.id != settings.voice.id }) { voice in
+                                    Text(voice.name).tag(voice.id.uuidString)
+                                }
                             }
-                        )) {
-                            ForEach(PresetVoices.all.filter {
-                                ($0.presetID ?? $0.id.uuidString) != (settings.voice.presetID ?? settings.voice.id.uuidString)
-                            }) { voice in
-                                Text(voice.name).tag(voice.presetID ?? voice.id.uuidString)
+                            .pickerStyle(.menu)
+                        }
+                    }
+                    PaperSheetSection(title: "Voice pitch") {
+                        HStack {
+                            Text("Pitch")
+                            Slider(value: Binding(
+                                get: { settings.controls.pitchSemitones },
+                                set: { settings.controls.pitchSemitones = $0 }
+                            ), in: -6...6, step: 1) { editing in
+                                if !editing { applyReaderSettings(settings) }
                             }
-                            ForEach(appState.voiceStore.clonedVoices.filter { $0.id != settings.voice.id }) { voice in
-                                Text(voice.name).tag(voice.id.uuidString)
+                            .tint(Theme.accentColor)
+                            Text(settings.controls.pitchSemitones == 0
+                                 ? "Normal"
+                                 : String(format: "%+.0f st", settings.controls.pitchSemitones))
+                                .font(.caption.monospacedDigit())
+                                .frame(width: 48, alignment: .trailing)
+                        }
+                        Text("Pitch reshapes unplayed sentences. Use the dock speed control for instant playback rate.")
+                            .font(.caption)
+                            .foregroundStyle(Theme.secondaryText(for: colorScheme))
+                    }
+                    PaperSheetSection(title: "Sleep timer") {
+                        HStack {
+                            Label("Sleep timer", systemImage: "moon.zzz.fill")
+                            Spacer()
+                            Text(sleepAccessibilityValue)
+                                .foregroundStyle(Theme.textSecondary)
+                        }
+                        .accessibilityElement(children: .combine)
+                        ForEach([5, 10, 15, 30, 45, 60], id: \.self) { minutes in
+                            Button("\(minutes) minutes") {
+                                reader.setSleepTimer(minutes: minutes)
+                                AccessibilityAnnouncer.announce("Sleep timer set for \(minutes) minutes")
+                            }
+                            .foregroundStyle(Theme.textPrimary)
+                            .frame(maxWidth: .infinity, minHeight: Theme.minTouchTarget, alignment: .leading)
+                        }
+                        Button("End of chapter") {
+                            let target = ReaderContents.nextChapterStart(
+                                after: reader.currentIndex, chapters: chapters)
+                                ?? reader.sentences.count
+                            reader.setSleepTimer(stopAtSentence: target)
+                            AccessibilityAnnouncer.announce("Sleep timer set for end of chapter")
+                        }
+                        .foregroundStyle(Theme.textPrimary)
+                        .frame(maxWidth: .infinity, minHeight: Theme.minTouchTarget, alignment: .leading)
+                        if reader.isSleepTimerActive {
+                            Button("Turn sleep timer off", role: .destructive) {
+                                reader.cancelSleepTimer()
+                                AccessibilityAnnouncer.announce("Sleep timer off")
                             }
                         }
+                        Text("Volume fades over the last 30 seconds, then playback pauses.")
+                            .font(.caption)
+                            .foregroundStyle(Theme.secondaryText(for: colorScheme))
                     }
+                    pronunciationSection
                 }
-                Section("Voice pitch") {
-                    HStack {
-                        Text("Pitch")
-                        Slider(value: Binding(
-                            get: { settings.controls.pitchSemitones },
-                            set: { settings.controls.pitchSemitones = $0 }
-                        ), in: -6...6, step: 1) { editing in
-                            if !editing { applyReaderSettings(settings) }
-                        }
-                        Text(settings.controls.pitchSemitones == 0
-                             ? "Normal"
-                             : String(format: "%+.0f st", settings.controls.pitchSemitones))
-                            .font(.caption.monospacedDigit())
-                            .frame(width: 48, alignment: .trailing)
-                    }
-                    Text("Pitch reshapes unplayed sentences. Use the dock speed control for instant playback rate.")
-                        .font(.caption)
-                        .foregroundStyle(Theme.secondaryText(for: colorScheme))
-                }
-                Section("Sleep timer") {
-                    HStack {
-                        Label("Sleep timer", systemImage: "moon.zzz.fill")
-                        Spacer()
-                        Text(sleepAccessibilityValue)
-                            .foregroundStyle(Theme.textSecondary)
-                    }
-                    .accessibilityElement(children: .combine)
-                    ForEach([5, 10, 15, 30, 45, 60], id: \.self) { minutes in
-                        Button("\(minutes) minutes") {
-                            reader.setSleepTimer(minutes: minutes)
-                            AccessibilityAnnouncer.announce("Sleep timer set for \(minutes) minutes")
-                        }
-                    }
-                    Button("End of chapter") {
-                        let target = ReaderContents.nextChapterStart(
-                            after: reader.currentIndex, chapters: chapters)
-                            ?? reader.sentences.count
-                        reader.setSleepTimer(stopAtSentence: target)
-                        AccessibilityAnnouncer.announce("Sleep timer set for end of chapter")
-                    }
-                    if reader.isSleepTimerActive {
-                        Button("Turn sleep timer off", role: .destructive) {
-                            reader.cancelSleepTimer()
-                            AccessibilityAnnouncer.announce("Sleep timer off")
-                        }
-                    }
-                    Text("Volume fades over the last 30 seconds, then playback pauses.")
-                        .font(.caption)
-                        .foregroundStyle(Theme.secondaryText(for: colorScheme))
-                }
-                pronunciationSection
+                .padding(Theme.screenMargin)
             }
-            .scrollContentBackground(.hidden)
             .background(Theme.backgroundColor)
             .navigationTitle("Voice & settings")
             .navigationBarTitleDisplayMode(.inline)
@@ -2392,7 +2397,7 @@ struct LiveReaderView: View {
     // MARK: - Pronunciation dictionary (reader settings)
 
     private var pronunciationSection: some View {
-        Section("Pronunciation dictionary") {
+        PaperSheetSection(title: "Pronunciation dictionary") {
             Text("Custom spoken spellings. Editing a word regenerates only the unplayed sentences that contain it — playback is never interrupted.")
                 .font(.caption)
                 .foregroundStyle(Theme.secondaryText(for: colorScheme))
@@ -2416,14 +2421,18 @@ struct LiveReaderView: View {
             TextField("Word or name", text: $newPronunciationWord)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
+                .paperField()
                 .accessibilityLabel("Word or name")
             TextField("Sounds like", text: $newPronunciationSpoken)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .submitLabel(.done)
                 .onSubmit { addPronunciation() }
+                .paperField()
                 .accessibilityLabel("Sounds like")
             Button("Add pronunciation") { addPronunciation() }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(Theme.accentText)
                 .disabled(newPronunciationWord.trimmingCharacters(in: .whitespaces).isEmpty
                           || newPronunciationSpoken.trimmingCharacters(in: .whitespaces).isEmpty)
             if let pronunciationNotice {
@@ -2464,95 +2473,95 @@ struct LiveReaderView: View {
 
     private var appearanceSheet: some View {
         NavigationStack {
-            Form {
-                Section("Preview") {
-                    Text(reader.sentences.indices.contains(reader.currentIndex)
-                         ? reader.sentences[reader.currentIndex].text
-                         : "The quick brown fox jumps over the lazy dog.")
-                        .font(readerFont)
-                        .foregroundColor(isSepia ? sepiaText : Theme.textPrimary)
-                        .customAttribute(SentenceHighlightAttribute())
-                        .textRenderer(RoundedHighlightRenderer())
-                        .lineSpacing(appearance.lineSpacing(forRenderedSize: renderedFontSize))
-                        .listRowBackground(isSepia
-                            ? Theme.sepiaBackground
-                            : Color.clear)
-                }
-                Section("Text") {
-                    HStack {
-                        Text("Font size")
-                        Slider(value: $appearance.fontSize, in: 16...30, step: 1)
-                            .accessibilityLabel("Font size")
-                            .accessibilityValue("\(Int(appearance.fontSize)) points")
-                        Text("\(Int(appearance.fontSize))")
-                            .font(.caption.monospacedDigit())
-                            .frame(width: 28, alignment: .trailing)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    PaperSheetSection(title: "Preview") {
+                        Text(reader.sentences.indices.contains(reader.currentIndex)
+                             ? reader.sentences[reader.currentIndex].text
+                             : "The quick brown fox jumps over the lazy dog.")
+                            .font(readerFont)
+                            .foregroundColor(isSepia ? sepiaText : Theme.textPrimary)
+                            .customAttribute(SentenceHighlightAttribute())
+                            .textRenderer(RoundedHighlightRenderer())
+                            .lineSpacing(appearance.lineSpacing(forRenderedSize: renderedFontSize))
                     }
-                    HStack {
-                        Text("Side margins")
-                        Slider(value: $appearance.sideMargin, in: 12...48, step: 2)
-                            .accessibilityLabel("Side margins")
-                            .accessibilityValue("\(Int(appearance.sideMargin)) points")
-                        Text("\(Int(appearance.sideMargin))")
-                            .font(.caption.monospacedDigit())
-                            .frame(width: 28, alignment: .trailing)
-                    }
-                    HStack {
-                        Text("Line spacing")
-                        Slider(value: $appearance.lineSpacingFactor, in: 1.1...2.0, step: 0.02)
-                            .accessibilityLabel("Line spacing")
-                            .accessibilityValue(String(format: "%.2f", appearance.lineSpacingFactor))
-                        Text(String(format: "%.2f", appearance.lineSpacingFactor))
-                            .font(.caption.monospacedDigit())
-                            .frame(width: 36, alignment: .trailing)
-                    }
-                    PaperSegmentedPicker(
-                        options: ReaderAppearance.FontDesign.allCases.map {
-                            (value: $0, title: $0.title, systemImage: String?.none)
-                        },
-                        selection: $appearance.fontDesign)
-                    .listRowBackground(Color.clear)
-                    .accessibilityLabel("Font design")
-                }
-                Section("Theme & highlighting") {
-                    PaperSegmentedPicker(
-                        options: ReaderAppearance.ReaderTheme.allCases.map {
-                            (value: $0, title: $0.title, systemImage: String?.none)
-                        },
-                        selection: $appearance.theme)
-                    .listRowBackground(Color.clear)
-                    .accessibilityLabel("Reader theme")
-                    PaperSegmentedPicker(
-                        options: ReaderAppearance.HighlightMode.allCases.map {
-                            (value: $0, title: $0.title, systemImage: String?.none)
-                        },
-                        selection: $appearance.highlightMode)
-                    .listRowBackground(Color.clear)
-                    .accessibilityLabel("Highlight mode")
-                    Toggle("Dim played sentences", isOn: $appearance.dimPlayedSentences)
-                        .accessibilityHint("Played sentences appear fainter than upcoming ones")
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Page texture")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Theme.textSecondary)
+                    PaperSheetSection(title: "Text") {
+                        HStack {
+                            Text("Font size")
+                            Slider(value: $appearance.fontSize, in: 16...30, step: 1)
+                                .tint(Theme.accentColor)
+                                .accessibilityLabel("Font size")
+                                .accessibilityValue("\(Int(appearance.fontSize)) points")
+                            Text("\(Int(appearance.fontSize))")
+                                .font(.caption.monospacedDigit())
+                                .frame(width: 28, alignment: .trailing)
+                        }
+                        HStack {
+                            Text("Side margins")
+                            Slider(value: $appearance.sideMargin, in: 12...48, step: 2)
+                                .tint(Theme.accentColor)
+                                .accessibilityLabel("Side margins")
+                                .accessibilityValue("\(Int(appearance.sideMargin)) points")
+                            Text("\(Int(appearance.sideMargin))")
+                                .font(.caption.monospacedDigit())
+                                .frame(width: 28, alignment: .trailing)
+                        }
+                        HStack {
+                            Text("Line spacing")
+                            Slider(value: $appearance.lineSpacingFactor, in: 1.1...2.0, step: 0.02)
+                                .tint(Theme.accentColor)
+                                .accessibilityLabel("Line spacing")
+                                .accessibilityValue(String(format: "%.2f", appearance.lineSpacingFactor))
+                            Text(String(format: "%.2f", appearance.lineSpacingFactor))
+                                .font(.caption.monospacedDigit())
+                                .frame(width: 36, alignment: .trailing)
+                        }
                         PaperSegmentedPicker(
-                            options: PaperTextureMode.allCases.map {
-                                (value: $0.rawValue, title: $0.title, systemImage: String?.none)
+                            options: ReaderAppearance.FontDesign.allCases.map {
+                                (value: $0, title: $0.title, systemImage: String?.none)
                             },
-                            selection: $paperTextureModeRaw)
-                        .accessibilityLabel("Page texture")
+                            selection: $appearance.fontDesign)
+                        .accessibilityLabel("Font design")
                     }
-                    .listRowBackground(Color.clear)
-                }
-                Section {
+                    PaperSheetSection(title: "Theme & highlighting") {
+                        PaperSegmentedPicker(
+                            options: ReaderAppearance.ReaderTheme.allCases.map {
+                                (value: $0, title: $0.title, systemImage: String?.none)
+                            },
+                            selection: $appearance.theme)
+                        .accessibilityLabel("Reader theme")
+                        PaperSegmentedPicker(
+                            options: ReaderAppearance.HighlightMode.allCases.map {
+                                (value: $0, title: $0.title, systemImage: String?.none)
+                            },
+                            selection: $appearance.highlightMode)
+                        .accessibilityLabel("Highlight mode")
+                        Toggle("Dim played sentences", isOn: $appearance.dimPlayedSentences)
+                            .tint(Theme.accentColor)
+                            .accessibilityHint("Played sentences appear fainter than upcoming ones")
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Page texture")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Theme.textSecondary)
+                            PaperSegmentedPicker(
+                                options: PaperTextureMode.allCases.map {
+                                    (value: $0.rawValue, title: $0.title, systemImage: String?.none)
+                                },
+                                selection: $paperTextureModeRaw)
+                            .accessibilityLabel("Page texture")
+                        }
+                    }
                     Button("Reset appearance") {
                         appearance = ReaderAppearance()
                         paperTextureModeRaw = PaperTextureMode.page.rawValue
                         AccessibilityAnnouncer.announce("Appearance reset")
                     }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.accentText)
+                    .frame(maxWidth: .infinity, minHeight: Theme.minTouchTarget)
                 }
+                .padding(Theme.screenMargin)
             }
-            .scrollContentBackground(.hidden)
             .background(Theme.backgroundColor)
             .navigationTitle("Appearance")
             .navigationBarTitleDisplayMode(.inline)
@@ -2616,54 +2625,65 @@ struct LiveReaderView: View {
         let items = highlightStore.highlights(for: documentID)
         return Group {
             if items.isEmpty {
-                ContentUnavailableView(
-                    "No highlights yet",
+                EmptyStateView(
                     systemImage: "highlighter",
-                    description: Text("Long-press a paragraph and choose Highlight with note.")
+                    title: "No highlights yet",
+                    message: "Long-press a paragraph and choose Highlight with note."
                 )
             } else {
-                List {
-                    ForEach(items) { highlight in
-                        Button {
-                            if let chapter = highlight.chapterIndex, chapter != currentChapterIndex {
-                                loadAndStartBookChapter(
-                                    chapter,
-                                    resumeSentence: highlight.sentenceIndex,
-                                    autoplay: reader.isPlaying,
-                                    onlyIfNewSession: false
-                                )
-                            }
-                            jumpAndDismiss(
-                                toSentence: highlight.sentenceIndex,
-                                announcement: "Highlight, sentence \(highlight.sentenceIndex + 1)")
-                        } label: {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(highlight.chapterIndex.map { "Chapter \($0 + 1) · Sentence \(highlight.sentenceIndex + 1)" }
-                                     ?? "Sentence \(highlight.sentenceIndex + 1)")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(Theme.accentText)
-                                Text(highlight.snippet)
-                                    .font(.subheadline)
-                                    .foregroundStyle(Theme.textPrimary)
-                                    .lineLimit(2)
-                                if !highlight.note.isEmpty {
-                                    Text(highlight.note)
-                                        .font(.caption)
-                                        .foregroundStyle(Theme.textSecondary)
-                                        .lineLimit(2)
+                ScrollView {
+                    LazyVStack(spacing: 10) {
+                        ForEach(items) { highlight in
+                            HStack(alignment: .top, spacing: 10) {
+                                Button {
+                                    if let chapter = highlight.chapterIndex, chapter != currentChapterIndex {
+                                        loadAndStartBookChapter(
+                                            chapter,
+                                            resumeSentence: highlight.sentenceIndex,
+                                            autoplay: reader.isPlaying,
+                                            onlyIfNewSession: false
+                                        )
+                                    }
+                                    jumpAndDismiss(
+                                        toSentence: highlight.sentenceIndex,
+                                        announcement: "Highlight, sentence \(highlight.sentenceIndex + 1)")
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(highlight.chapterIndex.map { "Chapter \($0 + 1) · Sentence \(highlight.sentenceIndex + 1)" }
+                                             ?? "Sentence \(highlight.sentenceIndex + 1)")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(Theme.accentText)
+                                        Text(highlight.snippet)
+                                            .font(.system(.subheadline, design: .serif))
+                                            .foregroundStyle(Theme.textPrimary)
+                                            .lineLimit(2)
+                                        if !highlight.note.isEmpty {
+                                            Text(highlight.note)
+                                                .font(.caption)
+                                                .foregroundStyle(Theme.textSecondary)
+                                                .lineLimit(2)
+                                        }
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                                 }
+                                .buttonStyle(.plain)
+                                Button(role: .destructive) {
+                                    highlightStore.remove(documentID: documentID, highlightID: highlight.id)
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .foregroundStyle(Theme.danger)
+                                        .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
+                                }
+                                .accessibilityLabel("Delete highlight")
                             }
-                        }
-                        .swipeActions(edge: .trailing) {
-                            Button(role: .destructive) {
-                                highlightStore.remove(documentID: documentID, highlightID: highlight.id)
-                            } label: {
-                                Label("Delete", systemImage: "trash")
-                            }
+                            .padding(14)
+                            .background(Theme.surfaceColor, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                                .strokeBorder(Theme.hairline, lineWidth: 0.75))
                         }
                     }
+                    .padding(16)
                 }
-                .listStyle(.plain)
             }
         }
     }
@@ -2892,48 +2912,59 @@ struct LiveReaderView: View {
     private var bookmarksList: some View {
         Group {
             if bookmarks.isEmpty {
-                ContentUnavailableView(
-                    "No bookmarks yet",
+                EmptyStateView(
                     systemImage: "bookmark",
-                    description: Text("Tap Bookmark in the reader dock, or use a sentence\u{2019}s custom action, to save your place. Bookmarks are kept for this document.")
+                    title: "No bookmarks yet",
+                    message: "Tap Bookmark in the reader dock, or use a sentence’s custom action, to save your place. Bookmarks are kept for this document."
                 )
             } else {
-                List {
-                    ForEach(bookmarks) { bookmark in
-                        Button {
-                            if let chapter = bookmark.chapterIndex, chapter != currentChapterIndex {
-                                loadAndStartBookChapter(chapter, resumeSentence: bookmark.sentenceIndex, autoplay: reader.isPlaying, onlyIfNewSession: false)
+                ScrollView {
+                    LazyVStack(spacing: 10) {
+                        ForEach(bookmarks) { bookmark in
+                            HStack(alignment: .top, spacing: 10) {
+                                Button {
+                                    if let chapter = bookmark.chapterIndex, chapter != currentChapterIndex {
+                                        loadAndStartBookChapter(chapter, resumeSentence: bookmark.sentenceIndex, autoplay: reader.isPlaying, onlyIfNewSession: false)
+                                    }
+                                    jumpAndDismiss(
+                                        toSentence: bookmark.sentenceIndex,
+                                        announcement: "Bookmark, sentence \(bookmark.sentenceIndex + 1)")
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(bookmark.chapterIndex.map { "Chapter \($0 + 1) · Sentence \(bookmark.sentenceIndex + 1)" }
+                                             ?? "Sentence \(bookmark.sentenceIndex + 1)")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(accent)
+                                        Text(bookmark.snippet)
+                                            .font(.system(.subheadline, design: .serif))
+                                            .foregroundStyle(Theme.textPrimary)
+                                            .lineLimit(2)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(
+                                    "Bookmark at sentence \(bookmark.sentenceIndex + 1). \(bookmark.snippet)")
+                                Button(role: .destructive) {
+                                    bookmarkStore.remove(
+                                        documentID: documentID, bookmarkID: bookmark.id)
+                                    AccessibilityAnnouncer.announce(
+                                        "Bookmark removed from sentence \(bookmark.sentenceIndex + 1)")
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .foregroundStyle(Theme.danger)
+                                        .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
+                                }
+                                .accessibilityLabel("Delete bookmark")
                             }
-                            jumpAndDismiss(
-                                toSentence: bookmark.sentenceIndex,
-                                announcement: "Bookmark, sentence \(bookmark.sentenceIndex + 1)")
-                        } label: {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(bookmark.chapterIndex.map { "Chapter \($0 + 1) · Sentence \(bookmark.sentenceIndex + 1)" }
-                                     ?? "Sentence \(bookmark.sentenceIndex + 1)")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(accent)
-                                Text(bookmark.snippet)
-                                    .font(.subheadline)
-                                    .foregroundStyle(Theme.textPrimary)
-                                    .lineLimit(2)
-                            }
-                        }
-                        .accessibilityLabel(
-                            "Bookmark at sentence \(bookmark.sentenceIndex + 1). \(bookmark.snippet)")
-                        .swipeActions(edge: .trailing) {
-                            Button(role: .destructive) {
-                                bookmarkStore.remove(
-                                    documentID: documentID, bookmarkID: bookmark.id)
-                                AccessibilityAnnouncer.announce(
-                                    "Bookmark removed from sentence \(bookmark.sentenceIndex + 1)")
-                            } label: {
-                                Label("Delete", systemImage: "trash")
-                            }
+                            .padding(14)
+                            .background(Theme.surfaceColor, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                                .strokeBorder(Theme.hairline, lineWidth: 0.75))
                         }
                     }
+                    .padding(16)
                 }
-                .listStyle(.plain)
             }
         }
     }
@@ -2957,45 +2988,53 @@ struct LiveReaderView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
             if searchQuery.trimmingCharacters(in: .whitespaces).isEmpty {
-                ContentUnavailableView(
-                    "Search this document",
+                EmptyStateView(
                     systemImage: "magnifyingglass",
-                    description: Text(isBookMode
+                    title: "Search this document",
+                    message: isBookMode
                         ? "Search looks through every chapter. Matches jump without changing playback."
-                        : "Matches jump to their sentence without changing whether playback is running.")
+                        : "Matches jump to their sentence without changing whether playback is running."
                 )
             } else if searchMatches.isEmpty {
-                ContentUnavailableView(
-                    "No matches",
+                EmptyStateView(
                     systemImage: "magnifyingglass",
-                    description: Text("Nothing in this document matches \u{201C}\(searchQuery)\u{201D}.")
+                    title: "No matches",
+                    message: "Nothing in this document matches “\(searchQuery)”."
                 )
             } else {
-                List {
-                    ForEach(searchMatches) { match in
-                        Button {
-                            selectMatch(ordinal: match.id)
-                            activeSheet = nil
-                        } label: {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(match.chapterIndex.map { "Ch \($0 + 1) · Sentence \(match.sentenceIndex + 1)" }
-                                     ?? "Match \(match.id + 1) · Sentence \(match.sentenceIndex + 1)")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(currentMatchOrdinal == match.id
-                                                     ? Theme.accentText : accent)
-                                if reader.sentences.indices.contains(match.sentenceIndex) {
-                                    Text(reader.sentences[match.sentenceIndex].text)
-                                        .font(.subheadline)
-                                        .foregroundStyle(Theme.textPrimary)
-                                        .lineLimit(2)
+                ScrollView {
+                    LazyVStack(spacing: 10) {
+                        ForEach(searchMatches) { match in
+                            Button {
+                                selectMatch(ordinal: match.id)
+                                activeSheet = nil
+                            } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(match.chapterIndex.map { "Ch \($0 + 1) · Sentence \(match.sentenceIndex + 1)" }
+                                         ?? "Match \(match.id + 1) · Sentence \(match.sentenceIndex + 1)")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(currentMatchOrdinal == match.id
+                                                         ? Theme.accentText : accent)
+                                    if reader.sentences.indices.contains(match.sentenceIndex) {
+                                        Text(reader.sentences[match.sentenceIndex].text)
+                                            .font(.system(.subheadline, design: .serif))
+                                            .foregroundStyle(Theme.textPrimary)
+                                            .lineLimit(2)
+                                    }
                                 }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(14)
+                                .background(Theme.surfaceColor, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                                    .strokeBorder(Theme.hairline, lineWidth: 0.75))
                             }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(
+                                "Match \(match.id + 1) of \(searchMatches.count), sentence \(match.sentenceIndex + 1)")
                         }
-                        .accessibilityLabel(
-                            "Match \(match.id + 1) of \(searchMatches.count), sentence \(match.sentenceIndex + 1)")
                     }
+                    .padding(16)
                 }
-                .listStyle(.plain)
             }
         }
     }
