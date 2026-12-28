@@ -945,7 +945,6 @@ final class AppState {
 @main
 struct PocketVoiceApp: App {
     init() {
-        BackgroundGeneration.shared.register()
         // New York navigation titles on the Paper Reader canvas.
         // Dynamic colours keep light/dark identical in layout.
         let appearance = UINavigationBarAppearance()

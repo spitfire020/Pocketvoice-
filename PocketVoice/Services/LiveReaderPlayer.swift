@@ -601,10 +601,12 @@ final class LiveReaderPlayer {
     }
 
     private func generationLoop(token: Int, id: Int) async {
+        BackgroundGeneration.shared.beginKeepalive(title: title)
         defer {
             if generationID == id {
                 generationTask = nil
                 generatingIndex = nil
+                BackgroundGeneration.shared.endKeepalive()
             }
         }
         while !Task.isCancelled, sessionToken == token {

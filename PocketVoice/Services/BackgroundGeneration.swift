@@ -1,17 +1,14 @@
-import BackgroundTasks
 import Foundation
 import UIKit
 import UserNotifications
 
-/// Keeps speech generation alive briefly after backgrounding and notifies
-/// when it finishes. BGProcessingTask is registered for completeness;
-/// the in-flight generation itself is protected by beginBackgroundTask
-/// (iOS grants ~30s+, enough to finish most clips; very long articles
-/// may still be suspended — generation resumes on return to foreground).
+/// Keeps speech generation alive briefly after backgrounding using
+/// `UIApplication.shared.beginBackgroundTask` (iOS grants ~30s+, enough to
+/// finish in-flight sentences or short clips; very long articles resume on
+/// return to foreground) and optionally notifies when batch generation finishes.
 @MainActor
 final class BackgroundGeneration {
     static let shared = BackgroundGeneration()
-    static let taskIdentifier = "com.vignesh.pocketvoice.generation"
     private var activeTaskBox: TaskIDBox?
     private var title = "Speech"
 
@@ -28,25 +25,22 @@ final class BackgroundGeneration {
         }
     }
 
-    func register() {
-        BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.taskIdentifier, using: nil) { task in
-            task.expirationHandler = {
-                task.setTaskCompleted(success: false)
-            }
-            task.setTaskCompleted(success: true)
-        }
+    /// Acquires a background task keepalive without prompting for notification
+    /// permission (used by `LiveReaderPlayer` while synthesizing lookahead sentences).
+    func beginKeepalive(title: String) {
+        begin(title: title, requestNotifications: false)
     }
 
-    func scheduleProcessing() {
-        let request = BGProcessingTaskRequest(identifier: Self.taskIdentifier)
-        request.requiresNetworkConnectivity = false
-        request.requiresExternalPower = false
-        try? BGTaskScheduler.shared.submit(request)
+    /// Releases the active background task keepalive without posting a notification.
+    func endKeepalive() {
+        endBackgroundTask()
     }
 
-    func begin(title: String) {
+    func begin(title: String, requestNotifications: Bool = true) {
         self.title = title
-        requestNotificationPermissionIfNeeded()
+        if requestNotifications {
+            requestNotificationPermissionIfNeeded()
+        }
         endBackgroundTask()
         let box = TaskIDBox()
         let id = UIApplication.shared.beginBackgroundTask(withName: "PocketVoice generation") { [weak self] in

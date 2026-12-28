@@ -237,7 +237,7 @@ struct NowPlayingWidgetView: View {
             HStack(spacing: 8) {
                 quickLink("Home", url: "pocketvoice://tab/home", icon: "house.fill", accent: accent)
                 quickLink("Library", url: "pocketvoice://tab/library", icon: "books.vertical.fill", accent: accent)
-                quickLink("Create", url: "pocketvoice://tab/create", icon: "plus.circle.fill", accent: accent)
+                quickLink("Add", url: "pocketvoice://tab/add", icon: "plus.circle.fill", accent: accent)
             }
         }
     }
