@@ -655,20 +655,23 @@ struct HomeView: View {
     // MARK: - Header
 
     private var homeHeader: some View {
-        HStack(alignment: .center, spacing: 10) {
-            VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 8) {
                 Text(Self.eyebrowDateFormatter.string(from: Date()).uppercased())
-                    .font(.caption2.weight(.bold)).tracking(1.4)
+                    .font(.caption2.weight(.bold)).tracking(1.3)
                     .foregroundStyle(Theme.accentText)
-                Text(greeting)
-                    .font(.system(size: 34, weight: .semibold, design: .serif))
-                    .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.8)
+                    .minimumScaleFactor(0.7)
+                Spacer(minLength: 4)
+                narratorPill
+                SettingsGearButton { appState.presentSettings = true }
             }
-            Spacer(minLength: 4)
-            narratorPill
-            SettingsGearButton { appState.presentSettings = true }
+            Text(greeting)
+                .font(.system(size: 34, weight: .semibold, design: .serif))
+                .foregroundStyle(Theme.textPrimary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -679,17 +682,18 @@ struct HomeView: View {
                     .font(.caption.weight(.bold))
                     .foregroundStyle(Theme.accentColor)
                 Text(appState.selectedVoice.name)
-                    .font(.subheadline.weight(.semibold))
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1)
             }
-            .padding(.horizontal, 12)
-            .frame(minHeight: 36)
+            .padding(.horizontal, 11)
+            .frame(minHeight: 34)
             .background(Theme.surfaceColor, in: Capsule())
             .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .frame(maxWidth: 140, alignment: .trailing)
         .accessibilityLabel("Voices, current narrator \(appState.selectedVoice.name)")
     }
 
@@ -934,9 +938,12 @@ struct HomeView: View {
             Text("Quick Add")
                 .font(.system(.title3, design: .serif).weight(.semibold))
                 .foregroundStyle(Theme.textPrimary)
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 QuickAddTile(title: "Paste", systemImage: "doc.on.clipboard") {
                     appState.importCoordinator.request(.paste)
+                }
+                QuickAddTile(title: "URL", systemImage: "link") {
+                    appState.importCoordinator.request(.url(prefill: nil))
                 }
                 QuickAddTile(title: "Book", systemImage: "book") {
                     appState.importCoordinator.request(.file(subtitlesOnly: false))
@@ -1083,7 +1090,9 @@ struct HomeView: View {
 /// this-week bars — all from real listening data.
 struct StatsView: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.dismiss) private var dismiss
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    var isSheet = false
     @AppStorage("dailyListeningGoalMinutes") private var dailyGoalMinutes = 30
 
     private var streak: Int {
@@ -1140,9 +1149,6 @@ struct StatsView: View {
     private var todayMinutes: Double {
         appState.listeningMinutes(onDayKey: AppState.dayKey())
     }
-    private var listenedToday: Bool {
-        appState.listeningDays.contains(AppState.dayKey())
-    }
     private var weekMinutes: Double { weekDays.reduce(0) { $0 + $1.minutes } }
     private var goalFraction: Double {
         guard dailyGoalMinutes > 0 else { return 0 }
@@ -1156,23 +1162,38 @@ struct StatsView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
                         HStack(alignment: .center) {
-                            if horizontalSizeClass != .regular {
-                                Button {
-                                    appState.selectedTab = .home
-                                } label: {
-                                    Label("Home", systemImage: "chevron.left")
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(Theme.accentText)
-                                        .frame(minHeight: Theme.minTouchTarget)
-                                        .contentShape(Rectangle())
+                            if isSheet {
+                                Text("This week")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Theme.textSecondary)
+                                Spacer()
+                                Button("Done") { dismiss() }
+                                    .font(.subheadline.weight(.bold))
+                                    .foregroundStyle(Theme.backgroundColor)
+                                    .padding(.horizontal, 16)
+                                    .frame(minHeight: 36)
+                                    .background(Theme.textPrimary, in: Capsule())
+                                    .buttonStyle(PressableButtonStyle())
+                                    .accessibilityLabel("Close Stats")
+                            } else {
+                                if horizontalSizeClass != .regular {
+                                    Button {
+                                        appState.selectedTab = .home
+                                    } label: {
+                                        Label("Home", systemImage: "chevron.left")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(Theme.accentText)
+                                            .frame(minHeight: Theme.minTouchTarget)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("Back to Home")
                                 }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("Back to Home")
+                                Spacer()
+                                Text("This week")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Theme.textSecondary)
                             }
-                            Spacer()
-                            Text("This week")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(Theme.textSecondary)
                         }
 
                         VStack(alignment: .leading, spacing: 2) {
@@ -1614,25 +1635,28 @@ struct OnboardingView: View {
                     appState.select(voice)
                     previewOnboardingVoice(voice)
                 } label: {
-                    HStack(spacing: 10) {
-                        VoiceAvatar(name: voice.name, size: 34, isCloned: false)
+                    HStack(spacing: 8) {
+                        VoiceAvatar(name: voice.name, size: 32, isCloned: false)
                         VStack(alignment: .leading, spacing: 1) {
                             Text(voice.name)
-                                .font(.subheadline.weight(.semibold))
+                                .font(.caption.weight(.bold))
                                 .foregroundStyle(Theme.textPrimary)
                                 .lineLimit(1)
-                            Text(selected ? "Selected · tap to hear" : "Tap to preview")
+                                .minimumScaleFactor(0.85)
+                            Text(selected ? "Selected · \(PresetVoices.shortTone(for: voice))" : PresetVoices.shortTone(for: voice))
                                 .font(.caption2)
                                 .foregroundStyle(selected ? Theme.accentText : Theme.textSecondary)
+                                .lineLimit(1)
                         }
-                        Spacer(minLength: 0)
-                        Image(systemName: "play.circle")
+                        Spacer(minLength: 2)
+                        Image(systemName: selected ? "checkmark.circle.fill" : "play.circle")
                             .font(.body.weight(.semibold))
-                            .foregroundStyle(Theme.accentText)
-                            .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
+                            .foregroundStyle(selected ? Theme.accentColor : Theme.textSecondary)
+                            .accessibilityHidden(true)
                     }
                     .padding(.horizontal, 10)
-                    .padding(.vertical, 9)
+                    .padding(.vertical, 10)
+                    .frame(minHeight: 54)
                     .background(selected ? Theme.accentColor.opacity(0.08) : Theme.surfaceColor, in: shape)
                     .overlay(
                         shape.strokeBorder(
@@ -1643,7 +1667,7 @@ struct OnboardingView: View {
                     .contentShape(shape)
                 }
                 .buttonStyle(PressableButtonStyle())
-                .accessibilityLabel("\(voice.name)\(selected ? ", selected" : "")")
+                .accessibilityLabel("\(voice.name), \(voice.toneDescription)\(selected ? ", selected" : "")")
             }
         }
     }
@@ -1902,27 +1926,13 @@ struct OnboardingView: View {
         Card(style: .standard, padding: 14) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .firstTextBaseline) {
-                    Text("On-device English model")
+                    Text("Full English speech model")
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(Theme.textPrimary)
                     Spacer()
-                    Text("Wi-Fi advised")
-                        .font(.caption2)
+                    Text("fp16 · ~767 MB")
+                        .font(.caption2.monospacedDigit())
                         .foregroundStyle(Theme.textSecondary)
-                }
-                if !appState.engine.isReady {
-                    PaperSegmentedPicker(
-                        options: [(value: TTSEngine.ModelPrecision.compact, title: "Compact · ~550 MB", systemImage: String?.none),
-                                  (value: TTSEngine.ModelPrecision.full, title: "Full · ~767 MB", systemImage: String?.none)],
-                        selection: Binding(
-                            get: { appState.engine.precision },
-                            set: { newValue in
-                                guard newValue != appState.engine.precision else { return }
-                                stopOnboardingSample()
-                                downloadStartedAt = nil
-                                Task { await appState.engine.setPrecision(newValue) }
-                            }))
-                    .disabled(appState.engine.modelState == .loading || appState.engine.modelState == .preparing)
                 }
                 switch appState.engine.modelState {
                 case .ready:
@@ -1930,7 +1940,7 @@ struct OnboardingView: View {
                         .font(.caption.weight(.semibold)).foregroundStyle(Theme.successColor)
                 case .notPrepared:
                     HStack {
-                        Text("\(appState.engine.precision.shortTitle) one-time download")
+                        Text("One-time download · Wi-Fi advised")
                             .font(.caption).foregroundStyle(Theme.textSecondary)
                         Spacer()
                         Button("Download now") { Task { await appState.engine.prepare() } }
@@ -1996,20 +2006,10 @@ struct OnboardingView: View {
                     Label("Download failed", systemImage: "exclamationmark.triangle.fill")
                         .font(.headline).foregroundStyle(Theme.danger)
                     Text(message).font(.subheadline).foregroundStyle(Theme.textSecondary)
-                    HStack(spacing: 10) {
-                        Button("Try again") { Task { await appState.engine.prepare() } }
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Theme.accentText)
-                            .frame(minHeight: Theme.minTouchTarget)
-                        if appState.engine.precision == .full {
-                            Button("Switch to Compact") {
-                                Task { await appState.engine.setPrecision(.compact) }
-                            }
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Theme.textPrimary)
-                            .frame(minHeight: Theme.minTouchTarget)
-                        }
-                    }
+                    Button("Try again") { Task { await appState.engine.prepare() } }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.accentText)
+                        .frame(minHeight: Theme.minTouchTarget)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -2033,7 +2033,7 @@ struct ModelStatusView: View {
                     .foregroundStyle(Theme.accentText)
                 Text(appState.engine.isCachedOnDisk
                      ? "Voice model cached · ready to wake"
-                     : "Voice model · ~\(appState.engine.precision.approximateMB) MB")
+                     : "Full voice model · ~\(TTSEngine.ModelPrecision.full.approximateMB) MB")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(Theme.textSecondary)
                     .lineLimit(1)
@@ -2073,7 +2073,7 @@ struct ModelStatusView: View {
                 }
                 if let progress = appState.engine.downloadProgress {
                     ProgressView(value: progress).tint(Theme.accentColor)
-                    Text("\(Int((progress * Double(appState.engine.precision.approximateMB)).rounded())) of ~\(appState.engine.precision.approximateMB) MB")
+                    Text("\(Int((progress * Double(TTSEngine.ModelPrecision.full.approximateMB)).rounded())) of ~\(TTSEngine.ModelPrecision.full.approximateMB) MB")
                         .font(.caption2.monospacedDigit()).foregroundStyle(Theme.textSecondary)
                 }
             }
@@ -2111,22 +2111,12 @@ struct ModelStatusView: View {
                             .lineLimit(2)
                     }
                     Spacer(minLength: 4)
-                    HStack(spacing: 6) {
-                        if appState.engine.precision == .full {
-                            Button("Compact") {
-                                Task { await appState.engine.setPrecision(.compact) }
-                            }
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Theme.textPrimary)
-                            .frame(minHeight: 34)
-                        }
-                        Button("Retry") { Task { await appState.engine.prepare() } }
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(Theme.accentText)
-                            .padding(.horizontal, 10)
-                            .frame(minHeight: 30)
-                            .background(Theme.accentColor.opacity(0.14), in: Capsule())
-                    }
+                    Button("Retry") { Task { await appState.engine.prepare() } }
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(Theme.accentText)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 30)
+                        .background(Theme.accentColor.opacity(0.14), in: Capsule())
                 }
             }
         }

@@ -137,7 +137,6 @@ struct VoicesView: View {
         let active = appState.selectedVoice
         let tuning = appState.voiceStore.tuning(for: active)
         let styleTitle = TTSEngine.Expressiveness(rawValue: tuning.stylePresetRaw)?.title ?? "Natural"
-        let wordCount = tuning.pronunciations.count
         let previewKey = "voice-preview-\(active.presetID ?? active.id.uuidString)"
         let isPlayingActive = appState.player.playingKey == previewKey && appState.player.isPlaying
         return Card(style: .hero, padding: 12) {
@@ -152,11 +151,11 @@ struct VoicesView: View {
                         .font(.system(.headline, design: .serif).weight(.semibold))
                         .foregroundStyle(Theme.textPrimary)
                         .lineLimit(1)
-                    Text("\(styleTitle) · \(PocketFormatters.speed(tuning.pace)) · \(wordCount) \(wordCount == 1 ? "word" : "words")")
+                    Text("\(active.toneDescription) · \(styleTitle) · \(PocketFormatters.speed(tuning.pace))")
                         .font(.caption2)
                         .foregroundStyle(Theme.textSecondary)
                         .lineLimit(1)
-                        .minimumScaleFactor(0.85)
+                        .minimumScaleFactor(0.82)
                 }
                 .layoutPriority(1)
                 Spacer(minLength: 2)
@@ -383,6 +382,9 @@ private struct VoiceStudioSheet: View {
                     Text(voice.name)
                         .font(.system(.title3, design: .serif).weight(.semibold))
                         .foregroundStyle(Theme.textPrimary)
+                    Text(voice.toneDescription)
+                        .font(.caption)
+                        .foregroundStyle(Theme.textSecondary)
                 }
                 Button {
                     commitNameIfChanged()

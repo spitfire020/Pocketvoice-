@@ -20,6 +20,9 @@ struct VoiceProfile: Identifiable, Codable, Equatable, Hashable {
     var createdAt: Date
 
     var isCloned: Bool { kind == .cloned }
+    var toneDescription: String {
+        isCloned ? "Custom clone" : PresetVoices.tone(for: self)
+    }
 
     static func preset(id: String, name: String) -> VoiceProfile {
         // Deterministic UUIDs are not needed; presets are rebuilt each launch
@@ -62,6 +65,44 @@ enum PresetVoices {
         .preset(id: "stuart_bell", name: "Stuart Bell"),
         .preset(id: "vera", name: "Vera"),
     ]
+
+    /// Tone & pace profiles derived from measured pitch (Hz), speaking rate (wpm),
+    /// and source corpus (audiobook reading vs VCTK studio speech).
+    private static let toneProfiles: [String: (full: String, short: String)] = [
+        "alba": ("Lower-pitched · Balanced", "Balanced"),
+        "anna": ("Bright · Measured", "Bright"),
+        "azelma": ("High · Crisp", "Crisp"),
+        "bill_boerst": ("Baritone · Storytelling", "Baritone"),
+        "caro_davy": ("Warm · Storytelling", "Warm"),
+        "charles": ("Very deep · Crisp", "Very deep"),
+        "eponine": ("Mellow · Balanced", "Mellow"),
+        "eve": ("Light · Brisk", "Light"),
+        "fantine": ("Clear · Lively", "Clear"),
+        "george": ("Baritone · Brisk", "Baritone"),
+        "jane": ("Bright · Calm", "Calm"),
+        "javert": ("Very deep · Unhurried", "Unhurried"),
+        "marius": ("Light · Energetic", "Energetic"),
+        "mary": ("Clear · Smooth", "Smooth"),
+        "michael": ("Deep · Brisk", "Deep"),
+        "paul": ("Warm baritone · Calm", "Warm"),
+        "peter_yearsley": ("Deep · Lively reader", "Deep"),
+        "stuart_bell": ("Steady · Unhurried reader", "Steady"),
+        "vera": ("Balanced · Brisk", "Brisk"),
+    ]
+
+    static func tone(for voice: VoiceProfile) -> String {
+        guard let id = voice.presetID, let profile = toneProfiles[id] else {
+            return voice.isCloned ? "Custom clone" : "English voice"
+        }
+        return profile.full
+    }
+
+    static func shortTone(for voice: VoiceProfile) -> String {
+        guard let id = voice.presetID, let profile = toneProfiles[id] else {
+            return voice.isCloned ? "Cloned" : "Preset"
+        }
+        return profile.short
+    }
 
     static var defaultVoice: VoiceProfile { all[0] }
 }

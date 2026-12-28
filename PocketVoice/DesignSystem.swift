@@ -1057,53 +1057,66 @@ struct BookCoverArtwork: View {
             // Subtle book spine sheen on the left edge
             HStack(spacing: 0) {
                 LinearGradient(
-                    colors: [Color.black.opacity(0.22), Color.white.opacity(0.08), Color.clear],
+                    colors: [Color.black.opacity(image == nil ? 0.22 : 0.14), Color.white.opacity(0.06), Color.clear],
                     startPoint: .leading,
                     endPoint: .trailing
                 )
-                .frame(width: max(4, width * 0.10))
+                .frame(width: max(4, width * 0.09))
                 Spacer(minLength: 0)
             }
-            // Gentle bottom vignette for crisp title contrast
-            LinearGradient(
-                colors: [Color.clear, Color.black.opacity(0.26)],
-                startPoint: .center,
-                endPoint: .bottom
-            )
-            if isCompact {
-                Text(String(title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2)).uppercased())
-                    .font(.system(size: max(11, width * 0.34), weight: .bold, design: .serif))
-                    .foregroundStyle(Theme.onCover)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 4) {
-                        if let durationLabel {
-                            Text(durationLabel)
-                                .font(.system(size: 9, weight: .bold).monospacedDigit())
-                                .foregroundStyle(Theme.onCover)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 2)
-                                .background(Color.black.opacity(0.28), in: Capsule())
-                        } else if let badge {
-                            Text(badge.uppercased())
-                                .font(.system(size: 8.5, weight: .bold))
-                                .tracking(0.8)
-                                .foregroundStyle(Theme.onCover.opacity(0.84))
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    Spacer(minLength: 2)
-                    Text(title)
-                        .font(.system(size: width >= 110 ? 13 : (width >= 76 ? 11 : 10),
-                                      weight: .semibold, design: .serif))
+            if image == nil {
+                // Gentle bottom vignette for crisp fallback title contrast
+                LinearGradient(
+                    colors: [Color.clear, Color.black.opacity(0.26)],
+                    startPoint: .center,
+                    endPoint: .bottom
+                )
+                if isCompact {
+                    Text(String(title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2)).uppercased())
+                        .font(.system(size: max(11, width * 0.34), weight: .bold, design: .serif))
                         .foregroundStyle(Theme.onCover)
-                        .lineLimit(width >= 76 ? 3 : 2)
-                        .minimumScaleFactor(0.75)
-                        .multilineTextAlignment(.leading)
-                        .lineSpacing(1)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 4) {
+                            if let durationLabel {
+                                Text(durationLabel)
+                                    .font(.system(size: 9, weight: .bold).monospacedDigit())
+                                    .foregroundStyle(Theme.onCover)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 2)
+                                    .background(Color.black.opacity(0.28), in: Capsule())
+                            } else if let badge {
+                                Text(badge.uppercased())
+                                    .font(.system(size: 8.5, weight: .bold))
+                                    .tracking(0.8)
+                                    .foregroundStyle(Theme.onCover.opacity(0.84))
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        Spacer(minLength: 2)
+                        Text(title)
+                            .font(.system(size: width >= 110 ? 13 : (width >= 76 ? 11 : 10),
+                                          weight: .semibold, design: .serif))
+                            .foregroundStyle(Theme.onCover)
+                            .lineLimit(width >= 76 ? 3 : 2)
+                            .minimumScaleFactor(0.75)
+                            .multilineTextAlignment(.leading)
+                            .lineSpacing(1)
+                    }
+                    .padding(width >= 76 ? 9 : 7)
                 }
-                .padding(width >= 76 ? 9 : 7)
+            } else if !isCompact, let durationLabel {
+                VStack(alignment: .leading) {
+                    Text(durationLabel)
+                        .font(.system(size: 9, weight: .bold).monospacedDigit())
+                        .foregroundStyle(Theme.onCover)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.black.opacity(0.55), in: Capsule())
+                    Spacer(minLength: 0)
+                }
+                .padding(7)
             }
             if let progress, progress > 0.01 {
                 VStack {
@@ -1430,17 +1443,19 @@ struct QuickAddTile: View {
 
     var body: some View {
         Button(action: action) {
-            VStack(spacing: 8) {
+            VStack(spacing: 6) {
                 Image(systemName: systemImage)
-                    .font(.title3.weight(.medium))
+                    .font(.headline.weight(.medium))
                     .foregroundStyle(Theme.textPrimary)
                 Text(title)
-                    .font(.caption.weight(.semibold))
+                    .font(.caption2.weight(.semibold))
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.8)
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 16)
+            .padding(.horizontal, 2)
+            .padding(.vertical, 13)
             .background(Theme.surfaceColor, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .strokeBorder(Theme.hairline, lineWidth: 0.75))

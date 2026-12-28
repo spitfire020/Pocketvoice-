@@ -21,6 +21,7 @@ struct AboutView: View {
     @State private var showICloudSettings = false
     @State private var showDiagnostics = false
     @State private var showAttribution = false
+    @State private var showStatsSheet = false
     @State private var previewingID: UUID?
     @State private var previewTask: Task<Void, Never>?
     @State private var previewError: String?
@@ -28,13 +29,13 @@ struct AboutView: View {
     @FocusState private var dictFocus: DictField?
     @AppStorage(AppearanceMode.storageKey) private var appearanceModeRaw = AppearanceMode.system.rawValue
     @AppStorage(PaperTextureMode.storageKey) private var paperTextureModeRaw = PaperTextureMode.page.rawValue
+    @AppStorage("dailyListeningGoalMinutes") private var dailyGoalMinutes = 30
     @AppStorage("iCloudSyncEnabled") private var iCloudSyncEnabled = false
     @AppStorage("iCloudLastSync") private var iCloudLastSync: Double = 0
     @State private var iCloudStatus: String?
     @State private var iCloudSyncing = false
     @State private var iCloudContainerURL: URL?
     @State private var iCloudChecked = false
-    @State private var pendingPrecision: TTSEngine.ModelPrecision?
 
     private static let autoCopyKey = "autoCopySharedText"
 
@@ -43,7 +44,7 @@ struct AboutView: View {
             ZStack {
                 AppBackground()
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 18) {
                         if !isSheet && horizontalSizeClass != .regular {
                             Button {
                                 appState.selectedTab = .home
@@ -79,9 +80,23 @@ struct AboutView: View {
                                     .accessibilityLabel("Close Settings")
                             }
                         }
-                        appearanceCard
-                        storageCard
-                        flatSettingsRows
+
+                        settingsSection("APPEARANCE") {
+                            appearanceCard
+                        }
+
+                        settingsSection("AUDIO & MODEL") {
+                            storageCard
+                        }
+
+                        settingsSection("YOUR READING") {
+                            readingStatsCard
+                        }
+
+                        settingsSection("MORE") {
+                            flatSettingsRows
+                        }
+
                         storageFooterLine
                     }
                     .padding(.horizontal, Theme.screenMargin)
@@ -126,26 +141,10 @@ struct AboutView: View {
             .onChange(of: appState.libraryStore.downloadedBytes) { _, _ in
                 Task { await refreshStorage() }
             }
-            .confirmationDialog(
-                "Switch speech model?",
-                isPresented: Binding(
-                    get: { pendingPrecision != nil },
-                    set: { if !$0 { pendingPrecision = nil } }
-                ),
-                titleVisibility: .visible
-            ) {
-                if let precision = pendingPrecision {
-                    Button("Switch model (~\(precision.approximateMB) MB)") {
-                        pendingPrecision = nil
-                        Self.clearVoicePreviewsCache()
-                        Task { await appState.engine.setPrecision(precision) }
-                    }
-                }
-                Button("Cancel", role: .cancel) { pendingPrecision = nil }
-            } message: {
-                if let precision = pendingPrecision {
-                    Text("Switching to \(precision.title) downloads approximately \(precision.approximateMB) MB if not already cached on this device.")
-                }
+            .sheet(isPresented: $showStatsSheet) {
+                StatsView(isSheet: true)
+                    .environment(appState)
+                    .paperSheet()
             }
         }
     }
@@ -386,144 +385,225 @@ struct AboutView: View {
         }
     }
 
+    private func settingsSection<Content: View>(
+        _ title: String,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(.caption2.weight(.bold)).tracking(1.2)
+                .foregroundStyle(Theme.textSecondary)
+                .padding(.horizontal, 4)
+            content()
+        }
+    }
+
+    private var currentStreakDays: Int {
+        let days = appState.listeningDays
+        var count = 0
+        var date = Date()
+        if !days.contains(AppState.dayKey(for: date)) {
+            date = Calendar.current.date(byAdding: .day, value: -1, to: date) ?? date
+        }
+        while days.contains(AppState.dayKey(for: date)) {
+            count += 1
+            guard let previous = Calendar.current.date(byAdding: .day, value: -1, to: date) else { break }
+            date = previous
+        }
+        return count
+    }
+
+    private var readingStatsCard: some View {
+        let today = Int(appState.listeningMinutes(onDayKey: AppState.dayKey()).rounded())
+        let streak = currentStreakDays
+        let summary = streak > 0
+            ? "\(streak)-day streak · \(today) / \(dailyGoalMinutes) min"
+            : "\(today) / \(dailyGoalMinutes) min today"
+        return Card(style: .standard, padding: 14) {
+            Button {
+                showStatsSheet = true
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "flame.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.accentColor)
+                        .frame(width: 30, height: 30)
+                        .background(Theme.accentColor.opacity(colorScheme == .dark ? 0.16 : 0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Listening stats")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                        Text(summary)
+                            .font(.caption)
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                    Spacer(minLength: 4)
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Theme.textSecondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Listening stats, \(summary)")
+        }
+    }
+
     private var storageCard: some View {
         let accent = Theme.adaptiveAccent(for: colorScheme)
         let cacheBytes = tempBytes + synthesisCacheBytes
+        let selectedPolish = VoicePolishPreset(rawValue: voicePolishRaw) ?? .natural
+        let selectedFormat = LibraryAudioFormat(rawValue: libraryAudioFormatRaw) ?? .wav
         return Card(style: .standard, padding: 14) {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text("Speech model")
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(Theme.textPrimary)
-                    Spacer()
-                    Button {
-                        Task { await clearTemporaryFiles() }
-                    } label: {
-                        Text(cacheCleared ? "Cleared" : "Clear cache · \(PocketFormatters.bytes(cacheBytes))")
-                            .font(.caption2.weight(.bold).monospacedDigit())
-                            .foregroundStyle(cacheCleared ? Theme.textSecondary : Theme.accentText)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(cacheCleared && cacheBytes == 0)
-                    .accessibilityLabel("Clear temporary files and cache")
-                }
-
-                PaperSegmentedPicker(
-                    options: TTSEngine.ModelPrecision.allCases.map {
-                        (value: $0, title: $0.shortTitle, systemImage: String?.none)
-                    },
-                    selection: Binding(
-                        get: { appState.engine.precision },
-                        set: { newValue in
-                            if newValue != appState.engine.precision {
-                                pendingPrecision = newValue
-                            }
-                        }))
-                .disabled(appState.engine.modelState == .loading || appState.engine.modelState == .preparing)
-
-                if appState.engine.modelState == .preparing,
-                   let progress = appState.engine.downloadProgress {
-                    VStack(alignment: .leading, spacing: 4) {
-                        ProgressView(value: progress).tint(Theme.accentColor)
-                        HStack {
-                            Text("\(Int((progress * Double(appState.engine.precision.approximateMB)).rounded())) of ~\(appState.engine.precision.approximateMB) MB")
-                                .font(.caption2.monospacedDigit())
+            VStack(alignment: .leading, spacing: 0) {
+                // Speech model (Full fp16 only)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Full speech model")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Theme.textPrimary)
+                            Text("fp16 · ~\(TTSEngine.ModelPrecision.full.approximateMB) MB · offline")
+                                .font(.caption2)
                                 .foregroundStyle(Theme.textSecondary)
-                            Spacer()
-                            modelStorageAction
                         }
-                    }
-                } else if appState.engine.modelState != .ready {
-                    HStack {
-                        Text(modelDetail)
-                            .font(.caption)
-                            .foregroundStyle(Theme.textSecondary)
-                        Spacer()
+                        Spacer(minLength: 4)
                         modelStorageAction
                     }
+                    if appState.engine.modelState == .preparing,
+                       let progress = appState.engine.downloadProgress {
+                        ProgressView(value: progress).tint(Theme.accentColor)
+                        Text("\(Int((progress * Double(TTSEngine.ModelPrecision.full.approximateMB)).rounded())) of ~\(TTSEngine.ModelPrecision.full.approximateMB) MB")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(Theme.textSecondary)
+                    } else if case .failed = appState.engine.modelState {
+                        Text(modelDetail)
+                            .font(.caption2)
+                            .foregroundStyle(Theme.danger)
+                    }
                 }
+                .padding(.bottom, 12)
 
+                Divider().overlay(Theme.hairline)
+
+                // Voice tone / expressiveness
+                settingsMenuRow(title: "Voice tone", value: appState.engine.expressiveness.title) {
+                    ForEach(TTSEngine.Expressiveness.allCases) { exp in
+                        Button {
+                            appState.engine.expressiveness = exp
+                            Self.clearVoicePreviewsCache()
+                        } label: {
+                            if appState.engine.expressiveness == exp {
+                                Label(exp.title, systemImage: "checkmark")
+                            } else {
+                                Text(exp.title)
+                            }
+                        }
+                    }
+                }
+                Divider().overlay(Theme.hairline)
+
+                // Studio polish
+                settingsMenuRow(title: "Studio polish", value: selectedPolish.title) {
+                    ForEach(VoicePolishPreset.allCases) { preset in
+                        Button {
+                            voicePolishRaw = preset.rawValue
+                        } label: {
+                            if selectedPolish == preset {
+                                Label(preset.title, systemImage: "checkmark")
+                            } else {
+                                Text(preset.title)
+                            }
+                        }
+                    }
+                }
+                Divider().overlay(Theme.hairline)
+
+                // Audio format (no truncation: shortTitle shows WAV / M4A)
+                settingsMenuRow(title: "Audio format", value: selectedFormat.shortTitle) {
+                    ForEach(LibraryAudioFormat.allCases) { format in
+                        Button {
+                            libraryAudioFormatRaw = format.rawValue
+                        } label: {
+                            if selectedFormat == format {
+                                Label(format.title, systemImage: "checkmark")
+                            } else {
+                                Text(format.title)
+                            }
+                        }
+                    }
+                }
+                Divider().overlay(Theme.hairline)
+
+                // Compatibility mode
                 Toggle(isOn: Binding(
                     get: { appState.engine.useCompatibilityComputeUnits },
                     set: { enabled in
                         Task { await appState.engine.setCompatibilityComputeUnits(enabled) }
                     }
                 )) {
-                    Text("Compatibility mode (skip ANE)")
-                        .font(.subheadline)
-                        .foregroundStyle(Theme.textPrimary)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Compatibility mode")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(Theme.textPrimary)
+                        Text("Skip Neural Engine if audio stalls")
+                            .font(.caption2)
+                            .foregroundStyle(Theme.textSecondary)
+                    }
                 }
                 .tint(accent)
                 .disabled(appState.engine.modelState == .loading || appState.engine.modelState == .preparing)
+                .padding(.vertical, 10)
 
-                HStack(spacing: 8) {
-                    Menu {
-                        ForEach(TTSEngine.Expressiveness.allCases) { exp in
-                            Button {
-                                appState.engine.expressiveness = exp
-                                Self.clearVoicePreviewsCache()
-                            } label: {
-                                if appState.engine.expressiveness == exp {
-                                    Label(exp.title, systemImage: "checkmark")
-                                } else {
-                                    Text(exp.title)
-                                }
-                            }
-                        }
-                    } label: {
-                        inlineSettingPill(label: "Voice", value: appState.engine.expressiveness.title)
-                    }
+                Divider().overlay(Theme.hairline)
 
-                    Menu {
-                        ForEach(VoicePolishPreset.allCases) { preset in
-                            Button {
-                                voicePolishRaw = preset.rawValue
-                            } label: {
-                                if (VoicePolishPreset(rawValue: voicePolishRaw) ?? .natural) == preset {
-                                    Label(preset.title, systemImage: "checkmark")
-                                } else {
-                                    Text(preset.title)
-                                }
-                            }
-                        }
+                // Cache clear
+                HStack {
+                    Text("Temporary cache")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(Theme.textPrimary)
+                    Spacer()
+                    Button {
+                        Task { await clearTemporaryFiles() }
                     } label: {
-                        inlineSettingPill(label: "Polish", value: (VoicePolishPreset(rawValue: voicePolishRaw) ?? .natural).title)
+                        Text(cacheCleared ? "Cleared" : "Clear · \(PocketFormatters.bytes(cacheBytes))")
+                            .font(.caption.weight(.bold).monospacedDigit())
+                            .foregroundStyle(cacheCleared ? Theme.textSecondary : Theme.accentText)
                     }
-
-                    Menu {
-                        ForEach(LibraryAudioFormat.allCases) { format in
-                            Button {
-                                libraryAudioFormatRaw = format.rawValue
-                            } label: {
-                                if (LibraryAudioFormat(rawValue: libraryAudioFormatRaw) ?? .wav) == format {
-                                    Label(format.title, systemImage: "checkmark")
-                                } else {
-                                    Text(format.title)
-                                }
-                            }
-                        }
-                    } label: {
-                        inlineSettingPill(label: "Format", value: (LibraryAudioFormat(rawValue: libraryAudioFormatRaw) ?? .wav).title)
-                    }
+                    .buttonStyle(.plain)
+                    .disabled(cacheCleared && cacheBytes == 0)
+                    .accessibilityLabel("Clear temporary files and cache")
                 }
+                .padding(.top, 11)
             }
         }
     }
 
-    private func inlineSettingPill(label: String, value: String) -> some View {
-        HStack(spacing: 4) {
-            Text(label)
-                .font(.caption2)
-                .foregroundStyle(Theme.textSecondary)
-            Text(value)
-                .font(.caption2.weight(.bold))
-                .foregroundStyle(Theme.textPrimary)
-                .lineLimit(1)
+    private func settingsMenuRow<Items: View>(
+        title: String,
+        value: String,
+        @ViewBuilder items: () -> Items
+    ) -> some View {
+        Menu {
+            items()
+        } label: {
+            HStack(spacing: 8) {
+                Text(title)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(Theme.textPrimary)
+                Spacer(minLength: 6)
+                Text(value)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.accentText)
+                    .lineLimit(1)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(Theme.textSecondary)
+            }
+            .padding(.vertical, 12)
+            .contentShape(Rectangle())
         }
-        .padding(.horizontal, 9)
-        .frame(maxWidth: .infinity, minHeight: 34)
-        .background(Theme.elevatedColor, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.75))
+        .accessibilityLabel("\(title), \(value)")
     }
 
     // MARK: - Flat Hairline Settings Rows
@@ -533,52 +613,52 @@ struct AboutView: View {
         let entryCount = appState.pronunciationStore.entries.count
         let iCloudValue: String = {
             if !iCloudChecked { return "Checking…" }
-            if iCloudContainerURL == nil { return "Unavailable" }
+            if iCloudContainerURL == nil { return "Local only" }
             return iCloudSyncEnabled ? "On" : "Off"
         }()
 
-        return Card(style: .standard, padding: 8) {
-        VStack(spacing: 0) {
-            settingsDisclosureRow(
-                title: "Safari Share auto-copy",
-                value: hasAppGroup ? (autoCopySharedText ? "On · App Group" : "Off · App Group") : "Unavailable",
-                isExpanded: $showSafariSettings
-            ) {
-                safariShareExpandedContent
+        return Card(style: .standard, padding: 14) {
+            VStack(spacing: 0) {
+                settingsDisclosureRow(
+                    title: "Pronunciation dictionary",
+                    value: entryCount == 0 ? "Add" : "\(entryCount)",
+                    isExpanded: $showPronunciationSettings
+                ) {
+                    pronunciationExpandedContent
+                }
+                Divider().overlay(Theme.hairline)
+                settingsDisclosureRow(
+                    title: "Safari Share & Shortcuts",
+                    value: hasAppGroup ? (autoCopySharedText ? "Auto-copy on" : "Setup") : "Tips",
+                    isExpanded: $showSafariSettings
+                ) {
+                    safariShareExpandedContent
+                }
+                Divider().overlay(Theme.hairline)
+                settingsDisclosureRow(
+                    title: "iCloud backup",
+                    value: iCloudValue,
+                    isExpanded: $showICloudSettings
+                ) {
+                    iCloudExpandedContent
+                }
+                Divider().overlay(Theme.hairline)
+                settingsDisclosureRow(
+                    title: "Diagnostics & logs",
+                    value: "Export",
+                    isExpanded: $showDiagnostics
+                ) {
+                    diagnosticsExpandedContent
+                }
+                Divider().overlay(Theme.hairline)
+                settingsDisclosureRow(
+                    title: "Attribution & licences",
+                    value: "Kyutai",
+                    isExpanded: $showAttribution
+                ) {
+                    attributionExpandedContent
+                }
             }
-            Divider().overlay(Theme.hairline)
-            settingsDisclosureRow(
-                title: "Pronunciation dictionary",
-                value: "\(entryCount) \(entryCount == 1 ? "entry" : "entries")",
-                isExpanded: $showPronunciationSettings
-            ) {
-                pronunciationExpandedContent
-            }
-            Divider().overlay(Theme.hairline)
-            settingsDisclosureRow(
-                title: "iCloud backup",
-                value: iCloudValue,
-                isExpanded: $showICloudSettings
-            ) {
-                iCloudExpandedContent
-            }
-            Divider().overlay(Theme.hairline)
-            settingsDisclosureRow(
-                title: "Diagnostics & logs",
-                value: "Export",
-                isExpanded: $showDiagnostics
-            ) {
-                diagnosticsExpandedContent
-            }
-            Divider().overlay(Theme.hairline)
-            settingsDisclosureRow(
-                title: "Attribution & licences",
-                value: "Kyutai · FluidAudio",
-                isExpanded: $showAttribution
-            ) {
-                attributionExpandedContent
-            }
-        }
         }
     }
 
@@ -608,25 +688,25 @@ struct AboutView: View {
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(Theme.textSecondary)
                 }
-                .padding(.vertical, 13)
+                .padding(.vertical, 12)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
             if isExpanded.wrappedValue {
                 content()
-                    .padding(.bottom, 14)
+                    .padding(.bottom, 12)
                     .transition(.opacity)
             }
         }
     }
 
     private var storageFooterLine: some View {
-        Text("Model ~\(appState.engine.precision.approximateMB) MB · Library \(PocketFormatters.bytes(appState.libraryStore.downloadedBytes)) · Clones \(PocketFormatters.bytes(voicesBytes))")
+        Text("Model ~\(TTSEngine.ModelPrecision.full.approximateMB) MB · Library \(PocketFormatters.bytes(appState.libraryStore.downloadedBytes)) · Clones \(PocketFormatters.bytes(voicesBytes))")
             .font(.caption2.monospacedDigit())
             .foregroundStyle(Theme.textSecondary)
             .frame(maxWidth: .infinity, alignment: .center)
-            .padding(.top, 8)
+            .padding(.top, 2)
     }
 
     // MARK: - Expanded Row Contents

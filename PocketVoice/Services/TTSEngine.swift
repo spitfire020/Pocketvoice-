@@ -137,15 +137,11 @@ final class TTSEngine {
     var isCachedOnDisk: Bool { Self.isModelCached(for: precision) }
 
     init() {
-        let saved = UserDefaults.standard.string(forKey: Self.precisionDefaultsKey)
-        precision = saved.flatMap(ModelPrecision.init(rawValue:)) ?? .compact
+        precision = .full
+        UserDefaults.standard.set(ModelPrecision.full.rawValue, forKey: Self.precisionDefaultsKey)
         let savedExp = UserDefaults.standard.string(forKey: Self.expressivenessDefaultsKey)
         expressiveness = savedExp.flatMap(Expressiveness.init(rawValue:)) ?? .natural
         useCompatibilityComputeUnits = UserDefaults.standard.bool(forKey: Self.compatDefaultsKey)
-        if UserDefaults.standard.bool(forKey: "ttsLoadAttemptPending") {
-            precision = .compact
-            UserDefaults.standard.set(ModelPrecision.compact.rawValue, forKey: Self.precisionDefaultsKey)
-        }
         #if canImport(UIKit)
         memoryWarningObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main

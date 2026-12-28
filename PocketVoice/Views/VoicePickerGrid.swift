@@ -402,10 +402,11 @@ struct VoicePickerGrid: View {
                             .foregroundStyle(Theme.textPrimary)
                             .lineLimit(1)
                             .minimumScaleFactor(0.8)
-                        Text(voice.isCloned ? "Cloned" : (state == .selected ? "Active" : "Preset"))
+                        Text(voice.isCloned ? "Cloned" : (state == .selected ? "Active · \(PresetVoices.shortTone(for: voice))" : PresetVoices.shortTone(for: voice)))
                             .font(.caption2)
                             .foregroundStyle(state == .selected ? Theme.accentText : Theme.textSecondary)
                             .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                     }
                 }
                 .frame(maxWidth: .infinity)
@@ -534,27 +535,16 @@ struct VoicePickerGrid: View {
 
     private func listRow(_ voice: VoiceProfile) -> some View {
         let state = tileState(for: voice)
-        return HStack(spacing: 14) {
-            ZStack(alignment: .bottomTrailing) {
-                Button { handleSelect(voice) } label: {
-                    VoiceAvatar(name: voice.name, size: 52, isCloned: voice.isCloned)
+        return HStack(spacing: 12) {
+            Button { handleSelect(voice) } label: {
+                HStack(spacing: 12) {
+                    VoiceAvatar(name: voice.name, size: 46, isCloned: voice.isCloned)
                         .overlay(
                             Circle().strokeBorder(
                                 state == .selected ? Theme.accentColor : Theme.hairline,
                                 lineWidth: state == .selected ? 2.5 : 0.75
                             )
                         )
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(accessibilityLabel(for: voice, state: state))
-                .accessibilityHint(tileHint(for: voice, state: state))
-                .accessibilityAddTraits(state == .selected ? [.isSelected] : [])
-                previewBadge(voice, state: state, size: 24)
-                    .offset(x: 8, y: 8)
-            }
-            Button { handleSelect(voice) } label: {
-                HStack(spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 5) {
                             Text(voice.name)
@@ -564,14 +554,20 @@ struct VoicePickerGrid: View {
                             if appState.voiceStore.isFavourite(voice) {
                                 Image(systemName: "heart.fill")
                                     .font(.caption2)
-                                    .foregroundStyle(Theme.textPrimary)
+                                    .foregroundStyle(Theme.accentText)
+                            }
+                            if state == .selected {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(Theme.accentColor)
                             }
                         }
                         Text(caption(for: voice, state: state))
                             .font(.caption)
                             .foregroundStyle(state == .selected || state == .previewing ? Theme.accentText : Theme.textSecondary)
+                            .lineLimit(1)
                     }
-                    Spacer()
+                    Spacer(minLength: 4)
                     if voice.isCloned {
                         Text("Cloned")
                             .font(.caption2.weight(.semibold))
@@ -580,16 +576,16 @@ struct VoicePickerGrid: View {
                             .background(Theme.elevatedColor, in: Capsule())
                             .foregroundStyle(Theme.textSecondary)
                     }
-                    if state == .selected {
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(Theme.accentColor)
-                    }
                 }
                 .frame(maxWidth: .infinity, minHeight: Theme.minTouchTarget)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityHidden(true)
+            .accessibilityLabel(accessibilityLabel(for: voice, state: state))
+            .accessibilityHint(tileHint(for: voice, state: state))
+            .accessibilityAddTraits(state == .selected ? [.isSelected] : [])
+
+            previewBadge(voice, state: state, size: 32)
         }
         .padding(.vertical, 6)
         .contextMenu { contextMenuItems(for: voice) }
@@ -654,15 +650,15 @@ struct VoicePickerGrid: View {
 
     private func caption(for voice: VoiceProfile, state: TileState) -> String {
         if compareMode {
-            if compareA?.id == voice.id { return "Voice A" }
-            if compareB?.id == voice.id { return "Voice B" }
+            if compareA?.id == voice.id { return "Voice A · \(voice.toneDescription)" }
+            if compareB?.id == voice.id { return "Voice B · \(voice.toneDescription)" }
         }
         switch state {
-        case .selected: return "Selected"
+        case .selected: return "Selected · \(voice.toneDescription)"
         case .previewing:
             return synthesizingKey == previewKey(for: voice)
                 ? "Preparing…" : "Tap again to select"
-        case .idle: return voice.isCloned ? "Cloned" : "Preset"
+        case .idle: return voice.toneDescription
         }
     }
 
@@ -689,7 +685,7 @@ struct VoicePickerGrid: View {
     }
 
     private func accessibilityLabel(for voice: VoiceProfile, state: TileState) -> String {
-        let kind = voice.isCloned ? "cloned voice" : "preset voice"
+        let kind = voice.toneDescription
         switch state {
         case .selected: return "\(voice.name), \(kind), selected"
         case .previewing: return "\(voice.name), \(kind), previewing"
