@@ -178,14 +178,14 @@ struct SpeakResultCard: View {
 
                     Button(action: onOpenPlayer) {
                         resultTileLabel(
-                            title: "Player",
+                            title: "Reader",
                             systemImage: "arrow.up.left.and.arrow.down.right",
                             tint: accent,
                             shape: tileShape
                         )
                     }
                     .buttonStyle(PressableButtonStyle())
-                    .accessibilityLabel("Open full player")
+                    .accessibilityLabel("Open in the reader")
 
                     Button(action: onSave) {
                         if isSavingToLibrary {

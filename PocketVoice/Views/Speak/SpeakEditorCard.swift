@@ -121,7 +121,7 @@ struct SpeakEditorCard: View {
                 }
 
                 if text.isEmpty {
-                    Divider().overlay(Theme.hairline)
+                    Divider().overlay(Theme.hairlineBorder(for: .standard, scheme: colorScheme))
 
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Try a starter")
@@ -144,7 +144,7 @@ struct SpeakEditorCard: View {
                                         .padding(.horizontal, 11)
                                         .frame(minHeight: 34)
                                         .background(Theme.elevatedColor, in: Capsule())
-                                        .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                                        .overlay(Capsule().strokeBorder(Theme.hairlineBorder(for: .standard, scheme: colorScheme), lineWidth: 0.75))
                                         .contentShape(Capsule())
                                     }
                                     .buttonStyle(PressableButtonStyle())
@@ -277,8 +277,8 @@ struct SpeakExtractSuggestion: View {
             .disabled(isExtracting)
         }
         .padding(12)
-        .background(Theme.surfaceColor, in: shape)
-        .overlay(shape.strokeBorder(Theme.hairline, lineWidth: 0.75))
+        .background(Theme.palette.surface(for: .standard, scheme: colorScheme), in: shape)
+        .overlay(shape.strokeBorder(Theme.hairlineBorder(for: .standard, scheme: colorScheme), lineWidth: 0.75))
         .transition(.opacity)
     }
 }
@@ -342,7 +342,7 @@ struct SpeakNoticeBanner: View {
             .accessibilityLabel("Dismiss notice")
         }
         .padding(12)
-        .background(Theme.surfaceColor, in: shape)
-        .overlay(shape.strokeBorder(Theme.hairline, lineWidth: 0.75))
+        .background(Theme.palette.surface(for: .standard, scheme: colorScheme), in: shape)
+        .overlay(shape.strokeBorder(Theme.hairlineBorder(for: .standard, scheme: colorScheme), lineWidth: 0.75))
     }
 }

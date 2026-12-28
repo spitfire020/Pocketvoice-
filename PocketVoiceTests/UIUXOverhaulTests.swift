@@ -155,6 +155,7 @@ final class UIUXOverhaulTests: XCTestCase {
             highlightsReloaded.highlight(documentID: "book-1", sentenceIndex: 4, chapterIndex: 1)?.note,
             "Exam quote"
         )
+        XCTAssertEqual(highlightsReloaded.highlights(for: "book-1").first?.sentenceIndex, 4)
         XCTAssertEqual(highlightsReloaded.highlights(for: "book-1").count, 1)
         highlightsReloaded.remove(documentID: "book-1", highlightID: saved.id)
         XCTAssertTrue(highlightsReloaded.highlights(for: "book-1").isEmpty)
@@ -237,6 +238,27 @@ final class UIUXOverhaulTests: XCTestCase {
             lastPosition: 0
         )
         XCTAssertFalse(CoverArt.continueClips(from: [unreadTextOnly]).contains(where: { $0.id == unreadTextOnly.id }))
+
+        let finished = LibraryClip(
+            id: UUID(),
+            text: "Done",
+            voiceName: "Alba",
+            filename: "done.wav",
+            createdAt: Date(),
+            isCompleted: true
+        )
+        let reading = LibraryClip(
+            id: UUID(),
+            text: "Still reading this essay about harbours.",
+            voiceName: "Alba",
+            filename: "reading.wav",
+            createdAt: Date(),
+            lastPosition: 12,
+            durationSeconds: 80
+        )
+        let ordered = CoverArt.continueClips(from: [finished, reading])
+        XCTAssertEqual(ordered.first?.id, reading.id)
+        XCTAssertFalse(ordered.contains(where: { $0.id == finished.id }))
         XCTAssertEqual(CoverArt.homeContinueClip(from: [untouched, book])?.id, book.id)
         XCTAssertTrue(book.isBookInProgress)
         XCTAssertFalse(untouched.isClipInProgress)
@@ -250,6 +272,8 @@ final class UIUXOverhaulTests: XCTestCase {
     func testOnboardingSampleCopyIsLongEnoughToRead() {
         XCTAssertFalse(AppState.onboardingSampleTitle.isEmpty)
         XCTAssertGreaterThan(AppState.onboardingSampleText.split(separator: " ").count, 20)
+        let sentences = LiveReaderPlayer.sentences(for: AppState.onboardingSampleText)
+        XCTAssertGreaterThanOrEqual(sentences.count, 3)
     }
 
     func testWidgetPaletteMatchesPaperReaderCanvas() {
@@ -260,9 +284,60 @@ final class UIUXOverhaulTests: XCTestCase {
         XCTAssertEqual(PaperPalette.canvasDark, PaperPalette.RGB(r: 23, g: 21, b: 18))
     }
 
+    func testPaperPaletteMatchesApprovedHexTokens() {
+        XCTAssertEqual(PaperPalette.canvasLight.r, 250)
+        XCTAssertEqual(PaperPalette.canvasLight.g, 246)
+        XCTAssertEqual(PaperPalette.canvasLight.b, 239)
+        XCTAssertEqual(PaperPalette.canvasDark.r, 23)
+        XCTAssertEqual(PaperPalette.canvasDark.g, 21)
+        XCTAssertEqual(PaperPalette.canvasDark.b, 18)
+        XCTAssertEqual(PaperPalette.inkLight.r, 28)
+        XCTAssertEqual(PaperPalette.inkLight.g, 25)
+        XCTAssertEqual(PaperPalette.inkLight.b, 23)
+        XCTAssertEqual(PaperPalette.amberLight.r, 217)
+        XCTAssertEqual(PaperPalette.amberLight.g, 119)
+        XCTAssertEqual(PaperPalette.amberLight.b, 6)
+        XCTAssertEqual(PaperPalette.amberDark.r, 245)
+        XCTAssertEqual(PaperPalette.amberDark.g, 158)
+        XCTAssertEqual(PaperPalette.amberDark.b, 11)
+        XCTAssertEqual(PaperPalette.cardDark.r, 34)
+        XCTAssertEqual(PaperPalette.cardDark.g, 31)
+        XCTAssertEqual(PaperPalette.cardDark.b, 27)
+        XCTAssertEqual(PaperPalette.mutedLight.r, 107)
+        XCTAssertEqual(PaperPalette.mutedLight.g, 100)
+        XCTAssertEqual(PaperPalette.mutedLight.b, 94)
+    }
+
+    func testContinueDeepLinkOpensReaderHost() {
+        XCTAssertEqual(PaperPalette.continueDeepLink.scheme, "pocketvoice")
+        XCTAssertEqual(PaperPalette.continueDeepLink.host, "continue")
+    }
+
+    @MainActor
+    func testContinueDeepLinkResumesOrOpensLibrary() {
+        let appState = AppState()
+        appState.handleIncomingURL(PaperPalette.continueDeepLink)
+        XCTAssertTrue(appState.presentLiveReader || appState.selectedTab == .library || appState.selectedTab == .home)
+    }
+
     func testFencedCodeBlocksBecomeCodeKind() {
         let spans = SentenceTiming.spans(for: "Intro line.\n```\nlet x = 1\n```\nAfter.")
         XCTAssertTrue(spans.contains(where: { $0.blockKind == .code }))
+        XCTAssertFalse(spans.contains(where: { $0.text.contains("```") }))
+    }
+
+    func testPreCodeBlocksBecomeCodeKind() {
+        let text = "Intro sentence.\n\n<pre>\nlet harbour = true\n</pre>\n\nAfter the sample."
+        let spans = SentenceTiming.spans(for: text)
+        XCTAssertTrue(spans.contains(where: { $0.blockKind == .code }))
+        XCTAssertFalse(spans.contains(where: { $0.text.lowercased().contains("<pre") }))
+    }
+
+    func testQuoteAndHeadingKindsStillPreserved() {
+        let text = "First para.\n\n## A Heading\n\n> A quote here."
+        let spans = SentenceTiming.spans(for: text)
+        XCTAssertEqual(spans.first(where: { $0.blockKind == .heading })?.text, "A Heading")
+        XCTAssertEqual(spans.first(where: { $0.blockKind == .quote })?.blockKind, .quote)
     }
 
     // MARK: - App Intent

@@ -237,7 +237,7 @@ struct SpeakStickyGenerateBar: View {
                                     .font(.subheadline.weight(.bold))
                                     .lineLimit(1)
                             }
-                            .foregroundStyle(canGenerate ? Theme.onAccent : Theme.textSecondary)
+                            .foregroundStyle(canGenerate ? Theme.palette.primaryButtonForeground(for: colorScheme) : Theme.textSecondary)
                             .padding(.horizontal, 18)
                             .frame(minHeight: 44)
                             .background(canGenerate ? Theme.accentColor : Theme.elevatedColor,
@@ -251,10 +251,10 @@ struct SpeakStickyGenerateBar: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
             }
-            .background(Theme.surfaceColor,
+            .background(Theme.palette.surface(for: .standard, scheme: colorScheme),
                         in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
-                .strokeBorder(Theme.hairline, lineWidth: 0.75))
+                .strokeBorder(Theme.hairlineBorder(for: .standard, scheme: colorScheme), lineWidth: 0.75))
             .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
             .padding(.horizontal, 12)
             .padding(.bottom, 8)
