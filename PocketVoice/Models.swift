@@ -66,7 +66,7 @@ enum PresetVoices {
     static var defaultVoice: VoiceProfile { all[0] }
 }
 
-struct ClipBookmark: Identifiable, Codable, Equatable {
+struct ClipBookmark: Identifiable, Codable, Equatable, Sendable {
     var id: UUID = UUID()
     var positionSeconds: Double
     var label: String
@@ -133,10 +133,13 @@ struct BookChapter: Codable, Equatable, Identifiable, Sendable {
 enum BookSourceKind: String, Codable, Equatable, Sendable {
     case epub
     case pdf
+    case article
+    case document
+    case text
 }
 
 /// One generated clip saved in the library.
-struct LibraryClip: Identifiable, Codable, Equatable {
+struct LibraryClip: Identifiable, Codable, Equatable, Sendable {
     var id: UUID
     var text: String
     var voiceName: String
@@ -258,6 +261,48 @@ struct LibraryClip: Identifiable, Codable, Equatable {
         let singleLine = text.split(whereSeparator: { $0.isNewline || $0.isWhitespace }).joined(separator: " ")
         let preview = singleLine.prefix(60)
         return preview.count < singleLine.count ? preview + "…" : String(preview)
+    }
+
+    var isBookFinished: Bool {
+        guard let chapters, !chapters.isEmpty else { return false }
+        return isCompleted || chapters.allSatisfy(\.isCompleted)
+    }
+
+    var isBookInProgress: Bool {
+        guard let chapters, !chapters.isEmpty, !isBookFinished else { return false }
+        if (currentChapterIndex ?? 0) > 0 { return true }
+        return chapters.contains { $0.isCompleted || $0.lastSentence > 0 }
+    }
+
+    var bookProgressFraction: Double {
+        guard let chapters, !chapters.isEmpty else { return 0 }
+        if isBookFinished { return 1.0 }
+        let completedCount = chapters.filter(\.isCompleted).count
+        let currentIdx = min(max(0, currentChapterIndex ?? 0), chapters.count - 1)
+        let base = max(completedCount, currentIdx)
+        let hasPartial = !chapters[currentIdx].isCompleted && chapters[currentIdx].lastSentence > 0
+        let numerator = Double(base) + (hasPartial ? 0.5 : 0.0)
+        return min(max(numerator / Double(chapters.count), 0), 0.99)
+    }
+
+    var isClipFinished: Bool {
+        if isBook { return isBookFinished }
+        if isCompleted { return true }
+        guard let duration = durationSeconds, duration > 5 else { return false }
+        return lastPosition >= duration - 5
+    }
+
+    var isClipInProgress: Bool {
+        if isBook { return isBookInProgress }
+        guard !isCompleted, lastPosition > 5 else { return false }
+        if let duration = durationSeconds, duration > 0 {
+            return lastPosition < duration - 5
+        }
+        return true
+    }
+
+    var isClipUnplayed: Bool {
+        !isClipFinished && !isClipInProgress
     }
 }
 

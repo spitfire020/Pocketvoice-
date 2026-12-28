@@ -357,6 +357,8 @@ struct AboutView: View {
                         }
                     }
                 }
+                // External book chapters, per-chapter audio, and lazy-OCR source PDFs.
+                copied += try ICloudBookSync.backupBooks(from: libraryDir, to: remote)
                 return .success(copied)
             } catch {
                 return .failure(error)

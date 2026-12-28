@@ -34,6 +34,8 @@ enum AdvancedImporter {
     }
 
     static let maxDocumentBytes = 25_000_000
+    /// PDFs are read lazily via PDFKit, so allow up to 150 MB (matching EPUBs).
+    static let maxBookPDFBytes = 150_000_000
     static let maxPDFPages = 200
     static let maxBookPDFPages = 5_000
     static let pdfChunkMaxPages = 20
@@ -110,7 +112,7 @@ enum AdvancedImporter {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw ImportError.noTextFound }
         return ImportedText(title: title, text: trimmed, warnings: warnings)
-            .capped(at: ArticleExtractor.maxCharacters)
+            .capped(at: ArticleExtractor.maxArticleCharacters)
     }
 
     /// Paragraphs become blocks separated by a blank line; list items
@@ -416,8 +418,8 @@ enum AdvancedImporter {
 
     static func extractPDFImportedText(from url: URL) async throws -> ImportedText {
         if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize),
-           size > maxDocumentBytes {
-            throw ImportError.unreadable("file is larger than 25 MB")
+           size > maxBookPDFBytes {
+            throw ImportError.unreadable("file is larger than 150 MB")
         }
         guard let document = PDFDocument(url: url) else {
             throw ImportError.unreadable("not a valid PDF")
@@ -532,8 +534,8 @@ enum AdvancedImporter {
         progress: (@Sendable (Int, Int) -> Void)? = nil
     ) async throws -> ImportedBook {
         if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize),
-           size > maxDocumentBytes {
-            throw ImportError.unreadable("file is larger than 25 MB")
+           size > maxBookPDFBytes {
+            throw ImportError.unreadable("file is larger than 150 MB")
         }
         guard let document = PDFDocument(url: url) else {
             throw ImportError.unreadable("not a valid PDF")

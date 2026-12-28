@@ -67,6 +67,7 @@ struct LiveReaderView: View {
     @State private var scrubPreviewIndex: Int?
     @GestureState private var isScrubbing = false
     @State private var saved = false
+    @State private var isSavingAudio = false
     @State private var cachedParagraphs: [(index: Int, sentences: [LiveReaderPlayer.Sentence])] = []
     @State private var cachedParagraphStarts: [Int] = []
     @State private var cachedStartFractions: [Double] = []
@@ -357,9 +358,16 @@ struct LiveReaderView: View {
     }
 
     private var matchingOfflineClip: LibraryClip? {
-        appState.libraryStore.clips.first { clip in
-            clip.isDownloaded && (clip.displayTitle == title || clip.text == text)
-        }
+        guard let clip = appState.libraryStore.clip(withID: bookClipID),
+              !clip.isBook,
+              clip.isDownloaded else { return nil }
+        return clip
+    }
+
+    private var matchingSavedChapterAudioURL: URL? {
+        guard let clipID = bookClipID,
+              let chapterIndex = reader.chapterContext?.chapterIndex else { return nil }
+        return appState.libraryStore.savedChapterAudioURL(clipID: clipID, chapterIndex: chapterIndex)
     }
 
     private var liveAudioModeView: some View {
@@ -451,6 +459,17 @@ struct LiveReaderView: View {
 
                 if let matching = matchingOfflineClip {
                     Button {
+                        let startPosition: Double = {
+                            if let duration = matching.durationSeconds, duration > 0, !reader.sentences.isEmpty {
+                                let frac = LiveReaderPlayer.audioFraction(
+                                    forSentenceIndex: reader.currentIndex,
+                                    in: reader.sentences,
+                                    paragraphTimings: matching.paragraphTimings
+                                )
+                                return frac * duration
+                            }
+                            return matching.lastPosition
+                        }()
                         reader.stop()
                         appState.player.readerRemoteHandler = nil
                         appState.player.play(
@@ -458,7 +477,7 @@ struct LiveReaderView: View {
                             key: matching.id.uuidString,
                             title: matching.displayTitle,
                             subtitle: matching.voiceName,
-                            startAt: matching.lastPosition,
+                            startAt: startPosition,
                             text: matching.text,
                             preferredRate: matching.preferredRate,
                             paragraphTimings: matching.paragraphTimings
@@ -908,15 +927,21 @@ struct LiveReaderView: View {
             }
 
             if reader.allGenerated, let onSave {
-                Button(saved ? "Saved" : "Save") {
-                    if let fileURL = reader.assembledWAVFileURL() {
-                        onSave(fileURL)
-                        saved = true
+                Button(saved ? "Saved" : (isSavingAudio ? "Saving…" : "Save")) {
+                    guard !saved, !isSavingAudio else { return }
+                    isSavingAudio = true
+                    Task {
+                        let fileURL = await reader.assembledWAVFileURLAsync()
+                        isSavingAudio = false
+                        if let fileURL {
+                            onSave(fileURL)
+                            saved = true
+                        }
                     }
                 }
-                .disabled(saved)
+                .disabled(saved || isSavingAudio)
                 .font(.caption.weight(.bold))
-                .foregroundStyle(saved ? Theme.textSecondary : Theme.accentText)
+                .foregroundStyle((saved || isSavingAudio) ? Theme.textSecondary : Theme.accentText)
                 .padding(.horizontal, 8)
                 .frame(minHeight: 36)
             }

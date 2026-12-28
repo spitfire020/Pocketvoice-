@@ -7,19 +7,21 @@ var PocketVoiceExtractPage = function() {};
 PocketVoiceExtractPage.prototype = {
     run: function(arguments) {
         var args = arguments;
-        var MAX_CHARS = 60000;
+        var MAX_CHARS = 2000000;
         var title = (document.title || "").trim();
         var url = (document.URL || window.location.href || "").trim();
 
         function finish(text) {
             var cleaned = (text || "").replace(/\u00a0/g, " ").trim();
-            if (cleaned.length > MAX_CHARS) {
+            var wasTruncated = cleaned.length > MAX_CHARS;
+            if (wasTruncated) {
                 cleaned = cleaned.slice(0, MAX_CHARS);
             }
             args.completionFunction({
                 "text": cleaned,
                 "title": title,
-                "url": url
+                "url": url,
+                "truncated": wasTruncated
             });
         }
 

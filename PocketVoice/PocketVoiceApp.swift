@@ -734,6 +734,17 @@ final class AppState {
         }
     }
 
+    /// True when the pasteboard holds an unconsumed PocketVoice share payload
+    /// from the Share Extension (free-signing fallback without an App Group).
+    func hasPendingClipboardSharePayload(
+        pasteboard: UIPasteboard = .general,
+        defaults: UserDefaults = .standard
+    ) -> Bool {
+        let lastSeen = defaults.integer(forKey: "lastClipboardChangeCount")
+        guard pasteboard.changeCount != lastSeen else { return false }
+        return pasteboard.contains(pasteboardTypes: [ClipboardSharePayload.pasteboardType])
+    }
+
     func handleIncomingURL(_ url: URL) {
         guard let scheme = url.scheme?.lowercased(),
               scheme == "pocketvoice" || scheme == "pocketreader",
@@ -770,15 +781,26 @@ final class AppState {
             if !liveReader.isPlaying { presentLiveReader = false }
             selectedTab = .library
             consumeSharedInbox()
+        } else if host == "paste-share" {
+            if !liveReader.isPlaying { presentLiveReader = false }
+            selectedTab = .library
+            consumeClipboardShare()
         } else if host == "extract",
                   let raw = components.queryItems?.first(where: { $0.name == "url" })?.value,
                   !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             if !liveReader.isPlaying { presentLiveReader = false }
-            importCoordinator.extractURL(raw, shared: true)
+            if hasPendingClipboardSharePayload() {
+                consumeClipboardShare()
+            } else {
+                importCoordinator.extractURL(raw, shared: true)
+            }
         } else if host == "speak" {
             if !liveReader.isPlaying { presentLiveReader = false }
-            if let raw = components.queryItems?.first(where: { $0.name == "text" })?.value,
-               !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if hasPendingClipboardSharePayload() {
+                selectedTab = .library
+                consumeClipboardShare()
+            } else if let raw = components.queryItems?.first(where: { $0.name == "text" })?.value,
+                      !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 importCoordinator.acceptSharedText(raw, title: nil, sourceURL: nil)
             } else {
                 selectedTab = .library
@@ -812,11 +834,11 @@ final class AppState {
             : 0.0
         let wasPlaying = player.isPlaying
         let rate = max(0.5, min(2.0, Double(player.playbackRate)))
-        let approxSentences = max(
-            1,
-            rawText.components(separatedBy: CharacterSet(charactersIn: ".!?;\n"))
-                .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-                .count
+        let exactSentences = LiveReaderPlayer.sentences(for: rawText)
+        let exactResumeSentence = LiveReaderPlayer.sentenceIndex(
+            forAudioFraction: fraction,
+            in: exactSentences,
+            paragraphTimings: currentClip?.paragraphTimings
         )
         player.pause()
         presentPlayer = false
@@ -835,7 +857,7 @@ final class AppState {
             dialogue: false
         )
         onSaveLiveReader = nil
-        liveReaderResumeSentence = max(0, Int((fraction * Double(approxSentences - 1)).rounded()))
+        liveReaderResumeSentence = exactResumeSentence
         liveReaderResumePaused = !wasPlaying
         presentLiveReader = true
     }
@@ -923,7 +945,6 @@ final class AppState {
 @main
 struct PocketVoiceApp: App {
     init() {
-        BackgroundGeneration.shared.register()
         // New York navigation titles on the Paper Reader canvas.
         // Dynamic colours keep light/dark identical in layout.
         let appearance = UINavigationBarAppearance()
@@ -995,8 +1016,10 @@ struct PocketVoiceApp: App {
                         } else if phase == .background {
                             appState.player.setUIUpdatesPaused(true)
                             appState.player.persistCurrentPosition()
+                            appState.libraryStore.flushPendingSave()
                         } else if phase == .inactive {
                             appState.player.persistCurrentPosition()
+                            appState.libraryStore.flushPendingSave()
                         }
                     }
                     .task {
