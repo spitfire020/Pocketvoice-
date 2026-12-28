@@ -51,7 +51,7 @@ final class ImportCoordinator {
         }
     }
 
-    static let maxImportBytes = 2_000_000
+    static let maxImportBytes = 20_000_000
     static var maxCharacters: Int { ArticleExtractor.maxCharacters }
 
     @ObservationIgnored weak var appState: AppState?
@@ -290,11 +290,11 @@ final class ImportCoordinator {
             extractURL(pasted, shared: false)
         } else {
             cancelExtraction()
-            let wasTruncated = pasted.count > Self.maxCharacters
-            let finalText = String(pasted.prefix(Self.maxCharacters))
+            let wasTruncated = pasted.count > ArticleExtractor.maxArticleCharacters
+            let finalText = String(pasted.prefix(ArticleExtractor.maxArticleCharacters))
             var warnings: [String] = []
             if wasTruncated {
-                warnings.append("Pasted text was shortened to \(Self.maxCharacters.formatted()) characters.")
+                warnings.append("Pasted text was shortened to \(ArticleExtractor.maxArticleCharacters.formatted()) characters.")
             }
             accept(ImportedText(text: finalText, warnings: warnings))
         }
@@ -332,7 +332,7 @@ final class ImportCoordinator {
                         throw NSError(
                             domain: "PocketVoice",
                             code: 10,
-                            userInfo: [NSLocalizedDescriptionKey: "That file is too large to import (maximum 2 MB)."]
+                            userInfo: [NSLocalizedDescriptionKey: "That file is too large to import (maximum 20 MB)."]
                         )
                     }
                     let handle = try FileHandle(forReadingFrom: coordinatedURL)
@@ -342,7 +342,7 @@ final class ImportCoordinator {
                         throw NSError(
                             domain: "PocketVoice",
                             code: 10,
-                            userInfo: [NSLocalizedDescriptionKey: "That file is too large to import (maximum 2 MB)."]
+                            userInfo: [NSLocalizedDescriptionKey: "That file is too large to import (maximum 20 MB)."]
                         )
                     }
                     let decoded: String?
@@ -599,7 +599,29 @@ final class ImportCoordinator {
     func accept(_ imported: ImportedText, shared: Bool = false, openReader: Bool = true) -> (clip: LibraryClip, isNew: Bool)? {
         guard let appState else { return nil }
         cancelExtraction()
-        let capped = imported.capped(at: Self.maxCharacters)
+        let trimmed = imported.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count > Self.maxCharacters {
+            let safeTrimmed = imported.capped(at: ArticleExtractor.maxArticleCharacters)
+            let baseTitle = safeTrimmed.title?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let chapterPrefix = (baseTitle?.isEmpty == false ? baseTitle! : "Part")
+            let chapters = DocumentImporter.splitOversizedChapter(
+                title: chapterPrefix,
+                text: safeTrimmed.text,
+                sourceRef: nil,
+                limit: Self.maxCharacters
+            )
+            let sourceKind: BookSourceKind = safeTrimmed.sourceURL != nil ? .article : .text
+            let book = ImportedBook(
+                title: safeTrimmed.title,
+                chapters: chapters,
+                warnings: safeTrimmed.warnings,
+                sourceKind: sourceKind,
+                sourceURL: safeTrimmed.sourceURL
+            )
+            return acceptBook(book, openReader: openReader)
+        }
+        let capped = imported
         guard let result = appState.libraryStore.addOrFindText(
             text: capped.text,
             voice: appState.selectedVoice,
@@ -659,6 +681,7 @@ final class ImportCoordinator {
         do {
             let result = try appState.libraryStore.addBook(
                 title: book.title,
+                sourceURL: book.sourceURL?.absoluteString,
                 sourceKind: book.sourceKind,
                 chapters: book.chapters,
                 voice: appState.selectedVoice,

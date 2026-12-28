@@ -121,6 +121,9 @@ private final class RedirectGuardDelegate: NSObject, URLSessionTaskDelegate {
 enum ArticleExtractor {
     /// Hard cap on extracted characters handed to the speech pipeline.
     static let maxCharacters = 60_000
+    /// Hard safety ceiling for raw web extraction; texts above `maxCharacters`
+    /// are automatically split into book chapters by `ImportCoordinator`.
+    static let maxArticleCharacters = 2_000_000
     private static let maxResponseBytes = 5_000_000
     private static let minimumTextCharacters = 200
 
@@ -294,7 +297,7 @@ enum ArticleExtractor {
             blocks = fallbackLines(from: scope, title: title)
         }
         let joined = blocks.joined(separator: "\n\n")
-        let text = String(joined.prefix(maxCharacters))
+        let text = String(joined.prefix(maxArticleCharacters))
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
         // Paywall assessment runs on the original HTML: JSON-LD lives in
@@ -320,9 +323,9 @@ enum ArticleExtractor {
                 + "For the full text, open it in Safari and use Share → Read with Pocket Reader, or paste the text."
             )
         }
-        if joined.count > maxCharacters {
+        if joined.count > maxArticleCharacters {
             warnings.append(
-                "Article text was shortened to \(maxCharacters.formatted()) characters."
+                "Article text was shortened to \(maxArticleCharacters.formatted()) characters."
             )
         }
         if text.count < 600 {

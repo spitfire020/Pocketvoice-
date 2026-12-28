@@ -133,6 +133,9 @@ struct BookChapter: Codable, Equatable, Identifiable, Sendable {
 enum BookSourceKind: String, Codable, Equatable, Sendable {
     case epub
     case pdf
+    case article
+    case document
+    case text
 }
 
 /// One generated clip saved in the library.

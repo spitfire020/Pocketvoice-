@@ -26,7 +26,7 @@ final class ShareViewController: UIViewController {
     /// Deep-link payloads stay short: full text travels via the App Group.
     private static let maxDeepLinkCharacters = 2_000
     private static let maxDeepLinkEncodedLength = 6_000
-    private static let maxStoredCharacters = 60_000
+    private static let maxStoredCharacters = 2_000_000
     private static let maxAttachmentBytes = 12_000_000
 
     private let cardView = UIView()

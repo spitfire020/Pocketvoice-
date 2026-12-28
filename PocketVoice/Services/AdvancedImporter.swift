@@ -110,7 +110,7 @@ enum AdvancedImporter {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw ImportError.noTextFound }
         return ImportedText(title: title, text: trimmed, warnings: warnings)
-            .capped(at: ArticleExtractor.maxCharacters)
+            .capped(at: ArticleExtractor.maxArticleCharacters)
     }
 
     /// Paragraphs become blocks separated by a blank line; list items

@@ -72,6 +72,7 @@ struct SpeakView: View {
     @State private var generatedSignature: GenerationSignature?
 
     private let maxCharacters = ArticleExtractor.maxCharacters
+    private let maxComposerCharacters = ArticleExtractor.maxArticleCharacters
     private let previewSpeeds: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 3.5, 4.0]
     private let starterPrompts = SpeakStarterPrompt.defaults
 
@@ -421,7 +422,7 @@ struct SpeakView: View {
                         Button("Save") { saveComposerTextAndDismiss() }
                             .fontWeight(.semibold)
                             .foregroundStyle(Theme.accentText)
-                            .disabled(trimmedText.isEmpty || text.count > maxCharacters)
+                            .disabled(trimmedText.isEmpty || text.count > maxComposerCharacters)
                     }
                 }
                 ToolbarItemGroup(placement: .keyboard) {
@@ -440,7 +441,7 @@ struct SpeakView: View {
             usesVoiceControls: usesVoiceControls,
             compactEstimate: compactEstimate,
             shortEstimate: shortEstimate,
-            canGenerate: !trimmedText.isEmpty && text.count <= maxCharacters,
+            canGenerate: !trimmedText.isEmpty && text.count <= maxComposerCharacters,
             onCancel: { generationTask?.cancel() },
             onGenerate: {
                 focusedField = nil
@@ -542,7 +543,7 @@ struct SpeakView: View {
     private func saveComposerTextAndDismiss() {
         focusedField = nil
         let finalText = trimmedText
-        guard !finalText.isEmpty, text.count <= maxCharacters else { return }
+        guard !finalText.isEmpty, text.count <= maxComposerCharacters else { return }
         if let editingID = seed?.editingClipID {
             if appState.libraryStore.updateText(clipID: editingID, text: finalText) {
                 appState.importCoordinator.notice = "Updated text in Library."
@@ -869,10 +870,10 @@ struct SpeakView: View {
             finalRaw = pasted
         }
 
-        let wasTruncated = finalRaw.count > maxCharacters
-        let finalText = String(finalRaw.prefix(maxCharacters))
+        let wasTruncated = finalRaw.count > maxComposerCharacters
+        let finalText = String(finalRaw.prefix(maxComposerCharacters))
         if wasTruncated {
-            notices.append("Pasted text was shortened to \(maxCharacters.formatted()) characters.")
+            notices.append("Pasted text was shortened to \(maxComposerCharacters.formatted()) characters.")
         }
         withAnimation {
             text = finalText
@@ -886,6 +887,29 @@ struct SpeakView: View {
         title: String?,
         sourceURL: String?
     ) -> (clip: LibraryClip, isNew: Bool)? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count > maxCharacters {
+            let cleanTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let chapterPrefix = (cleanTitle?.isEmpty == false ? cleanTitle! : "Part")
+            let chapters = DocumentImporter.splitOversizedChapter(
+                title: chapterPrefix,
+                text: trimmed,
+                sourceRef: nil,
+                limit: maxCharacters
+            )
+            guard let result = try? appState.libraryStore.addBook(
+                title: title,
+                sourceURL: sourceURL,
+                sourceKind: sourceURL != nil ? .article : .text,
+                chapters: chapters,
+                voice: appState.selectedVoice
+            ) else {
+                return nil
+            }
+            savedClipID = result.clip.id
+            savedToLibrary = result.clip.isDownloaded
+            return result
+        }
         guard let result = appState.libraryStore.addOrFindText(
             text: text,
             voice: appState.selectedVoice,
@@ -1043,7 +1067,7 @@ struct SpeakView: View {
         guard !didRestoreDraft else { return }
         didRestoreDraft = true
         guard text.isEmpty, let draft = draftStore.load() else { return }
-        text = String(draft.text.prefix(maxCharacters))
+        text = String(draft.text.prefix(maxComposerCharacters))
         importedTitle = draft.importedTitle
         importedSourceURL = draft.importedSourceURL
         noticeMessage = "Restored your draft."

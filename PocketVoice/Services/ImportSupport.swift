@@ -72,6 +72,8 @@ struct ImportedBook: Equatable, Sendable {
     var chapters: [ImportedChapter]
     var warnings: [String] = []
     var sourceKind: BookSourceKind
+    /// Original source URL when an article or web page was auto-chaptered.
+    var sourceURL: URL? = nil
     /// Original PDF file URL when any chapter has `needsOCR == true`,
     /// so `LibraryStore.addBook` can copy it into the book folder for lazy OCR.
     var sourcePDFURL: URL? = nil
