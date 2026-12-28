@@ -67,6 +67,7 @@ struct LiveReaderView: View {
     @State private var scrubPreviewIndex: Int?
     @GestureState private var isScrubbing = false
     @State private var saved = false
+    @State private var isSavingAudio = false
     @State private var cachedParagraphs: [(index: Int, sentences: [LiveReaderPlayer.Sentence])] = []
     @State private var cachedParagraphStarts: [Int] = []
     @State private var cachedStartFractions: [Double] = []
@@ -908,15 +909,21 @@ struct LiveReaderView: View {
             }
 
             if reader.allGenerated, let onSave {
-                Button(saved ? "Saved" : "Save") {
-                    if let fileURL = reader.assembledWAVFileURL() {
-                        onSave(fileURL)
-                        saved = true
+                Button(saved ? "Saved" : (isSavingAudio ? "Saving…" : "Save")) {
+                    guard !saved, !isSavingAudio else { return }
+                    isSavingAudio = true
+                    Task {
+                        let fileURL = await reader.assembledWAVFileURLAsync()
+                        isSavingAudio = false
+                        if let fileURL {
+                            onSave(fileURL)
+                            saved = true
+                        }
                     }
                 }
-                .disabled(saved)
+                .disabled(saved || isSavingAudio)
                 .font(.caption.weight(.bold))
-                .foregroundStyle(saved ? Theme.textSecondary : Theme.accentText)
+                .foregroundStyle((saved || isSavingAudio) ? Theme.textSecondary : Theme.accentText)
                 .padding(.horizontal, 8)
                 .frame(minHeight: 36)
             }

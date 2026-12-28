@@ -1320,7 +1320,7 @@ struct LibraryView: View {
                     try? FileManager.default.removeItem(at: synthesis.url)
                 }
             }
-            let restored = try appState.libraryStore.restoreDownload(clip, wavFileURL: synthesis.url)
+            let restored = try await appState.libraryStore.restoreDownloadAsync(clip, wavFileURL: synthesis.url)
             if restored && LibraryAudioFormat.preferred == .m4a {
                 try await appState.convertClipToM4A(clip)
             }

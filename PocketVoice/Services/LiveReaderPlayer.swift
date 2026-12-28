@@ -758,6 +758,54 @@ final class LiveReaderPlayer {
         sentenceFiles[currentIndex]
     }
 
+    /// Async variant of `assembledWAVFileURL()` that stitches per-sentence
+    /// WAV files on a background task so saving never blocks the main actor.
+    func assembledWAVFileURLAsync() async -> URL? {
+        guard allGenerated else { return nil }
+        var entries: [(file: URL, sampleCount: Int)] = []
+        entries.reserveCapacity(sentences.count)
+        var totalSamples = 0
+        for i in sentences.indices {
+            guard let file = sentenceFiles[i],
+                  let count = sampleCounts[i],
+                  hasCachedAudio(i) else { return nil }
+            entries.append((file: file, sampleCount: count))
+            totalSamples += count
+        }
+        let rate = Int(sampleRate)
+        return await Task.detached(priority: .userInitiated) {
+            let destination = FileManager.default.temporaryDirectory
+                .appendingPathComponent("LiveReaderSave-\(UUID().uuidString).wav")
+            guard FileManager.default.createFile(atPath: destination.path, contents: nil),
+                  let writer = try? FileHandle(forWritingTo: destination) else {
+                return nil
+            }
+            do {
+                try writer.write(contentsOf: Self.wavHeader(sampleCount: totalSamples, sampleRate: rate))
+                for entry in entries {
+                    let reader = try FileHandle(forReadingFrom: entry.file)
+                    defer { try? reader.close() }
+                    try reader.seek(toOffset: 44)
+                    var remaining = entry.sampleCount * 2
+                    while remaining > 0 {
+                        guard let chunk = try reader.read(
+                            upToCount: min(256 * 1024, remaining)), !chunk.isEmpty else {
+                            throw CocoaError(.fileReadCorruptFile)
+                        }
+                        try writer.write(contentsOf: chunk)
+                        remaining -= chunk.count
+                    }
+                }
+                try writer.close()
+                return destination
+            } catch {
+                try? writer.close()
+                try? FileManager.default.removeItem(at: destination)
+                return nil
+            }
+        }.value
+    }
+
     func assembledWAVFileURL() -> URL? {
         guard allGenerated else { return nil }
         var totalSamples = 0
@@ -801,7 +849,7 @@ final class LiveReaderPlayer {
         }
     }
 
-    private static func wavHeader(sampleCount: Int, sampleRate: Int) -> Data {
+    private nonisolated static func wavHeader(sampleCount: Int, sampleRate: Int) -> Data {
         let dataBytes = sampleCount * 2
         var data = Data(capacity: 44)
         func append32(_ value: UInt32) {

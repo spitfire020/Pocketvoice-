@@ -1017,8 +1017,10 @@ struct PocketVoiceApp: App {
                         } else if phase == .background {
                             appState.player.setUIUpdatesPaused(true)
                             appState.player.persistCurrentPosition()
+                            appState.libraryStore.flushPendingSave()
                         } else if phase == .inactive {
                             appState.player.persistCurrentPosition()
+                            appState.libraryStore.flushPendingSave()
                         }
                     }
                     .task {

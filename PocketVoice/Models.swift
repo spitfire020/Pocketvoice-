@@ -66,7 +66,7 @@ enum PresetVoices {
     static var defaultVoice: VoiceProfile { all[0] }
 }
 
-struct ClipBookmark: Identifiable, Codable, Equatable {
+struct ClipBookmark: Identifiable, Codable, Equatable, Sendable {
     var id: UUID = UUID()
     var positionSeconds: Double
     var label: String
@@ -139,7 +139,7 @@ enum BookSourceKind: String, Codable, Equatable, Sendable {
 }
 
 /// One generated clip saved in the library.
-struct LibraryClip: Identifiable, Codable, Equatable {
+struct LibraryClip: Identifiable, Codable, Equatable, Sendable {
     var id: UUID
     var text: String
     var voiceName: String
