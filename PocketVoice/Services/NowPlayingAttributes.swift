@@ -44,36 +44,24 @@ enum WidgetPalette {
     /// Shared Paper Reader tokens for widgets, Live Activities, and the
     /// Share Extension. Values match `Theme` in DesignSystem.swift.
     static func canvas(for scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 23 / 255, green: 21 / 255, blue: 18 / 255)     // #171512
-            : Color(red: 250 / 255, green: 246 / 255, blue: 239 / 255)  // #FAF6EF
+        PaperPalette.canvas(dark: scheme == .dark).color
     }
     static func card(for scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 34 / 255, green: 31 / 255, blue: 27 / 255)     // #221F1B
-            : Color.white
+        PaperPalette.card(dark: scheme == .dark).color
     }
     static func ink(for scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 245 / 255, green: 239 / 255, blue: 230 / 255)  // #F5EFE6
-            : Color(red: 28 / 255, green: 25 / 255, blue: 23 / 255)     // #1C1917
+        PaperPalette.ink(dark: scheme == .dark).color
     }
     static func muted(for scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 168 / 255, green: 162 / 255, blue: 158 / 255)  // #A8A29E
-            : Color(red: 107 / 255, green: 100 / 255, blue: 94 / 255)   // #6B645E
+        PaperPalette.muted(dark: scheme == .dark).color
     }
     static func onAccent(for scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 23 / 255, green: 21 / 255, blue: 18 / 255)
-            : Color(red: 28 / 255, green: 25 / 255, blue: 23 / 255)
+        PaperPalette.ink(dark: scheme == .dark).color
     }
 
     /// Paper Reader amber — the single accent, for playing/interactive states.
     static func accentColor(for scheme: ColorScheme = .dark) -> Color {
-        scheme == .dark
-            ? Color(red: 245 / 255, green: 158 / 255, blue: 11 / 255)   // #F59E0B
-            : Color(red: 217 / 255, green: 119 / 255, blue: 6 / 255)    // #D97706
+        PaperPalette.amber(dark: scheme == .dark).color
     }
 }
 

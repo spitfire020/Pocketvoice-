@@ -256,6 +256,13 @@ final class UIUXOverhaulTests: XCTestCase {
         XCTAssertEqual(WidgetPalette.canvas(for: .light), Color(red: 250 / 255, green: 246 / 255, blue: 239 / 255))
         XCTAssertEqual(WidgetPalette.canvas(for: .dark), Color(red: 23 / 255, green: 21 / 255, blue: 18 / 255))
         XCTAssertEqual(WidgetPalette.muted(for: .light), Color(red: 107 / 255, green: 100 / 255, blue: 94 / 255))
+        XCTAssertEqual(PaperPalette.canvasLight, PaperPalette.RGB(r: 250, g: 246, b: 239))
+        XCTAssertEqual(PaperPalette.canvasDark, PaperPalette.RGB(r: 23, g: 21, b: 18))
+    }
+
+    func testFencedCodeBlocksBecomeCodeKind() {
+        let spans = SentenceTiming.spans(for: "Intro line.\n```\nlet x = 1\n```\nAfter.")
+        XCTAssertTrue(spans.contains(where: { $0.blockKind == .code }))
     }
 
     // MARK: - App Intent

@@ -44,9 +44,7 @@ final class ShareViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 23 / 255, green: 21 / 255, blue: 18 / 255, alpha: 1)
-                : UIColor(red: 250 / 255, green: 246 / 255, blue: 239 / 255, alpha: 1)
+            PaperPalette.canvas(dark: traits.userInterfaceStyle == .dark).uiColor
         }
         setupUI()
         inputTask = Task { [weak self] in
@@ -56,19 +54,13 @@ final class ShareViewController: UIViewController {
 
     private func setupUI() {
         let accentColor = UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 245 / 255, green: 158 / 255, blue: 11 / 255, alpha: 1)
-                : UIColor(red: 217 / 255, green: 119 / 255, blue: 6 / 255, alpha: 1)
+            PaperPalette.amber(dark: traits.userInterfaceStyle == .dark).uiColor
         }
         let inkColor = UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 245 / 255, green: 239 / 255, blue: 230 / 255, alpha: 1)
-                : UIColor(red: 28 / 255, green: 25 / 255, blue: 23 / 255, alpha: 1)
+            PaperPalette.ink(dark: traits.userInterfaceStyle == .dark).uiColor
         }
         let mutedColor = UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 168 / 255, green: 162 / 255, blue: 158 / 255, alpha: 1)
-                : UIColor(red: 107 / 255, green: 100 / 255, blue: 94 / 255, alpha: 1)
+            PaperPalette.muted(dark: traits.userInterfaceStyle == .dark).uiColor
         }
 
         cardView.translatesAutoresizingMaskIntoConstraints = false
@@ -81,9 +73,7 @@ final class ShareViewController: UIViewController {
                 : UIColor(red: 28 / 255, green: 25 / 255, blue: 23 / 255, alpha: 0.10)
         }.cgColor
         cardView.backgroundColor = UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 34 / 255, green: 31 / 255, blue: 27 / 255, alpha: 1)
-                : UIColor.white
+            PaperPalette.card(dark: traits.userInterfaceStyle == .dark).uiColor
         }
         view.addSubview(cardView)
 

@@ -1275,14 +1275,11 @@ struct LiveReaderView: View {
                 }
             }
             paragraphText(sentences)
-                .font(sentences.first?.blockKind == .heading
-                      ? appearance.readerFont(size: renderedFontSize * 1.2).weight(.bold)
-                      : readerFont)
+                .font(paragraphFont(for: sentences.first?.blockKind ?? .paragraph))
                 .padding(.horizontal, sentences.contains(where: { highlightedIndices.contains($0.id) }) ? 4 : 0)
+                .padding(.vertical, sentences.first?.blockKind == .code ? 8 : 0)
                 .background(
-                    sentences.contains(where: { highlightedIndices.contains($0.id) })
-                    ? Theme.highlightColor.opacity(effectiveColorScheme == .dark ? 0.22 : 0.35)
-                    : Color.clear,
+                    paragraphBackground(for: sentences),
                     in: RoundedRectangle(cornerRadius: 6, style: .continuous)
                 )
                 .textRenderer(RoundedHighlightRenderer(
@@ -1337,6 +1334,29 @@ struct LiveReaderView: View {
                 }
             }
         }
+    }
+
+    private func paragraphFont(for kind: BlockKind) -> Font {
+        switch kind {
+        case .heading:
+            return appearance.readerFont(size: renderedFontSize * 1.2).weight(.bold)
+        case .code:
+            return .system(size: max(14, renderedFontSize - 2), design: .monospaced)
+        case .quote:
+            return readerFont.italic()
+        default:
+            return readerFont
+        }
+    }
+
+    private func paragraphBackground(for sentences: [LiveReaderPlayer.Sentence]) -> Color {
+        if sentences.first?.blockKind == .code {
+            return Theme.elevatedColor
+        }
+        if sentences.contains(where: { highlightedIndices.contains($0.id) }) {
+            return Theme.highlightColor.opacity(effectiveColorScheme == .dark ? 0.22 : 0.35)
+        }
+        return .clear
     }
 
     /// One flowing paragraph: sentences carry tap links, played
@@ -1647,15 +1667,15 @@ struct LiveReaderView: View {
                 Spacer(minLength: 4)
 
                 HStack(spacing: 18) {
-                    Button { haptic(); reader.previous() } label: {
-                        Image(systemName: "backward.end.fill")
+                    Button { haptic(); reader.skip(bySeconds: -15) } label: {
+                        Image(systemName: "gobackward.15")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(Theme.textPrimary)
                             .frame(width: 40, height: 40)
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Previous sentence")
+                    .accessibilityLabel("Back 15 seconds")
 
                     Button { haptic(); reader.togglePlayPause() } label: {
                         ZStack {
@@ -1682,15 +1702,15 @@ struct LiveReaderView: View {
                         }
                     }
 
-                    Button { haptic(); reader.next() } label: {
-                        Image(systemName: "forward.end.fill")
+                    Button { haptic(); reader.skip(bySeconds: 15) } label: {
+                        Image(systemName: "goforward.15")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(Theme.textPrimary)
                             .frame(width: 40, height: 40)
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Next sentence")
+                    .accessibilityLabel("Forward 15 seconds")
                 }
 
                 Spacer(minLength: 4)

@@ -85,6 +85,9 @@
 		CA11000130A749A8FD887A01 /* CoverArt.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA11000230A749A8FD887A02 /* CoverArt.swift */; };
 		CA11000330A749A8FD887A03 /* UIUXOverhaulTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA11000430A749A8FD887A04 /* UIUXOverhaulTests.swift */; };
 		CA11000530A749A8FD887A05 /* OpenDyslexic-Regular.otf in Resources */ = {isa = PBXBuildFile; fileRef = CA11000630A749A8FD887A06 /* OpenDyslexic-Regular.otf */; };
+		DA10000130A749A8FD887B01 /* PaperPalette.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA10000230A749A8FD887B02 /* PaperPalette.swift */; };
+		DA10000730A749A8FD887B07 /* PaperPalette.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA10000230A749A8FD887B02 /* PaperPalette.swift */; };
+		DA10000830A749A8FD887B08 /* PaperPalette.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA10000230A749A8FD887B02 /* PaperPalette.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -207,6 +210,7 @@
 		F1A0000630A749A8FD887906 /* AddToLibrarySheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddToLibrarySheet.swift; sourceTree = "<group>"; };
 		A7C1000230A749A8FD887A02 /* GenerationCheckpointStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GenerationCheckpointStore.swift; sourceTree = "<group>"; };
 		A7C1000430A749A8FD887A04 /* GenerationCheckpointTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GenerationCheckpointTests.swift; sourceTree = "<group>"; };
+		DA10000230A749A8FD887B02 /* PaperPalette.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PaperPalette.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -280,6 +284,7 @@
 				EC9095E77B09E277FC2032C5 /* VoiceControls.swift */,
 				F3925E58B1305234EE6AE906 /* CloneSafety.swift */,
 				7F825C23058C7D63B1F814AB /* NowPlayingAttributes.swift */,
+				DA10000230A749A8FD887B02 /* PaperPalette.swift */,
 				F8145B8D821A597116EB467B /* NowPlayingActivity.swift */,
 				7AD4E475598EFAAA1F14B31F /* PlatformIntents.swift */,
 				EE60000330A749A8FD8879A3 /* AppGroupResolver.swift */,
@@ -627,6 +632,7 @@
 				EE70000130A749A8FD8879B1 /* ReaderSupport.swift in Sources */,
 				A7C1000130A749A8FD887A01 /* GenerationCheckpointStore.swift in Sources */,
 				CA11000130A749A8FD887A01 /* CoverArt.swift in Sources */,
+				DA10000130A749A8FD887B01 /* PaperPalette.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -637,6 +643,7 @@
 				B970088EEAF0BD22E61B301F /* ShareViewController.swift in Sources */,
 				EE60000530A749A8FD8879A5 /* AppGroupResolver.swift in Sources */,
 				C2A0000330A749A8FD8879D3 /* ClipboardShare.swift in Sources */,
+				DA10000830A749A8FD887B08 /* PaperPalette.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -647,6 +654,7 @@
 				344267B4638424F95AA2BBB9 /* PocketVoiceWidgets.swift in Sources */,
 				18FF9740D0446DE3E5D3A644 /* NowPlayingAttributes.swift in Sources */,
 				EE60000230A749A8FD8879A2 /* AppGroupResolver.swift in Sources */,
+				DA10000730A749A8FD887B07 /* PaperPalette.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

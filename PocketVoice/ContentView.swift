@@ -499,6 +499,7 @@ struct FloatingTabBar: View {
                 let selected = isSelected(item.tab)
                 Button {
                     appState.selectedTab = item.tab
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 } label: {
                     VStack(spacing: 3) {
                         Image(systemName: tabIcon(item.icon, selected: selected))
