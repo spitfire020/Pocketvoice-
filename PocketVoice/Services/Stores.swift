@@ -695,6 +695,32 @@ final class LibraryStore {
         }
     }
 
+    /// Matches a library clip against a search query, including book chapter
+    /// titles and chapter text on disk when the 1,000-char preview doesn't match.
+    func matchesSearch(_ clip: LibraryClip, query: String) -> Bool {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        if clip.displayTitle.localizedCaseInsensitiveContains(trimmed)
+            || (clip.sourceTitle?.localizedCaseInsensitiveContains(trimmed) ?? false)
+            || (clip.sourceURL?.localizedCaseInsensitiveContains(trimmed) ?? false)
+            || clip.text.localizedCaseInsensitiveContains(trimmed)
+            || clip.voiceName.localizedCaseInsensitiveContains(trimmed) {
+            return true
+        }
+        guard let chapters = clip.chapters, !chapters.isEmpty else { return false }
+        if chapters.contains(where: { $0.title.localizedCaseInsensitiveContains(trimmed) }) {
+            return true
+        }
+        guard trimmed.count >= 2 else { return false }
+        for chapter in chapters {
+            if let text = try? chapterText(clipID: clip.id, chapterIndex: chapter.index),
+               text.localizedCaseInsensitiveContains(trimmed) {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Reads one chapter's UTF-8 text from disk.
     func chapterText(clipID: UUID, chapterIndex: Int) throws -> String {
         let url = AppDirectories.chapterTextURL(clipID: clipID, index: chapterIndex, under: libraryRoot)
@@ -1295,5 +1321,69 @@ enum DocumentNavigation {
             start = r.upperBound
         }
         return out
+    }
+}
+
+
+/// Recursive backup and restore for external book folders (`Documents/Library/books/`).
+enum ICloudBookSync {
+    static let remoteBooksFolderName = "LibraryBooks"
+
+    @discardableResult
+    nonisolated static func backupBooks(from libraryDir: URL, to remoteSyncDir: URL) throws -> Int {
+        let sourceRoot = libraryDir.appendingPathComponent("books", isDirectory: true)
+        let destRoot = remoteSyncDir.appendingPathComponent(remoteBooksFolderName, isDirectory: true)
+        return try copyTree(from: sourceRoot, to: destRoot)
+    }
+
+    @discardableResult
+    nonisolated static func restoreBooks(from remoteSyncDir: URL, to libraryDir: URL) throws -> Int {
+        let sourceRoot = remoteSyncDir.appendingPathComponent(remoteBooksFolderName, isDirectory: true)
+        let destRoot = libraryDir.appendingPathComponent("books", isDirectory: true)
+        return try copyTree(from: sourceRoot, to: destRoot)
+    }
+
+    private nonisolated static func copyTree(from sourceRoot: URL, to destRoot: URL) throws -> Int {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: sourceRoot.path, isDirectory: &isDir), isDir.boolValue else {
+            return 0
+        }
+        try fm.createDirectory(at: destRoot, withIntermediateDirectories: true)
+        guard let enumerator = fm.enumerator(
+            at: sourceRoot,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return 0
+        }
+        let basePath = sourceRoot.standardizedFileURL.path
+        var copied = 0
+        for case let fileURL as URL in enumerator {
+            let values = try fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey])
+            guard values.isRegularFile == true else { continue }
+            let fullPath = fileURL.standardizedFileURL.path
+            guard fullPath.hasPrefix(basePath) else { continue }
+            let relPath = String(fullPath.dropFirst(basePath.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            guard !relPath.isEmpty else { continue }
+            let destURL = destRoot.appendingPathComponent(relPath)
+            try fm.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if fm.fileExists(atPath: destURL.path) {
+                let destValues = try? destURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+                let sameSize = destValues?.fileSize == values.fileSize
+                let destNewerOrEqual: Bool = {
+                    guard let srcDate = values.contentModificationDate,
+                          let dstDate = destValues?.contentModificationDate else { return sameSize }
+                    return dstDate >= srcDate
+                }()
+                if sameSize && destNewerOrEqual {
+                    continue
+                }
+                try fm.removeItem(at: destURL)
+            }
+            try fm.copyItem(at: fileURL, to: destURL)
+            copied += 1
+        }
+        return copied
     }
 }

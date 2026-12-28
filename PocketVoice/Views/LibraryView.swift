@@ -48,33 +48,17 @@ struct LibraryView: View {
         switch filter {
         case .all: break
         case .unplayed:
-            clips = clips.filter { !$0.isCompleted && $0.lastPosition <= 5 }
+            clips = clips.filter(\.isClipUnplayed)
         case .inProgress:
-            clips = clips.filter { clip in
-                guard clip.lastPosition > 5 else { return false }
-                if let duration = clip.durationSeconds, duration > 0 {
-                    return clip.lastPosition < duration - 5
-                }
-                return true
-            }
+            clips = clips.filter(\.isClipInProgress)
         case .offline:
             clips = clips.filter(\.isDownloaded)
         case .finished:
-            clips = clips.filter { clip in
-                if clip.isCompleted { return true }
-                guard let duration = clip.durationSeconds, duration > 5 else { return false }
-                return clip.lastPosition >= duration - 5
-            }
+            clips = clips.filter(\.isClipFinished)
         case .favourites: clips = clips.filter(\.isFavourite)
         }
         if !searchText.isEmpty {
-            clips = clips.filter {
-                $0.displayTitle.localizedCaseInsensitiveContains(searchText)
-                    || ($0.sourceTitle?.localizedCaseInsensitiveContains(searchText) ?? false)
-                    || ($0.sourceURL?.localizedCaseInsensitiveContains(searchText) ?? false)
-                    || $0.text.localizedCaseInsensitiveContains(searchText)
-                    || $0.voiceName.localizedCaseInsensitiveContains(searchText)
-            }
+            clips = clips.filter { appState.libraryStore.matchesSearch($0, query: searchText) }
         }
         switch sortOrder {
         case .newest: clips.sort { $0.createdAt > $1.createdAt }
@@ -89,11 +73,10 @@ struct LibraryView: View {
     private var continueClips: [LibraryClip] {
         guard filter == .all, searchText.isEmpty else { return [] }
         return visibleClips.filter { clip in
-            guard clip.isDownloaded, clip.lastPosition > 5 else { return false }
-            if let duration = clip.durationSeconds, duration > 0 {
-                return clip.lastPosition < duration - 5
+            if clip.isBook {
+                return clip.isBookInProgress
             }
-            return true
+            return clip.isDownloaded && clip.isClipInProgress
         }
     }
 
@@ -762,11 +745,16 @@ struct LibraryView: View {
     }
 
     private func fraction(of clip: LibraryClip) -> Double {
+        if clip.isBook { return clip.bookProgressFraction }
         guard let duration = clip.durationSeconds, duration > 0 else { return 0 }
         return min(max(clip.lastPosition / duration, 0), 1)
     }
 
     private func remainingText(of clip: LibraryClip) -> String {
+        if let chapters = clip.chapters, !chapters.isEmpty {
+            let currentCh = min(max(0, clip.currentChapterIndex ?? 0), chapters.count - 1) + 1
+            return "Ch \(currentCh) of \(chapters.count)"
+        }
         guard let duration = clip.durationSeconds, duration > 0 else {
             return clip.isDownloaded ? "Ready to listen" : "Ready to read"
         }
@@ -1021,7 +1009,15 @@ struct LibraryView: View {
             var parts: [String] = []
             if let bookChapters = clip.chapters, !bookChapters.isEmpty {
                 let currentCh = min(max(0, clip.currentChapterIndex ?? 0), bookChapters.count - 1) + 1
-                let kindLabel = clip.bookSourceKind == .pdf ? "PDF Book" : "Book"
+                let kindLabel: String = {
+                    switch clip.bookSourceKind {
+                    case .pdf: return "PDF Book"
+                    case .article: return "Article"
+                    case .document: return "Document"
+                    case .text: return "Long Text"
+                    case .epub, .none: return "Book"
+                    }
+                }()
                 parts.append(kindLabel)
                 parts.append("\(bookChapters.count) chapters")
                 parts.append("Ch \(currentCh)")
@@ -1041,7 +1037,9 @@ struct LibraryView: View {
 
         return HStack(spacing: 12) {
             Button {
-                if clip.isDownloaded {
+                if clip.isBook {
+                    openClip(clip)
+                } else if clip.isDownloaded {
                     guard !isConverting else { return }
                     appState.player.toggle(
                         url: url,
@@ -1059,25 +1057,29 @@ struct LibraryView: View {
                 }
             } label: {
                 ZStack {
-                    if ringProgress > 0.01 && clip.isDownloaded {
+                    if ringProgress > 0.01 && (clip.isDownloaded || clip.isBook) {
                         Circle()
                             .stroke(Theme.hairline, lineWidth: 2)
                             .frame(width: 44, height: 44)
                         Circle()
                             .trim(from: 0, to: CGFloat(min(1, max(0, ringProgress))))
                             .stroke(
-                                clip.isCompleted ? Theme.success(for: colorScheme) : Theme.accentColor,
+                                clip.isClipFinished ? Theme.success(for: colorScheme) : Theme.accentColor,
                                 style: StrokeStyle(lineWidth: 2, lineCap: .round)
                             )
                             .rotationEffect(.degrees(-90))
                             .frame(width: 44, height: 44)
                     }
                     Circle()
-                        .fill(isPlayingThis ? Theme.accentColor : (clip.isDownloaded ? Theme.elevatedColor : Theme.surfaceColor))
+                        .fill(isPlayingThis ? Theme.accentColor : ((clip.isDownloaded || clip.isBook) ? Theme.elevatedColor : Theme.surfaceColor))
                         .frame(width: 38, height: 38)
                         .overlay(Circle().strokeBorder(isPlayingThis ? Color.clear : Theme.hairline, lineWidth: 0.75))
                     if isBusy {
                         ProgressView().controlSize(.small).tint(isPlayingThis ? Theme.onAccent : Theme.accentText)
+                    } else if clip.isBook {
+                        Image(systemName: "book.fill")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(Theme.accentText)
                     } else if clip.isDownloaded {
                         Image(systemName: isPlayingThis ? "pause.fill" : "play.fill")
                             .font(.caption.weight(.bold))
@@ -1092,8 +1094,12 @@ struct LibraryView: View {
                 .frame(width: 44, height: 44)
             }
             .buttonStyle(PressableButtonStyle())
-            .disabled(isConverting || (!clip.isDownloaded && regeneratingID != nil))
-            .accessibilityLabel(clip.isDownloaded ? (isPlayingThis ? "Pause \(clip.displayTitle)" : "Play \(clip.displayTitle)") : "Download \(clip.displayTitle)")
+            .disabled(isConverting || (!clip.isBook && !clip.isDownloaded && regeneratingID != nil))
+            .accessibilityLabel(
+                clip.isBook
+                    ? "Read \(clip.displayTitle)"
+                    : (clip.isDownloaded ? (isPlayingThis ? "Pause \(clip.displayTitle)" : "Play \(clip.displayTitle)") : "Download \(clip.displayTitle)")
+            )
 
             Button {
                 guard !isConverting else { return }
