@@ -22,12 +22,21 @@ struct ExtractedArticle {
     /// Non-fatal problems the UI must surface (truncation, suspected
     /// partial/paywalled content, very little text found).
     var warnings: [String] = []
+    var author: String? = nil
+    var coverImageURL: URL? = nil
     var domain: String { sourceURL.host ?? sourceURL.absoluteString }
 
     /// The shared importer result type, so URL extraction surfaces
     /// warnings exactly like document/scan imports do.
     var importedText: ImportedText {
-        ImportedText(title: title, text: text, sourceURL: sourceURL, warnings: warnings)
+        ImportedText(
+            title: title,
+            text: text,
+            sourceURL: sourceURL,
+            warnings: warnings,
+            author: author,
+            coverImageURL: coverImageURL
+        )
     }
 }
 
@@ -333,7 +342,15 @@ enum ArticleExtractor {
                 "Only a short amount of text was found on that page, so it may be incomplete."
             )
         }
-        return ExtractedArticle(title: title, text: text, sourceURL: sourceURL, warnings: warnings)
+        let meta = CoverArt.articleMetadata(from: html, sourceURL: sourceURL)
+        return ExtractedArticle(
+            title: title,
+            text: text,
+            sourceURL: sourceURL,
+            warnings: warnings,
+            author: meta.author,
+            coverImageURL: meta.coverImageURL
+        )
     }
 
     /// Strip in-scope chrome: headers (title/byline/share bars) and

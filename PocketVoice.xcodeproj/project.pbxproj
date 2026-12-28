@@ -80,6 +80,9 @@
 		F1A0000130A749A8FD887901 /* ImportCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A0000230A749A8FD887902 /* ImportCoordinator.swift */; };
 		F1A0000330A749A8FD887903 /* ImportHostModifier.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A0000430A749A8FD887904 /* ImportHostModifier.swift */; };
 		F1A0000530A749A8FD887905 /* AddToLibrarySheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A0000630A749A8FD887906 /* AddToLibrarySheet.swift */; };
+		CA11000130A749A8FD887A01 /* CoverArt.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA11000230A749A8FD887A02 /* CoverArt.swift */; };
+		CA11000330A749A8FD887A03 /* UIUXOverhaulTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA11000430A749A8FD887A04 /* UIUXOverhaulTests.swift */; };
+		CA11000530A749A8FD887A05 /* OpenDyslexic-Regular.otf in Resources */ = {isa = PBXBuildFile; fileRef = CA11000630A749A8FD887A06 /* OpenDyslexic-Regular.otf */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -195,6 +198,9 @@
 		BB20000630A749A8FD887916 /* ExtractPage.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = ExtractPage.js; sourceTree = "<group>"; };
 		CC30000230A749A8FD887922 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		F1A0000230A749A8FD887902 /* ImportCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImportCoordinator.swift; sourceTree = "<group>"; };
+		CA11000230A749A8FD887A02 /* CoverArt.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoverArt.swift; sourceTree = "<group>"; };
+		CA11000430A749A8FD887A04 /* UIUXOverhaulTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UIUXOverhaulTests.swift; sourceTree = "<group>"; };
+		CA11000630A749A8FD887A06 /* OpenDyslexic-Regular.otf */ = {isa = PBXFileReference; lastKnownFileType = file; name = "OpenDyslexic-Regular.otf"; path = "Resources/Fonts/OpenDyslexic-Regular.otf"; sourceTree = "<group>"; };
 		F1A0000430A749A8FD887904 /* ImportHostModifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImportHostModifier.swift; sourceTree = "<group>"; };
 		F1A0000630A749A8FD887906 /* AddToLibrarySheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddToLibrarySheet.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -242,6 +248,7 @@
 				CBCFB23939A77E6D684058C2 /* Services */,
 				A6A6EB8B14DB5784B2AFD2B5 /* Views */,
 				A790BB479B2477E3A634A1EB /* Assets.xcassets */,
+				CA11000630A749A8FD887A06 /* OpenDyslexic-Regular.otf */,
 				FD27DF19A03CF406D30D71D5 /* Localizable.xcstrings */,
 				CC30000230A749A8FD887922 /* PrivacyInfo.xcprivacy */,
 				C7406AD5F185423691E6286F /* Info.plist */,
@@ -279,6 +286,7 @@
 				D0C1A0022B3C4D5E6F700002 /* DocumentImporter.swift */,
 				BB20000230A749A8FD887912 /* SpeechTextNormalizer.swift */,
 				F1A0000230A749A8FD887902 /* ImportCoordinator.swift */,
+				CA11000230A749A8FD887A02 /* CoverArt.swift */,
 			);
 			path = Services;
 			sourceTree = "<group>";
@@ -372,6 +380,7 @@
 				C3A0000630A749A8FD8879E6 /* FeedImporterTests.swift */,
 				C4A0000230A749A8FD8879F2 /* BookImportAndReaderTests.swift */,
 				C5A0000230A749A8FD8879A2 /* AuditImprovementsTests.swift */,
+				CA11000430A749A8FD887A04 /* UIUXOverhaulTests.swift */,
 			);
 			path = PocketVoiceTests;
 			sourceTree = "<group>";
@@ -527,6 +536,7 @@
 				A6070B9CF28E71610AA267AE /* Assets.xcassets in Resources */,
 				F7A241154AED054242584AFD /* Localizable.xcstrings in Resources */,
 				CC30000130A749A8FD887921 /* PrivacyInfo.xcprivacy in Resources */,
+				CA11000530A749A8FD887A05 /* OpenDyslexic-Regular.otf in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -609,6 +619,7 @@
 				F1A0000330A749A8FD887903 /* ImportHostModifier.swift in Sources */,
 				F1A0000530A749A8FD887905 /* AddToLibrarySheet.swift in Sources */,
 				EE70000130A749A8FD8879B1 /* ReaderSupport.swift in Sources */,
+				CA11000130A749A8FD887A01 /* CoverArt.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -646,6 +657,7 @@
 				C3A0000530A749A8FD8879E5 /* FeedImporterTests.swift in Sources */,
 				C4A0000130A749A8FD8879F1 /* BookImportAndReaderTests.swift in Sources */,
 				C5A0000130A749A8FD8879A1 /* AuditImprovementsTests.swift in Sources */,
+				CA11000330A749A8FD887A03 /* UIUXOverhaulTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

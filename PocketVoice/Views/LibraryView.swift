@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 struct LibraryView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     enum Filter: String, CaseIterable {
         case all = "All"
@@ -72,12 +73,7 @@ struct LibraryView: View {
     /// Resumable clips surfaced first so continuing is one tap.
     private var continueClips: [LibraryClip] {
         guard filter == .all, searchText.isEmpty else { return [] }
-        return visibleClips.filter { clip in
-            if clip.isBook {
-                return clip.isBookInProgress
-            }
-            return clip.isDownloaded && clip.isClipInProgress
-        }
+        return CoverArt.continueClips(from: visibleClips)
     }
 
     private var downloadedCount: Int {
@@ -234,7 +230,9 @@ struct LibraryView: View {
                                 .padding(.vertical, 32)
                             }
                         } else {
-                            if let heroClip {
+                            if !continueClips.isEmpty {
+                                continueShelf
+                            } else if let heroClip {
                                 continueCard(heroClip)
                             }
                             HStack(alignment: .center, spacing: 8) {
@@ -483,104 +481,98 @@ struct LibraryView: View {
             by: { $0 }
         ).mapValues(\.count)
         let shelfCount: Int = selectedCollection.map { countByCollection[$0.id] ?? 0 } ?? appState.libraryStore.clips.count
-        return HStack(spacing: 8) {
-            Menu {
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("COLLECTIONS")
+                    .font(.caption2.weight(.bold)).tracking(1.1)
+                    .foregroundStyle(Theme.textSecondary)
+                Spacer()
                 Button {
-                    selectedCollectionID = nil
+                    editingCollection = nil
+                    collectionNameDraft = ""
+                    collectionIconDraft = "folder.fill"
+                    collectionDomainsDraft = ""
+                    showCollectionSheet = true
                 } label: {
-                    if selectedCollectionID == nil {
-                        Label("All shelves (\(appState.libraryStore.clips.count))", systemImage: "checkmark")
-                    } else {
-                        Text("All shelves (\(appState.libraryStore.clips.count))")
-                    }
+                    Label("New", systemImage: "plus")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.accentText)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: Theme.minTouchTarget)
+                        .background(Theme.surfaceColor, in: Capsule())
+                        .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
                 }
-                if !appState.libraryStore.collections.isEmpty {
-                    Divider()
+                .buttonStyle(.plain)
+                .accessibilityLabel("New collection")
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    collectionChip(
+                        title: "All shelves",
+                        icon: "books.vertical",
+                        count: appState.libraryStore.clips.count,
+                        selected: selectedCollectionID == nil
+                    ) {
+                        selectedCollectionID = nil
+                    }
                     ForEach(appState.libraryStore.collections) { col in
-                        let count = countByCollection[col.id] ?? 0
-                        Button {
+                        collectionChip(
+                            title: col.name,
+                            icon: col.icon,
+                            count: countByCollection[col.id] ?? 0,
+                            selected: selectedCollectionID == col.id
+                        ) {
                             selectedCollectionID = (selectedCollectionID == col.id) ? nil : col.id
-                        } label: {
-                            if selectedCollectionID == col.id {
-                                Label("\(col.name) (\(count))", systemImage: "checkmark")
-                            } else {
-                                Label("\(col.name) (\(count))", systemImage: col.icon)
+                        }
+                        .contextMenu {
+                            Button { beginEditCollection(col) } label: {
+                                Label("Edit collection", systemImage: "pencil")
+                            }
+                            Button(role: .destructive) {
+                                if selectedCollectionID == col.id { selectedCollectionID = nil }
+                                appState.libraryStore.deleteCollection(col)
+                            } label: {
+                                Label("Delete collection", systemImage: "trash")
                             }
                         }
                     }
                 }
-                if let current = selectedCollection {
-                    Divider()
-                    Button {
-                        beginEditCollection(current)
-                    } label: {
-                        Label("Edit “\(current.name)” & rules", systemImage: "pencil")
-                    }
-                    Button(role: .destructive) {
-                        selectedCollectionID = nil
-                        appState.libraryStore.deleteCollection(current)
-                    } label: {
-                        Label("Delete “\(current.name)”", systemImage: "trash")
-                    }
-                }
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: selectedCollection?.icon ?? "folder")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Theme.accentText)
-                    Text(selectedCollection?.name ?? "All shelves")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Theme.textPrimary)
-                        .lineLimit(1)
-                    Text("(\(shelfCount))")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(Theme.textSecondary)
-                    Image(systemName: "chevron.down")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(Theme.textSecondary)
-                }
-                .padding(.horizontal, 12)
-                .frame(minHeight: 36)
-                .background(Theme.surfaceColor, in: Capsule())
-                .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
-                .contentShape(Capsule())
             }
-            .accessibilityLabel("Filter by collection")
-
             if selectedCollection != nil {
-                Button {
-                    selectedCollectionID = nil
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(Theme.textSecondary)
-                        .frame(width: 30, height: 30)
-                        .background(Theme.elevatedColor, in: Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Show all shelves")
+                Text("Showing \(shelfCount) in this collection")
+                    .font(.caption2)
+                    .foregroundStyle(Theme.textSecondary)
             }
-
-            Spacer(minLength: 0)
-
-            Button {
-                editingCollection = nil
-                collectionNameDraft = ""
-                collectionIconDraft = "folder.fill"
-                collectionDomainsDraft = ""
-                showCollectionSheet = true
-            } label: {
-                Label("Collection", systemImage: "plus")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Theme.accentText)
-                    .padding(.horizontal, 12)
-                    .frame(minHeight: 36)
-                    .background(Theme.surfaceColor, in: Capsule())
-                    .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
-                    .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
         }
+    }
+
+    private func collectionChip(
+        title: String,
+        icon: String,
+        count: Int,
+        selected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.caption.weight(.semibold))
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                Text("\(count)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(selected ? Theme.onAccent.opacity(0.86) : Theme.textSecondary)
+            }
+            .foregroundStyle(selected ? Theme.onAccent : Theme.textPrimary)
+            .padding(.horizontal, 12)
+            .frame(minHeight: Theme.minTouchTarget)
+            .background(selected ? Theme.accentColor : Theme.surfaceColor, in: Capsule())
+            .overlay(Capsule().strokeBorder(selected ? Color.clear : Theme.hairline, lineWidth: 0.75))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(title), \(count) items")
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
 
     private func beginEditCollection(_ col: LibraryCollection) {
@@ -645,8 +637,8 @@ struct LibraryView: View {
                                 .foregroundStyle(Theme.textSecondary)
                         }
 
-                        Text("Clip menu keeps Share · Convert to M4A · Save to Files · Move · Rename · Delete copy.")
-                            .font(.caption2)
+                        Text("Each clip’s menu includes Share, Convert to M4A, Save to Files, Move, Rename, and Delete.")
+                            .font(.caption)
                             .foregroundStyle(Theme.textSecondary)
                     }
                     .padding(Theme.screenMargin)
@@ -780,7 +772,8 @@ struct LibraryView: View {
             width: width,
             height: height,
             cornerRadius: 12,
-            progress: fraction(of: clip)
+            progress: fraction(of: clip),
+            image: CoverArt.image(for: clip)
         )
     }
 
@@ -791,7 +784,7 @@ struct LibraryView: View {
         if clip.isCompleted || ((clip.durationSeconds ?? 0) > 5 && fraction(of: clip) >= 0.97) {
             return "LISTEN AGAIN"
         }
-        if clip.lastPosition > 5 { return "CONTINUE READING" }
+        if clip.isBook ? clip.isBookInProgress : clip.isClipInProgress { return "CONTINUE READING" }
         return "READY TO LISTEN"
     }
 
@@ -807,7 +800,7 @@ struct LibraryView: View {
                     .overlay(alignment: .topLeading) {
                         if pct > 0 {
                             Text("\(pct)%")
-                                .font(.system(size: 8.5, weight: .bold).monospacedDigit())
+                                .font(.caption2.weight(.bold).monospacedDigit())
                                 .foregroundStyle(Theme.onCover)
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 2)
@@ -817,7 +810,7 @@ struct LibraryView: View {
                     }
                 VStack(alignment: .leading, spacing: 3) {
                     Text(heroLabel(clip))
-                        .font(.system(size: 9.5, weight: .bold)).tracking(1.0)
+                        .font(.caption2.weight(.bold)).tracking(1.0)
                         .foregroundStyle(Theme.accentText)
                     Text(clip.displayTitle)
                         .font(.system(.subheadline, design: .serif).weight(.semibold))
@@ -847,18 +840,49 @@ struct LibraryView: View {
         }
         .buttonStyle(PressableButtonStyle())
         .accessibilityLabel("\(heroLabel(clip).capitalized) \(clip.displayTitle), \(pct) percent, \(remainingText(of: clip))\(clip.isDownloaded ? "" : ", not downloaded")")
-        .accessibilityHint(clip.isDownloaded ? "Opens the full player" : "Opens in Live Reader")
+        .accessibilityHint("Opens in the reader")
         .contextMenu {
             clipMenuContent(clip: clip, url: appState.libraryStore.url(for: clip),
                             isBusy: isBusy(clip), isConverting: appState.libraryStore.convertingIDs.contains(clip.id))
         }
     }
 
+    private var continueShelf: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("CONTINUE")
+                .font(.caption2.weight(.bold)).tracking(1.1)
+                .foregroundStyle(Theme.textSecondary)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    ForEach(continueClips.prefix(12)) { clip in
+                        Button { openClip(clip) } label: {
+                            VStack(alignment: .leading, spacing: 6) {
+                                coverTile(clip, width: 92, height: 122)
+                                Text(clip.displayTitle)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Theme.textPrimary)
+                                    .lineLimit(2)
+                                    .frame(width: 92, alignment: .leading)
+                                if let author = clip.author, !author.isEmpty {
+                                    Text(author)
+                                        .font(.caption2)
+                                        .foregroundStyle(Theme.textSecondary)
+                                        .lineLimit(1)
+                                        .frame(width: 92, alignment: .leading)
+                                }
+                            }
+                        }
+                        .buttonStyle(PressableButtonStyle())
+                        .accessibilityLabel("Continue \(clip.displayTitle)")
+                    }
+                }
+            }
+        }
+    }
+
     private var bookshelfGrid: some View {
         let columns = [
-            GridItem(.flexible(), spacing: 10),
-            GridItem(.flexible(), spacing: 10),
-            GridItem(.flexible(), spacing: 10),
+            GridItem(.adaptive(minimum: horizontalSizeClass == .regular ? 140 : 100), spacing: 10)
         ]
         return LazyVGrid(columns: columns, alignment: .leading, spacing: 14) {
             ForEach(shelfClips) { clip in
@@ -874,7 +898,7 @@ struct LibraryView: View {
                         HStack(spacing: 4) {
                             if clip.isFavourite {
                                 Image(systemName: "heart.fill")
-                                    .font(.system(size: 8.5, weight: .bold))
+                                    .font(.caption2.weight(.bold))
                                     .foregroundStyle(Theme.accentText)
                             }
                             Text(shortDur)
@@ -888,7 +912,7 @@ struct LibraryView: View {
                 }
                 .buttonStyle(PressableButtonStyle())
                 .accessibilityLabel("\(clip.displayTitle), \(clipMeta(clip))\(clip.isDownloaded ? "" : ", not downloaded")")
-                .accessibilityHint(clip.isDownloaded ? "Opens the full player" : "Opens in Live Reader")
+                .accessibilityHint("Opens in the reader")
                 .contextMenu {
                     clipMenuContent(clip: clip, url: appState.libraryStore.url(for: clip),
                                     isBusy: isBusy(clip), isConverting: appState.libraryStore.convertingIDs.contains(clip.id))
@@ -1431,6 +1455,9 @@ private struct SwipeableClipRow<Content: View>: View {
 
             content
                 .offset(x: offsetX)
+                .accessibilityAction(named: "Play next") { onPlayNext() }
+                .accessibilityAction(named: "Toggle favourite") { onToggleFavourite() }
+                .accessibilityAction(named: "Delete") { onDelete() }
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 24)
                         .onChanged { value in

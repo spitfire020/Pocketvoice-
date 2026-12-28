@@ -437,7 +437,12 @@ final class ImportCoordinator {
                 }
 
                 if isEPUBFile {
-                    let book = try await DocumentImporter.extractEPUBBook(from: picked)
+                    var book = try await DocumentImporter.extractEPUBBook(from: picked)
+                    let meta = await Task.detached(priority: .utility) {
+                        CoverArt.epubMetadata(from: picked)
+                    }.value
+                    book.author = meta.author
+                    book.coverImageData = meta.coverImageData
                     try Task.checkCancellation()
                     guard let self, self.activeImportID == importID else { return }
                     self.acceptBook(book)
@@ -617,7 +622,9 @@ final class ImportCoordinator {
                 chapters: chapters,
                 warnings: safeTrimmed.warnings,
                 sourceKind: sourceKind,
-                sourceURL: safeTrimmed.sourceURL
+                sourceURL: safeTrimmed.sourceURL,
+                author: safeTrimmed.author,
+                coverImageData: safeTrimmed.coverImageData
             )
             return acceptBook(book, openReader: openReader)
         }
@@ -626,10 +633,19 @@ final class ImportCoordinator {
             text: capped.text,
             voice: appState.selectedVoice,
             sourceURL: capped.sourceURL?.absoluteString,
-            sourceTitle: capped.title
+            sourceTitle: capped.title,
+            author: capped.author
         ) else {
             errorMessage = "Couldn't save that item to Library."
             return nil
+        }
+        Task { @MainActor [weak self] in
+            await self?.attachImportedArtwork(
+                clipID: result.clip.id,
+                author: capped.author,
+                coverData: capped.coverImageData,
+                coverURL: capped.coverImageURL
+            )
         }
 
         var notices = capped.warnings
@@ -673,7 +689,13 @@ final class ImportCoordinator {
            !sole.needsOCR,
            sole.text.count <= Self.maxCharacters {
             return accept(
-                ImportedText(title: book.title, text: sole.text, warnings: book.warnings),
+                ImportedText(
+                    title: book.title,
+                    text: sole.text,
+                    warnings: book.warnings,
+                    author: book.author,
+                    coverImageData: book.coverImageData
+                ),
                 openReader: openReader
             )
         }
@@ -685,7 +707,13 @@ final class ImportCoordinator {
                 sourceKind: book.sourceKind,
                 chapters: book.chapters,
                 voice: appState.selectedVoice,
-                sourcePDFURL: book.sourcePDFURL
+                sourcePDFURL: book.sourcePDFURL,
+                author: book.author
+            )
+            appState.libraryStore.applyCoverMetadata(
+                clipID: result.clip.id,
+                author: book.author,
+                coverData: book.coverImageData
             )
             var notices = book.warnings
             if result.isNew {
@@ -718,5 +746,18 @@ final class ImportCoordinator {
             errorMessage = "Couldn't save book to Library: \(error.localizedDescription)"
             return nil
         }
+    }
+
+    private func attachImportedArtwork(
+        clipID: UUID,
+        author: String?,
+        coverData: Data?,
+        coverURL: URL?
+    ) async {
+        var data = coverData
+        if data == nil, let coverURL {
+            data = await CoverArt.downloadImage(from: coverURL)
+        }
+        appState?.libraryStore.applyCoverMetadata(clipID: clipID, author: author, coverData: data)
     }
 }

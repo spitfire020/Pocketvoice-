@@ -64,7 +64,7 @@ struct AboutView: View {
                                     .font(.caption2.weight(.bold)).tracking(1.3)
                                     .foregroundStyle(Theme.accentText)
                                 Text("Settings")
-                                    .font(.system(size: 32, weight: .semibold, design: .serif))
+                                    .font(.system(.largeTitle, design: .serif).weight(.semibold))
                                     .foregroundStyle(Theme.textPrimary)
                             }
                             Spacer()
@@ -307,7 +307,7 @@ struct AboutView: View {
 
     private func runICloudSync() async {
         guard let container = iCloudContainerURL else {
-            iCloudStatus = "Unavailable: needs paid Developer iCloud entitlement."
+            iCloudStatus = "iCloud backup isn't available on this install."
             return
         }
         iCloudSyncing = true
@@ -646,7 +646,7 @@ struct AboutView: View {
             .tint(accent)
             .disabled(!hasAppGroup)
             if !hasAppGroup {
-                Label("Unavailable in this build: sharing this preference requires a provisioned App Group (paid Apple Developer signing).",
+                Label("Safari sharing works through a clipboard handoff on this install. Shared pages still open in Pocket Reader.",
                       systemImage: "info.circle")
                     .font(.caption2)
                     .foregroundStyle(Theme.textSecondary)
@@ -758,7 +758,7 @@ struct AboutView: View {
                     .font(.caption2)
                     .foregroundStyle(Theme.textSecondary)
             } else if iCloudContainerURL == nil {
-                Label("iCloud isn't available in this build. It needs the paid Apple Developer Program iCloud entitlement; free sideload signing can't provision it. Your data stays on this iPhone.",
+                Label("iCloud backup isn't available on this install. Your library stays on this iPhone.",
                       systemImage: "icloud.slash")
                     .font(.caption2)
                     .foregroundStyle(Theme.textSecondary)
