@@ -767,7 +767,7 @@ final class ShareViewController: UIViewController {
 
     private func open(_ components: URLComponents, title: String?, storedInAppGroup: Bool) {
         guard let url = components.url else { finish(); return }
-        extensionContext?.open(url) { [weak self] opened in
+        let handleResult: (Bool) -> Void = { [weak self] opened in
             DispatchQueue.main.async {
                 if opened {
                     self?.finish()
@@ -793,6 +793,50 @@ final class ShareViewController: UIViewController {
                 }
             }
         }
+
+        if tryResponderChainOpen(url, completion: { [weak self] opened in
+            if opened {
+                handleResult(true)
+            } else {
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.extensionContext?.open(url, completionHandler: handleResult)
+                }
+            }
+        }) {
+            return
+        }
+        extensionContext?.open(url, completionHandler: handleResult)
+    }
+
+    /// Walks the UIResponder chain to invoke `openURL:options:completionHandler:` on
+    /// UIApplication without referencing extension-unavailable `UIApplication.shared`.
+    /// Returns `true` when the selector was dispatched and `completion` will run.
+    private func tryResponderChainOpen(_ url: URL, completion: @escaping (Bool) -> Void) -> Bool {
+        let selector = NSSelectorFromString("openURL:options:completionHandler:")
+        typealias OpenURLFunc = @convention(c) (
+            AnyObject,
+            Selector,
+            NSURL,
+            NSDictionary,
+            (@convention(block) (Bool) -> Void)?
+        ) -> Void
+
+        var responder: UIResponder? = self
+        while let current = responder {
+            if current.responds(to: selector),
+               NSStringFromClass(type(of: current)).contains("Application") {
+                let imp = current.method(for: selector)
+                let openFunc = unsafeBitCast(imp, to: OpenURLFunc.self)
+                let block: @convention(block) (Bool) -> Void = { success in
+                    completion(success)
+                }
+                openFunc(current, selector, url as NSURL, NSDictionary(), block)
+                return true
+            }
+            responder = current.next
+        }
+        return false
     }
 
     private func postLaunchNotificationIfAuthorized(title: String?, completion: @escaping (Bool) -> Void) {

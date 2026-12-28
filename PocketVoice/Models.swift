@@ -69,22 +69,22 @@ enum PresetVoices {
     /// Tone & pace profiles derived from measured pitch (Hz), speaking rate (wpm),
     /// and source corpus (audiobook reading vs VCTK studio speech).
     private static let toneProfiles: [String: (full: String, short: String)] = [
-        "alba": ("Lower-pitched · Balanced", "Balanced"),
-        "anna": ("Bright · Measured", "Bright"),
+        "alba": ("Lower-pitched · Brisk", "Brisk"),
+        "anna": ("Warm · Measured", "Warm"),
         "azelma": ("High · Crisp", "Crisp"),
         "bill_boerst": ("Baritone · Storytelling", "Baritone"),
         "caro_davy": ("Warm · Storytelling", "Warm"),
-        "charles": ("Very deep · Crisp", "Very deep"),
+        "charles": ("Very deep · Brisk", "Very deep"),
         "eponine": ("Mellow · Balanced", "Mellow"),
         "eve": ("Light · Brisk", "Light"),
         "fantine": ("Clear · Lively", "Clear"),
         "george": ("Baritone · Brisk", "Baritone"),
-        "jane": ("Bright · Calm", "Calm"),
+        "jane": ("Bright · Lively", "Bright"),
         "javert": ("Very deep · Unhurried", "Unhurried"),
-        "marius": ("Light · Energetic", "Energetic"),
+        "marius": ("Baritone · Energetic", "Energetic"),
         "mary": ("Clear · Smooth", "Smooth"),
         "michael": ("Deep · Brisk", "Deep"),
-        "paul": ("Warm baritone · Calm", "Warm"),
+        "paul": ("Warm baritone · Steady", "Warm"),
         "peter_yearsley": ("Deep · Lively reader", "Deep"),
         "stuart_bell": ("Steady · Unhurried reader", "Steady"),
         "vera": ("Balanced · Brisk", "Brisk"),
@@ -113,6 +113,63 @@ enum PresetVoices {
     }
 
     static var defaultVoice: VoiceProfile { all[0] }
+}
+
+/// Verified Pocket TTS language packs shipped by FluidAudio v0.18.8 (`v2.1/*`).
+/// Sizes reflect compiled fp16 CoreML assets (excluding unused int8/ANE variants).
+enum SpeechLanguage: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
+    case english = "en"
+    case french = "fr"
+    case german = "de"
+    case italian = "it"
+    case portuguese = "pt"
+    case spanish = "es"
+
+    static let defaultsKey = "selectedSpeechLanguage"
+
+    var id: String { rawValue }
+
+    var codeBadge: String { rawValue.uppercased() }
+
+    var displayName: String {
+        switch self {
+        case .english: return "English"
+        case .french: return "French"
+        case .german: return "German"
+        case .italian: return "Italian"
+        case .portuguese: return "Portuguese"
+        case .spanish: return "Spanish"
+        }
+    }
+
+    var nativeName: String {
+        switch self {
+        case .english: return "English"
+        case .french: return "Français"
+        case .german: return "Deutsch"
+        case .italian: return "Italiano"
+        case .portuguese: return "Português"
+        case .spanish: return "Español"
+        }
+    }
+
+    /// Measured fp16 pack size in MB from `FluidInference/pocket-tts-coreml` (`v2.1`).
+    var approximateMB: Int {
+        switch self {
+        case .english: return 767
+        case .french: return 1963
+        case .german, .italian, .portuguese, .spanish: return 558
+        }
+    }
+
+    var sizeLabel: String {
+        if approximateMB >= 1000 {
+            return String(format: "~%.2f GB", Double(approximateMB) / 1000.0)
+        }
+        return "~\(approximateMB) MB"
+    }
+
+    var is24Layer: Bool { self == .french }
 }
 
 struct ClipBookmark: Identifiable, Codable, Equatable, Sendable {
@@ -275,6 +332,8 @@ struct LibraryClip: Identifiable, Codable, Equatable, Sendable {
     /// True once the clip has an explicit narrator (generated audio or user override in the reader).
     /// When false, a clip inside a collection with a default narrator inherits that collection's voice.
     var hasCustomVoice: Bool = false
+    /// Optional per-clip/per-book speech language override (`SpeechLanguage.rawValue`).
+    var preferredLanguageRaw: String? = nil
 
     var isBook: Bool { chapters?.isEmpty == false }
 
@@ -306,7 +365,8 @@ struct LibraryClip: Identifiable, Codable, Equatable, Sendable {
         currentChapterIndex: Int? = nil,
         author: String? = nil,
         coverFilename: String? = nil,
-        hasCustomVoice: Bool = false
+        hasCustomVoice: Bool = false,
+        preferredLanguageRaw: String? = nil
     ) {
         self.id = id
         self.text = text
@@ -332,6 +392,7 @@ struct LibraryClip: Identifiable, Codable, Equatable, Sendable {
         self.author = author
         self.coverFilename = coverFilename
         self.hasCustomVoice = hasCustomVoice
+        self.preferredLanguageRaw = preferredLanguageRaw
     }
 
     init(from decoder: Decoder) throws {
@@ -361,6 +422,7 @@ struct LibraryClip: Identifiable, Codable, Equatable, Sendable {
         author = try container.decodeIfPresent(String.self, forKey: .author)
         coverFilename = try container.decodeIfPresent(String.self, forKey: .coverFilename)
         hasCustomVoice = try container.decodeIfPresent(Bool.self, forKey: .hasCustomVoice) ?? false
+        preferredLanguageRaw = try container.decodeIfPresent(String.self, forKey: .preferredLanguageRaw)
     }
 
     var displayTitle: String {

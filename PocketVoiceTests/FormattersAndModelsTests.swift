@@ -684,4 +684,45 @@ final class SprintBReaderTests: XCTestCase {
             1.25, accuracy: 0.001
         )
     }
+
+    func testUpdatedVoiceToneDescriptions() {
+        XCTAssertEqual(PresetVoices.tone(for: .preset(id: "alba", name: "Alba")), "Lower-pitched · Brisk")
+        XCTAssertEqual(PresetVoices.tone(for: .preset(id: "anna", name: "Anna")), "Warm · Measured")
+        XCTAssertEqual(PresetVoices.tone(for: .preset(id: "charles", name: "Charles")), "Very deep · Brisk")
+        XCTAssertEqual(PresetVoices.tone(for: .preset(id: "jane", name: "Jane")), "Bright · Lively")
+        XCTAssertEqual(PresetVoices.tone(for: .preset(id: "marius", name: "Marius")), "Baritone · Energetic")
+        XCTAssertEqual(PresetVoices.tone(for: .preset(id: "paul", name: "Paul")), "Warm baritone · Steady")
+    }
+
+    func testSpeechLanguageMetadataAndClipLanguageCompat() throws {
+        XCTAssertEqual(SpeechLanguage.allCases.count, 6)
+        XCTAssertEqual(Set(SpeechLanguage.allCases.map(\.rawValue)).count, 6)
+        XCTAssertTrue(SpeechLanguage.french.is24Layer)
+        XCTAssertEqual(SpeechLanguage.french.approximateMB, 1963)
+        XCTAssertEqual(SpeechLanguage.french.sizeLabel, "~1.96 GB")
+        XCTAssertEqual(SpeechLanguage.spanish.approximateMB, 558)
+        XCTAssertEqual(SpeechLanguage.spanish.sizeLabel, "~558 MB")
+        XCTAssertFalse(SpeechLanguage.german.is24Layer)
+
+        let legacyJSON = """
+        {"id":"22222222-2222-2222-2222-222222222222","text":"Hello","voiceName":"Alba","filename":"a.wav","createdAt":"2026-01-01T00:00:00Z"}
+        """
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let legacy = try decoder.decode(LibraryClip.self, from: Data(legacyJSON.utf8))
+        XCTAssertNil(legacy.preferredLanguageRaw)
+
+        let clip = LibraryClip(
+            id: UUID(),
+            text: "Hola mundo",
+            voiceName: "Alba",
+            filename: "es.wav",
+            createdAt: Date(),
+            preferredLanguageRaw: SpeechLanguage.spanish.rawValue
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let roundTripped = try decoder.decode(LibraryClip.self, from: encoder.encode(clip))
+        XCTAssertEqual(roundTripped.preferredLanguageRaw, "es")
+    }
 }

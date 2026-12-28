@@ -38,6 +38,7 @@ struct AboutView: View {
     @State private var iCloudContainerURL: URL?
     @State private var iCloudChecked = false
     @State private var prosodyVersion = 0
+    @State private var showLanguagePacks = false
 
     private static let autoCopyKey = "autoCopySharedText"
 
@@ -469,7 +470,7 @@ struct AboutView: View {
                             Text("Full speech model")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(Theme.textPrimary)
-                            Text("fp16 · ~\(TTSEngine.ModelPrecision.full.approximateMB) MB · offline")
+                            Text("\(appState.engine.language.displayName) · fp16 · \(appState.engine.language.sizeLabel) · offline")
                                 .font(.caption2)
                                 .foregroundStyle(Theme.textSecondary)
                         }
@@ -479,7 +480,7 @@ struct AboutView: View {
                     if appState.engine.modelState == .preparing,
                        let progress = appState.engine.downloadProgress {
                         ProgressView(value: progress).tint(Theme.accentColor)
-                        Text("\(Int((progress * Double(TTSEngine.ModelPrecision.full.approximateMB)).rounded())) of ~\(TTSEngine.ModelPrecision.full.approximateMB) MB")
+                        Text("\(Int((progress * Double(appState.engine.language.approximateMB)).rounded())) of \(appState.engine.language.sizeLabel)")
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(Theme.textSecondary)
                     } else if case .failed = appState.engine.modelState {
@@ -489,6 +490,104 @@ struct AboutView: View {
                     }
                 }
                 .padding(.bottom, 12)
+
+                Divider().overlay(Theme.hairline)
+
+                // Speech languages (opt-in downloadable packs)
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showLanguagePacks.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        Text("Languages")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(Theme.textPrimary)
+                        Spacer(minLength: 6)
+                        Text("\(appState.engine.language.displayName) · \(appState.engine.downloadedLanguages.count)/\(SpeechLanguage.allCases.count)")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Theme.accentText)
+                            .lineLimit(1)
+                        Image(systemName: showLanguagePacks ? "chevron.up" : "chevron.down")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                    .padding(.vertical, 12)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Languages, \(appState.engine.language.displayName)")
+
+                if showLanguagePacks {
+                    VStack(spacing: 8) {
+                        ForEach(SpeechLanguage.allCases) { lang in
+                            let isActive = appState.engine.language == lang
+                            let isDownloaded = appState.engine.downloadedLanguages.contains(lang)
+                            let isBusy = appState.engine.modelState == .preparing || appState.engine.modelState == .loading
+                            HStack(spacing: 10) {
+                                Text(lang.codeBadge)
+                                    .font(.caption2.weight(.bold).monospaced())
+                                    .foregroundStyle(isActive ? Theme.onAccent : Theme.accentText)
+                                    .frame(width: 28, height: 22)
+                                    .background(
+                                        isActive ? Theme.accentColor : Theme.accentColor.opacity(0.12),
+                                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    )
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(lang.displayName)
+                                        .font(.subheadline.weight(isActive ? .semibold : .medium))
+                                        .foregroundStyle(Theme.textPrimary)
+                                    Text("\(lang.nativeName) · \(isDownloaded ? "Downloaded" : lang.sizeLabel)")
+                                        .font(.caption2)
+                                        .foregroundStyle(Theme.textSecondary)
+                                }
+                                Spacer(minLength: 4)
+                                if isDownloaded {
+                                    if isActive {
+                                        StatusPill(title: "Active")
+                                    } else {
+                                        Button("Use") {
+                                            Task { await appState.engine.setLanguage(lang) }
+                                        }
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(Theme.accentText)
+                                        .padding(.horizontal, 10)
+                                        .frame(minHeight: 30)
+                                        .background(Theme.accentColor.opacity(0.14), in: Capsule())
+                                        .buttonStyle(PressableButtonStyle())
+                                        .disabled(isBusy)
+                                    }
+                                    if lang != .english {
+                                        Button(role: .destructive) {
+                                            Task { await appState.engine.deleteLanguage(lang) }
+                                        } label: {
+                                            Image(systemName: "trash")
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(Theme.danger)
+                                                .frame(width: 30, height: 30)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .disabled(isBusy)
+                                        .accessibilityLabel("Delete \(lang.displayName) pack")
+                                    }
+                                } else {
+                                    Button("Download") {
+                                        Task { await appState.engine.downloadLanguage(lang) }
+                                    }
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(Theme.accentText)
+                                    .padding(.horizontal, 10)
+                                    .frame(minHeight: 30)
+                                    .background(Theme.accentColor.opacity(0.14), in: Capsule())
+                                    .buttonStyle(PressableButtonStyle())
+                                    .disabled(isBusy)
+                                }
+                            }
+                            .padding(.vertical, 4)
+                        }
+                    }
+                    .padding(.bottom, 10)
+                }
 
                 Divider().overlay(Theme.hairline)
 
