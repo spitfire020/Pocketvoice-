@@ -253,8 +253,8 @@ final class UIUXOverhaulTests: XCTestCase {
             voiceName: "Alba",
             filename: "reading.wav",
             createdAt: Date(),
-            lastPosition: 12,
-            durationSeconds: 80
+            durationSeconds: 80,
+            lastPosition: 12
         )
         let ordered = CoverArt.continueClips(from: [finished, reading])
         XCTAssertEqual(ordered.first?.id, reading.id)
@@ -269,6 +269,7 @@ final class UIUXOverhaulTests: XCTestCase {
         XCTAssertEqual(CoverArt.readingTimeLabel(characterCount: 14 * 60 * 5), "5 min read")
     }
 
+    @MainActor
     func testOnboardingSampleCopyIsLongEnoughToRead() {
         XCTAssertFalse(AppState.onboardingSampleTitle.isEmpty)
         XCTAssertGreaterThan(AppState.onboardingSampleText.split(separator: " ").count, 20)
