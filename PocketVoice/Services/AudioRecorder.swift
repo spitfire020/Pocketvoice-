@@ -116,8 +116,8 @@ final class AudioRecorder {
             isRecording = true
 
             timer?.invalidate()
-            timer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
-                Task { @MainActor in
+            let meterTimer = Timer(timeInterval: 0.08, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
                     guard let self, let recorder = self.recorder else { return }
                     if !recorder.isRecording && self.isRecording {
                         let finalURL = self.recordedURL
@@ -134,6 +134,8 @@ final class AudioRecorder {
                     self.level = power.isFinite ? max(0, min(1, (power + 50) / 50)) : 0
                 }
             }
+            RunLoop.main.add(meterTimer, forMode: .common)
+            timer = meterTimer
         } catch {
             onActiveURLChange?(nil)
             try? FileManager.default.removeItem(at: url)

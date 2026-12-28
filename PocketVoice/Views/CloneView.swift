@@ -762,7 +762,7 @@ struct CloneView: View {
                 }
             }
 
-            Text("Exported WAV files include synthetic-voice metadata (LIST/INFO). Voice encoder downloads once on first clone.")
+            Text("Saved M4A/AAC and exported WAV files include synthetic-voice metadata. Voice encoder downloads once on first clone.")
                 .font(.caption2)
                 .foregroundStyle(Theme.textSecondary)
                 .multilineTextAlignment(.center)

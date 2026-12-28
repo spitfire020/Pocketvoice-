@@ -609,7 +609,7 @@ final class ImportCoordinator {
             let safeTrimmed = imported.capped(at: ArticleExtractor.maxArticleCharacters)
             let baseTitle = safeTrimmed.title?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let chapterPrefix = (baseTitle?.isEmpty == false ? baseTitle! : "Part")
+            let chapterPrefix = (baseTitle.flatMap { $0.isEmpty ? nil : $0 }) ?? "Part"
             let chapters = DocumentImporter.splitOversizedChapter(
                 title: chapterPrefix,
                 text: safeTrimmed.text,

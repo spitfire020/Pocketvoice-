@@ -74,5 +74,10 @@ enum PaperPalette {
     static func muted(dark: Bool) -> RGB { dark ? mutedDark : mutedLight }
     static func amber(dark: Bool) -> RGB { dark ? amberDark : amberLight }
 
+    /// Sepia reader background
+    static let sepiaBackground = RGB(r: 245, g: 232, b: 209)
+    /// Sepia reader ink
+    static let sepiaInk = RGB(r: 64, g: 46, b: 31)
+
     static let continueDeepLink = URL(string: "pocketvoice://continue")!
 }

@@ -233,11 +233,11 @@ struct AboutView: View {
 
     @ViewBuilder
     private func appearanceThumbnail(for mode: AppearanceMode) -> some View {
-        let cream = Color(red: 250/255, green: 246/255, blue: 239/255)
-        let charcoal = Color(red: 23/255, green: 21/255, blue: 18/255)
-        let ink = Color(red: 28/255, green: 25/255, blue: 23/255)
-        let creamInk = Color(red: 245/255, green: 239/255, blue: 230/255)
-        let amber = Color(red: 217/255, green: 119/255, blue: 6/255)
+        let cream = PaperPalette.canvasLight.color
+        let charcoal = PaperPalette.canvasDark.color
+        let ink = PaperPalette.inkLight.color
+        let creamInk = PaperPalette.inkDark.color
+        let amber = PaperPalette.amberLight.color
 
         ZStack {
             switch mode {
@@ -267,9 +267,7 @@ struct AboutView: View {
 
     private func textureSwatch(for mode: PaperTextureMode) -> some View {
         let isDark = colorScheme == .dark
-        let base = isDark
-            ? Color(red: 23/255, green: 21/255, blue: 18/255)
-            : Color(red: 250/255, green: 246/255, blue: 239/255)
+        let base = PaperPalette.canvas(dark: isDark).color
         return ZStack {
             base
             switch mode {
@@ -398,18 +396,7 @@ struct AboutView: View {
     }
 
     private var currentStreakDays: Int {
-        let days = appState.listeningDays
-        var count = 0
-        var date = Date()
-        if !days.contains(AppState.dayKey(for: date)) {
-            date = Calendar.current.date(byAdding: .day, value: -1, to: date) ?? date
-        }
-        while days.contains(AppState.dayKey(for: date)) {
-            count += 1
-            guard let previous = Calendar.current.date(byAdding: .day, value: -1, to: date) else { break }
-            date = previous
-        }
-        return count
+        appState.currentStreakDays
     }
 
     private var readingStatsCard: some View {
@@ -1014,7 +1001,7 @@ struct AboutView: View {
             "Theme: \(ThemeManager.shared.palette.rawValue)",
             "App group: \(AppGroupResolver.diagnosticDescription)",
             "Model state: \(String(describing: appState.engine.modelState))",
-            "Precision: \(appState.engine.precision.title)",
+            "Model: \(TTSEngine.ModelPrecision.full.title)",
             "Free storage: \(freeText)",
             "Library: \(appState.libraryStore.clips.count) clips, \(PocketFormatters.bytes(appState.libraryStore.downloadedBytes)) downloaded",
             "Cloned voices: \(appState.voiceStore.clonedVoices.count), \(PocketFormatters.bytes(voicesBytes))",
@@ -1056,6 +1043,11 @@ struct AboutView: View {
             if !cacheProtected {
                 TTSEngine.clearSynthesisCache()
             }
+            LiveReaderDiskStore().pruneAdHocCaches(
+                maxAgeDays: 0,
+                maxTotalBytes: 0,
+                excluding: protectedPaths
+            )
         }.value
         await refreshStorage()
         cacheCleared = true

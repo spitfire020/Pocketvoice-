@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 import UIKit
 import zlib
 
@@ -9,6 +10,7 @@ import zlib
 enum CoverArt {
     static let maxCoverBytes = 4_000_000
     static let maxImageDownloadBytes = 3_500_000
+    private static let maxCachedThumbnailPixels = 600
 
     struct Metadata: Equatable, Sendable {
         var author: String?
@@ -32,21 +34,68 @@ enum CoverArt {
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
-    private static let imageCache = NSCache<NSString, UIImage>()
+    private static let imageCache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.totalCostLimit = 24 * 1024 * 1024
+        return cache
+    }()
+    private static let missingLock = NSLock()
+    private static var missingPaths = Set<String>()
+
+    private static func isMarkedMissing(_ path: String) -> Bool {
+        missingLock.lock()
+        defer { missingLock.unlock() }
+        return missingPaths.contains(path)
+    }
+
+    private static func markMissing(_ path: String) {
+        missingLock.lock()
+        missingPaths.insert(path)
+        missingLock.unlock()
+    }
+
+    private static func clearMissing(_ path: String) {
+        missingLock.lock()
+        missingPaths.remove(path)
+        missingLock.unlock()
+    }
 
     static func image(for clip: LibraryClip, under libraryRoot: URL = AppDirectories.library) -> UIImage? {
-        guard let url = coverURL(for: clip, under: libraryRoot) else { return nil }
-        let key = url.path as NSString
+        guard let filename = clip.coverFilename, !filename.isEmpty else { return nil }
+        let url = coverURL(filename: filename, under: libraryRoot)
+        let path = url.path
+        let key = path as NSString
         if let cached = imageCache.object(forKey: key) { return cached }
-        guard let data = try? Data(contentsOf: url),
-              let image = UIImage(data: data) else { return nil }
-        imageCache.setObject(image, forKey: key)
+        if isMarkedMissing(path) { return nil }
+        guard FileManager.default.fileExists(atPath: path),
+              let data = try? Data(contentsOf: url, options: [.mappedIfSafe]),
+              let image = downsampledImage(from: data, maxPixelSize: maxCachedThumbnailPixels) ?? UIImage(data: data) else {
+            markMissing(path)
+            return nil
+        }
+        let cost = image.cgImage.map { $0.bytesPerRow * $0.height } ?? data.count
+        imageCache.setObject(image, forKey: key, cost: cost)
         return image
+    }
+
+    private static func downsampledImage(from data: Data, maxPixelSize: Int) -> UIImage? {
+        let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions) else { return nil }
+        let options = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+        ] as CFDictionary
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options) else { return nil }
+        return UIImage(cgImage: cgImage)
     }
 
     static func invalidateImageCache(for clip: LibraryClip, under libraryRoot: URL = AppDirectories.library) {
         guard let filename = clip.coverFilename, !filename.isEmpty else { return }
-        imageCache.removeObject(forKey: coverURL(filename: filename, under: libraryRoot).path as NSString)
+        let path = coverURL(filename: filename, under: libraryRoot).path
+        clearMissing(path)
+        imageCache.removeObject(forKey: path as NSString)
     }
 
     @discardableResult
@@ -68,6 +117,7 @@ enum CoverArt {
         let filename = "\(clipID.uuidString).\(ext)"
         let destination = dir.appendingPathComponent(filename)
         try data.write(to: destination, options: .atomic)
+        clearMissing(destination.path)
         imageCache.removeObject(forKey: destination.path as NSString)
         return filename
     }
@@ -75,6 +125,7 @@ enum CoverArt {
     static func deleteCover(filename: String?, under libraryRoot: URL = AppDirectories.library) {
         guard let filename, !filename.isEmpty else { return }
         let url = coverURL(filename: filename, under: libraryRoot)
+        clearMissing(url.path)
         imageCache.removeObject(forKey: url.path as NSString)
         try? FileManager.default.removeItem(at: url)
     }

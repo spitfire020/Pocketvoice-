@@ -374,6 +374,18 @@ final class LiveReaderDiskStore: @unchecked Sendable {
     func pruneOrphans(validClipIDs: Set<UUID>) {
         prune(root: root, validClipIDs: validClipIDs)
         prune(root: GenerationStorage.checkpointsRoot, validClipIDs: validClipIDs)
+        pruneAdHocCaches()
+    }
+
+    /// Removes stale ad-hoc `text-*` and `speak-*` folders older than `maxAgeDays`
+    /// or exceeding `maxTotalBytes` (oldest first), skipping protected paths.
+    func pruneAdHocCaches(
+        maxAgeDays: Double = 14,
+        maxTotalBytes: Int64 = 250_000_000,
+        excluding protectedPaths: [String] = []
+    ) {
+        pruneAdHoc(root: root, maxAgeDays: maxAgeDays, maxTotalBytes: maxTotalBytes, excluding: protectedPaths)
+        pruneAdHoc(root: GenerationStorage.checkpointsRoot, maxAgeDays: maxAgeDays, maxTotalBytes: maxTotalBytes, excluding: protectedPaths)
     }
 
     private func prune(root: URL, validClipIDs: Set<UUID>) {
@@ -387,6 +399,58 @@ final class LiveReaderDiskStore: @unchecked Sendable {
                 try? fileManager.removeItem(at: item)
             }
         }
+    }
+
+    private func pruneAdHoc(
+        root: URL,
+        maxAgeDays: Double,
+        maxTotalBytes: Int64,
+        excluding protectedPaths: [String]
+    ) {
+        guard let items = try? fileManager.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: [.contentModificationDateKey, .isDirectoryKey]
+        ) else { return }
+        let cutoff = Date().addingTimeInterval(-max(0, maxAgeDays) * 86_400)
+        var entries: [(url: URL, modified: Date, size: Int64)] = []
+        for item in items {
+            let name = item.lastPathComponent
+            guard name.hasPrefix("text-") || name.hasPrefix("speak-") else { continue }
+            let path = item.standardizedFileURL.path
+            let isProtected = protectedPaths.contains { $0 == path || $0.hasPrefix(path + "/") || path.hasPrefix($0 + "/") }
+            if isProtected { continue }
+            let modified = (try? item.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            if maxAgeDays <= 0 || modified < cutoff {
+                try? fileManager.removeItem(at: item)
+                continue
+            }
+            entries.append((item, modified, directorySize(at: item)))
+        }
+        guard maxTotalBytes >= 0 else { return }
+        var total = entries.reduce(Int64(0)) { $0 + $1.size }
+        if total > maxTotalBytes {
+            for entry in entries.sorted(by: { $0.modified < $1.modified }) where total > maxTotalBytes {
+                try? fileManager.removeItem(at: entry.url)
+                total -= entry.size
+            }
+        }
+    }
+
+    private func directorySize(at url: URL) -> Int64 {
+        guard let enumerator = fileManager.enumerator(
+            at: url,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else { return 0 }
+        var bytes: Int64 = 0
+        for case let fileURL as URL in enumerator {
+            if let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+               values.isRegularFile == true,
+               let size = values.fileSize {
+                bytes += Int64(size)
+            }
+        }
+        return bytes
     }
 
     private func loadManifestIgnoringValidation(identity: String) -> LiveReaderManifest? {

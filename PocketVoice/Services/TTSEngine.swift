@@ -252,7 +252,7 @@ final class TTSEngine {
                 if !Self.isModelCached(for: selectedPrecision), let freeBytes = Self.freeStorageBytes() {
                     let requiredBytes = Int64(selectedPrecision.approximateMB + 200) * 1_000_000
                     if freeBytes < requiredBytes {
-                        throw EngineError.insufficientStorage("Not enough free storage to download the \(selectedPrecision.shortTitle) model (needs about \(selectedPrecision.approximateMB) MB plus headroom; \(freeBytes / 1_000_000) MB free). Free up space\(selectedPrecision == .full ? " or switch to Compact (int8) in Settings" : "").")
+                        throw EngineError.insufficientStorage("Not enough free storage to download the \(selectedPrecision.shortTitle) model (needs about \(selectedPrecision.approximateMB) MB plus headroom; \(freeBytes / 1_000_000) MB free). Free up space and try again.")
                     }
                 }
                 let manager = PocketTtsManager(
@@ -299,11 +299,9 @@ final class TTSEngine {
                 self.downloadProgress = nil
                 self.downloadPhaseText = "Loading CoreML models…"
                 self.modelState = .loading
-                UserDefaults.standard.set(true, forKey: "ttsLoadAttemptPending")
                 try await manager.initialize()
                 try Task.checkCancellation()
                 guard generation == self.switchGeneration else { throw CancellationError() }
-                UserDefaults.standard.set(false, forKey: "ttsLoadAttemptPending")
                 self.manager = manager
                 self.downloadPhaseText = ""
                 self.modelState = .ready
@@ -312,7 +310,6 @@ final class TTSEngine {
                 // the first user generation aborts in CoreML/E5RT.
             } catch is CancellationError {
                 guard generation == self.switchGeneration else { return }
-                UserDefaults.standard.set(false, forKey: "ttsLoadAttemptPending")
                 self.downloadProgress = nil
                 self.downloadPhaseText = ""
                 if self.modelState != .ready {
@@ -320,7 +317,6 @@ final class TTSEngine {
                 }
             } catch {
                 guard generation == self.switchGeneration else { return }
-                UserDefaults.standard.set(false, forKey: "ttsLoadAttemptPending")
                 self.downloadProgress = nil
                 self.downloadPhaseText = ""
                 let friendly = Self.friendlyMessage(for: error)
@@ -968,9 +964,9 @@ final class TTSEngine {
         }
         let nsError = error as NSError
         if nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileWriteOutOfSpaceError {
-            return "Not enough free storage. Free up space or switch to Compact (int8) in Settings, then try again."
+            return "Not enough free storage for the speech model. Free up space and try again."
         }
-        return "\(error.localizedDescription) Please try again; if it keeps happening, switch to Compact (int8) or enable Compatibility mode in Settings."
+        return "\(error.localizedDescription) Please try again; if it keeps happening, enable Compatibility mode in Settings."
     }
 
     static func freeStorageBytes() -> Int64? {
@@ -1155,7 +1151,7 @@ extension TTSEngine.EngineError {
     var recoverySuggestion: String {
         switch self {
         case .insufficientStorage:
-            return "Free up storage or switch to Compact (int8), then retry."
+            return "Free up storage on this device, then retry."
         case .networkUnavailable:
             return "Check Wi-Fi, then retry."
         case .emptyText:
@@ -1165,13 +1161,13 @@ extension TTSEngine.EngineError {
         case .missingVoiceData:
             return "Re-import the voice, then retry."
         case .generationFailed:
-            return "Retry, or switch to Compact (int8) if it keeps failing."
+            return "Retry, or enable Compatibility mode in Settings if it keeps failing."
         case .cloneFailed:
             return "Check the sample (clear speech, 5–10 seconds) and retry."
         case .importFailed:
             return "Try a different file or link."
         case .modelUnavailable:
-            return "Retry the model download on Wi-Fi, or switch to Compact (int8)."
+            return "Retry the model download on Wi-Fi, or enable Compatibility mode in Settings."
         }
     }
 }

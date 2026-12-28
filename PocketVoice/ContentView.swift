@@ -543,7 +543,9 @@ struct HomeView: View {
     }
 
     private var recentClips: [LibraryClip] {
-        Array(appState.libraryStore.clips.prefix(8))
+        let continueIDs = Set(continueShelfClips.map(\.id))
+        let filtered = appState.libraryStore.clips.filter { !continueIDs.contains($0.id) }
+        return Array(filtered.prefix(8))
     }
 
     private var continueClip: LibraryClip? {
@@ -566,18 +568,7 @@ struct HomeView: View {
     }
 
     private var streakDays: Int {
-        let days = appState.listeningDays
-        var count = 0
-        var date = Date()
-        if !days.contains(AppState.dayKey(for: date)) {
-            date = Calendar.current.date(byAdding: .day, value: -1, to: date) ?? date
-        }
-        while days.contains(AppState.dayKey(for: date)) {
-            count += 1
-            guard let prev = Calendar.current.date(byAdding: .day, value: -1, to: date) else { break }
-            date = prev
-        }
-        return count
+        appState.currentStreakDays
     }
 
     private var todayMinutes: Double {
@@ -615,7 +606,7 @@ struct HomeView: View {
                             continueListeningHero
                         }
                         quickAddSection
-                        if !safariTipDismissed && recentClips.isEmpty {
+                        if !safariTipDismissed && appState.libraryStore.clips.isEmpty {
                             safariTipBanner
                         }
                         if !appState.readerQueue.isEmpty || !appState.player.queue.isEmpty {
@@ -1096,19 +1087,7 @@ struct StatsView: View {
     @AppStorage("dailyListeningGoalMinutes") private var dailyGoalMinutes = 30
 
     private var streak: Int {
-        let days = appState.listeningDays
-        var count = 0
-        var date = Date()
-        if !days.contains(AppState.dayKey(for: date)) {
-            date = Calendar.current.date(byAdding: .day, value: -1, to: date) ?? date
-        }
-        while days.contains(AppState.dayKey(for: date)) {
-            count += 1
-            guard let previous = Calendar.current.date(byAdding: .day, value: -1, to: date)
-            else { break }
-            date = previous
-        }
-        return count
+        appState.currentStreakDays
     }
 
     private struct WeekDay: Identifiable {

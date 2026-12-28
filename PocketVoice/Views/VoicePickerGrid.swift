@@ -31,6 +31,7 @@ struct VoicePickerGrid: View {
     @AppStorage("voicePickerLayout") private var layoutRaw = Layout.grid.rawValue
     @State private var searchText = ""
     @State private var favouritesOnly = false
+    @State private var toneFilter: ToneFilter = .all
     @State private var synthesizingKey: String?
     @State private var armedKey: String?
     /// A/B audition: pick two voices, hear the same sentence in both.
@@ -39,6 +40,35 @@ struct VoicePickerGrid: View {
     @State private var compareB: VoiceProfile?
     @State private var previewTask: Task<Void, Never>?
     @State private var errorMessage: String?
+
+    private enum ToneFilter: String, CaseIterable, Identifiable {
+        case all = "All"
+        case favourites = "Favourites"
+        case calm = "Calm"
+        case deep = "Deep"
+        case warm = "Warm"
+        case bright = "Bright"
+        case cloned = "Cloned"
+
+        var id: String { rawValue }
+
+        func matches(_ voice: VoiceProfile, isFavourite: Bool) -> Bool {
+            let tone = voice.toneDescription.lowercased()
+            switch self {
+            case .all: return true
+            case .favourites: return isFavourite
+            case .cloned: return voice.isCloned
+            case .calm:
+                return !voice.isCloned && (tone.contains("calm") || tone.contains("unhurried") || tone.contains("measured") || tone.contains("steady") || tone.contains("smooth") || tone.contains("balanced"))
+            case .deep:
+                return !voice.isCloned && (tone.contains("deep") || tone.contains("baritone"))
+            case .warm:
+                return !voice.isCloned && (tone.contains("warm") || tone.contains("mellow") || tone.contains("storytelling"))
+            case .bright:
+                return !voice.isCloned && (tone.contains("bright") || tone.contains("high") || tone.contains("light") || tone.contains("clear") || tone.contains("lively") || tone.contains("energetic") || tone.contains("crisp") || tone.contains("brisk"))
+            }
+        }
+    }
 
     private var compareMode: Bool {
         get { externalCompareMode?.wrappedValue ?? internalCompareMode }
@@ -73,10 +103,16 @@ struct VoicePickerGrid: View {
     private var filteredVoices: [VoiceProfile] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         return allVoices.filter { voice in
-            if favouritesOnly && !appState.voiceStore.isFavourite(voice) {
+            let isFav = appState.voiceStore.isFavourite(voice)
+            if favouritesOnly && !isFav {
                 return false
             }
-            return query.isEmpty || voice.name.localizedCaseInsensitiveContains(query)
+            if !toneFilter.matches(voice, isFavourite: isFav) {
+                return false
+            }
+            if query.isEmpty { return true }
+            return voice.name.localizedCaseInsensitiveContains(query)
+                || voice.toneDescription.localizedCaseInsensitiveContains(query)
         }
     }
 
@@ -89,6 +125,7 @@ struct VoicePickerGrid: View {
                     .accessibilityAddTraits(.isHeader)
             }
             compactToolbarRow
+            toneFilterBar
             if compareMode || externalCompareMode == nil {
                 HStack(spacing: 8) {
                     Text(compareMode
@@ -130,11 +167,12 @@ struct VoicePickerGrid: View {
                 addCustomRow
                 EmptyStateView(
                     systemImage: "person.2.wave.2",
-                    title: favouritesOnly ? "No favourite voices" : "No matching voices",
+                    title: favouritesOnly || toneFilter != .all ? "No matching voices" : "No voices found",
                     message: emptyMessage,
-                    actionTitle: favouritesOnly ? "Show all voices" : "Clear search"
+                    actionTitle: favouritesOnly || toneFilter != .all ? "Show all voices" : "Clear search"
                 ) {
                     favouritesOnly = false
+                    toneFilter = .all
                     searchText = ""
                 }
             } else if layout == .carousel {
@@ -180,10 +218,52 @@ struct VoicePickerGrid: View {
     }
 
     private var emptyMessage: String {
-        if favouritesOnly {
+        if favouritesOnly || toneFilter == .favourites {
             return "Long-press a voice to favourite it, or show every voice."
         }
+        if toneFilter == .cloned && searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "Clone a voice to see it here, or show every voice."
+        }
+        if toneFilter != .all && searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "No voices match the \(toneFilter.rawValue) filter."
+        }
         return "No voices match \u{201C}\(searchText)\u{201D}."
+    }
+
+    private var toneFilterBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 7) {
+                ForEach(ToneFilter.allCases) { filter in
+                    let isSelected = toneFilter == filter
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            toneFilter = filter
+                            favouritesOnly = (filter == .favourites)
+                        }
+                    } label: {
+                        Text(filter.rawValue)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(isSelected ? Theme.backgroundColor : Theme.textPrimary)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 30)
+                            .background(
+                                isSelected ? Theme.textPrimary : Theme.surfaceColor,
+                                in: Capsule()
+                            )
+                            .overlay(
+                                Capsule().strokeBorder(
+                                    isSelected ? Color.clear : Theme.hairline,
+                                    lineWidth: 0.75
+                                )
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Filter by \(filter.rawValue)")
+                    .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+                }
+            }
+            .padding(.horizontal, 1)
+        }
     }
 
     // MARK: - Compact Single-Row Search + Filter + Layout Toolbar
@@ -221,6 +301,11 @@ struct VoicePickerGrid: View {
             Menu {
                 Button {
                     favouritesOnly.toggle()
+                    if favouritesOnly {
+                        toneFilter = .favourites
+                    } else if toneFilter == .favourites {
+                        toneFilter = .all
+                    }
                 } label: {
                     if favouritesOnly {
                         Label("Favourites only", systemImage: "checkmark")
@@ -798,7 +883,7 @@ struct VoicePickerGrid: View {
                 .buttonStyle(.plain)
                 .disabled(voice == nil)
                 .opacity(voice == nil ? 0.45 : 1)
-                .accessibilityLabel(voice == nil ? "Play voice \(label)" : (isPlaying ? "Stop voice \(label), \(voice!.name)" : "Play voice \(label), \(voice!.name)"))
+                .accessibilityLabel(voice.map { isPlaying ? "Stop voice \(label), \($0.name)" : "Play voice \(label), \($0.name)" } ?? "Play voice \(label)")
                 Button {
                     if let voice {
                         setCompareMode(false)
@@ -817,7 +902,7 @@ struct VoicePickerGrid: View {
                 .buttonStyle(.plain)
                 .disabled(voice == nil)
                 .opacity(voice == nil ? 0.45 : 1)
-                .accessibilityLabel(voice == nil ? "Use voice \(label)" : "Use voice \(label), \(voice!.name)")
+                .accessibilityLabel(voice.map { "Use voice \(label), \($0.name)" } ?? "Use voice \(label)")
             }
         }
         .frame(maxWidth: .infinity)

@@ -86,6 +86,8 @@ final class AudioPlayer: NSObject {
     @ObservationIgnored var onListeningSeconds: ((Double) -> Void)?
     /// Called when a clip finishes playing naturally so completion state persists.
     @ObservationIgnored var onClipFinished: ((String) -> Void)?
+    /// Called after playback stops explicitly for a clip (key).
+    @ObservationIgnored var onClipStopped: ((String) -> Void)?
     /// Called immediately before activating playback so live streaming stops cleanly.
     @ObservationIgnored var onWillStartPlayback: (() -> Void)?
     /// Called on remote play/toggle commands when no AVAudioPlayer is loaded; returns true if handled.
@@ -562,6 +564,7 @@ final class AudioPlayer: NSObject {
     }
 
     func stop(persistPosition: Bool = true) {
+        let stoppedKey = playingKey
         flushListeningClock(keepRunning: false)
         if persistPosition {
             reportPosition(force: true)
@@ -587,6 +590,9 @@ final class AudioPlayer: NSObject {
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         NowPlayingActivity.shared.update(title: nil, isPlaying: false, elapsed: 0, duration: 0, clipKey: nil)
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        if let stoppedKey {
+            onClipStopped?(stoppedKey)
+        }
     }
 
     func seek(to time: TimeInterval) {
@@ -741,14 +747,16 @@ final class AudioPlayer: NSObject {
         guard let minutes else { return }
         let ends = Date().addingTimeInterval(TimeInterval(minutes * 60))
         sleepTimerEndsAt = ends
-        sleepTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             guard Date() >= ends else { return }
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 guard let self, self.sleepTimerEndsAt == ends else { return }
                 self.pause()
                 self.setSleepTimer(minutes: nil)
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        sleepTimer = timer
     }
 
     func setSleepAtEndOfClip(_ enabled: Bool) {
@@ -798,14 +806,16 @@ final class AudioPlayer: NSObject {
     private func startProgressTimer() {
         stopProgressTimer()
         guard !uiUpdatesPaused else { return }
-        progressTimer = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: true) { [weak self] _ in
-            Task { @MainActor in
+        let timer = Timer(timeInterval: 0.12, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
                 guard let self, self.player != nil || self.engine != nil else { return }
                 self.currentTime = self.currentPlaybackTime
                 self.updateSleepFade()
                 self.reportPosition(force: false)
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        progressTimer = timer
     }
 
     private func stopProgressTimer() {

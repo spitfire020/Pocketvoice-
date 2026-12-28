@@ -161,7 +161,7 @@ struct LiveReaderView: View {
     private var readerMeasure: CGFloat? {
         horizontalSizeClass == .regular ? 680 : nil
     }
-    private var sepiaText: Color { Color(red: 0.25, green: 0.18, blue: 0.12) }
+    private var sepiaText: Color { PaperPalette.sepiaInk.color }
     @State private var highlightStore = ReaderHighlightStore()
     @State private var noteDraft = ""
     @State private var noteSentenceIndex: Int?

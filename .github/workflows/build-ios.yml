@@ -16,6 +16,7 @@ jobs:
     if: github.event_name != 'pull_request'
     needs: unit-tests
     runs-on: macos-26
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Show Xcode version
@@ -57,15 +58,16 @@ jobs:
           retention-days: 30
   unit-tests:
     runs-on: macos-26
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Cache Swift packages
         uses: actions/cache@v4
         with:
           path: build-tests/SourcePackages
-          key: spm-tests-${{ runner.os }}-${{ hashFiles('PocketVoice.xcodeproj/project.pbxproj') }}
+          key: spm-${{ runner.os }}-${{ hashFiles('PocketVoice.xcodeproj/project.pbxproj') }}
           restore-keys: |
-            spm-tests-${{ runner.os }}-
+            spm-${{ runner.os }}-
       - name: Show Xcode version
         run: xcodebuild -version
       - name: Run PocketVoiceTests on Simulator
@@ -111,9 +113,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: build-screenshots/SourcePackages
-          key: spm-screenshots-${{ runner.os }}-${{ hashFiles('PocketVoice.xcodeproj/project.pbxproj') }}
+          key: spm-${{ runner.os }}-${{ hashFiles('PocketVoice.xcodeproj/project.pbxproj') }}
           restore-keys: |
-            spm-screenshots-${{ runner.os }}-
+            spm-${{ runner.os }}-
 
       - name: Pick an iPhone simulator
         id: sim

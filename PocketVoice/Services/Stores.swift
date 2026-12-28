@@ -1296,7 +1296,11 @@ final class LibraryStore {
         convertingIDs.insert(clip.id)
         defer { convertingIDs.remove(clip.id) }
         do {
-            try await AudioProcessing.exportM4A(from: source, to: staging)
+            try await AudioProcessing.exportM4A(
+                from: source,
+                to: staging,
+                disclosureVoiceName: current.voiceID != nil ? current.voiceName : nil
+            )
             let outputSize = Self.fileSize(at: staging)
             guard outputSize > 0 else {
                 try? FileManager.default.removeItem(at: staging)

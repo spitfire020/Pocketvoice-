@@ -1,3 +1,4 @@
+import AVFoundation
 import XCTest
 @testable import PocketVoice
 
@@ -207,6 +208,35 @@ final class AudioProcessingTests: XCTestCase {
         let attrs = try FileManager.default.attributesOfItem(atPath: destination.path)
         let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
         XCTAssertGreaterThan(size, 0)
+    }
+
+    func testExportM4APreservesCloneDisclosureMetadata() async throws {
+        let rate = 24_000
+        let tone = (0..<(rate / 2)).map { idx -> Int16 in
+            let s = sin(2.0 * Double.pi * 440.0 * Double(idx) / Double(rate))
+            return Int16(s * 10_000.0)
+        }
+        let wav = makePCM16WAV(samples: tone, sampleRate: rate)
+        let dir = FileManager.default.temporaryDirectory
+        let source = dir.appendingPathComponent("export-meta-src-\(UUID().uuidString).wav")
+        let destination = dir.appendingPathComponent("export-meta-dst-\(UUID().uuidString).m4a")
+        defer {
+            try? FileManager.default.removeItem(at: source)
+            try? FileManager.default.removeItem(at: destination)
+        }
+        try wav.write(to: source)
+        try await AudioProcessing.exportM4A(from: source, to: destination, disclosureVoiceName: "My Clone")
+        let asset = AVURLAsset(url: destination)
+        let items = try await asset.load(.commonMetadata) + (try await asset.load(.metadata))
+        var values: [String] = []
+        for item in items {
+            if let value = try? await item.load(.stringValue) {
+                values.append(value)
+            }
+        }
+        let combined = values.joined(separator: " ")
+        XCTAssertTrue(combined.contains("Pocket Reader"), "Expected M4A metadata to contain Pocket Reader, got: \(combined)")
+        XCTAssertTrue(combined.contains("My Clone"), "Expected M4A metadata to contain clone voice name, got: \(combined)")
     }
 
     func testCloneSafetyDisclosureUsesPocketReaderAndIsIdempotent() {

@@ -74,7 +74,7 @@ enum TextChunker {
                     current.append(chars[i])
                 }
                 let nextChar: Character? = (i + 1 < chars.count) ? chars[i + 1] : nil
-                let isEndOrWhitespace = nextChar == nil || nextChar!.isWhitespace
+                let isEndOrWhitespace = nextChar?.isWhitespace ?? true
                 let trailingWord = current
                     .dropLast(current.reversed().prefix(while: { ".!?\"'”’)]".contains($0) }).count)
                     .split(whereSeparator: { $0.isWhitespace })
