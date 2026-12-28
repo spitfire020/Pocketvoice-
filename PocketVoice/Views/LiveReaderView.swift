@@ -217,14 +217,6 @@ struct LiveReaderView: View {
             handleAppear()
             if !appState.engine.isReady { modelDownloadStartedAt = Date() }
         }
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 28)
-                .onEnded { value in
-                    if value.translation.height > 90, abs(value.translation.height) > abs(value.translation.width) {
-                        dismiss()
-                    }
-                }
-        )
         .onDisappear {
             chromeTask?.cancel()
             chromeTask = nil
@@ -1113,6 +1105,16 @@ struct LiveReaderView: View {
         .padding(.horizontal, 16)
         .padding(.top, 8)
         .padding(.bottom, 10)
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 24)
+                .onEnded { value in
+                    if value.translation.height > 64,
+                       abs(value.translation.height) > abs(value.translation.width) * 1.4 {
+                        dismiss()
+                    }
+                }
+        )
     }
 
     private var statusLine: String {
