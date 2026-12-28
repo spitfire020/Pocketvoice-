@@ -540,4 +540,148 @@ final class SprintBReaderTests: XCTestCase {
             "MyKyutai stays untouched."
         )
     }
+
+    func testSleepFadeSpeedMultiplierAndEffectiveRate() {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        XCTAssertEqual(ReaderSleepFade.speedMultiplier(endsAt: nil, now: now), 1.0, accuracy: 0.001)
+        XCTAssertEqual(
+            ReaderSleepFade.speedMultiplier(endsAt: now.addingTimeInterval(120), now: now),
+            1.0, accuracy: 0.001
+        )
+        XCTAssertEqual(
+            ReaderSleepFade.speedMultiplier(endsAt: now.addingTimeInterval(60), now: now),
+            1.0, accuracy: 0.001
+        )
+        XCTAssertEqual(
+            ReaderSleepFade.speedMultiplier(endsAt: now.addingTimeInterval(30), now: now),
+            0.925, accuracy: 0.001
+        )
+        XCTAssertEqual(
+            ReaderSleepFade.speedMultiplier(endsAt: now, now: now),
+            0.85, accuracy: 0.001
+        )
+        XCTAssertEqual(
+            ReaderSleepFade.speedMultiplier(endsAt: now, now: now, enabled: false),
+            1.0, accuracy: 0.001
+        )
+        // Floors ramped rate at 0.75x without speeding up slower rates.
+        XCTAssertEqual(
+            ReaderSleepFade.effectiveRate(baseRate: 1.0, endsAt: now, now: now),
+            0.85, accuracy: 0.001
+        )
+        XCTAssertEqual(
+            ReaderSleepFade.effectiveRate(baseRate: 0.8, endsAt: now, now: now),
+            0.75, accuracy: 0.001
+        )
+        XCTAssertEqual(
+            ReaderSleepFade.effectiveRate(baseRate: 0.6, endsAt: now, now: now),
+            0.6, accuracy: 0.001
+        )
+    }
+
+    func testReaderProsodySettingsPresetsAndPauseFrames() {
+        XCTAssertEqual(ReaderProsodySettings.natural.paragraphPauseFrames, 4)
+        XCTAssertEqual(ReaderProsodySettings.tight.paragraphPauseFrames, 3)
+        XCTAssertEqual(ReaderProsodySettings.relaxed.paragraphPauseFrames, 8)
+        XCTAssertEqual(ReaderProsodySettings.natural.preset, .natural)
+        XCTAssertEqual(ReaderProsodySettings.tight.preset, .tight)
+        XCTAssertEqual(ReaderProsodySettings.relaxed.preset, .relaxed)
+
+        let custom = ReaderProsodySettings(
+            sentenceGapSeconds: 0.25,
+            paragraphGapSeconds: 0.48,
+            chapterGapSeconds: 1.25
+        )
+        XCTAssertEqual(custom.preset, .custom)
+        XCTAssertEqual(custom.paragraphPauseFrames, 6)
+
+        let clamped = ReaderProsodySettings(
+            sentenceGapSeconds: 5.0,
+            paragraphGapSeconds: 0.01,
+            chapterGapSeconds: 9.0
+        )
+        XCTAssertEqual(clamped.sentenceGapSeconds, 0.8, accuracy: 0.001)
+        XCTAssertEqual(clamped.paragraphGapSeconds, 0.15, accuracy: 0.001)
+        XCTAssertEqual(clamped.chapterGapSeconds, 2.5, accuracy: 0.001)
+    }
+
+    func testLibraryCollectionLegacyDecodeAndVoicePrecedence() throws {
+        let legacyJSON = """
+        {"id":"11111111-1111-1111-1111-111111111111","name":"News","icon":"newspaper.fill","autoAddDomains":["example.com"],"createdAt":"2026-01-01T00:00:00Z"}
+        """
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded = try decoder.decode(LibraryCollection.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decoded.name, "News")
+        XCTAssertNil(decoded.preferredVoicePresetID)
+        XCTAssertNil(decoded.preferredVoiceID)
+        XCTAssertNil(decoded.preferredRate)
+
+        let presets = PresetVoices.all
+        guard presets.count >= 2 else {
+            XCTFail("Expected at least 2 preset voices")
+            return
+        }
+        let voiceA = presets[0]
+        let voiceB = presets[1]
+        let collection = LibraryCollection(
+            name: "Essays",
+            preferredVoicePresetID: voiceB.presetID,
+            preferredVoiceName: voiceB.name,
+            preferredRate: 1.5
+        )
+
+        // Imported clip without explicit override inherits collection defaults.
+        let inherited = LibraryClip(
+            id: UUID(),
+            text: "Essay text",
+            voiceName: voiceA.name,
+            voicePresetID: voiceA.presetID,
+            filename: "essay.wav",
+            createdAt: Date(),
+            isDownloaded: false,
+            collectionID: collection.id,
+            hasCustomVoice: false
+        )
+        XCTAssertEqual(
+            LibraryVoiceResolver.resolveVoice(
+                for: inherited,
+                collection: collection,
+                presetVoices: presets,
+                clonedVoices: []
+            ).voice.presetID,
+            voiceB.presetID
+        )
+        XCTAssertEqual(
+            LibraryVoiceResolver.resolveRate(for: inherited, collection: collection),
+            1.5, accuracy: 0.001
+        )
+
+        // Explicit clip override wins over collection default.
+        let overridden = LibraryClip(
+            id: UUID(),
+            text: "Essay text",
+            voiceName: voiceA.name,
+            voicePresetID: voiceA.presetID,
+            filename: "essay2.wav",
+            createdAt: Date(),
+            isDownloaded: false,
+            preferredRate: 1.25,
+            collectionID: collection.id,
+            hasCustomVoice: true
+        )
+        XCTAssertEqual(
+            LibraryVoiceResolver.resolveVoice(
+                for: overridden,
+                collection: collection,
+                presetVoices: presets,
+                clonedVoices: []
+            ).voice.presetID,
+            voiceA.presetID
+        )
+        XCTAssertEqual(
+            LibraryVoiceResolver.resolveRate(for: overridden, collection: collection),
+            1.25, accuracy: 0.001
+        )
+    }
 }

@@ -689,7 +689,7 @@ final class TTSEngine {
         var sampleCount = 0
         var paragraphSampleBounds: [(index: Int, startSample: Int, endSample: Int)] = []
         let streamEnabled = onStreamStart?() ?? (onFrame != nil)
-        let paragraphPauseFrames = 4 // ~320 ms at 1920 samples/frame (24 kHz)
+        let paragraphPauseFrames = ReaderProsodySettings.preferred.paragraphPauseFrames // 80 ms per frame at 24 kHz
         let silenceFrame = [Float](repeating: 0, count: PocketTtsConstants.samplesPerFrame)
         let silenceSamples = Array(repeating: silenceFrame, count: paragraphPauseFrames).flatMap { $0 }
 

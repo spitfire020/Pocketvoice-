@@ -106,6 +106,7 @@ final class AppState {
         let chapterMeta = chapters[targetIndex]
         let loadedText = (try? libraryStore.chapterText(clipID: clip.id, chapterIndex: targetIndex)) ?? ""
         let resolved = resolveVoice(for: clip)
+        let resolvedRate = resolveRate(for: clip)
         let second = PresetVoices.all.first { $0.presetID != resolved.voice.presetID }
             ?? PresetVoices.defaultVoice
         openLiveReader(
@@ -114,7 +115,7 @@ final class AppState {
             settings: LiveReaderSettings(
                 voice: resolved.voice,
                 secondVoice: second,
-                controls: VoiceControls(speed: Double(clip.preferredRate ?? 1.0), pitchSemitones: 0),
+                controls: VoiceControls(speed: Double(resolvedRate), pitchSemitones: 0),
                 expressiveness: engine.expressiveness,
                 dialogue: false
             ),
@@ -245,12 +246,13 @@ final class AppState {
                 selectedVoiceKey = voiceKey
             }
             let resolved = resolveVoice(for: clip)
+            let resolvedRate = resolveRate(for: clip)
             let second = PresetVoices.all.first { $0.presetID != resolved.voice.presetID }
                 ?? PresetVoices.defaultVoice
             let settings = LiveReaderSettings(
                 voice: resolved.voice,
                 secondVoice: second,
-                controls: VoiceControls(speed: Double(clip.preferredRate ?? 1.0), pitchSemitones: 0),
+                controls: VoiceControls(speed: Double(resolvedRate), pitchSemitones: 0),
                 expressiveness: engine.expressiveness,
                 dialogue: false
             )
@@ -373,19 +375,23 @@ final class AppState {
     }
 
     func resolveVoice(for clip: LibraryClip) -> (voice: VoiceProfile, usedFallback: Bool) {
-        if let presetID = clip.voicePresetID,
-           let preset = PresetVoices.all.first(where: { $0.presetID == presetID }) {
-            return (preset, false)
+        let collection = clip.collectionID.flatMap { id in
+            libraryStore.collections.first(where: { $0.id == id })
         }
-        if let voiceID = clip.voiceID,
-           let cloned = voiceStore.clonedVoices.first(where: { $0.id == voiceID }) {
-            return (cloned, false)
+        return LibraryVoiceResolver.resolveVoice(
+            for: clip,
+            collection: collection,
+            presetVoices: PresetVoices.all,
+            clonedVoices: voiceStore.clonedVoices,
+            fallback: PresetVoices.defaultVoice
+        )
+    }
+
+    func resolveRate(for clip: LibraryClip) -> Float {
+        let collection = clip.collectionID.flatMap { id in
+            libraryStore.collections.first(where: { $0.id == id })
         }
-        if clip.voiceID == nil && clip.voicePresetID == nil,
-           let match = voiceStore.allVoices.first(where: { $0.name == clip.voiceName }) {
-            return (match, false)
-        }
-        return (PresetVoices.defaultVoice, true)
+        return LibraryVoiceResolver.resolveRate(for: clip, collection: collection)
     }
 
     /// Opens a Library clip in LiveReaderView. Shared by Library taps,
@@ -397,6 +403,7 @@ final class AppState {
             return
         }
         let resolved = resolveVoice(for: clip)
+        let resolvedRate = resolveRate(for: clip)
         let second = PresetVoices.all.first { $0.presetID != resolved.voice.presetID }
             ?? PresetVoices.defaultVoice
         let resumeSentence: Int = {
@@ -415,7 +422,7 @@ final class AppState {
             settings: LiveReaderSettings(
                 voice: resolved.voice,
                 secondVoice: second,
-                controls: VoiceControls(speed: Double(clip.preferredRate ?? 1.0), pitchSemitones: 0),
+                controls: VoiceControls(speed: Double(resolvedRate), pitchSemitones: 0),
                 expressiveness: engine.expressiveness,
                 dialogue: false
             ),

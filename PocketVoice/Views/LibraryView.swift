@@ -42,6 +42,8 @@ struct LibraryView: View {
     @State private var collectionNameDraft = ""
     @State private var collectionIconDraft = "folder.fill"
     @State private var collectionDomainsDraft = ""
+    @State private var collectionVoiceKeyDraft = ""
+    @State private var collectionRateDraft: Float? = nil
     @State private var errorMessage: String?
     @State private var bookmarkStore = ReaderBookmarkStore()
     @State private var highlightStore = ReaderHighlightStore()
@@ -533,6 +535,8 @@ struct LibraryView: View {
                     collectionNameDraft = ""
                     collectionIconDraft = "folder.fill"
                     collectionDomainsDraft = ""
+                    collectionVoiceKeyDraft = ""
+                    collectionRateDraft = nil
                     showCollectionSheet = true
                 } label: {
                     Label("New", systemImage: "plus")
@@ -621,11 +625,24 @@ struct LibraryView: View {
         collectionNameDraft = col.name
         collectionIconDraft = col.icon
         collectionDomainsDraft = col.autoAddDomains.joined(separator: ", ")
+        collectionVoiceKeyDraft = col.preferredVoicePresetID ?? col.preferredVoiceID?.uuidString ?? ""
+        collectionRateDraft = col.preferredRate
         showCollectionSheet = true
     }
 
     private var collectionEditorSheet: some View {
         let icons = ["folder.fill", "newspaper.fill", "graduationcap.fill", "sparkles", "briefcase.fill", "book.closed.fill"]
+        let speedOptions: [Float] = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
+        let selectedVoiceName: String = {
+            if let preset = PresetVoices.all.first(where: { $0.presetID == collectionVoiceKeyDraft }) {
+                return preset.name
+            }
+            if let uuid = UUID(uuidString: collectionVoiceKeyDraft),
+               let cloned = appState.voiceStore.clonedVoices.first(where: { $0.id == uuid }) {
+                return cloned.name
+            }
+            return "App default"
+        }()
         return NavigationStack {
             ZStack {
                 AppBackground()
@@ -678,6 +695,101 @@ struct LibraryView: View {
                                 .foregroundStyle(Theme.textSecondary)
                         }
 
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("PLAYBACK DEFAULTS")
+                                .font(.caption2.weight(.bold)).tracking(1.1)
+                                .foregroundStyle(Theme.accentText)
+                            HStack(spacing: 12) {
+                                Text("Default narrator")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(Theme.textPrimary)
+                                Spacer()
+                                Menu {
+                                    Button { collectionVoiceKeyDraft = "" } label: {
+                                        if collectionVoiceKeyDraft.isEmpty {
+                                            Label("App default", systemImage: "checkmark")
+                                        } else {
+                                            Text("App default")
+                                        }
+                                    }
+                                    Divider()
+                                    ForEach(PresetVoices.all) { voice in
+                                        let key = voice.presetID ?? voice.id.uuidString
+                                        Button { collectionVoiceKeyDraft = key } label: {
+                                            if collectionVoiceKeyDraft == key {
+                                                Label(voice.name, systemImage: "checkmark")
+                                            } else {
+                                                Text(voice.name)
+                                            }
+                                        }
+                                    }
+                                    if !appState.voiceStore.clonedVoices.isEmpty {
+                                        Divider()
+                                        ForEach(appState.voiceStore.clonedVoices) { voice in
+                                            let key = voice.id.uuidString
+                                            Button { collectionVoiceKeyDraft = key } label: {
+                                                if collectionVoiceKeyDraft == key {
+                                                    Label(voice.name, systemImage: "checkmark")
+                                                } else {
+                                                    Text(voice.name)
+                                                }
+                                            }
+                                        }
+                                    }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Text(selectedVoiceName)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(Theme.accentText)
+                                        Image(systemName: "chevron.up.chevron.down")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(Theme.textSecondary)
+                                    }
+                                }
+                            }
+                            .padding(.vertical, 6)
+
+                            HStack(spacing: 12) {
+                                Text("Default speed")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(Theme.textPrimary)
+                                Spacer()
+                                Menu {
+                                    Button { collectionRateDraft = nil } label: {
+                                        if collectionRateDraft == nil {
+                                            Label("App default", systemImage: "checkmark")
+                                        } else {
+                                            Text("App default")
+                                        }
+                                    }
+                                    Divider()
+                                    ForEach(speedOptions, id: \.self) { rate in
+                                        Button { collectionRateDraft = rate } label: {
+                                            if collectionRateDraft == rate {
+                                                Label(PocketFormatters.speed(rate), systemImage: "checkmark")
+                                            } else {
+                                                Text(PocketFormatters.speed(rate))
+                                            }
+                                        }
+                                    }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Text(collectionRateDraft.map(PocketFormatters.speed) ?? "App default")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(Theme.accentText)
+                                        Image(systemName: "chevron.up.chevron.down")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(Theme.textSecondary)
+                                    }
+                                }
+                            }
+                            .padding(.vertical, 6)
+
+                            Text("Applied when opening clips in this collection unless overridden inside the reader.")
+                                .font(.caption)
+                                .foregroundStyle(Theme.textSecondary)
+                        }
+
                         Text("Each clip’s menu includes Share, Convert to M4A, Save to Files, Move, Rename, and Delete.")
                             .font(.caption)
                             .foregroundStyle(Theme.textSecondary)
@@ -694,11 +806,24 @@ struct LibraryView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
+                        let chosenVoice: VoiceProfile? = {
+                            if let preset = PresetVoices.all.first(where: { $0.presetID == collectionVoiceKeyDraft }) {
+                                return preset
+                            }
+                            if let uuid = UUID(uuidString: collectionVoiceKeyDraft) {
+                                return appState.voiceStore.clonedVoices.first(where: { $0.id == uuid })
+                            }
+                            return nil
+                        }()
                         appState.libraryStore.saveCollection(
                             id: editingCollection?.id,
                             name: collectionNameDraft,
                             icon: collectionIconDraft,
-                            rawDomains: collectionDomainsDraft
+                            rawDomains: collectionDomainsDraft,
+                            preferredVoicePresetID: chosenVoice?.presetID,
+                            preferredVoiceID: chosenVoice.flatMap { $0.isCloned ? $0.id : nil },
+                            preferredVoiceName: chosenVoice?.name,
+                            preferredRate: collectionRateDraft
                         )
                         showCollectionSheet = false
                     }
@@ -708,7 +833,7 @@ struct LibraryView: View {
                 }
             }
         }
-        .presentationDetents([.medium])
+        .presentationDetents([.medium, .large])
         .paperSheet()
     }
 
@@ -1418,19 +1543,7 @@ struct LibraryView: View {
     }
 
     private func resolveVoice(for clip: LibraryClip) -> (voice: VoiceProfile, usedFallback: Bool) {
-        if let presetID = clip.voicePresetID,
-           let preset = PresetVoices.all.first(where: { $0.presetID == presetID }) {
-            return (preset, false)
-        }
-        if let voiceID = clip.voiceID,
-           let cloned = appState.voiceStore.clonedVoices.first(where: { $0.id == voiceID }) {
-            return (cloned, false)
-        }
-        if clip.voiceID == nil && clip.voicePresetID == nil,
-           let match = appState.voiceStore.allVoices.first(where: { $0.name == clip.voiceName }) {
-            return (match, false)
-        }
-        return (PresetVoices.defaultVoice, true)
+        appState.resolveVoice(for: clip)
     }
 
     private func regenerate(_ clip: LibraryClip) async {

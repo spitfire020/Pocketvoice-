@@ -99,10 +99,23 @@ final class LiveReaderPlayer {
             updatePositionFromNode()
             positionAnchorSeconds = positionInSentence
             positionAnchorDate = isPlaying ? Date() : nil
-            timePitchNode?.rate = clamped
-            offlinePlayer?.rate = clamped
+            applyEffectivePlaybackRate()
             updateNowPlaying()
         }
+    }
+
+    private var effectivePlaybackRate: Float {
+        ReaderSleepFade.effectiveRate(
+            baseRate: playbackRate,
+            endsAt: sleepTimerEndsAt,
+            enabled: ReaderProsodySettings.isSleepSpeedRampEnabled()
+        )
+    }
+
+    private func applyEffectivePlaybackRate() {
+        let rate = effectivePlaybackRate
+        timePitchNode?.rate = rate
+        offlinePlayer?.rate = rate
     }
 
     private(set) var settings: LiveReaderSettings?
@@ -254,6 +267,7 @@ final class LiveReaderPlayer {
     @ObservationIgnored private var positionAnchorSeconds: Double = 0
     @ObservationIgnored private var positionTimer: Timer?
     @ObservationIgnored private var sleepTimer: Timer?
+    @ObservationIgnored private var gapTask: Task<Void, Never>?
     @ObservationIgnored private var wantsPlayback = false
     /// Per-sentence generation token, bumped by selective invalidation
     /// (pronunciation edits) so stale in-flight audio is discarded only
@@ -277,6 +291,7 @@ final class LiveReaderPlayer {
     deinit {
         positionTimer?.invalidate()
         sleepTimer?.invalidate()
+        gapTask?.cancel()
         playerNode?.stop()
         audioEngine?.stop()
         for observer in sessionObservers {
@@ -438,7 +453,7 @@ final class LiveReaderPlayer {
         do {
             let player = try AVAudioPlayer(contentsOf: url)
             player.enableRate = true
-            player.rate = playbackRate
+            player.rate = effectivePlaybackRate
             player.prepareToPlay()
             offlinePlayer = player
             let duration = max(player.duration, 0.1)
@@ -463,6 +478,8 @@ final class LiveReaderPlayer {
         sessionToken += 1
         generationTask?.cancel()
         generationTask = nil
+        gapTask?.cancel()
+        gapTask = nil
         generatingIndex = nil
         priorityIndex = nil
         wantsPlayback = false
@@ -524,6 +541,8 @@ final class LiveReaderPlayer {
     }
 
     func pause() {
+        gapTask?.cancel()
+        gapTask = nil
         if isOfflinePlayback {
             syncOfflinePosition()
             flushListeningClock(keepRunning: false)
@@ -578,6 +597,8 @@ final class LiveReaderPlayer {
     /// prioritises generation at the target sentence.
     func seek(toSentence index: Int, autoplay: Bool = true) {
         guard sentences.indices.contains(index) else { return }
+        gapTask?.cancel()
+        gapTask = nil
         if isOfflinePlayback {
             let time = offlineSentenceStarts.indices.contains(index)
                 ? offlineSentenceStarts[index]
@@ -675,6 +696,7 @@ final class LiveReaderPlayer {
         if restoreVolume {
             audioEngine?.mainMixerNode.outputVolume = 1
             offlinePlayer?.volume = 1
+            applyEffectivePlaybackRate()
         }
     }
 
@@ -685,6 +707,16 @@ final class LiveReaderPlayer {
         }
         if let offlinePlayer, offlinePlayer.volume != volume {
             offlinePlayer.volume = volume
+        }
+        let targetRate = effectivePlaybackRate
+        if let timePitchNode, abs(timePitchNode.rate - targetRate) > 0.002 {
+            updatePositionFromNode()
+            positionAnchorSeconds = positionInSentence
+            positionAnchorDate = isPlaying ? Date() : nil
+            timePitchNode.rate = targetRate
+        }
+        if let offlinePlayer, abs(offlinePlayer.rate - targetRate) > 0.002 {
+            offlinePlayer.rate = targetRate
         }
     }
 
@@ -975,8 +1007,8 @@ final class LiveReaderPlayer {
                 if pauseSeconds > 0 {
                     processedSamples += [Float](repeating: 0, count: Int(pauseSeconds * sampleRate))
                 }
-                // Short breath between sentences.
-                processedSamples += [Float](repeating: 0, count: Int(0.18 * sampleRate))
+                // Minimal anti-click tail; configurable sentence/paragraph gaps are scheduled dynamically at playback time.
+                processedSamples += [Float](repeating: 0, count: Int(0.05 * sampleRate))
                 sentenceSamples = processedSamples
             }
             try Task.checkCancellation()
@@ -1197,7 +1229,7 @@ final class LiveReaderPlayer {
         let engine = AVAudioEngine()
         let node = AVAudioPlayerNode()
         let timePitch = AVAudioUnitTimePitch()
-        timePitch.rate = playbackRate
+        timePitch.rate = effectivePlaybackRate
         engine.attach(node)
         engine.attach(timePitch)
         engine.connect(node, to: timePitch, format: format)
@@ -1405,9 +1437,17 @@ final class LiveReaderPlayer {
             return
         }
         if index + 1 < sentences.count {
+            let isParagraphBreak = sentences[index + 1].paragraphIndex != sentences[index].paragraphIndex
+            let prosody = ReaderProsodySettings.preferred
+            let targetGap = isParagraphBreak ? prosody.paragraphGapSeconds : prosody.sentenceGapSeconds
+            let extraDelay = max(0, targetGap - 0.05)
             currentIndex = index + 1
             positionInSentence = 0
-            playCurrentIfReady()
+            if wantsPlayback && extraDelay >= 0.01 {
+                scheduleNextSentencePlay(after: extraDelay)
+            } else {
+                playCurrentIfReady()
+            }
         } else if let ctx = chapterContext,
                   ctx.chapterIndex + 1 < ctx.chapterCount,
                   let onChapterFinished {
@@ -1429,6 +1469,23 @@ final class LiveReaderPlayer {
             positionTimer = nil
         }
         updateNowPlaying()
+    }
+
+    private func scheduleNextSentencePlay(after seconds: Double) {
+        gapTask?.cancel()
+        gapTask = nil
+        guard seconds >= 0.01 else {
+            playCurrentIfReady()
+            return
+        }
+        let token = sessionToken
+        kickGeneration()
+        gapTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            guard let self, !Task.isCancelled, self.sessionToken == token, self.wantsPlayback else { return }
+            self.gapTask = nil
+            self.playCurrentIfReady()
+        }
     }
 
     private func announceAllGeneratedIfNeeded() {
@@ -1493,7 +1550,7 @@ final class LiveReaderPlayer {
     private func updatePositionFromNode() {
         guard isPlaying, scheduledIndex == currentIndex,
               let positionAnchorDate else { return }
-        let elapsed = Date().timeIntervalSince(positionAnchorDate) * Double(playbackRate)
+        let elapsed = Date().timeIntervalSince(positionAnchorDate) * Double(effectivePlaybackRate)
         positionInSentence = min(duration(of: currentIndex),
                                  max(0, positionAnchorSeconds + elapsed))
         flushListeningClock(keepRunning: true)
@@ -1538,7 +1595,7 @@ final class LiveReaderPlayer {
             MPMediaItemPropertyArtist: nowPlayingAuthor ?? settings?.voice.name ?? "Pocket Reader",
             MPMediaItemPropertyPlaybackDuration: totalDuration,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: elapsedDuration,
-            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(playbackRate) : 0.0,
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(effectivePlaybackRate) : 0.0,
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
         ]
         if let image = nowPlayingArtwork {

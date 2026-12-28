@@ -32,6 +32,9 @@ struct LiveReaderView: View {
     @AppStorage("readerAppearance") private var appearance = ReaderAppearance()
     @AppStorage(PaperTextureMode.storageKey) private var paperTextureModeRaw = PaperTextureMode.page.rawValue
     @AppStorage(SpeechTextNormalizer.skipBoilerplateDefaultsKey) private var skipBoilerplate = true
+    @AppStorage(ReaderProsodySettings.sleepSpeedRampDefaultsKey) private var sleepSpeedRampEnabled = true
+    @State private var prosodyDraft = ReaderProsodySettings.load()
+    @State private var chapterGapTask: Task<Void, Never>?
     @State private var showHint = false
     @Namespace private var rotorNamespace
 
@@ -210,6 +213,7 @@ struct LiveReaderView: View {
         }
         .accessibilityAction(.escape) { dismiss() }
         .onAppear {
+            prosodyDraft = ReaderProsodySettings.load()
             handleAppear()
             if !appState.engine.isReady { modelDownloadStartedAt = Date() }
         }
@@ -226,6 +230,8 @@ struct LiveReaderView: View {
             chromeTask = nil
             lazyOCRTask?.cancel()
             lazyOCRTask = nil
+            chapterGapTask?.cancel()
+            chapterGapTask = nil
         }
         .onChange(of: searchQuery) { _, _ in recomputeSearchMatches() }
         .onChange(of: reader.currentIndex) { _, index in
@@ -835,7 +841,18 @@ struct LiveReaderView: View {
             _ = appState.advanceReaderQueueIfNeeded(finishedClipID: bookClipID)
             return
         }
-        loadAndStartBookChapter(nextIndex, resumeSentence: 0, autoplay: autoplay)
+        let chapterGap = autoplay ? ReaderProsodySettings.preferred.chapterGapSeconds : 0
+        chapterGapTask?.cancel()
+        if chapterGap >= 0.05 {
+            chapterGapTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: UInt64(chapterGap * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                chapterGapTask = nil
+                loadAndStartBookChapter(nextIndex, resumeSentence: 0, autoplay: autoplay)
+            }
+        } else {
+            loadAndStartBookChapter(nextIndex, resumeSentence: 0, autoplay: autoplay)
+        }
     }
 
     private func loadAndStartBookChapter(
@@ -845,6 +862,8 @@ struct LiveReaderView: View {
         onlyIfNewSession: Bool = false
     ) {
         guard let bookClipID, bookChapters.indices.contains(index) else { return }
+        chapterGapTask?.cancel()
+        chapterGapTask = nil
         lazyOCRTask?.cancel()
         lazyOCRTask = nil
         lazyOCRError = nil
@@ -1626,7 +1645,12 @@ struct LiveReaderView: View {
             HStack(spacing: 0) {
                 Menu {
                     ForEach(rates, id: \.self) { rate in
-                        Button { reader.playbackRate = rate } label: {
+                        Button {
+                            reader.playbackRate = rate
+                            if let bookClipID {
+                                appState.libraryStore.setPreferredRate(clipID: bookClipID, rate: rate)
+                            }
+                        } label: {
                             if reader.playbackRate == rate {
                                 Label(PocketFormatters.speed(rate), systemImage: "checkmark")
                             } else {
@@ -2255,7 +2279,11 @@ struct LiveReaderView: View {
                             onSelect: { voice in
                                 var updated = settings
                                 updated.voice = voice
-                                appState.select(voice)
+                                if let bookClipID {
+                                    appState.libraryStore.setPreferredVoice(clipID: bookClipID, voice: voice)
+                                } else {
+                                    appState.select(voice)
+                                }
                                 applyReaderSettings(updated)
                                 activeSheet = nil
                                 endVoicePreview(resumeReader: true)
@@ -2325,6 +2353,68 @@ struct LiveReaderView: View {
                             .pickerStyle(.menu)
                         }
                     }
+                    PaperSheetSection(title: "Pacing & pauses") {
+                        PaperSegmentedPicker(
+                            options: ReaderProsodyPreset.selectableCases.map {
+                                (value: $0, title: $0.title, systemImage: String?.none)
+                            },
+                            selection: Binding(
+                                get: {
+                                    let p = prosodyDraft.preset
+                                    return p == .custom ? .natural : p
+                                },
+                                set: { preset in
+                                    prosodyDraft = ReaderProsodySettings.settings(for: preset)
+                                    prosodyDraft.save()
+                                }
+                            )
+                        )
+                        HStack {
+                            Text("Sentence gap")
+                            Slider(value: Binding(
+                                get: { prosodyDraft.sentenceGapSeconds },
+                                set: {
+                                    prosodyDraft.sentenceGapSeconds = $0
+                                    prosodyDraft.save()
+                                }
+                            ), in: 0.0...0.8, step: 0.05)
+                            .tint(Theme.accentColor)
+                            Text(String(format: "%.2fs", prosodyDraft.sentenceGapSeconds))
+                                .font(.caption.monospacedDigit())
+                                .frame(width: 48, alignment: .trailing)
+                        }
+                        HStack {
+                            Text("Paragraph gap")
+                            Slider(value: Binding(
+                                get: { prosodyDraft.paragraphGapSeconds },
+                                set: {
+                                    prosodyDraft.paragraphGapSeconds = $0
+                                    prosodyDraft.save()
+                                }
+                            ), in: 0.15...1.5, step: 0.05)
+                            .tint(Theme.accentColor)
+                            Text(String(format: "%.2fs", prosodyDraft.paragraphGapSeconds))
+                                .font(.caption.monospacedDigit())
+                                .frame(width: 48, alignment: .trailing)
+                        }
+                        HStack {
+                            Text("Chapter gap")
+                            Slider(value: Binding(
+                                get: { prosodyDraft.chapterGapSeconds },
+                                set: {
+                                    prosodyDraft.chapterGapSeconds = $0
+                                    prosodyDraft.save()
+                                }
+                            ), in: 0.5...2.5, step: 0.1)
+                            .tint(Theme.accentColor)
+                            Text(String(format: "%.1fs", prosodyDraft.chapterGapSeconds))
+                                .font(.caption.monospacedDigit())
+                                .frame(width: 48, alignment: .trailing)
+                        }
+                        Text("Sentence and chapter pauses apply immediately without re-generating audio.")
+                            .font(.caption)
+                            .foregroundStyle(Theme.secondaryText(for: colorScheme))
+                    }
                     PaperSheetSection(title: "Voice pitch") {
                         HStack {
                             Text("Pitch")
@@ -2353,6 +2443,9 @@ struct LiveReaderView: View {
                                 .foregroundStyle(Theme.textSecondary)
                         }
                         .accessibilityElement(children: .combine)
+                        Toggle("Slow down before sleep", isOn: $sleepSpeedRampEnabled)
+                            .tint(Theme.accentColor)
+                            .accessibilityHint("Gently slows playback rate over the last 60 seconds before pausing")
                         ForEach([5, 10, 15, 30, 45, 60], id: \.self) { minutes in
                             Button("\(minutes) minutes") {
                                 reader.setSleepTimer(minutes: minutes)
@@ -2376,7 +2469,7 @@ struct LiveReaderView: View {
                                 AccessibilityAnnouncer.announce("Sleep timer off")
                             }
                         }
-                        Text("Volume fades over the last 30 seconds, then playback pauses.")
+                        Text("Gently slows speed over the final 60 seconds and fades volume over the last 30 seconds before pausing.")
                             .font(.caption)
                             .foregroundStyle(Theme.secondaryText(for: colorScheme))
                     }
