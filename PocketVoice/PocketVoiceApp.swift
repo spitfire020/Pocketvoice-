@@ -38,6 +38,8 @@ final class AppState {
     }
     var presentPlayer = false
     var presentSettings = false
+    /// Remaining clip IDs after Play all / Up Next, opened in the reader.
+    var readerQueueIDs: [UUID] = []
 
     /// Direct action chosen from Home Quick Add; SpeakView executes it
     /// immediately on arrival (paste / URL / link / file / scan / feed).
@@ -377,9 +379,8 @@ final class AppState {
         return (PresetVoices.defaultVoice, true)
     }
 
-    /// Opens a Library clip in either the offline Player (when audio is
-    /// downloaded) or LiveReaderView (for text-only imports). Shared by
-    /// Library taps, Home taps, and ImportCoordinator.
+    /// Opens a Library clip in the unified live reader. Shared by
+    /// Library taps, Home taps, Speak, CarPlay, and ImportCoordinator.
     func openLibraryClip(_ clip: LibraryClip) {
         guard !libraryStore.convertingIDs.contains(clip.id) else { return }
         if clip.isBook {
@@ -851,6 +852,73 @@ final class AppState {
         }
         selectedTab = .library
         return false
+    }
+
+    func playAllInReader(_ clips: [LibraryClip]) {
+        let playable = clips.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard let first = playable.first else { return }
+        readerQueueIDs = Array(playable.dropFirst().map(\.id))
+        player.stop()
+        openLibraryClip(first)
+    }
+
+    func openQueuedClipInReader(_ item: QueueItem) {
+        player.jumpToQueueItem(item)
+        if let uuid = UUID(uuidString: item.key),
+           let clip = libraryStore.clips.first(where: { $0.id == uuid }) {
+            player.pause()
+            openLibraryClip(clip)
+            return
+        }
+        switchPlayerToLiveReader()
+    }
+
+    func advanceReaderQueueIfNeeded() {
+        guard !readerQueueIDs.isEmpty else { return }
+        let nextID = readerQueueIDs.removeFirst()
+        guard let clip = libraryStore.clips.first(where: { $0.id == nextID }) else {
+            advanceReaderQueueIfNeeded()
+            return
+        }
+        openLibraryClip(clip)
+    }
+
+    static let onboardingSampleText = """
+    The mind that comes to rest grows still, like a quiet shore. \
+    Follow every sentence on warm paper, or close your eyes and listen. \
+    Pocket Reader keeps every page on this iPhone. \
+    When you are ready, bring in a book, an article, or a scanned page.
+    """
+
+    func openOnboardingSampleReader() {
+        let second = PresetVoices.all.first { $0.presetID != selectedVoice.presetID }
+            ?? PresetVoices.defaultVoice
+        openLiveReader(
+            text: Self.onboardingSampleText,
+            title: "Sample · \(selectedVoice.name)",
+            settings: LiveReaderSettings(
+                voice: selectedVoice,
+                secondVoice: second,
+                controls: VoiceControls(),
+                expressiveness: engine.expressiveness,
+                dialogue: false
+            ),
+            resumeSentence: 0,
+            resumePaused: true,
+            onSave: { _ in }
+        )
+    }
+
+    func openSpeakResultInReader(text: String, title: String, settings: LiveReaderSettings) {
+        player.pause()
+        presentPlayer = false
+        openLiveReader(
+            text: text,
+            title: title,
+            settings: settings,
+            resumePaused: false,
+            onSave: { _ in }
+        )
     }
 
     func switchPlayerToLiveReader() {

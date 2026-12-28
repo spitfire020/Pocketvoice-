@@ -11,6 +11,7 @@ final class NowPlayingActivity {
     private var activity: Activity<NowPlayingAttributes>?
     private var lastWidgetTitle: String?
     private var lastWidgetIsPlaying: Bool?
+    private var lastWidgetProgressBucket: Int = -1
     private var generation = 0
 
     func update(
@@ -33,9 +34,13 @@ final class NowPlayingActivity {
             defaults.set(subtitle, forKey: "widgetNowPlayingSubtitle")
             defaults.set(chapterTitle, forKey: "widgetNowPlayingChapter")
             defaults.set(Array(upNextTitles.prefix(3)), forKey: "widgetUpNextTitles")
-            if title != lastWidgetTitle || isPlaying != lastWidgetIsPlaying {
+            let progressBucket = Int((progress * 20).rounded())
+            if title != lastWidgetTitle
+                || isPlaying != lastWidgetIsPlaying
+                || progressBucket != lastWidgetProgressBucket {
                 lastWidgetTitle = title
                 lastWidgetIsPlaying = isPlaying
+                lastWidgetProgressBucket = progressBucket
                 defaults.set(title, forKey: "widgetNowPlayingTitle")
                 defaults.set(isPlaying, forKey: "widgetNowPlayingIsPlaying")
                 WidgetCenter.shared.reloadTimelines(ofKind: "PocketVoiceNowPlaying")
@@ -91,6 +96,7 @@ final class NowPlayingActivity {
         // keeps showing a finished clip as "Now playing".
         lastWidgetTitle = nil
         lastWidgetIsPlaying = nil
+        lastWidgetProgressBucket = -1
         if let defaults = AppGroupResolver.defaults {
             defaults.removeObject(forKey: "widgetNowPlayingTitle")
             defaults.removeObject(forKey: "widgetNowPlayingSubtitle")

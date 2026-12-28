@@ -81,6 +81,7 @@ targets:
           - Info.plist
           - PocketVoiceShare.entitlements
       - path: PocketVoice/Services/ClipboardShare.swift
+      - path: PocketVoice/Services/PaperPalette.swift
       - path: PocketVoice/PrivacyInfo.xcprivacy
     settings:
       base:
@@ -128,6 +129,7 @@ targets:
           - PocketVoiceWidgets.entitlements
       - path: PocketVoice/Services/NowPlayingAttributes.swift
       - path: PocketVoice/Services/AppGroupResolver.swift
+      - path: PocketVoice/Services/PaperPalette.swift
       - path: PocketVoice/PrivacyInfo.xcprivacy
     settings:
       base:

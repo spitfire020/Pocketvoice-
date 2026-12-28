@@ -44,9 +44,7 @@ final class ShareViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 22 / 255, green: 20 / 255, blue: 17 / 255, alpha: 1)
-                : UIColor(red: 250 / 255, green: 246 / 255, blue: 239 / 255, alpha: 1)
+            PaperPalette.canvas(dark: traits.userInterfaceStyle == .dark).uiColor
         }
         setupUI()
         inputTask = Task { [weak self] in
@@ -56,19 +54,13 @@ final class ShareViewController: UIViewController {
 
     private func setupUI() {
         let accentColor = UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 245 / 255, green: 158 / 255, blue: 11 / 255, alpha: 1)
-                : UIColor(red: 217 / 255, green: 119 / 255, blue: 6 / 255, alpha: 1)
+            PaperPalette.amber(dark: traits.userInterfaceStyle == .dark).uiColor
         }
         let inkColor = UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 245 / 255, green: 239 / 255, blue: 230 / 255, alpha: 1)
-                : UIColor(red: 28 / 255, green: 25 / 255, blue: 23 / 255, alpha: 1)
+            PaperPalette.ink(dark: traits.userInterfaceStyle == .dark).uiColor
         }
         let mutedColor = UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 168 / 255, green: 162 / 255, blue: 158 / 255, alpha: 1)
-                : UIColor(red: 120 / 255, green: 113 / 255, blue: 108 / 255, alpha: 1)
+            PaperPalette.muted(dark: traits.userInterfaceStyle == .dark).uiColor
         }
 
         cardView.translatesAutoresizingMaskIntoConstraints = false
@@ -81,9 +73,7 @@ final class ShareViewController: UIViewController {
                 : UIColor(red: 28 / 255, green: 25 / 255, blue: 23 / 255, alpha: 0.10)
         }.cgColor
         cardView.backgroundColor = UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 31 / 255, green: 28 / 255, blue: 24 / 255, alpha: 1)
-                : UIColor.white
+            PaperPalette.card(dark: traits.userInterfaceStyle == .dark).uiColor
         }
         view.addSubview(cardView)
 
@@ -127,9 +117,7 @@ final class ShareViewController: UIViewController {
         copyButton.titleLabel?.adjustsFontForContentSizeCategory = true
         copyButton.setTitleColor(inkColor, for: .normal)
         copyButton.backgroundColor = UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 44 / 255, green: 40 / 255, blue: 34 / 255, alpha: 1)
-                : UIColor(red: 242 / 255, green: 236 / 255, blue: 226 / 255, alpha: 1)
+            PaperPalette.elevated(dark: traits.userInterfaceStyle == .dark).uiColor
         }
         copyButton.layer.borderWidth = 0.75
         copyButton.layer.borderColor = UIColor.separator.withAlphaComponent(0.35).cgColor
@@ -137,13 +125,13 @@ final class ShareViewController: UIViewController {
         copyButton.isHidden = true
         copyButton.addTarget(self, action: #selector(copyFallback), for: .touchUpInside)
 
-        doneButton.setTitle("Done", for: .normal)
+        doneButton.setTitle("Open in Pocket Reader", for: .normal)
         doneButton.titleLabel?.font = .preferredFont(forTextStyle: .headline)
         doneButton.titleLabel?.adjustsFontForContentSizeCategory = true
-        doneButton.setTitleColor(.white, for: .normal)
+        doneButton.setTitleColor(PaperPalette.inkLight.uiColor, for: .normal)
         doneButton.backgroundColor = accentColor
         doneButton.layer.cornerRadius = 22
-        doneButton.addTarget(self, action: #selector(finish), for: .touchUpInside)
+        doneButton.addTarget(self, action: #selector(openInApp), for: .touchUpInside)
 
         let stack = UIStackView(arrangedSubviews: [badgeContainer, titleLabel, metaLabel, statusLabel, copyButton, doneButton])
         stack.axis = .vertical
@@ -213,6 +201,18 @@ final class ShareViewController: UIViewController {
             }
         }
         statusLabel.text = "Copied! Open Pocket Reader to listen."
+    }
+
+    @objc private func openInApp() {
+        let url = URL(string: "pocketvoice://inbox") ?? PaperPalette.continueDeepLink
+        extensionContext?.open(url) { [weak self] _ in
+            self?.finish()
+        }
+        // iOS 18 may refuse to foreground the host; still dismiss so the
+        // notification / App Group handoff can complete.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            self?.finish()
+        }
     }
 
     @objc private func finish() {

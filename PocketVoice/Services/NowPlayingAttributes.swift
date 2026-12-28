@@ -43,9 +43,23 @@ enum WidgetPalette {
 
     /// Paper Reader amber — the single accent, for playing/interactive states.
     static func accentColor(for scheme: ColorScheme = .dark) -> Color {
-        scheme == .dark
-            ? Color(red: 245 / 255, green: 158 / 255, blue: 11 / 255)   // #F59E0B
-            : Color(red: 217 / 255, green: 119 / 255, blue: 6 / 255)    // #D97706
+        PaperPalette.amber(dark: scheme == .dark).color
+    }
+
+    static func canvasColor(for scheme: ColorScheme) -> Color {
+        PaperPalette.canvas(dark: scheme == .dark).color
+    }
+
+    static func cardColor(for scheme: ColorScheme) -> Color {
+        PaperPalette.card(dark: scheme == .dark).color
+    }
+
+    static func inkColor(for scheme: ColorScheme) -> Color {
+        PaperPalette.ink(dark: scheme == .dark).color
+    }
+
+    static func mutedColor(for scheme: ColorScheme) -> Color {
+        PaperPalette.muted(dark: scheme == .dark).color
     }
 }
 

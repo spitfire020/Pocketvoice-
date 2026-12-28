@@ -31,7 +31,9 @@ struct NowPlayingProvider: TimelineProvider {
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<NowPlayingEntry>) -> Void) {
-        completion(Timeline(entries: [entry()], policy: .never))
+        let current = entry()
+        let refresh: TimeInterval = current.isPlaying ? 15 : 15 * 60
+        completion(Timeline(entries: [current], policy: .after(Date().addingTimeInterval(refresh))))
     }
 
     private func entry() -> NowPlayingEntry {
@@ -63,29 +65,10 @@ struct NowPlayingWidgetView: View {
     @Environment(\.colorScheme) private var colorScheme
     var entry: NowPlayingEntry
 
-    private var paperBackground: Color {
-        colorScheme == .dark
-            ? Color(red: 22 / 255, green: 20 / 255, blue: 17 / 255)
-            : Color(red: 250 / 255, green: 246 / 255, blue: 239 / 255)
-    }
-
-    private var cardSurface: Color {
-        colorScheme == .dark
-            ? Color(red: 31 / 255, green: 28 / 255, blue: 24 / 255)
-            : Color.white
-    }
-
-    private var inkPrimary: Color {
-        colorScheme == .dark
-            ? Color(red: 245 / 255, green: 239 / 255, blue: 230 / 255)
-            : Color(red: 28 / 255, green: 25 / 255, blue: 23 / 255)
-    }
-
-    private var inkMuted: Color {
-        colorScheme == .dark
-            ? Color(red: 168 / 255, green: 162 / 255, blue: 158 / 255)
-            : Color(red: 120 / 255, green: 113 / 255, blue: 108 / 255)
-    }
+    private var paperBackground: Color { WidgetPalette.canvasColor(for: colorScheme) }
+    private var cardSurface: Color { WidgetPalette.cardColor(for: colorScheme) }
+    private var inkPrimary: Color { WidgetPalette.inkColor(for: colorScheme) }
+    private var inkMuted: Color { WidgetPalette.mutedColor(for: colorScheme) }
 
     var body: some View {
         let accent = WidgetPalette.accentColor(for: colorScheme)
@@ -112,7 +95,7 @@ struct NowPlayingWidgetView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .containerBackground(paperBackground, for: .widget)
         .accessibilityElement(children: .contain)
-        .widgetURL(URL(string: "pocketvoice://tab/home"))
+        .widgetURL(PaperPalette.continueDeepLink)
     }
 
     private func smallView(accent: Color) -> some View {
@@ -126,7 +109,7 @@ struct NowPlayingWidgetView: View {
                     Button(intent: TogglePlaybackIntent()) {
                         Image(systemName: entry.isPlaying ? "pause.fill" : "play.fill")
                             .font(.caption.weight(.bold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(PaperPalette.inkLight.color)
                             .frame(width: 28, height: 28)
                             .background(accent, in: Circle())
                     }
@@ -183,7 +166,7 @@ struct NowPlayingWidgetView: View {
                 Button(intent: TogglePlaybackIntent()) {
                     Image(systemName: entry.isPlaying ? "pause.fill" : "play.fill")
                         .font(.subheadline.weight(.bold))
-                        .foregroundStyle(colorScheme == .dark ? Color.black : Color.white)
+                        .foregroundStyle(PaperPalette.inkLight.color)
                         .offset(x: entry.isPlaying ? 0 : 1)
                         .frame(width: 38, height: 38)
                         .background(accent, in: Circle())
@@ -306,7 +289,7 @@ struct PocketVoiceLiveActivity: Widget {
                 .accessibilityLabel(context.state.isPlaying ? "Pause" : "Play")
             }
             .padding()
-            .widgetURL(URL(string: "pocketvoice://tab/home"))
+            .widgetURL(PaperPalette.continueDeepLink)
             .activityBackgroundTint(.black.opacity(0.88))
             .activitySystemActionForegroundColor(.white)
         } dynamicIsland: { context in
@@ -342,13 +325,13 @@ struct PocketVoiceLiveActivity: Widget {
                 Image(systemName: "waveform")
                     .foregroundStyle(context.state.isPlaying ? WidgetPalette.accentColor(for: .dark) : .secondary)
             } compactTrailing: {
-                Image(systemName: context.state.isPlaying ? "speaker.wave.2.fill" : "pause.fill")
+                Image(systemName: context.state.isPlaying ? "pause.fill" : "play.fill")
                     .foregroundStyle(WidgetPalette.accentColor(for: .dark))
             } minimal: {
                 Image(systemName: context.state.isPlaying ? "waveform" : "pause.fill")
                     .foregroundStyle(WidgetPalette.accentColor(for: .dark))
             }
-            .widgetURL(URL(string: "pocketvoice://tab/home"))
+            .widgetURL(PaperPalette.continueDeepLink)
         }
     }
 }

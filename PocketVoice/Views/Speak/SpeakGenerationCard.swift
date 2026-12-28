@@ -79,7 +79,7 @@ struct SpeakGenerationCard: View {
                                     appState.liveStream.isPaused ? "Resume" : "Pause",
                                     systemImage: appState.liveStream.isPaused ? "play.fill" : "pause.fill"
                                 )
-                                .foregroundStyle(Theme.palette.primaryButtonForeground(for: colorScheme))
+                                .foregroundStyle(Theme.onAccent)
                                 .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.borderedProminent)
@@ -128,7 +128,7 @@ struct SpeakGenerationCard: View {
                             }
                         } label: {
                             Image(systemName: appState.liveStream.isPaused ? "play.fill" : "pause.fill")
-                                .foregroundStyle(Theme.palette.primaryButtonForeground(for: colorScheme))
+                                .foregroundStyle(Theme.onAccent)
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(Theme.accentColor)

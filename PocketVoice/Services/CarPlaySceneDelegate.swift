@@ -1,10 +1,12 @@
 #if canImport(CarPlay)
 import CarPlay
 import Foundation
+import UIKit
 
-/// CarPlay audio template: lists Up Next queue and downloaded library clips for in-car playback.
-/// Requires the CarPlay audio entitlement (com.apple.developer.carplay-audio), which free
-/// sideloading cannot provision — deliberately NOT in PocketVoice.entitlements so the
+/// CarPlay audio template: Continue, Up Next, Library, and book chapters.
+/// Playback always opens the unified live reader. Requires the CarPlay audio
+/// entitlement (com.apple.developer.carplay-audio), which free sideloading
+/// cannot provision — deliberately NOT in PocketVoice.entitlements so the
 /// unsigned/sideload build works cleanly.
 final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate {
     private var interfaceController: CPInterfaceController?
@@ -28,12 +30,34 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
         let appState = AppState.shared
         var sections: [CPListSection] = []
 
+        if let appState {
+            let continueClips = CoverArt.continueClips(from: appState.libraryStore.clips, limit: 8)
+            if !continueClips.isEmpty {
+                let items = continueClips.map { clip -> CPListItem in
+                    let item = CPListItem(
+                        text: clip.displayTitle,
+                        detailText: CoverArt.remainingTimeLabel(for: clip),
+                        image: CoverArt.image(for: clip)
+                    )
+                    item.handler = { [weak self] _, completion in
+                        Task { @MainActor in
+                            AppState.shared?.openLibraryClip(clip)
+                            self?.pushNowPlayingIfNeeded()
+                            completion()
+                        }
+                    }
+                    return item
+                }
+                sections.append(CPListSection(items: items, header: "Continue", sectionIndexTitle: nil))
+            }
+        }
+
         if let appState, !appState.player.queue.isEmpty {
             let queueItems = appState.player.queue.prefix(15).map { queued -> CPListItem in
                 let item = CPListItem(text: queued.title, detailText: queued.subtitle ?? "Up Next")
                 item.handler = { [weak self] _, completion in
                     Task { @MainActor in
-                        AppState.shared?.player.jumpToQueueItem(queued)
+                        AppState.shared?.openQueuedClipInReader(queued)
                         self?.pushNowPlayingIfNeeded()
                         completion()
                     }
@@ -56,24 +80,19 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
                 } else {
                     detail = "\(clip.voiceName) · Stream"
                 }
-                let item = CPListItem(text: clip.displayTitle, detailText: detail)
+                let item = CPListItem(
+                    text: clip.displayTitle,
+                    detailText: detail,
+                    image: CoverArt.image(for: clip)
+                )
                 item.handler = { [weak self] _, completion in
                     Task { @MainActor in
-                        if clip.isDownloaded && !clip.isBook {
-                            appState.player.play(
-                                url: appState.libraryStore.url(for: clip),
-                                key: clip.id.uuidString,
-                                title: clip.displayTitle,
-                                subtitle: clip.voiceName,
-                                startAt: clip.lastPosition,
-                                text: clip.text,
-                                preferredRate: clip.preferredRate,
-                                paragraphTimings: clip.paragraphTimings
-                            )
+                        if clip.isBook, let chapters = clip.chapters, chapters.count > 1 {
+                            self?.pushChapterList(for: clip, chapters: chapters)
                         } else {
                             appState.openLibraryClip(clip)
+                            self?.pushNowPlayingIfNeeded()
                         }
-                        self?.pushNowPlayingIfNeeded()
                         completion()
                     }
                 }
@@ -97,6 +116,29 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
             }
         ]
         interfaceController.setRootTemplate(template, animated: animated, completion: nil)
+    }
+
+    @MainActor
+    private func pushChapterList(for clip: LibraryClip, chapters: [BookChapter]) {
+        guard let interfaceController else { return }
+        let items = chapters.map { chapter -> CPListItem in
+            let item = CPListItem(
+                text: chapter.title,
+                detailText: CoverArt.readingTimeLabel(characterCount: chapter.characterCount)
+            )
+            item.handler = { [weak self] _, completion in
+                Task { @MainActor in
+                    AppState.shared?.openLibraryBook(clip, chapter: chapter.index, autoplay: true)
+                    self?.pushNowPlayingIfNeeded()
+                    completion()
+                }
+            }
+            return item
+        }
+        let template = CPListTemplate(title: clip.displayTitle, sections: [
+            CPListSection(items: items, header: "Chapters", sectionIndexTitle: nil)
+        ])
+        interfaceController.pushTemplate(template, animated: true, completion: nil)
     }
 
     @MainActor

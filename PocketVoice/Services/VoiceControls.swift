@@ -587,7 +587,12 @@ extension TTSEngine {
                 let processed = segmentResult.samples
                 try await Task.detached(priority: .userInitiated) {
                     try processed.withUnsafeBufferPointer { buf in
-                        try rawHandle.write(contentsOf: Data(buffer: buf))
+                        guard let base = buf.baseAddress, buf.count > 0 else { return }
+                        let bytes = Data(
+                            bytes: base,
+                            count: buf.count * MemoryLayout<Float>.stride
+                        )
+                        try rawHandle.write(contentsOf: bytes)
                     }
                 }.value
                 sampleCount += processed.count

@@ -55,9 +55,8 @@ struct CloneView: View {
     private static let testPreviewKey = "clone-ready-test"
 
     private let suggestedScript = """
-    The morning light came through the window as I made a cup of tea. \
-    Outside, the street was quiet, and somewhere in the distance a train \
-    was passing.
+    The morning train arrived early \
+    while the tea was still warm.
     """
 
     private var effectiveWindowDuration: TimeInterval {

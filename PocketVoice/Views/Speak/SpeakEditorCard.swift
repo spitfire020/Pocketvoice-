@@ -231,12 +231,12 @@ struct SpeakURLCard: View {
                     Button(action: onExtract) {
                         if isExtracting {
                             ProgressView()
-                                .tint(Theme.palette.primaryButtonForeground(for: colorScheme))
+                                .tint(Theme.onAccent)
                                 .frame(width: 76, height: Theme.minTouchTarget)
                         } else {
                             Text("Extract")
                                 .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(Theme.palette.primaryButtonForeground(for: colorScheme))
+                                .foregroundStyle(Theme.onAccent)
                                 .frame(width: 76, height: Theme.minTouchTarget)
                         }
                     }
@@ -312,8 +312,8 @@ struct SpeakUndoBanner: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
-        .background(Theme.palette.surface(for: .standard, scheme: colorScheme), in: shape)
-        .overlay(shape.strokeBorder(Theme.hairlineBorder(for: .standard, scheme: colorScheme), lineWidth: 0.75))
+        .background(Theme.surfaceColor, in: shape)
+        .overlay(shape.strokeBorder(Theme.hairline, lineWidth: 0.75))
     }
 }
 

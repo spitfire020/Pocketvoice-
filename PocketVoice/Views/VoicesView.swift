@@ -133,7 +133,7 @@ struct VoicesView: View {
                 Image(systemName: "gearshape")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(Theme.textPrimary)
-                    .frame(width: 40, height: 40)
+                    .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
                     .background(Theme.surfaceColor, in: Circle())
                     .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
                     .contentShape(Circle())

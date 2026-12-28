@@ -360,17 +360,18 @@ struct SpeakView: View {
                     )
                 },
                 onOpenPlayer: {
-                    if !isSpeakPreviewLoaded {
-                        appState.player.play(
-                            url: resolvedGeneratedURL(fallback: generatedURL),
-                            key: activeSpeakPlayerKey,
-                            title: generatedSourceTitle ?? "Generated speech · \(generatedVoiceName)",
-                            subtitle: generatedVoiceName,
-                            text: generatedText,
-                            paragraphTimings: generatedParagraphTimings
+                    appState.player.pause()
+                    appState.openSpeakResultInReader(
+                        text: generatedText,
+                        title: generatedSourceTitle ?? "Generated speech · \(generatedVoiceName)",
+                        settings: LiveReaderSettings(
+                            voice: appState.selectedVoice,
+                            secondVoice: resolvedDialogueVoice,
+                            controls: voiceControls,
+                            expressiveness: appState.engine.expressiveness,
+                            dialogue: dialogueMode
                         )
-                    }
-                    appState.presentPlayer = true
+                    )
                 },
                 onSave: { saveToLibrary(url: generatedURL) }
             )
@@ -617,17 +618,10 @@ struct SpeakView: View {
     }
 
     private func playContinueClip(_ clip: LibraryClip, openPlayer: Bool) {
-        appState.player.play(
-            url: appState.libraryStore.url(for: clip),
-            key: clip.id.uuidString,
-            title: clip.displayTitle,
-            subtitle: clip.voiceName,
-            startAt: clip.lastPosition,
-            text: clip.text,
-            preferredRate: clip.preferredRate,
-            paragraphTimings: clip.paragraphTimings
-        )
-        if openPlayer { appState.presentPlayer = true }
+        appState.openLibraryClip(clip)
+        if !openPlayer {
+            appState.liveReader.pause()
+        }
     }
 
     private func restoreUndoDraft() {
@@ -692,7 +686,7 @@ struct SpeakView: View {
                     VStack(alignment: .leading, spacing: 0) {
                         Text(appState.selectedVoice.name)
                             .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Color.primary)
+                            .foregroundStyle(Theme.textPrimary)
                             .lineLimit(1)
                         Text("\(appState.engine.expressiveness.title) · \(PocketFormatters.speed(appState.player.playbackRate))")
                             .font(.caption2)
@@ -708,8 +702,8 @@ struct SpeakView: View {
                 .padding(.trailing, 12)
                 .padding(.vertical, 6)
                 .frame(minHeight: 44)
-                .background(Theme.palette.surface(for: .standard, scheme: colorScheme), in: shape)
-                .overlay(shape.strokeBorder(Theme.hairlineBorder(for: .standard, scheme: colorScheme), lineWidth: 0.75))
+                .background(Theme.surfaceColor, in: shape)
+                .overlay(shape.strokeBorder(Theme.hairline, lineWidth: 0.75))
             }
             .tint(.primary)
             .accessibilityLabel("Voice: \(appState.selectedVoice.name). Tap to change.")
@@ -732,7 +726,7 @@ struct SpeakView: View {
                 .background(
                     usesVoiceControls
                         ? Theme.adaptiveAccent(for: colorScheme).opacity(colorScheme == .dark ? 0.18 : 0.11)
-                        : Theme.palette.surface(for: .standard, scheme: colorScheme),
+                        : Theme.surfaceColor,
                     in: shape
                 )
                 .overlay(
@@ -1183,7 +1177,7 @@ struct SpeakView: View {
                         )
                         return didStartStream
                     } : nil,
-                    onFrame: wantsStream ? { samples in
+                    onFrame: wantsStream ? { (samples: [Float]) in
                         guard activeGenerationID == runID, didStartStream else { return }
                         appState.liveStream.enqueue(samples: samples)
                     } : nil,

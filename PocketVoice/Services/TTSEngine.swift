@@ -561,7 +561,7 @@ final class TTSEngine {
         onFrame: (([Float]) -> Void)? = nil,
         onParagraphTimings: (([ParagraphTiming]) -> Void)? = nil,
         checkpointID: String? = nil,
-        voiceProvider: (@escaping () -> VoiceProfile)? = nil,
+        voiceProvider: (() -> VoiceProfile)? = nil,
         discardCheckpointOnSuccess: Bool = true
     ) async throws -> (url: URL, fromCache: Bool) {
         try await withInferenceGate {
@@ -585,7 +585,7 @@ final class TTSEngine {
         onFrame: (([Float]) -> Void)? = nil,
         onParagraphTimings: (([ParagraphTiming]) -> Void)? = nil,
         checkpointID: String? = nil,
-        voiceProvider: (@escaping () -> VoiceProfile)? = nil,
+        voiceProvider: (() -> VoiceProfile)? = nil,
         discardCheckpointOnSuccess: Bool = true
     ) async throws -> (url: URL, fromCache: Bool) {
         let trimmed = prepareSpokenText(text, normalize: normalizeText)

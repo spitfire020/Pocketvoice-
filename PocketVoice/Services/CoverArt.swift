@@ -180,15 +180,49 @@ enum CoverArt {
     }
 
     static func homeContinueClip(from clips: [LibraryClip]) -> LibraryClip? {
-        if let inProgress = clips.first(where: { clip in
+        continueClips(from: clips).first
+    }
+
+    /// In-progress titles first, then unread ready titles, for the shared shelf.
+    static func continueClips(from clips: [LibraryClip], limit: Int = 12) -> [LibraryClip] {
+        let inProgress = clips.filter { clip in
             clip.isBook ? clip.isBookInProgress : clip.isClipInProgress
-        }) {
-            return inProgress
         }
-        if let ready = clips.first(where: { !$0.isClipFinished }) {
-            return ready
+        if !inProgress.isEmpty {
+            return Array(inProgress.prefix(limit))
         }
-        return clips.first
+        let ready = clips.filter { !$0.isClipFinished }
+        if !ready.isEmpty {
+            return Array(ready.prefix(limit))
+        }
+        return Array(clips.prefix(limit))
+    }
+
+    /// Remaining listening time for Continue covers and Library tiles.
+    static func remainingTimeLabel(for clip: LibraryClip) -> String {
+        if clip.isBook, let chapters = clip.chapters, !chapters.isEmpty {
+            let index = min(max(0, clip.currentChapterIndex ?? 0), chapters.count - 1)
+            let remainingChapters = chapters.suffix(from: index)
+            let chars = remainingChapters.reduce(0) { $0 + $1.characterCount }
+            let seconds = max(30, Double(max(0, chars)) / 14.0)
+            return remainingMinutesLabel(seconds: seconds)
+        }
+        if let duration = clip.durationSeconds, duration > 0 {
+            let remaining = max(0, duration - clip.lastPosition)
+            return remainingMinutesLabel(seconds: remaining)
+        }
+        let chars = clip.text.count
+        if chars > 0 {
+            return remainingMinutesLabel(seconds: max(30, Double(chars) / 14.0))
+        }
+        return clip.isDownloaded ? "Ready to listen" : "Ready to read"
+    }
+
+    static func remainingMinutesLabel(seconds: Double) -> String {
+        if seconds < 60 { return "Less than a minute left" }
+        let minutes = Int((seconds / 60).rounded())
+        if minutes < 60 { return "\(minutes)m left" }
+        return "\(minutes / 60)h \(minutes % 60)m left"
     }
 
     /// Approximate reading time for chapter rows (~14 characters / second).

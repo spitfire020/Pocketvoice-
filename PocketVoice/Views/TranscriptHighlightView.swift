@@ -14,7 +14,7 @@ struct SentenceSpan: Identifiable, Equatable {
 
 /// Original block structure, preserved from extraction to the reader.
 enum BlockKind: Equatable {
-    case paragraph, heading, listItem, quote
+    case paragraph, heading, listItem, quote, code
 }
 
 /// Persisted reading scale for the full transcript reader.
@@ -110,22 +110,34 @@ enum SentenceTiming {
         var pieces: [(text: String, endsParagraph: Bool, paragraphIndex: Int, kind: BlockKind)] = []
         let paragraphs = normalized.components(separatedBy: "\n")
         var paragraphIndex = 0
+        var inCodeFence = false
         for paragraph in paragraphs {
             var line = paragraph.trimmingCharacters(in: .whitespaces)
             guard !line.isEmpty else { continue }
             // Preserve original structure: markdown-style markers from
             // extraction become block kinds, never spoken/displayed raw.
-            var kind: BlockKind = .paragraph
-            if line.hasPrefix("#") {
+            var kind: BlockKind = inCodeFence ? .code : .paragraph
+            let lowered = line.lowercased()
+            if line.hasPrefix("```") || lowered.hasPrefix("<pre") || lowered.hasPrefix("</pre") {
+                let closing = line.hasPrefix("```") && inCodeFence
+                    || lowered.hasPrefix("</pre")
+                inCodeFence = !closing && (line.hasPrefix("```") || lowered.hasPrefix("<pre"))
+                line = line
+                    .replacingOccurrences(of: "```", with: "")
+                    .replacingOccurrences(of: "<pre>", with: "", options: .caseInsensitive)
+                    .replacingOccurrences(of: "</pre>", with: "", options: .caseInsensitive)
+                    .trimmingCharacters(in: .whitespaces)
+                kind = .code
+            } else if !inCodeFence, line.hasPrefix("#") {
                 let stripped = line.drop(while: { $0 == "#" })
                 if stripped.first?.isWhitespace == true {
                     kind = .heading
                     line = stripped.trimmingCharacters(in: .whitespaces)
                 }
-            } else if line.hasPrefix("• ") || line.hasPrefix("- ") || line.hasPrefix("* ") {
+            } else if !inCodeFence, line.hasPrefix("• ") || line.hasPrefix("- ") || line.hasPrefix("* ") {
                 kind = .listItem
                 line = String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces)
-            } else if line.hasPrefix("> ") {
+            } else if !inCodeFence, line.hasPrefix("> ") {
                 kind = .quote
                 line = String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces)
             }
@@ -479,7 +491,7 @@ struct LiveCaptionTicker: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Theme.palette.surface(for: .standard, scheme: colorScheme), in: shape)
+            .background(Theme.surfaceColor, in: shape)
             .overlay(
                 shape.strokeBorder(
                     isLive
@@ -638,7 +650,7 @@ struct TranscriptHighlightView: View {
                             } label: {
                                 Label("Jump to current", systemImage: "arrow.down.to.line.circle.fill")
                                     .font(.caption.weight(.semibold))
-                                    .foregroundStyle(Theme.palette.primaryButtonForeground(for: colorScheme))
+                                    .foregroundStyle(Theme.onAccent)
                                     .padding(.horizontal, 14)
                                     .padding(.vertical, 8)
                                     .background(Theme.gradient(for: colorScheme), in: Capsule())

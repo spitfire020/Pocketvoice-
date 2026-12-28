@@ -83,6 +83,11 @@
 		A7C1000130A749A8FD887A01 /* GenerationCheckpointStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7C1000230A749A8FD887A02 /* GenerationCheckpointStore.swift */; };
 		A7C1000330A749A8FD887A03 /* GenerationCheckpointTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7C1000430A749A8FD887A04 /* GenerationCheckpointTests.swift */; };
 		CA11000130A749A8FD887A01 /* CoverArt.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA11000230A749A8FD887A02 /* CoverArt.swift */; };
+		DA10000130A749A8FD887B01 /* PaperPalette.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA10000230A749A8FD887B02 /* PaperPalette.swift */; };
+		DA10000330A749A8FD887B03 /* ContinueShelfView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA10000430A749A8FD887B04 /* ContinueShelfView.swift */; };
+		DA10000530A749A8FD887B05 /* DesignAuditTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA10000630A749A8FD887B06 /* DesignAuditTests.swift */; };
+		DA10000730A749A8FD887B07 /* PaperPalette.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA10000230A749A8FD887B02 /* PaperPalette.swift */; };
+		DA10000830A749A8FD887B08 /* PaperPalette.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA10000230A749A8FD887B02 /* PaperPalette.swift */; };
 		CA11000330A749A8FD887A03 /* UIUXOverhaulTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA11000430A749A8FD887A04 /* UIUXOverhaulTests.swift */; };
 		CA11000530A749A8FD887A05 /* OpenDyslexic-Regular.otf in Resources */ = {isa = PBXBuildFile; fileRef = CA11000630A749A8FD887A06 /* OpenDyslexic-Regular.otf */; };
 /* End PBXBuildFile section */
@@ -201,6 +206,9 @@
 		CC30000230A749A8FD887922 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		F1A0000230A749A8FD887902 /* ImportCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImportCoordinator.swift; sourceTree = "<group>"; };
 		CA11000230A749A8FD887A02 /* CoverArt.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoverArt.swift; sourceTree = "<group>"; };
+		DA10000230A749A8FD887B02 /* PaperPalette.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PaperPalette.swift; sourceTree = "<group>"; };
+		DA10000430A749A8FD887B04 /* ContinueShelfView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContinueShelfView.swift; sourceTree = "<group>"; };
+		DA10000630A749A8FD887B06 /* DesignAuditTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesignAuditTests.swift; sourceTree = "<group>"; };
 		CA11000430A749A8FD887A04 /* UIUXOverhaulTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UIUXOverhaulTests.swift; sourceTree = "<group>"; };
 		CA11000630A749A8FD887A06 /* OpenDyslexic-Regular.otf */ = {isa = PBXFileReference; lastKnownFileType = file; name = "OpenDyslexic-Regular.otf"; path = "Resources/Fonts/OpenDyslexic-Regular.otf"; sourceTree = "<group>"; };
 		F1A0000430A749A8FD887904 /* ImportHostModifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImportHostModifier.swift; sourceTree = "<group>"; };
@@ -292,6 +300,7 @@
 				F1A0000230A749A8FD887902 /* ImportCoordinator.swift */,
 				A7C1000230A749A8FD887A02 /* GenerationCheckpointStore.swift */,
 				CA11000230A749A8FD887A02 /* CoverArt.swift */,
+				DA10000230A749A8FD887B02 /* PaperPalette.swift */,
 			);
 			path = Services;
 			sourceTree = "<group>";
@@ -312,6 +321,7 @@
 				6E73F7EFAA21622E629FD050 /* PhraseBoardView.swift */,
 				BB20000430A749A8FD887914 /* TranscriptHighlightView.swift */,
 				CC10000430A749A8FD887963 /* LiveReaderView.swift */,
+				DA10000430A749A8FD887B04 /* ContinueShelfView.swift */,
 			);
 			path = Views;
 			sourceTree = "<group>";
@@ -387,6 +397,7 @@
 				C5A0000230A749A8FD8879A2 /* AuditImprovementsTests.swift */,
 				A7C1000430A749A8FD887A04 /* GenerationCheckpointTests.swift */,
 				CA11000430A749A8FD887A04 /* UIUXOverhaulTests.swift */,
+				DA10000630A749A8FD887B06 /* DesignAuditTests.swift */,
 			);
 			path = PocketVoiceTests;
 			sourceTree = "<group>";
@@ -627,6 +638,8 @@
 				EE70000130A749A8FD8879B1 /* ReaderSupport.swift in Sources */,
 				A7C1000130A749A8FD887A01 /* GenerationCheckpointStore.swift in Sources */,
 				CA11000130A749A8FD887A01 /* CoverArt.swift in Sources */,
+				DA10000130A749A8FD887B01 /* PaperPalette.swift in Sources */,
+				DA10000330A749A8FD887B03 /* ContinueShelfView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -637,6 +650,7 @@
 				B970088EEAF0BD22E61B301F /* ShareViewController.swift in Sources */,
 				EE60000530A749A8FD8879A5 /* AppGroupResolver.swift in Sources */,
 				C2A0000330A749A8FD8879D3 /* ClipboardShare.swift in Sources */,
+				DA10000830A749A8FD887B08 /* PaperPalette.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -647,6 +661,7 @@
 				344267B4638424F95AA2BBB9 /* PocketVoiceWidgets.swift in Sources */,
 				18FF9740D0446DE3E5D3A644 /* NowPlayingAttributes.swift in Sources */,
 				EE60000230A749A8FD8879A2 /* AppGroupResolver.swift in Sources */,
+				DA10000730A749A8FD887B07 /* PaperPalette.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -666,6 +681,7 @@
 				C5A0000130A749A8FD8879A1 /* AuditImprovementsTests.swift in Sources */,
 				A7C1000330A749A8FD887A03 /* GenerationCheckpointTests.swift in Sources */,
 				CA11000330A749A8FD887A03 /* UIUXOverhaulTests.swift in Sources */,
+				DA10000530A749A8FD887B05 /* DesignAuditTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

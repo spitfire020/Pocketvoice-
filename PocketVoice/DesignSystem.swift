@@ -5,10 +5,10 @@ import UIKit
 // MARK: - PocketVoice design system
 //
 // Paper Reader: one system for every screen, light and dark.
-//   Light: cream #FAF6EF · card #FFFFFF · ink #1C1917 · muted #78716C
+//   Light: cream #FAF6EF · card #FFFFFF · ink #1C1917 · muted #6B645E
 //          amber #D97706 · highlight #FDE68A
 //   Dark:  charcoal #171512 · card #221F1B · cream #F5EFE6
-//          muted #A8A29E · amber #F59E0B · highlight #92400E
+//          muted #A8A29E · amber #F59E0B · highlight warm amber wash
 // Amber is the only accent (interactive / playing). SF Pro for UI,
 // New York (`.serif`) for titles and the reader. 20pt margins, 20pt
 // card radius, hairline borders. Tokens are dynamic colours, so every
@@ -155,18 +155,48 @@ enum Theme {
                            alpha: traits.userInterfaceStyle == .dark ? darkAlpha : lightAlpha)
         })
     }
-    static let backgroundColor = dynamic(light: (250, 246, 239), dark: (23, 21, 18))   // #FAF6EF / #171512
-    static let surfaceColor = dynamic(light: (255, 255, 255), dark: (34, 31, 27))       // #FFFFFF / #221F1B
-    static let elevatedColor = dynamic(light: (243, 237, 226), dark: (42, 38, 33))
-    static let accentColor = dynamic(light: (217, 119, 6), dark: (245, 158, 11))        // #D97706 / #F59E0B
-    static let highlightColor = dynamic(light: (253, 230, 138), dark: (120, 76, 20))    // #FDE68A / warm amber wash
+    static let backgroundColor = dynamic(
+        light: (PaperPalette.canvasLight.r, PaperPalette.canvasLight.g, PaperPalette.canvasLight.b),
+        dark: (PaperPalette.canvasDark.r, PaperPalette.canvasDark.g, PaperPalette.canvasDark.b)
+    )   // #FAF6EF / #171512
+    static let surfaceColor = dynamic(
+        light: (PaperPalette.cardLight.r, PaperPalette.cardLight.g, PaperPalette.cardLight.b),
+        dark: (PaperPalette.cardDark.r, PaperPalette.cardDark.g, PaperPalette.cardDark.b)
+    )       // #FFFFFF / #221F1B
+    static let elevatedColor = dynamic(
+        light: (PaperPalette.elevatedLight.r, PaperPalette.elevatedLight.g, PaperPalette.elevatedLight.b),
+        dark: (PaperPalette.elevatedDark.r, PaperPalette.elevatedDark.g, PaperPalette.elevatedDark.b)
+    )
+    static let accentColor = dynamic(
+        light: (PaperPalette.amberLight.r, PaperPalette.amberLight.g, PaperPalette.amberLight.b),
+        dark: (PaperPalette.amberDark.r, PaperPalette.amberDark.g, PaperPalette.amberDark.b)
+    )        // #D97706 / #F59E0B
+    static let highlightColor = dynamic(
+        light: (PaperPalette.highlightLight.r, PaperPalette.highlightLight.g, PaperPalette.highlightLight.b),
+        dark: (PaperPalette.highlightDark.r, PaperPalette.highlightDark.g, PaperPalette.highlightDark.b)
+    )    // #FDE68A / warm amber wash
     static let onAccent = dynamic(light: (28, 25, 23), dark: (23, 21, 18))
-    static let textPrimary = dynamic(light: (28, 25, 23), dark: (245, 239, 230))        // #1C1917 / #F5EFE6
-    static let textSecondary = dynamic(light: (107, 100, 94), dark: (168, 162, 158))
-    static let textHint = dynamic(light: (107, 100, 94), dark: (168, 162, 158))
+    static let textPrimary = dynamic(
+        light: (PaperPalette.inkLight.r, PaperPalette.inkLight.g, PaperPalette.inkLight.b),
+        dark: (PaperPalette.inkDark.r, PaperPalette.inkDark.g, PaperPalette.inkDark.b)
+    )        // #1C1917 / #F5EFE6
+    static let textSecondary = dynamic(
+        light: (PaperPalette.mutedLight.r, PaperPalette.mutedLight.g, PaperPalette.mutedLight.b),
+        dark: (PaperPalette.mutedDark.r, PaperPalette.mutedDark.g, PaperPalette.mutedDark.b)
+    )
+    static let textHint = dynamic(
+        light: (PaperPalette.mutedLight.r, PaperPalette.mutedLight.g, PaperPalette.mutedLight.b),
+        dark: (PaperPalette.mutedDark.r, PaperPalette.mutedDark.g, PaperPalette.mutedDark.b)
+    )
     /// Amber dark enough for small text on cream (bright amber is ~3:1).
-    static let accentText = dynamic(light: (154, 52, 18), dark: (245, 158, 11))
-    static let recordColor = dynamic(light: (185, 65, 18), dark: (224, 108, 48))
+    static let accentText = dynamic(
+        light: (PaperPalette.accentTextLight.r, PaperPalette.accentTextLight.g, PaperPalette.accentTextLight.b),
+        dark: (PaperPalette.amberDark.r, PaperPalette.amberDark.g, PaperPalette.amberDark.b)
+    )
+    static let recordColor = dynamic(
+        light: (PaperPalette.recordLight.r, PaperPalette.recordLight.g, PaperPalette.recordLight.b),
+        dark: (PaperPalette.recordDark.r, PaperPalette.recordDark.g, PaperPalette.recordDark.b)
+    )
     static let hairline = dynamic(light: (28, 25, 23), dark: (245, 239, 230),
                                   lightAlpha: 0.10, darkAlpha: 0.10)
     /// Fixed cream for text sitting on book-cloth cover tiles (both modes).

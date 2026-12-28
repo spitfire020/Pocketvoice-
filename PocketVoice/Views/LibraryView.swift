@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 /// Saved clips for offline listening: Continue hero, bookshelf grid,
@@ -138,7 +139,7 @@ struct LibraryView: View {
                             } label: {
                                 Image(systemName: "plus")
                                     .font(.body.weight(.semibold))
-                                    .foregroundStyle(Theme.palette.primaryButtonForeground(for: colorScheme))
+                                    .foregroundStyle(Theme.onAccent)
                                     .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
                                     .background(Theme.accentColor, in: Circle())
                                     .contentShape(Circle())
@@ -337,6 +338,11 @@ struct LibraryView: View {
             }
             .onAppear { consumePendingFilter() }
             .onChange(of: appState.pendingLibraryFilter) { _, _ in consumePendingFilter() }
+            .onChange(of: appState.libraryStore.downloadProgress?.clipID) { previous, current in
+                if previous != nil && current == nil {
+                    UINotificationFeedbackGenerator().notificationOccurred(.success)
+                }
+            }
             .onAppear {
                 hasSavedDraft = SpeakDraftStore().load() != nil
             }
@@ -920,35 +926,8 @@ struct LibraryView: View {
     }
 
     private var continueShelf: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("CONTINUE")
-                .font(.caption2.weight(.bold)).tracking(1.1)
-                .foregroundStyle(Theme.textSecondary)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 12) {
-                    ForEach(continueClips.prefix(12)) { clip in
-                        Button { openClip(clip) } label: {
-                            VStack(alignment: .leading, spacing: 6) {
-                                coverTile(clip, width: 92, height: 122)
-                                Text(clip.displayTitle)
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(Theme.textPrimary)
-                                    .lineLimit(2)
-                                    .frame(width: 92, alignment: .leading)
-                                if let author = clip.author, !author.isEmpty {
-                                    Text(author)
-                                        .font(.caption2)
-                                        .foregroundStyle(Theme.textSecondary)
-                                        .lineLimit(1)
-                                        .frame(width: 92, alignment: .leading)
-                                }
-                            }
-                        }
-                        .buttonStyle(PressableButtonStyle())
-                        .accessibilityLabel("Continue \(clip.displayTitle)")
-                    }
-                }
-            }
+        ContinueShelfView(clips: Array(continueClips.prefix(12))) { clip in
+            openClip(clip)
         }
     }
 
@@ -967,19 +946,26 @@ struct LibraryView: View {
                             coverTile(clip, width: geo.size.width, height: 122)
                         }
                         .frame(height: 122)
-                        HStack(spacing: 4) {
-                            if clip.isFavourite {
-                                Image(systemName: "heart.fill")
-                                    .font(.caption2.weight(.bold))
-                                    .foregroundStyle(Theme.accentText)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(clip.displayTitle)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Theme.textPrimary)
+                                .lineLimit(2)
+                            HStack(spacing: 4) {
+                                if clip.isFavourite {
+                                    Image(systemName: "heart.fill")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(Theme.accentText)
+                                }
+                                Text(downloadProgress?.clipID == clip.id
+                                     ? downloadStatusText(for: clip) ?? "\(downloadProgress?.percent ?? 0)%"
+                                     : (clip.author?.isEmpty == false ? clip.author! : shortDur))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(Theme.textSecondary)
+                                    .lineLimit(1)
                             }
-                            Text(downloadProgress?.clipID == clip.id
-                                 ? "\(downloadProgress?.percent ?? 0)%"
-                                 : shortDur)
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(Theme.textSecondary)
-                                .lineLimit(1)
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .frame(maxWidth: .infinity)
                     .contentShape(Rectangle())
@@ -1046,27 +1032,13 @@ struct LibraryView: View {
     }
 
     private func playAll(_ clips: [LibraryClip]) {
-        let clips = clips.filter { !$0.isBook }
+        let clips = clips.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         guard !clips.isEmpty else { return }
         errorMessage = nil
-        // Play-all always starts at the beginning of the first playable
-        // clip; tapping a clip still resumes from its saved position.
-        // Missing/corrupt files are skipped, never stalled on.
-        let result = appState.player.playQueue(clips.map(queueItem(for:)))
-        let playable = clips.count - result.skipped
-        if result.started {
-            noticeMessage = playable == 1
-                ? "Playing 1 clip."
-                : "Playing \(playable) clips in order."
-            if result.skipped > 0 {
-                noticeMessage = (noticeMessage ?? "")
-                    + " Skipped \(result.skipped) unreadable \(result.skipped == 1 ? "clip" : "clips")."
-            }
-        } else {
-            noticeMessage = nil
-            errorMessage = appState.player.errorMessage
-                ?? "None of these clips could be played."
-        }
+        appState.playAllInReader(clips)
+        noticeMessage = clips.count == 1
+            ? "Playing 1 clip."
+            : "Playing \(clips.count) clips in order."
     }
 
     private func queueAll(_ clips: [LibraryClip]) {
@@ -1095,8 +1067,9 @@ struct LibraryView: View {
 
     private func clipRow(_ clip: LibraryClip, accent: Color) -> some View {
         let url = appState.libraryStore.url(for: clip)
-        let isCurrent = appState.player.playingKey == clip.id.uuidString
-        let isPlayingThis = isCurrent && appState.player.isPlaying
+        let isCurrent = appState.liveReaderClipID == clip.id
+            || appState.player.playingKey == clip.id.uuidString
+        let isPlayingThis = isCurrent && (appState.liveReader.isPlaying || appState.player.isPlaying)
         let isConverting = appState.libraryStore.convertingIDs.contains(clip.id)
         let isRegenerating = regeneratingID == clip.id
         let isBusy = isConverting || isRegenerating
@@ -1137,21 +1110,9 @@ struct LibraryView: View {
 
         return HStack(spacing: 12) {
             Button {
-                if clip.isBook {
-                    openClip(clip)
-                } else if clip.isDownloaded {
+                if clip.isBook || clip.isDownloaded || !clip.text.isEmpty {
                     guard !isConverting else { return }
-                    appState.player.toggle(
-                        url: url,
-                        key: clip.id.uuidString,
-                        title: clip.displayTitle,
-                        subtitle: clip.voiceName,
-                        startAt: clip.lastPosition,
-                        text: clip.text,
-                        preferredRate: clip.preferredRate,
-                        paragraphTimings: clip.paragraphTimings
-                    )
-                    Task { await fillDurationIfNeeded(clip) }
+                    openClip(clip)
                 } else {
                     Task { await regenerate(clip) }
                 }
@@ -1232,9 +1193,7 @@ struct LibraryView: View {
             .accessibilityLabel(clip.isDownloaded
                 ? "\(clip.displayTitle), \(clipMeta(clip))"
                 : "\(clip.displayTitle), \(clip.durationSeconds == nil ? "ready to read" : "not downloaded")")
-            .accessibilityHint(clip.isDownloaded
-                ? "Opens the full player"
-                : "Opens the live reader to listen right away")
+            .accessibilityHint("Opens the reader")
 
             if clip.isFavourite {
                 Image(systemName: "heart.fill")

@@ -40,7 +40,6 @@ struct ContentView: View {
                     lastNonSettingsTab = tab
                 }
             }
-            .sheet(isPresented: playerPresentationBinding) { playerSheetContent }
             .sheet(isPresented: settingsPresentationBinding) { settingsSheetContent }
             // One cover only: two fullScreenCover modifiers on the same
             // view conflict in SwiftUI presentation. Onboarding and the
@@ -71,13 +70,6 @@ struct ContentView: View {
     // type-checks as its own expression instead of one long modifier
     // chain (the inline `Binding(get:set:)` closures plus cover content
     // in a single chain are a classic type-checker timeout / exit 65).
-
-    private var playerPresentationBinding: Binding<Bool> {
-        Binding(
-            get: { appState.presentPlayer },
-            set: { appState.presentPlayer = $0 }
-        )
-    }
 
     private var settingsPresentationBinding: Binding<Bool> {
         Binding(
@@ -121,12 +113,6 @@ struct ContentView: View {
         )
     }
 
-    private var playerSheetContent: some View {
-        PlayerView()
-            .environment(appState)
-            .presentationBackground(Theme.backgroundColor)
-    }
-
     private var settingsSheetContent: some View {
         AboutView(isSheet: true)
             .environment(appState)
@@ -157,8 +143,11 @@ struct ContentView: View {
     }
 
     private var onboardingCoverContent: some View {
-        OnboardingView {
+        OnboardingView { openSample in
             hasSeenOnboarding = true
+            if openSample {
+                appState.openOnboardingSampleReader()
+            }
             appState.importCoordinator.flushPendingAfterOnboarding()
         }
         .environment(appState)
@@ -508,27 +497,30 @@ struct FloatingTabBar: View {
         HStack(spacing: 2) {
             ForEach(items) { item in
                 let selected = isSelected(item.tab)
-                Button {
-                    appState.selectedTab = item.tab
-                } label: {
-                    VStack(spacing: 3) {
-                        Image(systemName: item.icon)
-                            .font(.system(size: 21, weight: selected ? .semibold : .regular))
-                        Text(item.title)
-                            .font(.caption2.weight(selected ? .semibold : .regular))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                        Capsule().fill(selected ? Theme.accentColor : Color.clear)
-                            .frame(width: 18, height: 2.5)
-                    }
-                    .foregroundStyle(selected ? Theme.textPrimary : Theme.textSecondary)
-                    .frame(maxWidth: .infinity)
-                    .frame(minHeight: 56)
-                    .contentShape(Rectangle())
+            Button {
+                if appState.selectedTab != item.tab {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(item.title)
-                .accessibilityAddTraits(selected ? [.isSelected] : [])
+                appState.selectedTab = item.tab
+            } label: {
+                VStack(spacing: 3) {
+                    Image(systemName: item.icon)
+                        .font(.system(size: 21, weight: selected ? .semibold : .regular))
+                    Text(item.title)
+                        .font(.caption2.weight(selected ? .semibold : .regular))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                    Capsule().fill(selected ? Theme.accentColor : Color.clear)
+                        .frame(width: 18, height: 2.5)
+                }
+                .foregroundStyle(selected ? Theme.textPrimary : Theme.textSecondary)
+                .frame(maxWidth: .infinity)
+                .frame(minHeight: 56)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(item.title)
+            .accessibilityAddTraits(selected ? [.isSelected] : [])
             }
         }
         .padding(6)
@@ -563,6 +555,10 @@ struct HomeView: View {
 
     private var continueClip: LibraryClip? {
         CoverArt.homeContinueClip(from: appState.libraryStore.clips)
+    }
+
+    private var continueShelfClips: [LibraryClip] {
+        CoverArt.continueClips(from: appState.libraryStore.clips)
     }
 
     private var continueHeroCover: UIImage? {
@@ -615,7 +611,7 @@ struct HomeView: View {
                         homeHeader
                         ModelStatusView()
                         if hasContinueSource {
-                            continueListeningHero
+                            continueShelf
                             quickAddCard(isHero: false)
                         } else {
                             quickAddCard(isHero: true)
@@ -681,7 +677,7 @@ struct HomeView: View {
                 Image(systemName: "gearshape")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(Theme.textPrimary)
-                    .frame(width: 40, height: 40)
+                    .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
                     .background(Theme.surfaceColor, in: Circle())
                     .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
                     .contentShape(Circle())
@@ -712,7 +708,18 @@ struct HomeView: View {
         .accessibilityLabel("Voices, current narrator \(appState.selectedVoice.name)")
     }
 
-    // MARK: - Continue Listening Hero
+    // MARK: - Continue shelf
+
+    @ViewBuilder
+    private var continueShelf: some View {
+        if !continueShelfClips.isEmpty {
+            ContinueShelfView(clips: continueShelfClips) { clip in
+                openClip(clip)
+            }
+        } else {
+            continueListeningHero
+        }
+    }
 
     @ViewBuilder
     private var continueListeningHero: some View {
@@ -867,8 +874,7 @@ struct HomeView: View {
             ForEach(appState.player.queue.prefix(3)) { item in
                 HStack(spacing: 10) {
                     Button {
-                        appState.player.jumpToQueueItem(item)
-                        appState.presentPlayer = true
+                        appState.openQueuedClipInReader(item)
                     } label: {
                         VStack(alignment: .leading, spacing: 1) {
                             Text(item.title)
@@ -931,9 +937,12 @@ struct HomeView: View {
                     }
                 }
             } else {
-                VStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Quick Add")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
                     quickLinkFieldRow(isEmpty: isEmpty, heroStyle: false)
-                    quickActionsRow(verticalTiles: false)
+                    quickActionsRow(verticalTiles: true)
                 }
             }
         }
@@ -983,10 +992,6 @@ struct HomeView: View {
             }
             quickActionButton("Feed", icon: "dot.radiowaves.up.forward", vertical: verticalTiles) {
                 appState.importCoordinator.request(.feed(initialURL: nil))
-            }
-            quickActionButton("Clone", icon: "waveform.badge.plus", vertical: verticalTiles) {
-                appState.pendingCloneUpload = true
-                appState.selectedTab = .clone
             }
         }
     }
@@ -1048,26 +1053,38 @@ struct HomeView: View {
             }
             LazyVGrid(columns: columns, spacing: 10) {
                 ForEach(recentClips.prefix(3)) { clip in
-                    let dur: String? = clip.durationSeconds.flatMap { d in
-                        d >= 60 ? "\(Int((d / 60).rounded()))m" : (d > 0 ? "\(Int(d.rounded()))s" : nil)
-                    }
                     let frac: Double? = clip.durationSeconds.flatMap { d in
                         d > 0 ? min(1, max(0, clip.lastPosition / d)) : nil
                     }
                     Button { openClip(clip) } label: {
-                        GeometryReader { geo in
-                            BookCoverArtwork(
-                                title: clip.displayTitle,
-                                badge: BookCoverArtwork.sourceBadge(sourceURL: clip.sourceURL, isDownloaded: clip.isDownloaded),
-                                durationLabel: dur,
-                                width: geo.size.width,
-                                height: 112,
-                                cornerRadius: 12,
-                                progress: frac,
-                                image: CoverArt.image(for: clip)
-                            )
+                        VStack(alignment: .leading, spacing: 6) {
+                            GeometryReader { geo in
+                                BookCoverArtwork(
+                                    title: clip.displayTitle,
+                                    badge: BookCoverArtwork.sourceBadge(sourceURL: clip.sourceURL, isDownloaded: clip.isDownloaded),
+                                    width: geo.size.width,
+                                    height: 144,
+                                    cornerRadius: 12,
+                                    progress: frac,
+                                    image: CoverArt.image(for: clip)
+                                )
+                            }
+                            .frame(height: 144)
+                            Text(clip.displayTitle)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Theme.textPrimary)
+                                .lineLimit(2)
+                            if let author = clip.author, !author.isEmpty {
+                                Text(author)
+                                    .font(.caption2)
+                                    .foregroundStyle(Theme.textSecondary)
+                                    .lineLimit(1)
+                            }
+                            Text(CoverArt.remainingTimeLabel(for: clip))
+                                .font(.caption2)
+                                .foregroundStyle(Theme.textSecondary)
+                                .lineLimit(1)
                         }
-                        .frame(height: 112)
                     }
                     .buttonStyle(PressableButtonStyle())
                     .accessibilityLabel("\(clip.displayTitle), \(clip.voiceName)")
@@ -1478,7 +1495,7 @@ struct StatsView: View {
 /// Pick your narrator & offline model download.
 struct OnboardingView: View {
     @Environment(AppState.self) private var appState
-    var onFinish: () -> Void
+    var onFinish: (_ openSample: Bool) -> Void
     @State private var page = 0
     @State private var downloadStartedAt: Date?
     @State private var downloadStartProgress: Double = 0
@@ -1514,6 +1531,11 @@ struct OnboardingView: View {
                 downloadStartProgress = newValue
             }
             if newValue == nil { downloadStartedAt = nil }
+        }
+        .onAppear {
+            if !appState.engine.isReady {
+                Task { await appState.engine.prepare() }
+            }
         }
         .onDisappear {
             stopOnboardingSample()
@@ -1562,7 +1584,7 @@ struct OnboardingView: View {
                 AppearanceToggleButton()
                 Button("Skip") {
                     stopOnboardingSample()
-                    onFinish()
+                    onFinish(false)
                 }
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(Theme.textSecondary)
@@ -1594,15 +1616,15 @@ struct OnboardingView: View {
                 sampleCard
 
                 VStack(alignment: .leading, spacing: 14) {
-                    promiseRow(icon: "lock.shield.fill",
-                               title: "100% on-device & private",
-                               detail: "No account, no cloud uploads, works completely offline.")
-                    promiseRow(icon: "book.pages.fill",
-                               title: "Karaoke book-page reader",
-                               detail: "Follow every sentence on warm paper or listen eyes-free.")
-                    promiseRow(icon: "waveform.badge.plus",
-                               title: "Clone any voice in 10 seconds",
-                               detail: "Record aloud or upload any audio or video clip.")
+                    promiseRow(icon: "book.closed",
+                               title: "Import books & articles",
+                               detail: "Save from anywhere. Read without distractions.")
+                    promiseRow(icon: "waveform",
+                               title: "Natural offline voices",
+                               detail: "Realistic voices that work beautifully offline.")
+                    promiseRow(icon: "lock.shield",
+                               title: "Private on-device cloning",
+                               detail: "Clone your voice privately. Your data stays yours.")
                 }
                 .padding(.horizontal, 2)
                 Spacer(minLength: 8)
@@ -1752,7 +1774,7 @@ struct OnboardingView: View {
                     withAnimation { page += 1 }
                 } else {
                     stopOnboardingSample()
-                    onFinish()
+                    onFinish(true)
                 }
             } label: {
                 HStack(spacing: 8) {
@@ -1837,7 +1859,7 @@ struct OnboardingView: View {
                         )
                 }
 
-                Text("“Follow every sentence on warm paper, or close your eyes and listen.”")
+                Text("“The mind that comes to rest grows still, like a quiet shore.”")
                     .font(.system(.callout, design: .serif).italic())
                     .foregroundStyle(Theme.textPrimary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1920,7 +1942,8 @@ struct OnboardingView: View {
             return
         }
         if !appState.engine.isReady {
-            showSampleDownloadConfirm = true
+            Task { await appState.engine.prepare() }
+            startSampleSynthesis()
             return
         }
         startSampleSynthesis()
