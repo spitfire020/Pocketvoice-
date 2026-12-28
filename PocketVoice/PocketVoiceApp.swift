@@ -834,11 +834,11 @@ final class AppState {
             : 0.0
         let wasPlaying = player.isPlaying
         let rate = max(0.5, min(2.0, Double(player.playbackRate)))
-        let approxSentences = max(
-            1,
-            rawText.components(separatedBy: CharacterSet(charactersIn: ".!?;\n"))
-                .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-                .count
+        let exactSentences = LiveReaderPlayer.sentences(for: rawText)
+        let exactResumeSentence = LiveReaderPlayer.sentenceIndex(
+            forAudioFraction: fraction,
+            in: exactSentences,
+            paragraphTimings: currentClip?.paragraphTimings
         )
         player.pause()
         presentPlayer = false
@@ -857,7 +857,7 @@ final class AppState {
             dialogue: false
         )
         onSaveLiveReader = nil
-        liveReaderResumeSentence = max(0, Int((fraction * Double(approxSentences - 1)).rounded()))
+        liveReaderResumeSentence = exactResumeSentence
         liveReaderResumePaused = !wasPlaying
         presentLiveReader = true
     }

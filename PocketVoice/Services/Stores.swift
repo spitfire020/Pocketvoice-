@@ -724,6 +724,21 @@ final class LibraryStore {
         return false
     }
 
+    /// Exact clip lookup by UUID (eliminates fragile title/text matching).
+    func clip(withID id: UUID?) -> LibraryClip? {
+        guard let id else { return nil }
+        return clips.first(where: { $0.id == id })
+    }
+
+    /// Returns the saved offline audio URL for a book chapter if it exists on disk.
+    func savedChapterAudioURL(clipID: UUID, chapterIndex: Int) -> URL? {
+        let wav = AppDirectories.chapterAudioURL(clipID: clipID, index: chapterIndex, ext: "wav", under: libraryRoot)
+        if FileManager.default.fileExists(atPath: wav.path) { return wav }
+        let m4a = AppDirectories.chapterAudioURL(clipID: clipID, index: chapterIndex, ext: "m4a", under: libraryRoot)
+        if FileManager.default.fileExists(atPath: m4a.path) { return m4a }
+        return nil
+    }
+
     /// Reads one chapter's UTF-8 text from disk.
     func chapterText(clipID: UUID, chapterIndex: Int) throws -> String {
         let url = AppDirectories.chapterTextURL(clipID: clipID, index: chapterIndex, under: libraryRoot)
