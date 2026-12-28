@@ -107,6 +107,12 @@ final class AppState {
         let loadedText = (try? libraryStore.chapterText(clipID: clip.id, chapterIndex: targetIndex)) ?? ""
         let resolved = resolveVoice(for: clip)
         let resolvedRate = resolveRate(for: clip)
+        if let rawLang = clip.preferredLanguageRaw,
+           let targetLang = SpeechLanguage(rawValue: rawLang),
+           targetLang != engine.language,
+           engine.isLanguageCached(targetLang) {
+            Task { await engine.setLanguage(targetLang, autoPrepare: false) }
+        }
         let second = PresetVoices.all.first { $0.presetID != resolved.voice.presetID }
             ?? PresetVoices.defaultVoice
         openLiveReader(
@@ -413,6 +419,12 @@ final class AppState {
         }
         let resolved = resolveVoice(for: clip)
         let resolvedRate = resolveRate(for: clip)
+        if let rawLang = clip.preferredLanguageRaw,
+           let targetLang = SpeechLanguage(rawValue: rawLang),
+           targetLang != engine.language,
+           engine.isLanguageCached(targetLang) {
+            Task { await engine.setLanguage(targetLang, autoPrepare: false) }
+        }
         let second = PresetVoices.all.first { $0.presetID != resolved.voice.presetID }
             ?? PresetVoices.defaultVoice
         let resumeSentence: Int = {

@@ -7,6 +7,19 @@ import os
 import UIKit
 #endif
 
+fileprivate extension SpeechLanguage {
+    var fluidLanguage: PocketTtsLanguage {
+        switch self {
+        case .english: return .english
+        case .french: return .french24L
+        case .german: return .german
+        case .italian: return .italian
+        case .portuguese: return .portuguese
+        case .spanish: return .spanish
+        }
+    }
+}
+
 /// Adapter around FluidAudio's Pocket TTS manager.
 ///
 /// This is the ONLY file that talks to FluidAudio, so if the upstream API
@@ -107,6 +120,8 @@ final class TTSEngine {
     private(set) var downloadProgress: Double?
     private(set) var downloadPhaseText: String = "Preparing download…"
     private(set) var precision: ModelPrecision
+    private(set) var language: SpeechLanguage
+    private(set) var downloadedLanguages: Set<SpeechLanguage> = []
     var expressiveness: Expressiveness {
         didSet { UserDefaults.standard.set(expressiveness.rawValue, forKey: Self.expressivenessDefaultsKey) }
     }
@@ -134,14 +149,17 @@ final class TTSEngine {
     private static let compatDefaultsKey = "useCompatibilityComputeUnits"
 
     var isReady: Bool { modelState == .ready }
-    var isCachedOnDisk: Bool { Self.isModelCached(for: precision) }
+    var isCachedOnDisk: Bool { Self.isModelCached(for: precision, language: language) }
 
     init() {
         precision = .full
         UserDefaults.standard.set(ModelPrecision.full.rawValue, forKey: Self.precisionDefaultsKey)
+        let savedLang = UserDefaults.standard.string(forKey: SpeechLanguage.defaultsKey)
+        language = savedLang.flatMap(SpeechLanguage.init(rawValue:)) ?? .english
         let savedExp = UserDefaults.standard.string(forKey: Self.expressivenessDefaultsKey)
         expressiveness = savedExp.flatMap(Expressiveness.init(rawValue:)) ?? .natural
         useCompatibilityComputeUnits = UserDefaults.standard.bool(forKey: Self.compatDefaultsKey)
+        refreshDownloadedLanguages()
         #if canImport(UIKit)
         memoryWarningObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main
@@ -218,15 +236,83 @@ final class TTSEngine {
         await prepare()
     }
 
-    private static func isModelCached(for precision: ModelPrecision) -> Bool {
-        guard let rootPath = UserDefaults.standard.string(forKey: "cachedModelRoot_\(precision.rawValue)") else {
+    private static func cacheRootKey(for precision: ModelPrecision, language: SpeechLanguage) -> String {
+        language == .english
+            ? "cachedModelRoot_\(precision.rawValue)"
+            : "cachedModelRoot_\(precision.rawValue)_\(language.rawValue)"
+    }
+
+    private static func isModelCached(for precision: ModelPrecision, language: SpeechLanguage) -> Bool {
+        guard let rootPath = UserDefaults.standard.string(forKey: cacheRootKey(for: precision, language: language)) else {
             return false
         }
         let marker = precision == .compact ? "flowlm_stepv2.mlmodelc" : "flowlm_step.mlmodelc"
         return FileManager.default.fileExists(atPath: URL(fileURLWithPath: rootPath).appendingPathComponent(marker).path)
     }
 
-    /// Downloads (first launch) and loads the English Pocket TTS model.
+    func isLanguageCached(_ lang: SpeechLanguage) -> Bool {
+        Self.isModelCached(for: precision, language: lang)
+    }
+
+    private func refreshDownloadedLanguages() {
+        var found: Set<SpeechLanguage> = []
+        for lang in SpeechLanguage.allCases where Self.isModelCached(for: precision, language: lang) {
+            found.insert(lang)
+        }
+        downloadedLanguages = found
+    }
+
+    /// Switches the active speech language pack and optionally loads/downloads it immediately.
+    func setLanguage(_ newLanguage: SpeechLanguage, autoPrepare: Bool = true) async {
+        guard newLanguage != language else {
+            if autoPrepare && modelState != .ready { await prepare() }
+            return
+        }
+        switchGeneration += 1
+        let generation = switchGeneration
+        language = newLanguage
+        UserDefaults.standard.set(newLanguage.rawValue, forKey: SpeechLanguage.defaultsKey)
+        if let prepareTask {
+            prepareTask.cancel()
+            await prepareTask.value
+        }
+        await inferenceTail?.value
+        guard generation == switchGeneration else { return }
+        manager = nil
+        downloadProgress = nil
+        downloadPhaseText = "Preparing download…"
+        modelState = .notPrepared
+        refreshDownloadedLanguages()
+        if autoPrepare {
+            await prepare()
+        }
+    }
+
+    /// Opt-in download for an extra language pack (also makes it active).
+    func downloadLanguage(_ target: SpeechLanguage) async {
+        await setLanguage(target, autoPrepare: true)
+    }
+
+    /// Removes a downloaded non-English language pack from disk to reclaim storage.
+    func deleteLanguage(_ target: SpeechLanguage) async {
+        guard target != .english else { return }
+        let key = Self.cacheRootKey(for: precision, language: target)
+        let storedPath = UserDefaults.standard.string(forKey: key)
+        if language == target {
+            await setLanguage(.english, autoPrepare: false)
+        }
+        if let storedPath {
+            let url = URL(fileURLWithPath: storedPath)
+            // Safety check: only delete directories inside the app's Application Support / Caches model trees.
+            if url.path.contains("pocket-tts") || url.path.contains("FluidAudio") || url.path.contains("/Models/") {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+        UserDefaults.standard.removeObject(forKey: key)
+        refreshDownloadedLanguages()
+    }
+
+    /// Downloads (first launch) and loads the active Pocket TTS language model.
     /// Safe to call repeatedly; concurrent calls await the same in-flight task.
     func prepare() async {
         if modelState == .ready { return }
@@ -236,6 +322,8 @@ final class TTSEngine {
         }
         let generation = switchGeneration
         let selectedPrecision = precision
+        let selectedLanguage = language
+        let fluidLanguage = selectedLanguage.fluidLanguage
         let useCompat = useCompatibilityComputeUnits
         modelState = .preparing
         downloadProgress = nil
@@ -249,14 +337,15 @@ final class TTSEngine {
             }
             let throttle = DownloadProgressThrottle()
             do {
-                if !Self.isModelCached(for: selectedPrecision), let freeBytes = Self.freeStorageBytes() {
-                    let requiredBytes = Int64(selectedPrecision.approximateMB + 200) * 1_000_000
+                if !Self.isModelCached(for: selectedPrecision, language: selectedLanguage),
+                   let freeBytes = Self.freeStorageBytes() {
+                    let requiredBytes = Int64(selectedLanguage.approximateMB + 200) * 1_000_000
                     if freeBytes < requiredBytes {
-                        throw EngineError.insufficientStorage("Not enough free storage to download the \(selectedPrecision.shortTitle) model (needs about \(selectedPrecision.approximateMB) MB plus headroom; \(freeBytes / 1_000_000) MB free). Free up space and try again.")
+                        throw EngineError.insufficientStorage("Not enough free storage to download the \(selectedLanguage.displayName) pack (needs \(selectedLanguage.sizeLabel) plus headroom; \(freeBytes / 1_000_000) MB free). Free up space and try again.")
                     }
                 }
                 let manager = PocketTtsManager(
-                    language: .english,
+                    language: fluidLanguage,
                     precision: selectedPrecision.fluidPrecision,
                     placement: .gpu,
                     computeUnits: useCompat ? .avoidNeuralEngine : .default
@@ -269,7 +358,7 @@ final class TTSEngine {
                     guard generation == self.switchGeneration else { throw CancellationError() }
                     do {
                         languageRoot = try await PocketTtsResourceDownloader.ensureModels(
-                            language: .english,
+                            language: fluidLanguage,
                             precision: selectedPrecision.fluidPrecision
                         ) { [weak self] progress in
                             guard let update = throttle.nextUpdate(from: progress) else { return }
@@ -292,7 +381,8 @@ final class TTSEngine {
                 }
                 if let languageRoot {
                     Self.deleteUnusedPrecisionPack(in: languageRoot, keeping: selectedPrecision)
-                    UserDefaults.standard.set(languageRoot.path, forKey: "cachedModelRoot_\(selectedPrecision.rawValue)")
+                    UserDefaults.standard.set(languageRoot.path, forKey: Self.cacheRootKey(for: selectedPrecision, language: selectedLanguage))
+                    self.refreshDownloadedLanguages()
                 }
                 try Task.checkCancellation()
                 guard generation == self.switchGeneration else { throw CancellationError() }
@@ -398,10 +488,12 @@ final class TTSEngine {
         voice: VoiceProfile,
         precision: ModelPrecision,
         expressiveness: Expressiveness,
-        normalized: Bool
+        normalized: Bool,
+        language: SpeechLanguage = .english
     ) -> URL {
         let voiceKey = voice.presetID ?? voice.id.uuidString
-        let digest = SHA256.hash(data: Data("\(precision.rawValue)|\(expressiveness.rawValue)|\(normalized ? "n1" : "n0")|\(voiceKey)|\(text)".utf8))
+        let langPrefix = language == .english ? "" : "\(language.rawValue)|"
+        let digest = SHA256.hash(data: Data("\(langPrefix)\(precision.rawValue)|\(expressiveness.rawValue)|\(normalized ? "n1" : "n0")|\(voiceKey)|\(text)".utf8))
         let hex = digest.map { String(format: "%02x", $0) }.joined()
         let dir = synthesisCacheDirectory
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -499,9 +591,19 @@ final class TTSEngine {
     private func prepareSpokenText(_ raw: String, normalize: Bool) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
-        let base = normalize ? SpeechTextNormalizer.normalize(trimmed) : trimmed
+        let shouldNormalize = normalize && language == .english
+        let base = shouldNormalize ? SpeechTextNormalizer.normalize(trimmed) : trimmed
         return (pronunciationTransform?(base) ?? base)
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func effectiveTemperature(for expressiveness: Expressiveness, language: SpeechLanguage) -> Float {
+        if language == .english {
+            return expressiveness.temperature
+        }
+        // Non-English packs default to 0.7 upstream (vs. 0.3 for English 2026-10).
+        let offset: Float = 0.4
+        return min(0.95, max(0.3, expressiveness.temperature + offset))
     }
 
     /// Synthesizes short speech (e.g. voice previews) and returns WAV data (24 kHz mono).
@@ -516,7 +618,7 @@ final class TTSEngine {
         guard !trimmed.isEmpty else { throw EngineError.emptyText }
         let manager = try await requireManager()
         try Task.checkCancellation()
-        let temperature = expressiveness.temperature
+        let temperature = Self.effectiveTemperature(for: expressiveness, language: language)
         activeOperations += 1
         idleUnloadTask?.cancel()
         defer {
@@ -583,6 +685,7 @@ final class TTSEngine {
         let trimmed = prepareSpokenText(text, normalize: normalizeText)
         guard !trimmed.isEmpty else { throw EngineError.emptyText }
         let requestedPrecision = precision
+        let requestedLanguage = language
         let requestedExpressiveness = expressiveness
         let initialVoice = voiceProvider?() ?? voice
         let initialCacheURL = Self.synthesisCacheURL(
@@ -590,7 +693,8 @@ final class TTSEngine {
             voice: initialVoice,
             precision: requestedPrecision,
             expressiveness: requestedExpressiveness,
-            normalized: normalizeText
+            normalized: normalizeText,
+            language: requestedLanguage
         )
         let splitParagraphs = SpeechTextNormalizer.paragraphs(from: trimmed)
         let paragraphs = splitParagraphs.isEmpty ? [trimmed] : splitParagraphs
@@ -619,13 +723,15 @@ final class TTSEngine {
         let manager = try await requireManager()
         try Task.checkCancellation()
         let activePrecision = precision
+        let activeLanguage = language
         let activeExpressiveness = expressiveness
         let cacheURL = Self.synthesisCacheURL(
             text: trimmed,
             voice: initialVoice,
             precision: activePrecision,
             expressiveness: activeExpressiveness,
-            normalized: normalizeText
+            normalized: normalizeText,
+            language: activeLanguage
         )
         if FileManager.default.fileExists(atPath: cacheURL.path) {
             if Self.fileSize(at: cacheURL) > 44 {
@@ -655,7 +761,7 @@ final class TTSEngine {
             }
         }
 
-        let temperature = activeExpressiveness.temperature
+        let temperature = Self.effectiveTemperature(for: activeExpressiveness, language: activeLanguage)
         let sampleRate = PocketTtsConstants.audioSampleRate
         let baseCPS = Self.estimatedCharsPerSecond()
         let priorRTFx = Self.estimatedRTFx(for: activePrecision)

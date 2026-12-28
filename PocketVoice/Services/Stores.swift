@@ -1417,6 +1417,10 @@ final class LibraryStore {
         }
     }
 
+    func setPreferredLanguage(clipID: UUID, language: SpeechLanguage?) {
+        update(clipID) { $0.preferredLanguageRaw = language?.rawValue }
+    }
+
     /// Converts a stored WAV clip to compact M4A/AAC in place.
     /// Commits clips.json before deleting the source WAV to avoid data loss.
     func convertToM4A(_ clip: LibraryClip, beforeCommit: ((String) -> Void)? = nil) async throws {

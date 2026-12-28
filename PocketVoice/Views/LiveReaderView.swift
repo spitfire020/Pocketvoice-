@@ -2329,6 +2329,42 @@ struct LiveReaderView: View {
                         Toggle("Skip URLs & page noise", isOn: $skipBoilerplate)
                             .tint(Theme.accentColor)
                             .accessibilityHint("Drops bare links, page numbers, and repeated headers from speech")
+                        let availableLanguages = SpeechLanguage.allCases.filter {
+                            $0 == .english || appState.engine.downloadedLanguages.contains($0)
+                        }
+                        if availableLanguages.count > 1 {
+                            HStack(spacing: 8) {
+                                Text("Language")
+                                    .foregroundStyle(Theme.textPrimary)
+                                Spacer()
+                                Menu {
+                                    ForEach(availableLanguages) { lang in
+                                        Button {
+                                            if let bookClipID {
+                                                appState.libraryStore.setPreferredLanguage(clipID: bookClipID, language: lang)
+                                            }
+                                            Task { await appState.engine.setLanguage(lang) }
+                                        } label: {
+                                            if appState.engine.language == lang {
+                                                Label(lang.displayName, systemImage: "checkmark")
+                                            } else {
+                                                Text("\(lang.displayName) (\(lang.nativeName))")
+                                            }
+                                        }
+                                    }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Text(appState.engine.language.displayName)
+                                            .fontWeight(.semibold)
+                                            .foregroundStyle(Theme.accentText)
+                                        Image(systemName: "chevron.up.chevron.down")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(Theme.textSecondary)
+                                    }
+                                }
+                            }
+                            .accessibilityLabel("Speech language, \(appState.engine.language.displayName)")
+                        }
                         if settings.dialogue {
                             Picker("Second voice", selection: Binding(
                                 get: { settings.secondVoice.presetID ?? settings.secondVoice.id.uuidString },
