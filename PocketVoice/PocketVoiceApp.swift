@@ -323,12 +323,18 @@ final class AppState {
             if let clipID, let chapterIndex {
                 _ = try? libraryStore.saveChapterAudio(wavFileURL: fileURL, clipID: clipID, chapterIndex: chapterIndex)
             } else if let clipID {
-                _ = try? await libraryStore.attachAudioAsync(to: clipID, wavFileURL: fileURL, voice: voice)
+                if let saved = try? await libraryStore.attachAudioAsync(to: clipID, wavFileURL: fileURL, voice: voice),
+                   player.playingKey != saved.id.uuidString {
+                    try? await convertClipToM4A(saved)
+                }
             } else {
-                _ = try? await libraryStore.addAsync(
+                if let saved = try? await libraryStore.addAsync(
                     wavFileURL: fileURL, text: text, voiceName: voice.name,
                     voiceID: voice.isCloned ? voice.id : nil,
-                    voicePresetID: voice.presetID, sourceTitle: title)
+                    voicePresetID: voice.presetID, sourceTitle: title),
+                   player.playingKey != saved.id.uuidString {
+                    try? await convertClipToM4A(saved)
+                }
             }
         }
     }
@@ -358,9 +364,11 @@ final class AppState {
         Task { @MainActor in
             guard let fileURL = await liveReader.assembledWAVFileURLAsync() else { return }
             defer { try? FileManager.default.removeItem(at: fileURL) }
-            _ = try? await libraryStore.attachAudioAsync(
+            if let saved = try? await libraryStore.attachAudioAsync(
                 to: clipID, wavFileURL: fileURL, voice: voice
-            )
+            ), player.playingKey != saved.id.uuidString {
+                try? await convertClipToM4A(saved)
+            }
         }
     }
 

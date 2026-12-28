@@ -1,19 +1,6 @@
 import AVFoundation
 import Foundation
 
-/// Library storage format preference (About → Storage).
-enum LibraryAudioFormat: String, CaseIterable, Identifiable {
-    case wav
-    case m4a
-    var id: String { rawValue }
-    var title: String { self == .wav ? "WAV (lossless)" : "M4A (compact)" }
-    var shortTitle: String { self == .wav ? "WAV" : "M4A" }
-    static var preferred: LibraryAudioFormat {
-        get { LibraryAudioFormat(rawValue: UserDefaults.standard.string(forKey: "libraryAudioFormat") ?? "") ?? .wav }
-        set { UserDefaults.standard.set(newValue.rawValue, forKey: "libraryAudioFormat") }
-    }
-}
-
 /// Optional mastering preset applied when saving/polishing generated speech.
 enum VoicePolishPreset: String, CaseIterable, Identifiable {
     case off

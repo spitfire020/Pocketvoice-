@@ -1397,7 +1397,7 @@ struct SpeakView: View {
                     paragraphTimings: clip.paragraphTimings
                 )
             }
-            if LibraryAudioFormat.preferred == .m4a && appState.player.playingKey != clip.id.uuidString {
+            if appState.player.playingKey != clip.id.uuidString {
                 do {
                     try await appState.convertClipToM4A(clip)
                 } catch {
