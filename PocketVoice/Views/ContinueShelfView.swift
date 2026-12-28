@@ -18,7 +18,7 @@ struct ContinueShelfView: View {
                 HStack(alignment: .top, spacing: 12) {
                     ForEach(clips.prefix(12)) { clip in
                         Button { onOpen(clip) } label: {
-                            ContinueCoverTile(clip: clip)
+                            ShelfCoverTile(clip: clip)
                         }
                         .buttonStyle(PressableButtonStyle())
                         .accessibilityLabel(accessibilityLabel(for: clip))
@@ -44,7 +44,7 @@ struct ContinueShelfView: View {
     }
 }
 
-struct ContinueCoverTile: View {
+struct ShelfCoverTile: View {
     @Environment(AppState.self) private var appState
     var clip: LibraryClip
     var width: CGFloat = 108

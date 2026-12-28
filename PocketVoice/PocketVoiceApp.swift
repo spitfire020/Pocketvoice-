@@ -862,7 +862,7 @@ final class AppState {
         openLibraryClip(first)
     }
 
-    func openQueuedClipInReader(_ item: QueueItem) {
+    func openQueuedClipInReader(_ item: AudioPlayer.QueueItem) {
         player.jumpToQueueItem(item)
         if let uuid = UUID(uuidString: item.key),
            let clip = libraryStore.clips.first(where: { $0.id == uuid }) {
