@@ -13,8 +13,10 @@ struct ContentView: View {
         AppearanceMode(rawValue: appearanceModeRaw) ?? .system
     }
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotionPhone
     @State private var isKeyboardVisible = false
     @State private var lastNonSettingsTab: AppTab = .home
+    @Namespace private var playbackZoom
 
     var body: some View {
         tabContainer
@@ -150,6 +152,7 @@ struct ContentView: View {
                 }
             )
             .environment(appState)
+            .navigationTransition(.zoom(sourceID: "playback", in: playbackZoom))
         }
     }
 
@@ -198,7 +201,7 @@ struct ContentView: View {
                         .frame(maxWidth: 860)
                         .frame(maxWidth: .infinity)
                 }
-                .nowPlayingBarInset(isKeyboardVisible: isKeyboardVisible)
+                .nowPlayingBarInset(isKeyboardVisible: isKeyboardVisible, playbackZoom: playbackZoom)
             }
         } else {
             phoneTabs
@@ -212,7 +215,7 @@ struct ContentView: View {
     }
 
     private var showsBottomChrome: Bool {
-        !isKeyboardVisible && appState.selectedTab != .clone
+        !isKeyboardVisible
     }
 
     private var phoneTabs: some View {
@@ -227,7 +230,8 @@ struct ContentView: View {
                 VStack(spacing: 10) {
                     if hasActiveAudio && !appState.presentLiveReader {
                         NowPlayingBar(onOpen: openNowPlaying)
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                            .matchedTransitionSource(id: "playback", in: playbackZoom)
+                            .transition(reduceMotionPhone ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                     }
                     FloatingTabBar()
                 }
@@ -235,7 +239,7 @@ struct ContentView: View {
                 .padding(.top, 8)
                 .padding(.bottom, 6)
                 .background(Theme.backgroundColor)
-                .animation(.spring(response: 0.35, dampingFraction: 0.85), value: hasActiveAudio)
+                .animation(reduceMotionPhone ? nil : .spring(response: 0.35, dampingFraction: 0.85), value: hasActiveAudio)
             }
         }
         .background(Theme.backgroundColor)
@@ -245,7 +249,7 @@ struct ContentView: View {
         if appState.hasLiveReaderSession {
             appState.presentLiveReader = true
         } else if appState.player.playingKey != nil {
-            appState.presentPlayer = true
+            appState.switchPlayerToLiveReader()
         } else if appState.liveStream.isActive {
             appState.importCoordinator.request(.write)
         }
@@ -256,6 +260,7 @@ private struct NowPlayingBarInset: ViewModifier {
     @Environment(AppState.self) private var appState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var isKeyboardVisible: Bool
+    var playbackZoom: Namespace.ID
 
     private var hasActiveAudio: Bool {
         appState.hasLiveReaderSession
@@ -271,11 +276,12 @@ private struct NowPlayingBarInset: ViewModifier {
                         if appState.hasLiveReaderSession {
                             appState.presentLiveReader = true
                         } else if appState.player.playingKey != nil {
-                            appState.presentPlayer = true
+                            appState.switchPlayerToLiveReader()
                         } else if appState.liveStream.isActive {
                             appState.importCoordinator.request(.write)
                         }
                     })
+                    .matchedTransitionSource(id: "playback", in: playbackZoom)
                     .padding(.horizontal, 12)
                     .padding(.bottom, 8)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -287,8 +293,8 @@ private struct NowPlayingBarInset: ViewModifier {
 }
 
 private extension View {
-    func nowPlayingBarInset(isKeyboardVisible: Bool) -> some View {
-        modifier(NowPlayingBarInset(isKeyboardVisible: isKeyboardVisible))
+    func nowPlayingBarInset(isKeyboardVisible: Bool, playbackZoom: Namespace.ID) -> some View {
+        modifier(NowPlayingBarInset(isKeyboardVisible: isKeyboardVisible, playbackZoom: playbackZoom))
     }
     func tabPage(_ isActive: Bool) -> some View {
         opacity(isActive ? 1 : 0)
@@ -355,6 +361,17 @@ struct NowPlayingBar: View {
         case .live: return nil
         }
     }
+    private var nowPlayingCover: UIImage? {
+        if let clipID = appState.liveReaderClipID,
+           let clip = appState.libraryStore.clip(withID: clipID) {
+            return CoverArt.image(for: clip)
+        }
+        if let key = appState.player.playingKey, let uuid = UUID(uuidString: key),
+           let clip = appState.libraryStore.clip(withID: uuid) {
+            return CoverArt.image(for: clip)
+        }
+        return nil
+    }
 
     var body: some View {
         HStack(spacing: 10) {
@@ -364,7 +381,8 @@ struct NowPlayingBar: View {
                         title: title,
                         width: 38,
                         height: 38,
-                        cornerRadius: 9
+                        cornerRadius: 9,
+                        image: nowPlayingCover
                     )
 
                     VStack(alignment: .leading, spacing: 2) {
@@ -420,6 +438,13 @@ struct NowPlayingBar: View {
         .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
             .strokeBorder(Theme.hairline, lineWidth: 0.75))
         .shadow(color: .black.opacity(colorScheme == .dark ? 0.25 : 0.08), radius: 10, x: 0, y: 4)
+        .gesture(
+            DragGesture(minimumDistance: 16)
+                .onEnded { value in
+                    if value.translation.height < -36 { onOpen() }
+                }
+        )
+        .accessibilityHint("Opens the reader. Drag up to expand.")
         .contextMenu {
             if source == .clip {
                 Button { appState.player.skip(by: -15) } label: {
@@ -537,14 +562,18 @@ struct HomeView: View {
     }
 
     private var continueClip: LibraryClip? {
-        let clips = appState.libraryStore.clips
-        if let resumable = clips.first(where: { $0.lastPosition > 5 && !$0.isCompleted }) {
-            return resumable
+        CoverArt.homeContinueClip(from: appState.libraryStore.clips)
+    }
+
+    private var continueHeroCover: UIImage? {
+        if let clipID = appState.liveReaderClipID,
+           let clip = appState.libraryStore.clip(withID: clipID) {
+            return CoverArt.image(for: clip)
         }
-        if let downloaded = clips.first(where: { $0.isDownloaded && !$0.isCompleted }) {
-            return downloaded
+        if let clip = continueClip {
+            return CoverArt.image(for: clip)
         }
-        return clips.first
+        return nil
     }
 
     private var streakDays: Int {
@@ -639,7 +668,7 @@ struct HomeView: View {
                     .font(.caption2.weight(.bold)).tracking(1.3)
                     .foregroundStyle(Theme.accentText)
                 Text(greeting)
-                    .font(.system(size: 32, weight: .semibold, design: .serif))
+                    .font(.system(.largeTitle, design: .serif).weight(.semibold))
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
@@ -717,7 +746,7 @@ struct HomeView: View {
                 d > 0 ? min(1, max(0, clip.lastPosition / d)) : nil
             }
             heroCard(
-                eyebrow: clip.lastPosition > 5 ? "CONTINUE READING" : "READY TO LISTEN",
+                eyebrow: (clip.isBook ? clip.isBookInProgress : clip.isClipInProgress) ? "CONTINUE READING" : "READY TO LISTEN",
                 badge: BookCoverArtwork.sourceBadge(sourceURL: clip.sourceURL, isDownloaded: clip.isDownloaded),
                 title: clip.displayTitle,
                 subtitle: continueClipSubtitle(clip),
@@ -747,7 +776,8 @@ struct HomeView: View {
                         width: 64,
                         height: 86,
                         cornerRadius: 10,
-                        progress: progress
+                        progress: progress,
+                        image: continueHeroCover
                     )
 
                     VStack(alignment: .leading, spacing: 4) {
@@ -1033,7 +1063,8 @@ struct HomeView: View {
                                 width: geo.size.width,
                                 height: 112,
                                 cornerRadius: 12,
-                                progress: frac
+                                progress: frac,
+                                image: CoverArt.image(for: clip)
                             )
                         }
                         .frame(height: 112)
@@ -1095,7 +1126,7 @@ struct HomeView: View {
         var parts = [clip.voiceName]
         if let duration = clip.durationSeconds, duration > 0 {
             let remaining = max(0, duration - clip.lastPosition)
-            parts.append(clip.lastPosition > 5
+            parts.append((clip.isBook ? clip.isBookInProgress : clip.isClipInProgress)
                 ? "\(PocketFormatters.time(remaining)) left"
                 : PocketFormatters.time(duration))
         } else if !clip.isDownloaded {
@@ -1210,7 +1241,7 @@ struct StatsView: View {
                                 .font(.caption2.weight(.bold)).tracking(1.3)
                                 .foregroundStyle(Theme.accentText)
                             Text("Stats")
-                                .font(.system(size: 32, weight: .semibold, design: .serif))
+                                .font(.system(.largeTitle, design: .serif).weight(.semibold))
                                 .foregroundStyle(Theme.textPrimary)
                         }
 
@@ -1551,7 +1582,7 @@ struct OnboardingView: View {
             VStack(alignment: .leading, spacing: 20) {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Turn anything into calm, natural audio")
-                        .font(.system(size: 32, weight: .semibold, design: .serif))
+                        .font(.system(.largeTitle, design: .serif).weight(.semibold))
                         .foregroundStyle(Theme.textPrimary)
                         .lineSpacing(1)
                     Text("Articles, books, scanned pages, and podcasts — read aloud on-device on warm book paper.")
@@ -1586,7 +1617,7 @@ struct OnboardingView: View {
                 Spacer(minLength: 10)
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Add reading from anywhere")
-                        .font(.system(size: 32, weight: .semibold, design: .serif))
+                        .font(.system(.largeTitle, design: .serif).weight(.semibold))
                         .foregroundStyle(Theme.textPrimary)
                     Text("Bring long articles and books straight to your shelf in one tap.")
                         .font(.subheadline)
@@ -1622,7 +1653,7 @@ struct OnboardingView: View {
             VStack(alignment: .leading, spacing: 16) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Pick your narrator")
-                        .font(.system(size: 30, weight: .semibold, design: .serif))
+                        .font(.system(.largeTitle, design: .serif).weight(.semibold))
                         .foregroundStyle(Theme.textPrimary)
                     Text("You can switch voices or clone your own anytime.")
                         .font(.subheadline)
@@ -1646,6 +1677,7 @@ struct OnboardingView: View {
                 let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
                 Button {
                     appState.select(voice)
+                    previewOnboardingVoice(voice)
                 } label: {
                     HStack(spacing: 10) {
                         VoiceAvatar(name: voice.name, size: 34, isCloned: false)
@@ -1654,11 +1686,15 @@ struct OnboardingView: View {
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(Theme.textPrimary)
                                 .lineLimit(1)
-                            Text(selected ? "Selected" : "Preset")
+                            Text(selected ? "Selected · tap to hear" : "Tap to preview")
                                 .font(.caption2)
                                 .foregroundStyle(selected ? Theme.accentText : Theme.textSecondary)
                         }
                         Spacer(minLength: 0)
+                        Image(systemName: "play.circle")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(Theme.accentText)
+                            .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 9)
@@ -1749,8 +1785,35 @@ struct OnboardingView: View {
         sampleTask?.cancel()
         sampleTask = nil
         sampleState = .idle
-        if appState.player.playingKey == "onboarding-sample" {
+        if appState.player.playingKey == "onboarding-sample"
+            || appState.player.playingKey?.hasPrefix("onboarding-voice-") == true {
             appState.player.stop(persistPosition: false)
+        }
+    }
+
+    private func previewOnboardingVoice(_ voice: VoiceProfile) {
+        let key = "onboarding-voice-\(voice.presetID ?? voice.id.uuidString)"
+        if appState.player.playingKey == key, appState.player.isPlaying {
+            appState.player.pause()
+            return
+        }
+        guard appState.engine.isReady else { return }
+        sampleTask?.cancel()
+        sampleTask = Task { @MainActor in
+            defer { sampleTask = nil }
+            do {
+                let data = try await appState.engine.synthesize(
+                    text: "Hello. This is \(voice.name), reading with Pocket Reader.",
+                    voice: voice
+                )
+                try Task.checkCancellation()
+                let url = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("\(key).wav")
+                try data.write(to: url, options: .atomic)
+                appState.player.play(url: url, key: key, title: "\(voice.name) preview", subtitle: voice.name)
+            } catch {
+                return
+            }
         }
     }
 

@@ -355,67 +355,48 @@ final class AppState {
             openLibraryBook(clip)
             return
         }
-        guard clip.isDownloaded else {
-            let resolved = resolveVoice(for: clip)
-            let second = PresetVoices.all.first { $0.presetID != resolved.voice.presetID }
-                ?? PresetVoices.defaultVoice
-            openLiveReader(
-                text: clip.text,
-                title: clip.displayTitle,
-                settings: LiveReaderSettings(
-                    voice: resolved.voice,
-                    secondVoice: second,
-                    controls: VoiceControls(speed: Double(clip.preferredRate ?? 1.0), pitchSemitones: 0),
-                    expressiveness: engine.expressiveness,
-                    dialogue: false
-                ),
-                clipID: clip.id,
-                onSave: { [weak self] fileURL in
-                    Task { @MainActor [weak self] in
-                        defer { try? FileManager.default.removeItem(at: fileURL) }
-                        guard let self else { return }
-                        do {
-                            try await self.libraryStore.attachAudioAsync(
-                                to: clip.id,
-                                wavFileURL: fileURL,
-                                voice: resolved.voice
-                            )
-                            self.importCoordinator.notice = "Saved offline audio for “\(clip.displayTitle)”."
-                        } catch {
-                            self.importCoordinator.errorMessage = "Couldn't save audio: \(error.localizedDescription)"
-                        }
-                    }
-                }
-            )
-            return
-        }
-        let url = libraryStore.url(for: clip)
-        if player.playingKey != clip.id.uuidString {
-            player.play(
-                url: url,
-                key: clip.id.uuidString,
-                title: clip.displayTitle,
-                subtitle: clip.voiceName,
-                startAt: clip.lastPosition,
-                text: clip.text,
-                preferredRate: clip.preferredRate,
+        let resolved = resolveVoice(for: clip)
+        let second = PresetVoices.all.first { $0.presetID != resolved.voice.presetID }
+            ?? PresetVoices.defaultVoice
+        let resumeSentence: Int = {
+            guard clip.lastPosition > 0, let duration = clip.durationSeconds, duration > 0 else { return 0 }
+            let sentences = LiveReaderPlayer.sentences(for: clip.text)
+            return LiveReaderPlayer.sentenceIndex(
+                forAudioFraction: min(1, clip.lastPosition / duration),
+                in: sentences,
                 paragraphTimings: clip.paragraphTimings
             )
-            if clip.durationSeconds == nil {
+        }()
+        openLiveReader(
+            text: clip.text,
+            title: clip.displayTitle,
+            settings: LiveReaderSettings(
+                voice: resolved.voice,
+                secondVoice: second,
+                controls: VoiceControls(speed: Double(clip.preferredRate ?? 1.0), pitchSemitones: 0),
+                expressiveness: engine.expressiveness,
+                dialogue: false
+            ),
+            clipID: clip.id,
+            resumeSentence: resumeSentence,
+            resumePaused: false,
+            onSave: { [weak self] fileURL in
                 Task { @MainActor [weak self] in
-                    guard let self,
-                          let seconds = await audioDuration(of: self.libraryStore.url(for: clip)) else {
-                        return
+                    defer { try? FileManager.default.removeItem(at: fileURL) }
+                    guard let self else { return }
+                    do {
+                        try await self.libraryStore.attachAudioAsync(
+                            to: clip.id,
+                            wavFileURL: fileURL,
+                            voice: resolved.voice
+                        )
+                        self.importCoordinator.notice = "Saved offline audio for “\(clip.displayTitle)”."
+                    } catch {
+                        self.importCoordinator.errorMessage = "Couldn't save audio: \(error.localizedDescription)"
                     }
-                    self.libraryStore.setDuration(clip, seconds: seconds)
                 }
             }
-        }
-        if player.playingKey == clip.id.uuidString {
-            presentPlayer = true
-        } else if let playerError = player.errorMessage {
-            importCoordinator.errorMessage = playerError
-        }
+        )
     }
 
     // MARK: - Listening streak
@@ -619,6 +600,15 @@ final class AppState {
                 self?.consumeSharedInbox()
             }
         }
+        NotificationCenter.default.addObserver(
+            forName: .pocketVoiceContinueListening,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                _ = self?.continueListening()
+            }
+        }
         importCoordinator.appState = self
         Self.shared = self
     }
@@ -768,6 +758,8 @@ final class AppState {
             case "about", "settings": selectedTab = .about
             default: break
             }
+        } else if host == "continue" {
+            continueListening()
         } else if host == "play" {
             if !liveReader.isPlaying { presentLiveReader = false }
             if let idString = components.queryItems?.first(where: { $0.name == "id" })?.value,
@@ -807,6 +799,24 @@ final class AppState {
                 importCoordinator.request(.write)
             }
         }
+    }
+
+    @discardableResult
+    func continueListening() -> Bool {
+        if hasLiveReaderSession {
+            presentLiveReader = true
+            if !liveReader.isPlaying { liveReader.resume() }
+            return true
+        }
+        if resumeLastDocumentIfNeeded(autoplay: true) {
+            return true
+        }
+        if let clip = CoverArt.homeContinueClip(from: libraryStore.clips) {
+            openLibraryClip(clip)
+            return true
+        }
+        selectedTab = .library
+        return false
     }
 
     func switchPlayerToLiveReader() {
@@ -982,6 +992,7 @@ struct PocketVoiceApp: App {
         UINavigationBar.appearance().standardAppearance = appearance
         UINavigationBar.appearance().scrollEdgeAppearance = appearance
         UINavigationBar.appearance().compactAppearance = appearance
+        ReaderFontRegistrar.registerBundledFonts()
         // Forms/Lists (sheets, Library) sit on the same paper canvas.
         let paper = UIColor { traits in
             traits.userInterfaceStyle == .dark
@@ -1025,6 +1036,9 @@ struct PocketVoiceApp: App {
                     .task {
                         appState.consumeSharedInbox()
                         appState.consumeClipboardShare()
+                        if PlatformIntentInbox.consumeContinueListening() {
+                            _ = appState.continueListening()
+                        }
                         // Model load is deferred until Speak appears / Generate is
                         // tapped (requireManager), so Library-only launches are fast
                         // and don't hold the resident model in memory.

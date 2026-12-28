@@ -1033,12 +1033,21 @@ struct BookCoverArtwork: View {
     var height: CGFloat
     var cornerRadius: CGFloat = 10
     var progress: Double? = nil
+    var image: UIImage? = nil
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         let isCompact = width < 52
         ZStack(alignment: .bottomLeading) {
-            shape.fill(Theme.coverGradient(seed: title))
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: width, height: height)
+                    .clipped()
+            } else {
+                shape.fill(Theme.coverGradient(seed: title))
+            }
             // Subtle book spine sheen on the left edge
             HStack(spacing: 0) {
                 LinearGradient(

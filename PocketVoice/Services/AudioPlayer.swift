@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import MediaPlayer
+import UIKit
 import Observation
 
 /// Playback engine: AVAudioPlayer plus lock-screen / Control Centre
@@ -973,6 +974,15 @@ final class AudioPlayer: NSObject {
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(playbackRate) : 0,
         ]
         info[MPNowPlayingInfoPropertyMediaType] = MPNowPlayingInfoMediaType.audio.rawValue
+        if let key = playingKey, let uuid = UUID(uuidString: key),
+           let clip = AppState.shared?.libraryStore.clips.first(where: { $0.id == uuid }) {
+            if let author = clip.author, !author.isEmpty {
+                info[MPMediaItemPropertyArtist] = author
+            }
+            if let image = CoverArt.image(for: clip) {
+                info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+            }
+        }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 

@@ -493,7 +493,8 @@ final class LibraryStore {
         text: String,
         voice: VoiceProfile,
         sourceURL: String? = nil,
-        sourceTitle: String? = nil
+        sourceTitle: String? = nil,
+        author: String? = nil
     ) -> (clip: LibraryClip, isNew: Bool)? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -524,6 +525,10 @@ final class LibraryStore {
                 clips[index].collectionID = matched
                 changed = true
             }
+            if clips[index].author == nil, let author, !author.isEmpty {
+                clips[index].author = author
+                changed = true
+            }
             if changed { save() }
             return (clips[index], false)
         }
@@ -543,7 +548,8 @@ final class LibraryStore {
             isDownloaded: false,
             durationSeconds: nil,
             lastPosition: 0,
-            collectionID: matchingCollectionID(forSourceURL: cleanSource)
+            collectionID: matchingCollectionID(forSourceURL: cleanSource),
+            author: author
         )
         clips.insert(clip, at: 0)
         guard save() else {
@@ -551,6 +557,27 @@ final class LibraryStore {
             return nil
         }
         return (clip, true)
+    }
+
+    /// Attaches bibliographic metadata and an optional cover image after import.
+    func applyCoverMetadata(
+        clipID: UUID,
+        author: String?,
+        coverData: Data?
+    ) {
+        guard let idx = clips.firstIndex(where: { $0.id == clipID }) else { return }
+        var changed = false
+        if clips[idx].author == nil, let author, !author.isEmpty {
+            clips[idx].author = author
+            changed = true
+        }
+        if clips[idx].coverFilename == nil, let coverData, !coverData.isEmpty {
+            if let filename = try? CoverArt.saveCover(data: coverData, clipID: clipID, under: libraryRoot) {
+                clips[idx].coverFilename = filename
+                changed = true
+            }
+        }
+        if changed { save() }
     }
 
     // MARK: - Multi-chapter books
@@ -591,7 +618,8 @@ final class LibraryStore {
         sourceKind: BookSourceKind,
         chapters: [ImportedChapter],
         voice: VoiceProfile,
-        sourcePDFURL: URL? = nil
+        sourcePDFURL: URL? = nil,
+        author: String? = nil
     ) throws -> (clip: LibraryClip, isNew: Bool) {
         guard !chapters.isEmpty else {
             throw NSError(
@@ -679,7 +707,8 @@ final class LibraryStore {
                 collectionID: matchingCollectionID(forSourceURL: resolvedSource),
                 chapters: bookChapters,
                 bookSourceKind: sourceKind,
-                currentChapterIndex: 0
+                currentChapterIndex: 0,
+                author: author
             )
             clips.insert(clip, at: 0)
             guard save() else {
@@ -707,7 +736,8 @@ final class LibraryStore {
             || (clip.sourceTitle?.localizedCaseInsensitiveContains(trimmed) ?? false)
             || (clip.sourceURL?.localizedCaseInsensitiveContains(trimmed) ?? false)
             || clip.text.localizedCaseInsensitiveContains(trimmed)
-            || clip.voiceName.localizedCaseInsensitiveContains(trimmed) {
+            || clip.voiceName.localizedCaseInsensitiveContains(trimmed)
+            || (clip.author?.localizedCaseInsensitiveContains(trimmed) ?? false) {
             return true
         }
         guard let chapters = clip.chapters, !chapters.isEmpty else { return false }
@@ -915,6 +945,7 @@ final class LibraryStore {
     func delete(_ clip: LibraryClip) {
         try? FileManager.default.removeItem(at: url(for: clip))
         try? FileManager.default.removeItem(at: AppDirectories.bookDirectory(for: clip.id, under: libraryRoot))
+        CoverArt.deleteCover(filename: clip.coverFilename, under: libraryRoot)
         clips.removeAll { $0.id == clip.id }
         fileSizes.removeValue(forKey: clip.id)
         lastChapterProgressSaveAt.removeValue(forKey: clip.id)
@@ -940,7 +971,8 @@ final class LibraryStore {
         sourceKind: BookSourceKind,
         chapters: [ImportedChapter],
         voice: VoiceProfile,
-        sourcePDFURL: URL? = nil
+        sourcePDFURL: URL? = nil,
+        author: String? = nil
     ) async throws -> (clip: LibraryClip, isNew: Bool) {
         let nonEmpty = chapters.filter {
             !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || $0.needsOCR
@@ -1032,7 +1064,8 @@ final class LibraryStore {
                 collectionID: matchingCollectionID(forSourceURL: resolvedSource),
                 chapters: bookChapters,
                 bookSourceKind: sourceKind,
-                currentChapterIndex: 0
+                currentChapterIndex: 0,
+                author: author
             )
             clips.insert(clip, at: 0)
             guard save() else {

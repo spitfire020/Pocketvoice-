@@ -1,0 +1,517 @@
+import Foundation
+import UIKit
+import zlib
+
+/// Cover art and bibliographic metadata for Library tiles and Lock Screen.
+/// EPUB covers and article `og:image` / author tags are extracted here so
+/// importers stay focused on readable text. The Paper Reader gradient
+/// remains the designed fallback when no image is available.
+enum CoverArt {
+    static let maxCoverBytes = 4_000_000
+    static let maxImageDownloadBytes = 3_500_000
+
+    struct Metadata: Equatable, Sendable {
+        var author: String?
+        var coverImageURL: URL?
+        var coverImageData: Data?
+    }
+
+    // MARK: - Persistence
+
+    static func coversDirectory(under libraryRoot: URL = AppDirectories.library) -> URL {
+        libraryRoot.appendingPathComponent("covers", isDirectory: true)
+    }
+
+    static func coverURL(filename: String, under libraryRoot: URL = AppDirectories.library) -> URL {
+        coversDirectory(under: libraryRoot).appendingPathComponent(filename)
+    }
+
+    static func coverURL(for clip: LibraryClip, under libraryRoot: URL = AppDirectories.library) -> URL? {
+        guard let filename = clip.coverFilename, !filename.isEmpty else { return nil }
+        let url = coverURL(filename: filename, under: libraryRoot)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    static func image(for clip: LibraryClip, under libraryRoot: URL = AppDirectories.library) -> UIImage? {
+        guard let url = coverURL(for: clip, under: libraryRoot),
+              let data = try? Data(contentsOf: url) else { return nil }
+        return UIImage(data: data)
+    }
+
+    @discardableResult
+    static func saveCover(
+        data: Data,
+        clipID: UUID,
+        under libraryRoot: URL = AppDirectories.library
+    ) throws -> String {
+        guard !data.isEmpty, data.count <= maxCoverBytes else {
+            throw NSError(
+                domain: "PocketVoice",
+                code: 40,
+                userInfo: [NSLocalizedDescriptionKey: "Cover image is empty or too large."]
+            )
+        }
+        let dir = coversDirectory(under: libraryRoot)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let ext = imageExtension(for: data)
+        let filename = "\(clipID.uuidString).\(ext)"
+        let destination = dir.appendingPathComponent(filename)
+        try data.write(to: destination, options: .atomic)
+        return filename
+    }
+
+    static func deleteCover(filename: String?, under libraryRoot: URL = AppDirectories.library) {
+        guard let filename, !filename.isEmpty else { return }
+        try? FileManager.default.removeItem(at: coverURL(filename: filename, under: libraryRoot))
+    }
+
+    static func imageExtension(for data: Data) -> String {
+        if data.starts(with: [0x89, 0x50, 0x4E, 0x47]) { return "png" }
+        if data.starts(with: [0xFF, 0xD8, 0xFF]) { return "jpg" }
+        if data.starts(with: [0x47, 0x49, 0x46]) { return "gif" }
+        if data.count >= 12,
+           data[0] == 0x52, data[1] == 0x49, data[2] == 0x46, data[3] == 0x46,
+           data[8] == 0x57, data[9] == 0x45, data[10] == 0x42, data[11] == 0x50 {
+            return "webp"
+        }
+        return "jpg"
+    }
+
+    // MARK: - Article metadata
+
+    /// Pulls author and cover image URL from HTML without a second parser
+    /// dependency. Attribute order, quoting, and `og:` / `twitter:` /
+    /// `article:author` variants are all accepted.
+    static func articleMetadata(from html: String, sourceURL: URL) -> Metadata {
+        let author = firstMetaContent(
+            in: html,
+            keys: ["article:author", "author", "dc.creator", "byl"]
+        ) ?? jsonLDAuthor(in: html)
+        let imageRaw = firstMetaContent(
+            in: html,
+            keys: ["og:image", "og:image:url", "twitter:image", "twitter:image:src"]
+        )
+        let imageURL = imageRaw.flatMap { resolveURL($0, against: sourceURL) }
+        return Metadata(author: cleanedAuthor(author), coverImageURL: imageURL, coverImageData: nil)
+    }
+
+    static func downloadImage(from url: URL) async -> Data? {
+        guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" else {
+            return nil
+        }
+        var request = URLRequest(url: url, timeoutInterval: 12)
+        request.setValue("PocketReader/1.0", forHTTPHeaderField: "User-Agent")
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                return nil
+            }
+            guard !data.isEmpty, data.count <= maxImageDownloadBytes, UIImage(data: data) != nil else {
+                return nil
+            }
+            return data
+        } catch {
+            return nil
+        }
+    }
+
+    // MARK: - EPUB metadata
+
+    static func epubMetadata(from url: URL) -> Metadata {
+        do {
+            let archive = try CoverZipArchive.open(url: url, maxBytes: DocumentImporter.maxEPUBBytes)
+            defer { archive.close() }
+            guard let container = try? archive.readEntry(named: "META-INF/container.xml", maxOutputBytes: 64_000),
+                  let containerXML = String(data: container, encoding: .utf8)
+                    ?? String(data: container, encoding: .isoLatin1),
+                  let opfPath = opfPath(fromContainerXML: containerXML),
+                  let opfData = try? archive.readEntry(named: opfPath, maxOutputBytes: 1_000_000),
+                  let opf = String(data: opfData, encoding: .utf8)
+                    ?? String(data: opfData, encoding: .isoLatin1)
+            else {
+                return Metadata()
+            }
+            let author = firstXMLTag("dc:creator", in: opf) ?? firstXMLTag("creator", in: opf)
+            let coverHref = epubCoverHref(in: opf)
+            var coverData: Data?
+            if let coverHref {
+                let resolved = resolveEPUBPath(coverHref, relativeTo: opfPath)
+                coverData = try? archive.readEntry(named: resolved, maxOutputBytes: maxCoverBytes)
+                if let coverData, UIImage(data: coverData) == nil {
+                    // Some EPUBs wrap the cover in XHTML; pull the first image href.
+                    if let html = String(data: coverData, encoding: .utf8),
+                       let nested = firstImageHref(in: html) {
+                        let nestedPath = resolveEPUBPath(nested, relativeTo: resolved)
+                        let nestedData = try? archive.readEntry(named: nestedPath, maxOutputBytes: maxCoverBytes)
+                        if let nestedData, UIImage(data: nestedData) != nil {
+                            return Metadata(
+                                author: cleanedAuthor(author),
+                                coverImageURL: nil,
+                                coverImageData: nestedData
+                            )
+                        }
+                    }
+                    coverData = nil
+                }
+            }
+            return Metadata(
+                author: cleanedAuthor(author),
+                coverImageURL: nil,
+                coverImageData: coverData
+            )
+        } catch {
+            return Metadata()
+        }
+    }
+
+    // MARK: - Continue shelf / Home
+
+    /// Clips the Library Continue shelf should show, including books and
+    /// text-only articles (not only downloaded audio with lastPosition > 5).
+    static func continueClips(from clips: [LibraryClip]) -> [LibraryClip] {
+        clips.filter { clip in
+            if clip.isBook { return clip.isBookInProgress }
+            if clip.isClipInProgress { return true }
+            // Text-only imports the user has opened (sentence resume lives
+            // on last-document keys; a non-zero chapter/sentence still counts).
+            if !clip.isDownloaded, !clip.isClipFinished { return true }
+            return false
+        }
+    }
+
+    static func homeContinueClip(from clips: [LibraryClip]) -> LibraryClip? {
+        if let inProgress = clips.first(where: { clip in
+            clip.isBook ? clip.isBookInProgress : clip.isClipInProgress
+        }) {
+            return inProgress
+        }
+        if let ready = clips.first(where: { !$0.isClipFinished }) {
+            return ready
+        }
+        return clips.first
+    }
+
+    /// Approximate reading time for chapter rows (~14 characters / second).
+    static func readingTimeLabel(characterCount: Int) -> String {
+        let seconds = max(30, Double(max(0, characterCount)) / 14.0)
+        if seconds < 60 { return "Less than a minute" }
+        let minutes = Int((seconds / 60.0).rounded())
+        if minutes < 60 { return "\(minutes) min read" }
+        return "\(minutes / 60)h \(minutes % 60)m read"
+    }
+
+    // MARK: - HTML / OPF helpers (internal for tests)
+
+    static func firstMetaContent(in html: String, keys: [String]) -> String? {
+        for key in keys {
+            let escaped = NSRegularExpression.escapedPattern(for: key)
+            let patterns = [
+                #"<meta\b[^>]*?(?:property|name)\s*=\s*["']\#(escaped)["'][^>]*?content\s*=\s*["']([^"']+)["']"#,
+                #"<meta\b[^>]*?content\s*=\s*["']([^"']+)["'][^>]*?(?:property|name)\s*=\s*["']\#(escaped)["']"#
+            ]
+            for pattern in patterns {
+                guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+                      let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+                      let range = Range(match.range(at: 1), in: html) else { continue }
+                let value = decodeBasicEntities(String(html[range]))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !value.isEmpty { return value }
+            }
+        }
+        return nil
+    }
+
+    static func jsonLDAuthor(in html: String) -> String? {
+        let pattern = #""author"\s*:\s*(\{\s*"name"\s*:\s*"([^"]+)"|"([^"]+)")"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+              let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)) else {
+            return nil
+        }
+        for idx in [2, 3] where match.range(at: idx).location != NSNotFound {
+            if let range = Range(match.range(at: idx), in: html) {
+                let value = String(html[range]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !value.isEmpty { return value }
+            }
+        }
+        return nil
+    }
+
+    static func cleanedAuthor(_ raw: String?) -> String? {
+        guard var value = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else {
+            return nil
+        }
+        if value.lowercased().hasPrefix("http") { return nil }
+        if value.count > 80 { value = String(value.prefix(80)) }
+        return value
+    }
+
+    static func resolveURL(_ raw: String, against base: URL) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let absolute = URL(string: trimmed), absolute.scheme != nil { return absolute }
+        return URL(string: trimmed, relativeTo: base)?.absoluteURL
+    }
+
+    static func opfPath(fromContainerXML xml: String) -> String? {
+        let pattern = #"full-path\s*=\s*["']([^"']+)["']"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+              let match = regex.firstMatch(in: xml, range: NSRange(xml.startIndex..., in: xml)),
+              let range = Range(match.range(at: 1), in: xml) else { return nil }
+        return String(xml[range])
+    }
+
+    static func firstXMLTag(_ tag: String, in xml: String) -> String? {
+        let pattern = "<\(NSRegularExpression.escapedPattern(for: tag))\\b[^>]*>([\\s\\S]*?)</\(NSRegularExpression.escapedPattern(for: tag))\\s*>"
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+              let match = regex.firstMatch(in: xml, range: NSRange(xml.startIndex..., in: xml)),
+              let range = Range(match.range(at: 1), in: xml) else { return nil }
+        let stripped = String(xml[range])
+            .replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+        let decoded = decodeBasicEntities(stripped)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return decoded.isEmpty ? nil : decoded
+    }
+
+    static func epubCoverHref(in opf: String) -> String? {
+        // EPUB3: properties="cover-image"
+        let coverImage = #"<item\b[^>]*properties\s*=\s*["'][^"']*cover-image[^"']*["'][^>]*>"#
+        if let tag = firstMatch(coverImage, in: opf), let href = attribute("href", in: tag) {
+            return href
+        }
+        let coverImageAlt = #"<item\b[^>]*href\s*=\s*["'][^"']+["'][^>]*properties\s*=\s*["'][^"']*cover-image[^"']*["'][^>]*>"#
+        if let tag = firstMatch(coverImageAlt, in: opf), let href = attribute("href", in: tag) {
+            return href
+        }
+        // EPUB2: <meta name="cover" content="cover-id"/>
+        if let coverID = firstMetaContent(in: opf, keys: ["cover"]) {
+            let idPattern = #"<item\b[^>]*id\s*=\s*["']\#(NSRegularExpression.escapedPattern(for: coverID))["'][^>]*>"#
+            if let tag = firstMatch(idPattern, in: opf), let href = attribute("href", in: tag) {
+                return href
+            }
+            let idPatternAlt = #"<item\b[^>]*href\s*=\s*["'][^"']+["'][^>]*id\s*=\s*["']\#(NSRegularExpression.escapedPattern(for: coverID))["'][^>]*>"#
+            if let tag = firstMatch(idPatternAlt, in: opf), let href = attribute("href", in: tag) {
+                return href
+            }
+        }
+        // Last resort: first image whose href or id mentions cover.
+        let itemPattern = #"<item\b[^>]*>"#
+        guard let regex = try? NSRegularExpression(pattern: itemPattern, options: [.caseInsensitive]) else {
+            return nil
+        }
+        let ns = opf as NSString
+        let matches = regex.matches(in: opf, range: NSRange(location: 0, length: ns.length))
+        for match in matches {
+            let tag = ns.substring(with: match.range)
+            let href = attribute("href", in: tag) ?? ""
+            let itemID = attribute("id", in: tag) ?? ""
+            let media = (attribute("media-type", in: tag) ?? "").lowercased()
+            let looksLikeImage = media.hasPrefix("image/")
+                || href.lowercased().hasSuffix(".jpg")
+                || href.lowercased().hasSuffix(".jpeg")
+                || href.lowercased().hasSuffix(".png")
+                || href.lowercased().hasSuffix(".webp")
+            if looksLikeImage && (href.lowercased().contains("cover") || itemID.lowercased().contains("cover")) {
+                return href
+            }
+        }
+        return nil
+    }
+
+    static func firstImageHref(in html: String) -> String? {
+        let pattern = #"<img\b[^>]*src\s*=\s*["']([^"']+)["']"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+              let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+              let range = Range(match.range(at: 1), in: html) else { return nil }
+        return String(html[range])
+    }
+
+    static func resolveEPUBPath(_ href: String, relativeTo baseFile: String) -> String {
+        let cleaned = href.split(separator: "#").first.map(String.init) ?? href
+        if cleaned.hasPrefix("/") { return String(cleaned.dropFirst()) }
+        let baseDir = (baseFile as NSString).deletingLastPathComponent
+        if baseDir.isEmpty || baseDir == "." { return cleaned }
+        let combined = (baseDir as NSString).appendingPathComponent(cleaned)
+        return (combined as NSString).standardizingPath.replacingOccurrences(of: "\\", with: "/")
+    }
+
+    private static func firstMatch(_ pattern: String, in text: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let range = Range(match.range, in: text) else { return nil }
+        return String(text[range])
+    }
+
+    private static func attribute(_ name: String, in tag: String) -> String? {
+        let pattern = #"\#(name)\s*=\s*["']([^"']+)["']"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+              let match = regex.firstMatch(in: tag, range: NSRange(tag.startIndex..., in: tag)),
+              let range = Range(match.range(at: 1), in: tag) else { return nil }
+        return String(tag[range])
+    }
+
+    private static func decodeBasicEntities(_ string: String) -> String {
+        string
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+    }
+}
+
+// MARK: - Minimal ZIP reader for EPUB covers
+
+private final class CoverZipArchive {
+    private let handle: FileHandle
+    private let entries: [String: CoverZipEntry]
+
+    static func open(url: URL, maxBytes: Int) throws -> CoverZipArchive {
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        guard size > 0, size <= maxBytes else {
+            throw DocumentImporter.ImportError.tooLarge
+        }
+        let handle = try FileHandle(forReadingFrom: url)
+        do {
+            let data = try Data(contentsOf: url, options: [.mappedIfSafe])
+            let entries = try CoverZipParser.entries(in: data)
+            return CoverZipArchive(handle: handle, entries: entries)
+        } catch {
+            try? handle.close()
+            throw error
+        }
+    }
+
+    private init(handle: FileHandle, entries: [CoverZipEntry]) {
+        self.handle = handle
+        self.entries = Dictionary(entries.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    func readEntry(named name: String, maxOutputBytes: Int) throws -> Data {
+        let key = entries[name] != nil ? name : entries.keys.first { $0.lowercased() == name.lowercased() }
+        guard let key, let entry = entries[key] else {
+            throw DocumentImporter.ImportError.unreadable("missing EPUB entry \(name)")
+        }
+        try handle.seek(toOffset: entry.localHeaderOffset)
+        let header = try handle.read(upToCount: 30) ?? Data()
+        guard header.count == 30, header.coverU32(at: 0) == 0x0403_4B50,
+              let nameLen = header.coverU16(at: 26).map(Int.init),
+              let extraLen = header.coverU16(at: 28).map(Int.init) else {
+            throw DocumentImporter.ImportError.unreadable("corrupt EPUB local header")
+        }
+        try handle.seek(toOffset: entry.localHeaderOffset + 30 + UInt64(nameLen + extraLen))
+        let compressed = try handle.read(upToCount: Int(entry.compressedSize)) ?? Data()
+        if entry.method == 0 {
+            guard compressed.count <= maxOutputBytes else {
+                throw DocumentImporter.ImportError.unreadable("EPUB entry too large")
+            }
+            return compressed
+        }
+        guard entry.method == 8 else {
+            throw DocumentImporter.ImportError.unreadable("unsupported EPUB compression")
+        }
+        return try CoverZipParser.inflate(compressed, expectedSize: Int(entry.uncompressedSize), maxOutputBytes: maxOutputBytes)
+    }
+
+    func close() {
+        try? handle.close()
+    }
+}
+
+private struct CoverZipEntry {
+    var name: String
+    var method: UInt16
+    var compressedSize: UInt64
+    var uncompressedSize: UInt64
+    var localHeaderOffset: UInt64
+}
+
+private enum CoverZipParser {
+    static func entries(in data: Data) throws -> [CoverZipEntry] {
+        guard data.count >= 22 else {
+            throw DocumentImporter.ImportError.unreadable("not a valid EPUB/ZIP file")
+        }
+        var eocd: Int?
+        var idx = data.count - 22
+        let minIdx = max(0, data.count - 65_557)
+        while idx >= minIdx {
+            if data.coverU32(at: idx) == 0x0605_4B50 { eocd = idx; break }
+            idx -= 1
+        }
+        guard let eocd,
+              let count = data.coverU16(at: eocd + 10).map(Int.init),
+              let cdSize = data.coverU32(at: eocd + 12).map(Int.init),
+              let cdOffset = data.coverU32(at: eocd + 16).map(Int.init),
+              cdOffset + cdSize <= data.count else {
+            throw DocumentImporter.ImportError.unreadable("not a valid EPUB/ZIP file")
+        }
+        var entries: [CoverZipEntry] = []
+        var offset = cdOffset
+        for _ in 0..<count {
+            guard data.coverU32(at: offset) == 0x0201_4B50,
+                  let method = data.coverU16(at: offset + 10),
+                  let compressed = data.coverU32(at: offset + 20).map(UInt64.init),
+                  let uncompressed = data.coverU32(at: offset + 24).map(UInt64.init),
+                  let nameLen = data.coverU16(at: offset + 28).map(Int.init),
+                  let extraLen = data.coverU16(at: offset + 30).map(Int.init),
+                  let commentLen = data.coverU16(at: offset + 32).map(Int.init),
+                  let local = data.coverU32(at: offset + 42).map(UInt64.init),
+                  offset + 46 + nameLen + extraLen + commentLen <= data.count else {
+                throw DocumentImporter.ImportError.unreadable("corrupt EPUB directory")
+            }
+            let nameData = data.subdata(in: (offset + 46)..<(offset + 46 + nameLen))
+            let name = String(data: nameData, encoding: .utf8)
+                ?? String(data: nameData, encoding: .isoLatin1)
+                ?? ""
+            entries.append(CoverZipEntry(
+                name: name,
+                method: method,
+                compressedSize: compressed,
+                uncompressedSize: uncompressed,
+                localHeaderOffset: local
+            ))
+            offset += 46 + nameLen + extraLen + commentLen
+        }
+        return entries
+    }
+
+    static func inflate(_ data: Data, expectedSize: Int, maxOutputBytes: Int) throws -> Data {
+        let destCount = min(max(expectedSize, 1), maxOutputBytes)
+        var output = Data(count: destCount)
+        var stream = z_stream()
+        let initStatus = inflateInit2_(&stream, -MAX_WBITS, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size))
+        guard initStatus == Z_OK else {
+            throw DocumentImporter.ImportError.unreadable("couldn't start EPUB decompressor")
+        }
+        defer { inflateEnd(&stream) }
+        let result: Int32 = data.withUnsafeBytes { src in
+            output.withUnsafeMutableBytes { dst in
+                stream.next_in = UnsafeMutablePointer<Bytef>(mutating: src.bindMemory(to: Bytef.self).baseAddress)
+                stream.avail_in = uInt(data.count)
+                stream.next_out = dst.bindMemory(to: Bytef.self).baseAddress
+                stream.avail_out = uInt(destCount)
+                return inflate(&stream, Z_FINISH)
+            }
+        }
+        guard result == Z_STREAM_END || result == Z_OK else {
+            throw DocumentImporter.ImportError.unreadable("couldn't decompress EPUB entry")
+        }
+        output.count = destCount - Int(stream.avail_out)
+        return output
+    }
+}
+
+private extension Data {
+    func coverU16(at offset: Int) -> UInt16? {
+        guard offset >= 0, offset + 2 <= count else { return nil }
+        return UInt16(self[offset]) | (UInt16(self[offset + 1]) << 8)
+    }
+
+    func coverU32(at offset: Int) -> UInt32? {
+        guard offset >= 0, offset + 4 <= count else { return nil }
+        return UInt32(self[offset])
+            | (UInt32(self[offset + 1]) << 8)
+            | (UInt32(self[offset + 2]) << 16)
+            | (UInt32(self[offset + 3]) << 24)
+    }
+}
