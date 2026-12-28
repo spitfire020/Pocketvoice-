@@ -3,9 +3,10 @@ import Foundation
 import MediaPlayer
 import Observation
 
-/// Settings that shape *generation*. Changing any of these mid-read applies
-/// from the next unplayed sentence: buffered audio generated with the old
-/// settings is invalidated, the sentence currently playing is never cut.
+/// Settings that shape *generation*. Voice changes keep every finished
+/// sentence on disk and apply the new voice to remaining sentences.
+/// Speed, pitch, expressiveness, and dialogue still rebuild unplayed
+/// sentences. The sentence currently playing is never cut.
 struct LiveReaderSettings: Equatable {
     var voice: VoiceProfile
     var secondVoice: VoiceProfile
@@ -27,6 +28,9 @@ struct LiveReaderSettings: Equatable {
 ///   `maxLookaheadSentences` ahead of the playhead, each sentence cached as
 ///   a WAV file on disk (never all samples in RAM). Playback loads one
 ///   sentence at a time; Save streams the cached files into one WAV.
+/// - Generated sentences persist under Documents/Library/live-reader so
+///   switching items or relaunching replays finished audio instead of
+///   synthesizing it again.
 @Observable
 @MainActor
 final class LiveReaderPlayer {
@@ -204,6 +208,9 @@ final class LiveReaderPlayer {
     /// lock-screen commands routed to a dead reader session.
     @ObservationIgnored var onStop: (() -> Void)?
     @ObservationIgnored var onListeningSeconds: ((Double) -> Void)?
+    /// Fired once when every sentence is ready, so the host can promote
+    /// the durable cache to saved offline audio.
+    @ObservationIgnored var onAllGenerated: (() -> Void)?
     @ObservationIgnored private var listeningAnchorDate: Date?
     @ObservationIgnored private weak var engine: TTSEngine?
     /// Per-sentence WAV files on disk; samples live in RAM only for the
@@ -211,6 +218,9 @@ final class LiveReaderPlayer {
     @ObservationIgnored private var sentenceFiles: [Int: URL] = [:]
     @ObservationIgnored private var sampleCounts: [Int: Int] = [:]
     @ObservationIgnored private var cacheDirectory: URL?
+    @ObservationIgnored private var persistenceIdentity: String?
+    @ObservationIgnored private var diskStore = LiveReaderDiskStore()
+    @ObservationIgnored private var didAnnounceAllGenerated = false
     @ObservationIgnored private var settingsVersion = 0
     @ObservationIgnored private var sentenceVersions: [Int: Int] = [:]
     @ObservationIgnored private var generationTask: Task<Void, Never>?
@@ -316,31 +326,71 @@ final class LiveReaderPlayer {
 
     // MARK: - Lifecycle
 
-    func start(text: String, title: String, settings: LiveReaderSettings, engine: TTSEngine) {
+    func start(
+        text: String,
+        title: String,
+        settings: LiveReaderSettings,
+        engine: TTSEngine,
+        persistenceIdentity: String? = nil,
+        diskStore: LiveReaderDiskStore? = nil
+    ) {
         stop(deactivateSession: false)
+        errorMessage = nil
         self.engine = engine
         self.sessionText = text
         self.title = title
         self.settings = settings
+        if let diskStore {
+            self.diskStore = diskStore
+        }
         settingsVersion = 0
+        didAnnounceAllGenerated = false
         let spans = SentenceTiming.spans(for: text)
         sentences = spans.map {
             Sentence(id: $0.id, text: $0.text, paragraphIndex: $0.paragraphIndex, blockKind: $0.blockKind,
                      estimatedDuration: max(0.6, Double($0.text.count) / 14.0))
         }
         states = Dictionary(uniqueKeysWithValues: sentences.map { ($0.id, SentenceState.pending) })
-        let cache = FileManager.default.temporaryDirectory
-            .appendingPathComponent("LiveReaderCache-\(UUID().uuidString)", isDirectory: true)
-        try? FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
-        cacheDirectory = cache
+        let identity = persistenceIdentity
+            ?? GenerationStorage.liveReaderIdentity(clipID: nil, chapterIndex: nil, text: text)
+        self.persistenceIdentity = identity
+        let textHash = GenerationStorage.textHash(text)
+        do {
+            _ = try self.diskStore.prepare(
+                identity: identity,
+                textHash: textHash,
+                sentenceCount: sentences.count
+            )
+        } catch {
+            errorMessage = "Could not open the reader audio cache: \(error.localizedDescription)"
+        }
+        cacheDirectory = self.diskStore.directory(for: identity)
+        restorePersistedSentences(identity: identity, textHash: textHash)
         currentIndex = 0
         positionInSentence = 0
         isFinished = false
-        errorMessage = nil
         wantsPlayback = true
         ensureAudioEngine()
         kickGeneration()
         playCurrentIfReady()
+        announceAllGeneratedIfNeeded()
+    }
+
+    /// Reloads durable sentence WAVs written by a previous session.
+    private func restorePersistedSentences(identity: String, textHash: String) {
+        guard let manifest = diskStore.loadValidManifest(
+            identity: identity,
+            textHash: textHash,
+            sentenceCount: sentences.count
+        ) else { return }
+        for record in manifest.sentences where sentences.indices.contains(record.index) {
+            let file = diskStore.directory(for: identity).appendingPathComponent(record.filename)
+            guard FileManager.default.fileExists(atPath: file.path) else { continue }
+            sentenceFiles[record.index] = file
+            sampleCounts[record.index] = record.sampleCount
+            sentenceVersions[record.index] = settingsVersion
+            states[record.index] = .ready(duration: record.duration)
+        }
     }
 
     func stop(deactivateSession: Bool = true) {
@@ -366,10 +416,11 @@ final class LiveReaderPlayer {
         format = nil
         sentenceFiles.removeAll()
         sampleCounts.removeAll()
-        if let cacheDirectory {
-            try? FileManager.default.removeItem(at: cacheDirectory)
-        }
+        // Durable live-reader audio stays on disk so returning to the
+        // same item can play already-generated sentences.
         cacheDirectory = nil
+        persistenceIdentity = nil
+        didAnnounceAllGenerated = false
         sentenceVersions.removeAll()
         sentenceGenerationTokens.removeAll()
         clearSleepTimer(restoreVolume: false)
@@ -576,7 +627,9 @@ final class LiveReaderPlayer {
             sentenceGenerationTokens[index, default: 0] += 1
             if isReady(index) || states[index] == .failed {
                 states[index] = .pending
-                if let file = sentenceFiles[index] {
+                if let identity = persistenceIdentity {
+                    diskStore.removeSentence(identity: identity, index: index)
+                } else if let file = sentenceFiles[index] {
                     try? FileManager.default.removeItem(at: file)
                 }
                 sentenceFiles[index] = nil
@@ -594,15 +647,36 @@ final class LiveReaderPlayer {
 
     func applySettings(_ newSettings: LiveReaderSettings) {
         guard let current = settings, newSettings != current else { return }
+        let voiceOnlyChange = Self.isVoiceOnlyChange(from: current, to: newSettings)
         settings = newSettings
         settingsVersion += 1
-        // Invalidate buffered audio for unplayed sentences only. The current
-        // sentence (scheduled/playing) and already-played sentences keep
-        // their audio, so playback is never interrupted.
+        if voiceOnlyChange {
+            // Keep every finished sentence on disk. Remaining / in-flight
+            // unplayed sentences pick up the new voice.
+            if let generatingIndex, generatingIndex > currentIndex {
+                generationTask?.cancel()
+                generationTask = nil
+                generationID += 1
+                self.generatingIndex = nil
+                if case .generating = states[generatingIndex] {
+                    states[generatingIndex] = .pending
+                }
+            }
+            if sentences.indices.contains(currentIndex), states[currentIndex] == .failed {
+                states[currentIndex] = .pending
+                errorMessage = nil
+            }
+            kickGeneration()
+            return
+        }
+        // Speed / pitch / expressiveness / dialogue changes still rebuild
+        // unplayed sentences so those controls apply going forward.
         for i in sentences.indices where i > currentIndex {
             if isReady(i) || states[i] == .failed {
                 states[i] = .pending
-                if let file = sentenceFiles[i] {
+                if let identity = persistenceIdentity {
+                    diskStore.removeSentence(identity: identity, index: i)
+                } else if let file = sentenceFiles[i] {
                     try? FileManager.default.removeItem(at: file)
                 }
                 sentenceFiles[i] = nil
@@ -626,6 +700,14 @@ final class LiveReaderPlayer {
             }
         }
         kickGeneration()
+    }
+
+    static func isVoiceOnlyChange(from current: LiveReaderSettings, to updated: LiveReaderSettings) -> Bool {
+        var normalized = current
+        normalized.voice = updated.voice
+        normalized.secondVoice = updated.secondVoice
+        return normalized == updated
+            && (current.voice != updated.voice || current.secondVoice != updated.secondVoice)
     }
 
     // MARK: - Generation queue
@@ -785,24 +867,38 @@ final class LiveReaderPlayer {
                 states[index] = .pending
                 return
             }
-            // Disk-backed cache: write this sentence and drop its samples.
-            guard let cacheDirectory else {
+            // Disk-backed cache: write this sentence off the main actor and drop its samples.
+            guard let identity = persistenceIdentity else {
                 throw TTSEngine.EngineError.generationFailed("Audio cache unavailable.")
             }
-            try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
-            let fileURL = cacheDirectory
-                .appendingPathComponent("sentence-\(index).wav")
-            try VoiceAudioProcessor.encodeWAV(
-                samples: sentenceSamples, sampleRate: Int(sampleRate)
-            ).write(to: fileURL, options: .atomic)
+            let duration = Double(sentenceSamples.count) / sampleRate
+            let voiceKey = GenerationStorage.voiceKey(for: voice)
+            let sampleCount = sentenceSamples.count
+            let rate = Int(sampleRate)
+            let store = diskStore
+            let record = try await Task.detached(priority: .userInitiated) {
+                let wav = VoiceAudioProcessor.encodeWAV(samples: sentenceSamples, sampleRate: rate)
+                return try store.saveSentence(
+                    identity: identity,
+                    index: index,
+                    wavData: wav,
+                    sampleCount: sampleCount,
+                    duration: duration,
+                    voiceKey: voiceKey
+                )
+            }.value
+            try Task.checkCancellation()
+            guard sessionToken == token else { return }
+            let fileURL = diskStore.directory(for: identity).appendingPathComponent(record.filename)
             sentenceFiles[index] = fileURL
-            sampleCounts[index] = sentenceSamples.count
+            sampleCounts[index] = sampleCount
             sentenceVersions[index] = versionAtStart
-            states[index] = .ready(duration: Double(sentenceSamples.count) / sampleRate)
+            states[index] = .ready(duration: duration)
             if priorityIndex == index { priorityIndex = nil }
             if index == currentIndex {
                 playCurrentIfReady()
             }
+            announceAllGeneratedIfNeeded()
         } catch is CancellationError {
             if sessionToken == token, case .generating = states[index] {
                 states[index] = .pending
@@ -1210,6 +1306,37 @@ final class LiveReaderPlayer {
             positionTimer = nil
         }
         updateNowPlaying()
+    }
+
+    private func announceAllGeneratedIfNeeded() {
+        guard allGenerated, !didAnnounceAllGenerated else { return }
+        didAnnounceAllGenerated = true
+        onAllGenerated?()
+    }
+
+    /// Restores a persisted live-reader session without starting audio hardware.
+    func restorePersistedSessionForTesting(
+        text: String,
+        identity: String,
+        store: LiveReaderDiskStore
+    ) {
+        diskStore = store
+        persistenceIdentity = identity
+        sessionText = text
+        let spans = SentenceTiming.spans(for: text)
+        sentences = spans.map {
+            Sentence(id: $0.id, text: $0.text, paragraphIndex: $0.paragraphIndex, blockKind: $0.blockKind,
+                     estimatedDuration: max(0.6, Double($0.text.count) / 14.0))
+        }
+        states = Dictionary(uniqueKeysWithValues: sentences.map { ($0.id, SentenceState.pending) })
+        sentenceFiles.removeAll()
+        sampleCounts.removeAll()
+        restorePersistedSentences(identity: identity, textHash: GenerationStorage.textHash(text))
+        cacheDirectory = store.directory(for: identity)
+    }
+
+    func persistedReadyCountForTesting() -> Int {
+        generatedCount
     }
 
     /// Configures a lightweight sentence list for unit testing chapter-boundary

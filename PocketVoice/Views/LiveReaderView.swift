@@ -638,7 +638,17 @@ struct LiveReaderView: View {
         if isNewSession {
             appState.player.stop()
             appState.liveStream.stop()
-            reader.start(text: text, title: title, settings: settings, engine: appState.engine)
+            reader.start(
+                text: text,
+                title: title,
+                settings: settings,
+                engine: appState.engine,
+                persistenceIdentity: GenerationStorage.liveReaderIdentity(
+                    clipID: appState.liveReaderClipID,
+                    chapterIndex: appState.liveReaderChapterIndex,
+                    text: text
+                )
+            )
             if appState.liveReaderResumeSentence > 0 {
                 reader.seek(toSentence: min(appState.liveReaderResumeSentence,
                                              max(0, reader.sentences.count - 1)),
@@ -848,7 +858,15 @@ struct LiveReaderView: View {
         if isNewSession {
             appState.player.stop()
             appState.liveStream.stop()
-            reader.start(text: chapterText, title: sessionTitle, settings: settings, engine: appState.engine)
+            reader.start(
+                text: chapterText,
+                title: sessionTitle,
+                settings: settings,
+                engine: appState.engine,
+                persistenceIdentity: GenerationStorage.liveReaderIdentity(
+                    clipID: clipID, chapterIndex: chapterIndex, text: chapterText
+                )
+            )
             let clampedSentence = min(max(0, targetSentence), max(0, reader.sentences.count - 1))
             if clampedSentence > 0 {
                 reader.seek(toSentence: clampedSentence, autoplay: autoplay)

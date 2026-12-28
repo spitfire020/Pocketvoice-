@@ -80,6 +80,8 @@
 		F1A0000130A749A8FD887901 /* ImportCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A0000230A749A8FD887902 /* ImportCoordinator.swift */; };
 		F1A0000330A749A8FD887903 /* ImportHostModifier.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A0000430A749A8FD887904 /* ImportHostModifier.swift */; };
 		F1A0000530A749A8FD887905 /* AddToLibrarySheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A0000630A749A8FD887906 /* AddToLibrarySheet.swift */; };
+		A7C1000130A749A8FD887A01 /* GenerationCheckpointStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7C1000230A749A8FD887A02 /* GenerationCheckpointStore.swift */; };
+		A7C1000330A749A8FD887A03 /* GenerationCheckpointTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7C1000430A749A8FD887A04 /* GenerationCheckpointTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -197,6 +199,8 @@
 		F1A0000230A749A8FD887902 /* ImportCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImportCoordinator.swift; sourceTree = "<group>"; };
 		F1A0000430A749A8FD887904 /* ImportHostModifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImportHostModifier.swift; sourceTree = "<group>"; };
 		F1A0000630A749A8FD887906 /* AddToLibrarySheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddToLibrarySheet.swift; sourceTree = "<group>"; };
+		A7C1000230A749A8FD887A02 /* GenerationCheckpointStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GenerationCheckpointStore.swift; sourceTree = "<group>"; };
+		A7C1000430A749A8FD887A04 /* GenerationCheckpointTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GenerationCheckpointTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -279,6 +283,7 @@
 				D0C1A0022B3C4D5E6F700002 /* DocumentImporter.swift */,
 				BB20000230A749A8FD887912 /* SpeechTextNormalizer.swift */,
 				F1A0000230A749A8FD887902 /* ImportCoordinator.swift */,
+				A7C1000230A749A8FD887A02 /* GenerationCheckpointStore.swift */,
 			);
 			path = Services;
 			sourceTree = "<group>";
@@ -372,6 +377,7 @@
 				C3A0000630A749A8FD8879E6 /* FeedImporterTests.swift */,
 				C4A0000230A749A8FD8879F2 /* BookImportAndReaderTests.swift */,
 				C5A0000230A749A8FD8879A2 /* AuditImprovementsTests.swift */,
+				A7C1000430A749A8FD887A04 /* GenerationCheckpointTests.swift */,
 			);
 			path = PocketVoiceTests;
 			sourceTree = "<group>";
@@ -609,6 +615,7 @@
 				F1A0000330A749A8FD887903 /* ImportHostModifier.swift in Sources */,
 				F1A0000530A749A8FD887905 /* AddToLibrarySheet.swift in Sources */,
 				EE70000130A749A8FD8879B1 /* ReaderSupport.swift in Sources */,
+				A7C1000130A749A8FD887A01 /* GenerationCheckpointStore.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -646,6 +653,7 @@
 				C3A0000530A749A8FD8879E5 /* FeedImporterTests.swift in Sources */,
 				C4A0000130A749A8FD8879F1 /* BookImportAndReaderTests.swift in Sources */,
 				C5A0000130A749A8FD8879A1 /* AuditImprovementsTests.swift in Sources */,
+				A7C1000330A749A8FD887A03 /* GenerationCheckpointTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
