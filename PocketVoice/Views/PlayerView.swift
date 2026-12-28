@@ -338,7 +338,8 @@ struct PlayerView: View {
             width: 146,
             height: 192,
             cornerRadius: 16,
-            progress: progress
+            progress: progress,
+            image: currentClip.flatMap { CoverArt.image(for: $0) }
         )
         .shadow(
             color: Color.black.opacity(colorScheme == .dark ? 0.36 : 0.14),

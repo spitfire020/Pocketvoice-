@@ -5,10 +5,10 @@ import UIKit
 // MARK: - PocketVoice design system
 //
 // Paper Reader: one system for every screen, light and dark.
-//   Light: cream #FAF6EF · card #FFFFFF · ink #1C1917 · muted #78716C
+//   Light: cream #FAF6EF · card #FFFFFF · ink #1C1917 · muted #6B645E
 //          amber #D97706 · highlight #FDE68A
 //   Dark:  charcoal #171512 · card #221F1B · cream #F5EFE6
-//          muted #A8A29E · amber #F59E0B · highlight #92400E
+//          muted #A8A29E · amber #F59E0B · highlight #784C14
 // Amber is the only accent (interactive / playing). SF Pro for UI,
 // New York (`.serif`) for titles and the reader. 20pt margins, 20pt
 // card radius, hairline borders. Tokens are dynamic colours, so every
@@ -159,11 +159,12 @@ enum Theme {
     static let surfaceColor = dynamic(light: (255, 255, 255), dark: (34, 31, 27))       // #FFFFFF / #221F1B
     static let elevatedColor = dynamic(light: (243, 237, 226), dark: (42, 38, 33))
     static let accentColor = dynamic(light: (217, 119, 6), dark: (245, 158, 11))        // #D97706 / #F59E0B
-    static let highlightColor = dynamic(light: (253, 230, 138), dark: (120, 76, 20))    // #FDE68A / warm amber wash
+    static let highlightColor = dynamic(light: (253, 230, 138), dark: (120, 76, 20))    // #FDE68A / #784C14
     static let onAccent = dynamic(light: (28, 25, 23), dark: (23, 21, 18))
     static let textPrimary = dynamic(light: (28, 25, 23), dark: (245, 239, 230))        // #1C1917 / #F5EFE6
     static let textSecondary = dynamic(light: (107, 100, 94), dark: (168, 162, 158))
-    static let textHint = dynamic(light: (107, 100, 94), dark: (168, 162, 158))
+    /// Quieter than secondary: placeholders and tertiary metadata.
+    static let textHint = dynamic(light: (138, 130, 122), dark: (140, 134, 128))
     /// Amber dark enough for small text on cream (bright amber is ~3:1).
     static let accentText = dynamic(light: (154, 52, 18), dark: (245, 158, 11))
     static let recordColor = dynamic(light: (185, 65, 18), dark: (224, 108, 48))
@@ -1250,5 +1251,118 @@ extension View {
         self
             .presentationBackground(Theme.backgroundColor)
             .presentationCornerRadius(28)
+    }
+}
+
+/// Shared 44pt settings gear used on Home, Library, Voices, and Speak.
+struct SettingsGearButton: View {
+    var action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "gearshape")
+                .font(.body.weight(.semibold))
+                .foregroundStyle(Theme.textPrimary)
+                .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
+                .background(Theme.surfaceColor, in: Circle())
+                .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                .contentShape(Circle())
+        }
+        .buttonStyle(PressableButtonStyle())
+        .accessibilityLabel("Settings")
+    }
+}
+
+/// Horizontal Continue shelf: real covers, titles under the art, remaining
+/// time, and download percent when a checkpoint is in flight.
+struct ContinueCoverShelf: View {
+    var clips: [LibraryClip]
+    var downloadClipID: UUID? = nil
+    var downloadPercent: Int? = nil
+    var onOpen: (LibraryClip) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("CONTINUE")
+                .font(.caption2.weight(.bold)).tracking(1.1)
+                .foregroundStyle(Theme.textSecondary)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: 12) {
+                    ForEach(clips.prefix(12)) { clip in
+                        Button { onOpen(clip) } label: {
+                            VStack(alignment: .leading, spacing: 6) {
+                                BookCoverArtwork(
+                                    title: clip.displayTitle,
+                                    badge: BookCoverArtwork.sourceBadge(
+                                        sourceURL: clip.sourceURL,
+                                        isDownloaded: clip.isDownloaded
+                                    ),
+                                    durationLabel: durationLabel(for: clip),
+                                    width: 108,
+                                    height: 144,
+                                    cornerRadius: 12,
+                                    progress: progress(for: clip),
+                                    image: CoverArt.image(for: clip)
+                                )
+                                .overlay(alignment: .topTrailing) {
+                                    if downloadClipID == clip.id, let downloadPercent {
+                                        Text("\(downloadPercent)%")
+                                            .font(.caption2.weight(.bold).monospacedDigit())
+                                            .foregroundStyle(Theme.onCover)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 3)
+                                            .background(Color.black.opacity(0.42), in: Capsule())
+                                            .padding(6)
+                                    }
+                                }
+                                Text(clip.displayTitle)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Theme.textPrimary)
+                                    .lineLimit(2)
+                                    .frame(width: 108, alignment: .leading)
+                                Text(subtitle(for: clip))
+                                    .font(.caption2)
+                                    .foregroundStyle(Theme.textSecondary)
+                                    .lineLimit(1)
+                                    .frame(width: 108, alignment: .leading)
+                            }
+                        }
+                        .buttonStyle(PressableButtonStyle())
+                        .accessibilityLabel("Continue \(clip.displayTitle)")
+                    }
+                }
+            }
+        }
+    }
+
+    private func progress(for clip: LibraryClip) -> Double? {
+        if clip.isBook { return clip.bookProgressFraction }
+        guard let duration = clip.durationSeconds, duration > 0 else { return nil }
+        return min(1, max(0, clip.lastPosition / duration))
+    }
+
+    private func durationLabel(for clip: LibraryClip) -> String? {
+        if downloadClipID == clip.id, let downloadPercent {
+            return "\(downloadPercent)%"
+        }
+        guard let duration = clip.durationSeconds, duration > 0 else { return nil }
+        return duration >= 60 ? "\(Int((duration / 60).rounded()))m" : "\(Int(duration.rounded()))s"
+    }
+
+    private func subtitle(for clip: LibraryClip) -> String {
+        if downloadClipID == clip.id, let downloadPercent {
+            return "Downloading · \(downloadPercent)%"
+        }
+        if let author = clip.author, !author.isEmpty { return author }
+        if let chapters = clip.chapters, !chapters.isEmpty {
+            let current = min(max(0, clip.currentChapterIndex ?? 0), chapters.count - 1) + 1
+            return "Ch \(current) of \(chapters.count)"
+        }
+        if let duration = clip.durationSeconds, duration > 0 {
+            let remaining = max(0, duration - clip.lastPosition)
+            if remaining < 60 { return "Less than a minute left" }
+            return "\(Int((remaining / 60).rounded()))m left"
+        }
+        return clip.voiceName
     }
 }

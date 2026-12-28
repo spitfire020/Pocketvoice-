@@ -41,11 +41,27 @@ enum WidgetPalette {
     static var appGroupID: String? { AppGroupResolver.resolvedID }
     static let defaultsKey = "studioPalette"
 
+    /// Shared Paper Reader tokens for widgets, Live Activities, and the
+    /// Share Extension. Values match `Theme` in DesignSystem.swift.
+    static func canvas(for scheme: ColorScheme) -> Color {
+        PaperPalette.canvas(dark: scheme == .dark).color
+    }
+    static func card(for scheme: ColorScheme) -> Color {
+        PaperPalette.card(dark: scheme == .dark).color
+    }
+    static func ink(for scheme: ColorScheme) -> Color {
+        PaperPalette.ink(dark: scheme == .dark).color
+    }
+    static func muted(for scheme: ColorScheme) -> Color {
+        PaperPalette.muted(dark: scheme == .dark).color
+    }
+    static func onAccent(for scheme: ColorScheme) -> Color {
+        PaperPalette.ink(dark: scheme == .dark).color
+    }
+
     /// Paper Reader amber — the single accent, for playing/interactive states.
     static func accentColor(for scheme: ColorScheme = .dark) -> Color {
-        scheme == .dark
-            ? Color(red: 245 / 255, green: 158 / 255, blue: 11 / 255)   // #F59E0B
-            : Color(red: 217 / 255, green: 119 / 255, blue: 6 / 255)    // #D97706
+        PaperPalette.amber(dark: scheme == .dark).color
     }
 }
 

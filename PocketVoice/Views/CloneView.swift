@@ -824,7 +824,7 @@ struct CloneView: View {
                     Text("“\(voice.name)” is ready")
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(Theme.textPrimary)
-                    Text("Stored privately on this device.")
+                    Text("Hear a test sentence, then open Voices to use this narrator.")
                         .font(.caption)
                         .foregroundStyle(Theme.textSecondary)
                 }

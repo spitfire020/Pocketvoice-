@@ -38,6 +38,9 @@ final class AppState {
     }
     var presentPlayer = false
     var presentSettings = false
+    /// Remaining library clips after Play all. The reader opens the next
+    /// clip when the current session finishes.
+    var readerQueue: [UUID] = []
 
     /// Direct action chosen from Home Quick Add; SpeakView executes it
     /// immediately on arrival (paste / URL / link / file / scan / feed).
@@ -377,9 +380,8 @@ final class AppState {
         return (PresetVoices.defaultVoice, true)
     }
 
-    /// Opens a Library clip in either the offline Player (when audio is
-    /// downloaded) or LiveReaderView (for text-only imports). Shared by
-    /// Library taps, Home taps, and ImportCoordinator.
+    /// Opens a Library clip in LiveReaderView. Shared by Library taps,
+    /// Home taps, Play all, CarPlay, and ImportCoordinator.
     func openLibraryClip(_ clip: LibraryClip) {
         guard !libraryStore.convertingIDs.contains(clip.id) else { return }
         if clip.isBook {
@@ -428,6 +430,70 @@ final class AppState {
                 }
             }
         )
+    }
+
+    /// Opens the first clip in the reader and queues the rest.
+    func playLibraryQueue(_ clips: [LibraryClip]) {
+        let playable = clips.filter { !libraryStore.convertingIDs.contains($0.id) }
+        guard let first = playable.first else { return }
+        readerQueue = Array(playable.dropFirst().map(\.id))
+        player.stop()
+        openLibraryClip(first)
+    }
+
+    /// After a reader session finishes, open the next queued clip.
+    @discardableResult
+    func advanceReaderQueueIfNeeded() -> Bool {
+        while let nextID = readerQueue.first {
+            readerQueue.removeFirst()
+            guard let clip = libraryStore.clip(withID: nextID) else { continue }
+            openLibraryClip(clip)
+            return true
+        }
+        return false
+    }
+
+    static let onboardingSampleTitle = "Welcome to Pocket Reader"
+    static let onboardingSampleText = """
+    Follow every sentence on warm paper, or close your eyes and listen. Pocket Reader turns articles, books, and notes into calm speech on this phone.
+
+    Tap any sentence to play from there. When you are ready, add something of your own from Home or Library.
+    """
+
+    /// After first-run, land in the reader on a short sample, paused.
+    func openOnboardingSample() {
+        let second = PresetVoices.all.first { $0.presetID != selectedVoice.presetID }
+            ?? PresetVoices.defaultVoice
+        openLiveReader(
+            text: Self.onboardingSampleText,
+            title: Self.onboardingSampleTitle,
+            settings: LiveReaderSettings(
+                voice: selectedVoice,
+                secondVoice: second,
+                controls: VoiceControls(speed: 1.0, pitchSemitones: 0),
+                expressiveness: engine.expressiveness,
+                dialogue: false
+            ),
+            resumeSentence: 0,
+            resumePaused: true,
+            onSave: { _ in }
+        )
+    }
+
+    /// User-facing Now Playing always lands in the live reader.
+    func openNowPlayingInReader() {
+        presentPlayer = false
+        if hasLiveReaderSession {
+            presentLiveReader = true
+            return
+        }
+        if player.playingKey != nil {
+            switchPlayerToLiveReader()
+            return
+        }
+        if liveStream.isActive {
+            importCoordinator.request(.write)
+        }
     }
 
     // MARK: - Listening streak

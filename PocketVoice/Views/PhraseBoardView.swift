@@ -121,7 +121,7 @@ struct PhraseBoardView: View {
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(selectedCategory == nil ? Theme.backgroundColor : Theme.textPrimary)
                                 .padding(.horizontal, 14)
-                                .frame(minHeight: 34)
+                                .frame(minHeight: Theme.minTouchTarget)
                                 .background(selectedCategory == nil ? Theme.textPrimary : Theme.elevatedColor, in: Capsule())
                                 .overlay(Capsule().strokeBorder(selectedCategory == nil ? Color.clear : Theme.hairline, lineWidth: 0.75))
                         }
@@ -135,7 +135,7 @@ struct PhraseBoardView: View {
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(active ? Theme.backgroundColor : Theme.textPrimary)
                                     .padding(.horizontal, 14)
-                                    .frame(minHeight: 34)
+                                    .frame(minHeight: Theme.minTouchTarget)
                                     .background(active ? Theme.textPrimary : Theme.elevatedColor, in: Capsule())
                                     .overlay(Capsule().strokeBorder(active ? Color.clear : Theme.hairline, lineWidth: 0.75))
                             }

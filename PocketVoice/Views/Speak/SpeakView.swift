@@ -370,7 +370,7 @@ struct SpeakView: View {
                             paragraphTimings: generatedParagraphTimings
                         )
                     }
-                    appState.presentPlayer = true
+                    appState.openNowPlayingInReader()
                 },
                 onSave: { saveToLibrary(url: generatedURL) }
             )
@@ -617,17 +617,8 @@ struct SpeakView: View {
     }
 
     private func playContinueClip(_ clip: LibraryClip, openPlayer: Bool) {
-        appState.player.play(
-            url: appState.libraryStore.url(for: clip),
-            key: clip.id.uuidString,
-            title: clip.displayTitle,
-            subtitle: clip.voiceName,
-            startAt: clip.lastPosition,
-            text: clip.text,
-            preferredRate: clip.preferredRate,
-            paragraphTimings: clip.paragraphTimings
-        )
-        if openPlayer { appState.presentPlayer = true }
+        appState.openLibraryClip(clip)
+        _ = openPlayer
     }
 
     private func restoreUndoDraft() {
@@ -692,7 +683,7 @@ struct SpeakView: View {
                     VStack(alignment: .leading, spacing: 0) {
                         Text(appState.selectedVoice.name)
                             .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Color.primary)
+                            .foregroundStyle(Theme.textPrimary)
                             .lineLimit(1)
                         Text("\(appState.engine.expressiveness.title) · \(PocketFormatters.speed(appState.player.playbackRate))")
                             .font(.caption2)
@@ -1183,7 +1174,7 @@ struct SpeakView: View {
                         )
                         return didStartStream
                     } : nil,
-                    onFrame: wantsStream ? { samples in
+                    onFrame: wantsStream ? { (samples: [Float]) in
                         guard activeGenerationID == runID, didStartStream else { return }
                         appState.liveStream.enqueue(samples: samples)
                     } : nil,
