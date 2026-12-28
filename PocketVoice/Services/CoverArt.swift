@@ -137,9 +137,9 @@ enum CoverArt {
             if let coverHref {
                 let resolved = resolveEPUBPath(coverHref, relativeTo: opfPath)
                 coverData = try? archive.readEntry(named: resolved, maxOutputBytes: maxCoverBytes)
-                if let coverData, UIImage(data: coverData) == nil {
+                if let extracted = coverData, UIImage(data: extracted) == nil {
                     // Some EPUBs wrap the cover in XHTML; pull the first image href.
-                    if let html = String(data: coverData, encoding: .utf8),
+                    if let html = String(data: extracted, encoding: .utf8),
                        let nested = firstImageHref(in: html) {
                         let nestedPath = resolveEPUBPath(nested, relativeTo: resolved)
                         let nestedData = try? archive.readEntry(named: nestedPath, maxOutputBytes: maxCoverBytes)
@@ -490,7 +490,7 @@ private enum CoverZipParser {
                 stream.avail_in = uInt(data.count)
                 stream.next_out = dst.bindMemory(to: Bytef.self).baseAddress
                 stream.avail_out = uInt(destCount)
-                return inflate(&stream, Z_FINISH)
+                return zlib.inflate(&stream, Z_FINISH)
             }
         }
         guard result == Z_STREAM_END || result == Z_OK else {
