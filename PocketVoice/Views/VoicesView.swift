@@ -104,10 +104,10 @@ struct VoicesView: View {
         HStack(alignment: .bottom, spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(segment == .voices ? "YOUR VOICES" : "QUICK PHRASES")
-                    .font(.caption2.weight(.bold)).tracking(1.3)
+                    .font(.caption2.weight(.bold)).tracking(1.4)
                     .foregroundStyle(Theme.accentText)
                 Text(segment == .voices ? "Voices" : "Phrases")
-                    .font(.system(.largeTitle, design: .serif).weight(.semibold))
+                    .font(.system(size: 34, weight: .semibold, design: .serif))
                     .foregroundStyle(Theme.textPrimary)
             }
             Spacer(minLength: 4)
@@ -337,6 +337,7 @@ private struct VoiceStudioSheet: View {
             }
             .navigationTitle("Voice Studio")
             .navigationBarTitleDisplayMode(.inline)
+            .paperSheet()
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") {

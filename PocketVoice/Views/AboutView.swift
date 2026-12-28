@@ -61,10 +61,10 @@ struct AboutView: View {
                             let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("POCKET READER · V\(version)")
-                                    .font(.caption2.weight(.bold)).tracking(1.3)
+                                    .font(.caption2.weight(.bold)).tracking(1.4)
                                     .foregroundStyle(Theme.accentText)
                                 Text("Settings")
-                                    .font(.system(.largeTitle, design: .serif).weight(.semibold))
+                                    .font(.system(size: 34, weight: .semibold, design: .serif))
                                     .foregroundStyle(Theme.textPrimary)
                             }
                             Spacer()
@@ -171,6 +171,7 @@ struct AboutView: View {
     // MARK: - Appearance (single design system)
 
     private var appearanceCard: some View {
+        Card(style: .standard, padding: 16) {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
                 ForEach(AppearanceMode.allCases) { mode in
@@ -228,6 +229,7 @@ struct AboutView: View {
                     .accessibilityAddTraits(selected ? [.isSelected] : [])
                 }
             }
+        }
         }
     }
 
@@ -535,7 +537,8 @@ struct AboutView: View {
             return iCloudSyncEnabled ? "On" : "Off"
         }()
 
-        return VStack(spacing: 0) {
+        return Card(style: .standard, padding: 8) {
+        VStack(spacing: 0) {
             settingsDisclosureRow(
                 title: "Safari Share auto-copy",
                 value: hasAppGroup ? (autoCopySharedText ? "On · App Group" : "Off · App Group") : "Unavailable",
@@ -575,6 +578,7 @@ struct AboutView: View {
             ) {
                 attributionExpandedContent
             }
+        }
         }
     }
 

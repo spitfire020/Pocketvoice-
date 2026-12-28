@@ -129,7 +129,6 @@ struct CloneView: View {
                             sourceChoiceRow
                             recordCard
                             modelPrivacyHint
-                            checklistCard
                         } else if currentStep == 1 {
                             trimCard
                         } else if sampleURL != nil {
@@ -250,7 +249,7 @@ struct CloneView: View {
                         } label: {
                             Text("Cancel")
                                 .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(Theme.accentText)
+                                .foregroundStyle(Theme.textPrimary)
                                 .frame(minHeight: 36)
                                 .contentShape(Rectangle())
                         }
@@ -285,8 +284,8 @@ struct CloneView: View {
 
                 Spacer()
                 Text("STEP \(currentStep + 1) OF 3")
-                    .font(.caption2.weight(.bold)).tracking(1.1)
-                    .foregroundStyle(Theme.accentText)
+                    .font(.caption2.weight(.bold)).tracking(1.2)
+                    .foregroundStyle(Theme.textSecondary)
                 Spacer()
 
                 if currentStep == 1 {
@@ -330,14 +329,9 @@ struct CloneView: View {
                         .accessibilityAddTraits(.isHeader)
                 default:
                     Text(replacingVoice != nil ? "Replace sample" : "Clone a voice")
-                        .font(.system(.largeTitle, design: .serif).weight(.semibold))
+                        .font(.system(size: 34, weight: .semibold, design: .serif))
                         .foregroundStyle(Theme.textPrimary)
                         .accessibilityAddTraits(.isHeader)
-                    Text(replacingVoice != nil
-                         ? "Swap in a clearer recording or upload without losing your voice name."
-                         : "Record 10 seconds or upload WAV, M4A, MP3, or MOV/MP4.")
-                        .font(.subheadline)
-                        .foregroundStyle(Theme.textSecondary)
                 }
             }
         }
@@ -346,8 +340,8 @@ struct CloneView: View {
     private var sourceChoiceRow: some View {
         PaperSegmentedPicker(
             options: [
-                (value: SourceMode.record, title: "Record now", systemImage: String?.some("mic.fill")),
-                (value: SourceMode.upload, title: "Upload file", systemImage: String?.some("arrow.up.doc.fill")),
+                (value: SourceMode.record, title: "Record now", systemImage: String?.some("waveform")),
+                (value: SourceMode.upload, title: "Upload file", systemImage: String?.none),
             ],
             selection: Binding(
                 get: { sourceMode },
@@ -377,7 +371,7 @@ struct CloneView: View {
     private var modelPrivacyHint: some View {
         let needsModel = !appState.engine.isCachedOnDisk && appState.engine.modelState == .notPrepared
         return HStack(spacing: 6) {
-            Image(systemName: "lock.shield")
+            Image(systemName: "lock.fill")
                 .font(.caption)
                 .foregroundStyle(Theme.textSecondary)
                 .accessibilityHidden(true)
@@ -426,9 +420,9 @@ struct CloneView: View {
     private var recordCard: some View {
         let displayedTime = recorder.isRecording ? recorder.elapsed : 0
         let status = micStatusLabel
-        return VStack(spacing: 18) {
-            Card(style: .standard, padding: 16) {
-                VStack(alignment: .leading, spacing: 14) {
+        return VStack(spacing: 22) {
+            Card(style: .standard, padding: 18) {
+                VStack(alignment: .leading, spacing: 16) {
                     HStack {
                         HStack(spacing: 6) {
                             Circle()
@@ -439,24 +433,19 @@ struct CloneView: View {
                                 .font(.caption2.weight(.bold)).tracking(1.0)
                                 .foregroundStyle(status.color)
                         }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(status.color.opacity(0.12), in: Capsule())
                         Spacer()
                         Text("\(PocketFormatters.time(displayedTime)) / \(PocketFormatters.time(AudioRecorder.maxDuration))")
                             .font(.caption.monospacedDigit().weight(.semibold))
                             .foregroundStyle(Theme.textPrimary)
                     }
                     liveRecordWaveform
-                    Divider().overlay(Theme.hairline)
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(recorder.isRecording
-                             ? (recorder.elapsed < 5 ? "Keep reading clearly…" : "Great length — tap stop when ready.")
-                             : "Read this aloud in a quiet room:")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(recorder.isRecording && recorder.elapsed >= 5 ? Theme.accentText : Theme.textSecondary)
-                        Text("“\(suggestedScript)”")
-                            .font(.system(.body, design: .serif).italic())
-                            .foregroundStyle(Theme.textPrimary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                    Text("The morning train arrived early\nwhile the tea was still warm.")
+                        .font(.system(.title3, design: .serif).italic())
+                        .foregroundStyle(Theme.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
@@ -467,15 +456,19 @@ struct CloneView: View {
                 } label: {
                     ZStack {
                         Circle()
-                            .strokeBorder(Theme.recordColor, lineWidth: 3)
-                            .frame(width: 74, height: 74)
+                            .fill(Theme.surfaceColor)
+                            .frame(width: 86, height: 86)
+                            .shadow(color: Color.black.opacity(0.08), radius: 10, x: 0, y: 4)
+                        Circle()
+                            .strokeBorder(Theme.surfaceColor, lineWidth: 5)
+                            .frame(width: 78, height: 78)
                         Circle()
                             .fill(Theme.recordColor)
-                            .frame(width: 58, height: 58)
+                            .frame(width: 68, height: 68)
                         if recorder.isRecording {
                             RoundedRectangle(cornerRadius: 5, style: .continuous)
                                 .fill(Theme.onCover)
-                                .frame(width: 20, height: 20)
+                                .frame(width: 22, height: 22)
                         } else {
                             Image(systemName: "mic.fill")
                                 .font(.title3.weight(.semibold))
@@ -489,8 +482,8 @@ struct CloneView: View {
                 .sensoryFeedback(.impact(weight: .medium), trigger: recorder.isRecording)
                 .accessibilityLabel(recorder.isRecording ? "Stop recording" : "Start recording")
 
-                Text(recorder.isRecording ? "Tap to stop" : "Start recording")
-                    .font(.caption.weight(.semibold))
+                Text(recorder.isRecording ? "Tap to stop" : "Tap to record")
+                    .font(.subheadline.weight(.medium))
                     .foregroundStyle(Theme.textSecondary)
             }
         }
@@ -513,12 +506,10 @@ struct CloneView: View {
             }
         }
         return HStack(alignment: .center, spacing: 3.5) {
-            ForEach(Array(bars.enumerated()), id: \.offset) { index, height in
-                let offset = count - recordedLevels.count
-                let isLive = recorder.isRecording && index >= offset
+            ForEach(Array(bars.enumerated()), id: \.offset) { _, height in
                 Capsule()
-                    .fill(isLive ? Theme.accentColor : Theme.textSecondary.opacity(0.32))
-                    .frame(width: 3.5, height: height)
+                    .fill(Theme.accentColor)
+                    .frame(width: 4, height: height)
                     .animation(.linear(duration: 0.08), value: height)
             }
         }
@@ -787,10 +778,10 @@ struct CloneView: View {
                          : (replacingVoice != nil ? "Update voice sample" : "Create voice"))
                         .font(.headline.weight(.bold))
                 }
-                .foregroundStyle(canSave ? Theme.onAccent : Theme.textSecondary)
+                .foregroundStyle(canSave ? Theme.backgroundColor : Theme.textSecondary)
                 .frame(maxWidth: .infinity, minHeight: 52)
                 .background(
-                    canSave ? Theme.accentColor : Theme.elevatedColor,
+                    canSave ? Theme.textPrimary : Theme.elevatedColor,
                     in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
                 )
             }
@@ -871,9 +862,9 @@ struct CloneView: View {
                 .buttonStyle(.plain)
             }
         }
-        .padding(14)
-        .background(success.opacity(colorScheme == .dark ? 0.14 : 0.09), in: shape)
-        .overlay(shape.strokeBorder(success.opacity(0.28), lineWidth: 0.8))
+        .padding(16)
+        .background(Theme.surfaceColor, in: shape)
+        .overlay(shape.strokeBorder(Theme.hairline, lineWidth: 0.75))
     }
 
     private var checklistCard: some View {

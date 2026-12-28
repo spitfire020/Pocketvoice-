@@ -101,10 +101,10 @@ struct PhraseBoardView: View {
                 } label: {
                     Label("Add", systemImage: "plus")
                         .font(.caption.weight(.bold))
-                        .foregroundStyle(Theme.onAccent)
+                        .foregroundStyle(Theme.backgroundColor)
                         .padding(.horizontal, 14)
                         .frame(minHeight: 36)
-                        .background(Theme.accentColor, in: Capsule())
+                        .background(Theme.textPrimary, in: Capsule())
                         .contentShape(Capsule())
                 }
                 .buttonStyle(PressableButtonStyle())

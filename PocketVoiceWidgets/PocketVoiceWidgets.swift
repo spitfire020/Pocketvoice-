@@ -129,8 +129,7 @@ struct NowPlayingWidgetView: View {
                 .foregroundStyle(inkMuted)
                 .lineLimit(1)
             if entry.progress > 0.01 {
-                ProgressView(value: entry.progress)
-                    .tint(accent)
+                widgetProgress(entry.progress, accent: accent)
             }
         }
     }
@@ -154,8 +153,7 @@ struct NowPlayingWidgetView: View {
                         .lineLimit(1)
                 }
                 if entry.title != nil {
-                    ProgressView(value: entry.progress)
-                        .tint(accent)
+                    widgetProgress(entry.progress, accent: accent)
                         .padding(.top, 4)
                 } else {
                     Text("Tap to open your library")
@@ -228,6 +226,17 @@ struct NowPlayingWidgetView: View {
         }
     }
 
+    private func widgetProgress(_ fraction: Double, accent: Color) -> some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule().fill(inkMuted.opacity(0.22))
+                Capsule().fill(accent)
+                    .frame(width: max(0, geo.size.width * CGFloat(min(max(fraction, 0), 1))))
+            }
+        }
+        .frame(height: 4)
+    }
+
     private func quickLink(_ title: String, url: String, icon: String, accent: Color) -> some View {
         Link(destination: URL(string: url)!) {
             Label(title, systemImage: icon)
@@ -293,8 +302,8 @@ struct PocketVoiceLiveActivity: Widget {
             }
             .padding()
             .widgetURL(URL(string: "pocketvoice://continue"))
-            .activityBackgroundTint(.black.opacity(0.88))
-            .activitySystemActionForegroundColor(.white)
+            .activityBackgroundTint(Color(red: 23 / 255, green: 21 / 255, blue: 18 / 255))
+            .activitySystemActionForegroundColor(Color(red: 245 / 255, green: 239 / 255, blue: 230 / 255))
         } dynamicIsland: { context in
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {

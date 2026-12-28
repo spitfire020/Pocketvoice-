@@ -103,7 +103,7 @@ struct SpeakEditorCard: View {
                 ZStack(alignment: .topLeading) {
                     if text.isEmpty {
                         Text("Type, paste, or share an article to hear it read aloud…")
-                            .font(.system(.body, design: .serif))
+                            .font(.system(.title3, design: .serif))
                             .foregroundStyle(Theme.hintText(for: colorScheme))
                             .padding(.top, 8)
                             .padding(.leading, 5)
@@ -112,7 +112,7 @@ struct SpeakEditorCard: View {
                     }
                     TextEditor(text: $text)
                         .focused(focusedField, equals: .editor)
-                        .font(.system(.body, design: .serif))
+                        .font(.system(.title3, design: .serif))
                         .foregroundStyle(Theme.textPrimary)
                         .tint(Theme.accentColor)
                         .frame(minHeight: text.isEmpty ? 180 : 220)
