@@ -498,7 +498,7 @@ extension TTSEngine {
                 var remaining = count
                 while remaining > 0 {
                     let batch = min(remaining, zeros.count)
-                    try zeros.withUnsafeBufferPointer { buf in
+                    try zeros.withUnsafeBufferPointer { (buf: UnsafeBufferPointer<Float>) in
                         try rawHandle.write(contentsOf: Data(buffer: UnsafeBufferPointer(start: buf.baseAddress, count: batch)))
                     }
                     remaining -= batch
@@ -586,7 +586,7 @@ extension TTSEngine {
                 if segmentResult.peak > peak { peak = segmentResult.peak }
                 let processed = segmentResult.samples
                 try await Task.detached(priority: .userInitiated) {
-                    try processed.withUnsafeBufferPointer { buf in
+                    try processed.withUnsafeBufferPointer { (buf: UnsafeBufferPointer<Float>) in
                         try rawHandle.write(contentsOf: Data(buffer: buf))
                     }
                 }.value

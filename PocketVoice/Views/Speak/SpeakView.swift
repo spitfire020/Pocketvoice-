@@ -1174,7 +1174,7 @@ struct SpeakView: View {
                         )
                         return didStartStream
                     } : nil,
-                    onFrame: wantsStream ? { samples in
+                    onFrame: wantsStream ? { (samples: [Float]) in
                         guard activeGenerationID == runID, didStartStream else { return }
                         appState.liveStream.enqueue(samples: samples)
                     } : nil,

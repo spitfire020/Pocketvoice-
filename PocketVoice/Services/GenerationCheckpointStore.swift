@@ -414,7 +414,7 @@ final class LiveReaderDiskStore: @unchecked Sendable {
 
 enum GenerationAudioIO {
     static func writeFloats(_ samples: [Float], to url: URL) throws {
-        try samples.withUnsafeBufferPointer { buffer in
+        try samples.withUnsafeBufferPointer { (buffer: UnsafeBufferPointer<Float>) in
             try Data(buffer: buffer).write(to: url, options: .atomic)
         }
     }
