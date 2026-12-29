@@ -31,6 +31,7 @@ struct AboutView: View {
     @AppStorage("dailyListeningGoalMinutes") private var dailyGoalMinutes = 30
     @AppStorage(AppState.autoAdvanceDefaultsKey) private var autoAdvanceUnread = false
     @AppStorage(SpeechTextNormalizer.skipBoilerplateDefaultsKey) private var skipBoilerplate = true
+    @AppStorage(GenerationGuard.keepAwakeDefaultsKey) private var keepAwakeDuringGeneration = true
     @AppStorage("iCloudSyncEnabled") private var iCloudSyncEnabled = false
     @AppStorage("iCloudLastSync") private var iCloudLastSync: Double = 0
     @State private var iCloudStatus: String?
@@ -642,6 +643,27 @@ struct AboutView: View {
                 }
                 .tint(accent)
                 .disabled(appState.engine.modelState == .loading || appState.engine.modelState == .preparing)
+                .padding(.vertical, 10)
+
+                Divider().overlay(Theme.hairline)
+
+                // Keep screen awake during active generation
+                Toggle(isOn: $keepAwakeDuringGeneration) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Keep awake while generating")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(Theme.textPrimary)
+                        Text("Prevents screen lock during long offline renders")
+                            .font(.caption2)
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                }
+                .tint(accent)
+                .onChange(of: keepAwakeDuringGeneration) { _, enabled in
+                    if !enabled {
+                        GenerationGuard.shared.releaseAllKeepAwake()
+                    }
+                }
                 .padding(.vertical, 10)
 
                 Divider().overlay(Theme.hairline)

@@ -186,6 +186,14 @@ struct LibraryView: View {
                            let clip = appState.libraryStore.clip(withID: downloadProgress.clipID) {
                             libraryDownloadBanner(clip: clip, progress: downloadProgress, accent: accent)
                         }
+                        if appState.offlineQueue.hasActiveOrPausedJobs || appState.offlineQueue.failedCount > 0 {
+                            offlineQueueBanner(accent: accent)
+                        }
+                        if let recovery = appState.offlineQueue.lastRecoveryNotice {
+                            noticeBanner(recovery, accent: accent) {
+                                appState.offlineQueue.lastRecoveryNotice = nil
+                            }
+                        }
                         if hasSavedDraft {
                             draftContinueBanner(accent: accent)
                         }
@@ -949,6 +957,65 @@ struct LibraryView: View {
         .accessibilityLabel("Downloading \(clip.displayTitle), \(progress.percent) percent")
     }
 
+    private func offlineQueueBanner(accent: Color) -> some View {
+        let queue = appState.offlineQueue
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Image(systemName: queue.isPaused ? "pause.circle.fill" : (queue.runningJob != nil ? "arrow.down.circle.fill" : "clock.arrow.circlepath"))
+                    .foregroundStyle(accent)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(queue.isPaused ? "Offline queue paused" : "Offline queue")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                    Text(queue.statusSummary)
+                        .font(.caption)
+                        .foregroundStyle(Theme.textSecondary)
+                }
+                Spacer(minLength: 4)
+                if queue.hasActiveOrPausedJobs {
+                    Button(queue.isPaused ? "Resume" : "Pause") {
+                        if queue.isPaused {
+                            appState.resumeOfflineQueue()
+                        } else {
+                            appState.pauseOfflineQueue()
+                        }
+                    }
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(Theme.accentText)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 30)
+                    .background(accent.opacity(0.14), in: Capsule())
+                    .buttonStyle(PressableButtonStyle())
+                }
+                if queue.failedCount > 0 {
+                    Button("Clear failed") {
+                        appState.clearFailedOfflineJobs()
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.danger)
+                    .buttonStyle(.plain)
+                }
+            }
+            if let running = queue.runningJob {
+                Text(running.title)
+                    .font(.caption)
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(1)
+            } else if let failed = queue.jobs.first(where: { $0.status == .failed }), let err = failed.lastError {
+                Text("\(failed.title): \(err)")
+                    .font(.caption2)
+                    .foregroundStyle(Theme.danger)
+                    .lineLimit(2)
+            }
+        }
+        .padding(12)
+        .background(Theme.surfaceColor,
+                    in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
+            .strokeBorder(Theme.hairline, lineWidth: 0.75))
+    }
+
     private func draftContinueBanner(accent: Color) -> some View {
         HStack(spacing: 10) {
             Image(systemName: "doc.text")
@@ -1467,6 +1534,34 @@ struct LibraryView: View {
             let wavChapters = appState.libraryStore.wavChapterAudioURLs(for: clip.id)
             let downloadedChapters = appState.libraryStore.downloadedChapterAudio(for: clip)
             let totalChapters = clip.chapters?.count ?? 0
+            let downloadableCount = (clip.chapters ?? []).filter {
+                !$0.needsOCR && appState.libraryStore.savedChapterAudioURL(clipID: clip.id, chapterIndex: $0.index) == nil
+            }.count
+            if downloadableCount > 0 {
+                Button {
+                    errorMessage = nil
+                    noticeMessage = nil
+                    let result = appState.enqueueBookDownload(clip)
+                    if let err = result.error {
+                        errorMessage = err
+                    } else if result.added > 0 {
+                        let lpm = ProcessInfo.processInfo.isLowPowerModeEnabled
+                            ? " Low Power Mode is on, so generation may run slower."
+                            : " Plug in while sleeping to continue in the background."
+                        noticeMessage = "Queued \(result.added) chapter\(result.added == 1 ? "" : "s") for offline audio.\(lpm)"
+                    } else {
+                        noticeMessage = "Those chapters are already queued."
+                    }
+                } label: {
+                    Label(
+                        downloadedChapters.isEmpty
+                            ? "Download all chapters (\(downloadableCount))"
+                            : "Download remaining \(downloadableCount) chapter\(downloadableCount == 1 ? "" : "s")",
+                        systemImage: "arrow.down.circle"
+                    )
+                }
+                .disabled(isBusy)
+            }
             if !wavChapters.isEmpty {
                 Button {
                     guard compressingBookID == nil else { return }
