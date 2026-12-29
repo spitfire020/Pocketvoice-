@@ -108,24 +108,122 @@ enum ArticleExtractionError: LocalizedError {
     }
 }
 
-private final class RedirectGuardDelegate: NSObject, URLSessionTaskDelegate {
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping (URLRequest?) -> Void
-    ) {
-        guard let url = request.url,
-              url.scheme?.lowercased() == "https",
-              let host = url.host,
-              !ArticleExtractor.isBlockedHost(host) else {
-            completionHandler(nil)
-            return
+/// Shared SSRF and transport guards for all user-triggered network fetches
+/// (articles, feeds, and remote cover artwork).
+enum NetworkSecurity {
+    final class HTTPSRedirectGuard: NSObject, URLSessionTaskDelegate {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            guard let url = request.url,
+                  url.scheme?.lowercased() == "https",
+                  let host = url.host,
+                  !NetworkSecurity.isBlockedHost(host) else {
+                completionHandler(nil)
+                return
+            }
+            completionHandler(request)
         }
-        completionHandler(request)
+    }
+
+    static func isBlockedHost(_ rawHost: String) -> Bool {
+        var host = rawHost.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        if let zoneIndex = host.firstIndex(of: "%") {
+            host = String(host[..<zoneIndex])
+        }
+        while host.hasSuffix(".") {
+            host.removeLast()
+        }
+        if host.isEmpty || host == "localhost" || host.hasSuffix(".localhost")
+            || host.hasSuffix(".local") || host.hasSuffix(".internal") {
+            return true
+        }
+        var ipv4 = in_addr()
+        if inet_pton(AF_INET, host, &ipv4) == 1 {
+            let b = withUnsafeBytes(of: &ipv4) { Array($0) }
+            if b.count == 4, isBlockedIPv4Octets(b[0], b[1]) {
+                return true
+            }
+        }
+        var ipv6 = in6_addr()
+        if inet_pton(AF_INET6, host, &ipv6) == 1 {
+            let b = withUnsafeBytes(of: &ipv6) { Array($0) }
+            if b.count == 16 {
+                let isAllZero = b.allSatisfy { $0 == 0 }
+                let isLoopback = b[0..<15].allSatisfy { $0 == 0 } && b[15] == 1
+                if isAllZero || isLoopback { return true }
+                if (b[0] & 0xFE) == 0xFC { return true }
+                if b[0] == 0xFE && (b[1] & 0xC0) == 0x80 { return true }
+                if b[0..<10].allSatisfy({ $0 == 0 }) && b[10] == 0xFF && b[11] == 0xFF,
+                   isBlockedIPv4Octets(b[12], b[13]) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func isBlockedIPv4Octets(_ first: UInt8, _ second: UInt8) -> Bool {
+        if first == 0 || first == 10 || first == 127 { return true }
+        if first == 100 && (64...127).contains(second) { return true }
+        if first == 169 && second == 254 { return true }
+        if first == 172 && (16...31).contains(second) { return true }
+        if first == 192 && second == 168 { return true }
+        return false
+    }
+
+    static func fetchBoundedHTTPSData(
+        from url: URL,
+        maxBytes: Int,
+        timeout: TimeInterval = 12,
+        userAgent: String = "PocketReader/1.0"
+    ) async -> Data? {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host,
+              !isBlockedHost(host) else {
+            return nil
+        }
+        var request = URLRequest(url: url, timeoutInterval: timeout)
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = timeout
+        config.timeoutIntervalForResource = max(timeout, 20)
+        let session = URLSession(configuration: config, delegate: HTTPSRedirectGuard(), delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        do {
+            let (bytes, response) = try await session.bytes(for: request)
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                return nil
+            }
+            if response.expectedContentLength > Int64(maxBytes) {
+                return nil
+            }
+            var buffer = Data()
+            var chunk: [UInt8] = []
+            chunk.reserveCapacity(16_384)
+            for try await byte in bytes {
+                try Task.checkCancellation()
+                chunk.append(byte)
+                if chunk.count == 16_384 {
+                    guard buffer.count + chunk.count <= maxBytes else { return nil }
+                    buffer.append(contentsOf: chunk)
+                    chunk.removeAll(keepingCapacity: true)
+                }
+            }
+            guard buffer.count + chunk.count <= maxBytes else { return nil }
+            buffer.append(contentsOf: chunk)
+            return buffer.isEmpty ? nil : buffer
+        } catch {
+            return nil
+        }
     }
 }
+
+private typealias RedirectGuardDelegate = NetworkSecurity.HTTPSRedirectGuard
 
 enum ArticleExtractor {
     /// Hard cap on extracted characters handed to the speech pipeline.
@@ -147,40 +245,8 @@ enum ArticleExtractor {
         return url
     }
 
-    fileprivate static func isBlockedHost(_ rawHost: String) -> Bool {
-        let host = rawHost.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-        if host.isEmpty || host == "localhost" || host.hasSuffix(".localhost")
-            || host.hasSuffix(".local") || host.hasSuffix(".internal") {
-            return true
-        }
-        var ipv4 = in_addr()
-        if inet_pton(AF_INET, host, &ipv4) == 1 {
-            let b = withUnsafeBytes(of: &ipv4) { Array($0) }
-            if b.count == 4 {
-                if b[0] == 0 || b[0] == 10 || b[0] == 127 { return true }
-                if b[0] == 169 && b[1] == 254 { return true }
-                if b[0] == 172 && (16...31).contains(b[1]) { return true }
-                if b[0] == 192 && b[1] == 168 { return true }
-            }
-        }
-        var ipv6 = in6_addr()
-        if inet_pton(AF_INET6, host, &ipv6) == 1 {
-            let b = withUnsafeBytes(of: &ipv6) { Array($0) }
-            if b.count == 16 {
-                let isAllZero = b.allSatisfy { $0 == 0 }
-                let isLoopback = b[0..<15].allSatisfy { $0 == 0 } && b[15] == 1
-                if isAllZero || isLoopback { return true }
-                if (b[0] & 0xFE) == 0xFC { return true }
-                if b[0] == 0xFE && (b[1] & 0xC0) == 0x80 { return true }
-                if b[0..<10].allSatisfy({ $0 == 0 }) && b[10] == 0xFF && b[11] == 0xFF {
-                    if b[12] == 0 || b[12] == 10 || b[12] == 127 { return true }
-                    if b[12] == 169 && b[13] == 254 { return true }
-                    if b[12] == 172 && (16...31).contains(b[13]) { return true }
-                    if b[12] == 192 && b[13] == 168 { return true }
-                }
-            }
-        }
-        return false
+    static func isBlockedHost(_ rawHost: String) -> Bool {
+        NetworkSecurity.isBlockedHost(rawHost)
     }
 
     static func extract(from url: URL) async throws -> ExtractedArticle {

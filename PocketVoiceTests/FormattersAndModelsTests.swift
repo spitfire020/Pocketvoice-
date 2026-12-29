@@ -932,10 +932,88 @@ final class SprintBReaderTests: XCTestCase {
     func testEstimatedRequiredBytesBounds() {
         XCTAssertEqual(GenerationStorage.estimatedRequiredBytes(characterCount: -100), 150_000_000)
         XCTAssertEqual(GenerationStorage.estimatedRequiredBytes(characterCount: 0), 150_000_000)
-        XCTAssertEqual(GenerationStorage.estimatedRequiredBytes(characterCount: 10_000), 182_000_000)
+        XCTAssertEqual(GenerationStorage.estimatedRequiredBytes(characterCount: 10_000), 350_000_000)
         XCTAssertEqual(
             GenerationStorage.estimatedRequiredBytes(characterCount: 1_000_000_000),
-            150_000_000 + 50_000_000 * 3_200
+            150_000_000 + 50_000_000 * 20_000
         )
+    }
+
+    func testNetworkSecurityBlocksBypassHostsAndAllowsPublic() {
+        XCTAssertTrue(NetworkSecurity.isBlockedHost("localhost."))
+        XCTAssertTrue(NetworkSecurity.isBlockedHost("[::1%lo0]"))
+        XCTAssertTrue(NetworkSecurity.isBlockedHost("100.64.0.1"))
+        XCTAssertTrue(NetworkSecurity.isBlockedHost("192.168.1.1"))
+        XCTAssertTrue(NetworkSecurity.isBlockedHost("127.0.0.1"))
+        XCTAssertTrue(NetworkSecurity.isBlockedHost("foo.internal."))
+        XCTAssertFalse(NetworkSecurity.isBlockedHost("example.com"))
+        XCTAssertEqual(
+            FeedImporter.isBlockedHost("100.64.0.1"),
+            NetworkSecurity.isBlockedHost("100.64.0.1")
+        )
+        XCTAssertEqual(
+            ArticleExtractor.isBlockedHost("[::1%lo0]"),
+            NetworkSecurity.isBlockedHost("[::1%lo0]")
+        )
+    }
+
+    func testSaveChunkPreservesPassedTextHashWhenManifestMissing() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CheckpointHashTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = GenerationCheckpointStore(root: dir)
+        let identity = "clip-hash-test"
+        let expectedHash = GenerationStorage.textHash("Hello world")
+
+        _ = try store.saveChunk(
+            identity: identity,
+            index: 0,
+            samples: [Float](repeating: 0.1, count: 120),
+            peak: 0.1,
+            voiceKey: "alba",
+            textHash: expectedHash,
+            chunkTotal: 3
+        )
+
+        let manifest = try XCTUnwrap(
+            store.loadValidManifest(identity: identity, textHash: expectedHash, chunkTotal: 3)
+        )
+        XCTAssertEqual(manifest.textHash, expectedHash)
+        XCTAssertEqual(manifest.chunkTotal, 3)
+        XCTAssertEqual(manifest.chunks.count, 1)
+    }
+
+    @MainActor
+    func testLibraryStoreCountsBookChapterAudioBytes() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("BookAudioBytesTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let store = LibraryStore(libraryRoot: dir)
+        let added = try store.addBook(
+            title: "Test Book",
+            sourceKind: .epub,
+            chapters: [ImportedChapter(title: "Ch 1", text: "Chapter one text.")],
+            voice: PresetVoices.defaultVoice
+        )
+        let clipID = added.clip.id
+        let wavURL = dir.appendingPathComponent("src.wav")
+        let wavData = VoiceAudioProcessor.encodeWAV(samples: [Float](repeating: 0.1, count: 2_400), sampleRate: 24_000)
+        try wavData.write(to: wavURL)
+
+        let saved = try store.saveChapterAudio(wavFileURL: wavURL, clipID: clipID, chapterIndex: 0)
+        let expectedSize = Int64(wavData.count)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: saved.path))
+        XCTAssertEqual(store.fileSize(of: added.clip), expectedSize)
+        XCTAssertEqual(store.downloadedBytes, expectedSize)
+
+        let reloaded = LibraryStore(libraryRoot: dir)
+        let reloadedBook = try XCTUnwrap(reloaded.clips.first(where: { $0.id == clipID }))
+        XCTAssertEqual(reloaded.fileSize(of: reloadedBook), expectedSize)
+        XCTAssertEqual(reloaded.downloadedBytes, expectedSize)
+
+        reloaded.delete(reloadedBook)
+        XCTAssertEqual(reloaded.downloadedBytes, 0)
     }
 }

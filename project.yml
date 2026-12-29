@@ -52,6 +52,9 @@ targets:
           - OpenDyslexic-Regular.otf
         UIBackgroundModes:
           - audio
+          - processing
+        BGTaskSchedulerPermittedIdentifiers:
+          - com.vignesh.pocketvoice.generation
         NSCameraUsageDescription: Pocket Reader scans pages with the camera and reads them aloud on this device. Scans never leave your phone.
         NSMicrophoneUsageDescription: Pocket Reader records a short sample of your voice so it can clone it on this device. Recordings never leave your phone.
         UISupportedInterfaceOrientations:

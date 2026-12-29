@@ -968,7 +968,9 @@ final class TTSEngine {
                     index: index,
                     samples: paragraphSamples,
                     peak: paragraphPeak,
-                    voiceKey: voiceKey
+                    voiceKey: voiceKey,
+                    textHash: textHash,
+                    chunkTotal: chunkTotal
                 )
             }.value
             completedRecords[index] = record

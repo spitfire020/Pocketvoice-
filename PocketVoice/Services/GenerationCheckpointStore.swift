@@ -95,12 +95,13 @@ enum GenerationStorage {
         return "speak-\(textHash(text).prefix(24))"
     }
 
-    /// Estimates transient disk space needed for synthesis (~3.2 KB/char peak
-    /// covering raw float buffer, checkpoint, and M4A staging) plus 150 MB headroom.
+    /// Estimates peak transient disk space needed for synthesis (~20 KB/char
+    /// covering raw float buffer, checkpoint chunks, WAV output, and cache
+    /// staging copy) plus 150 MB safety headroom.
     static func estimatedRequiredBytes(characterCount: Int) -> Int64 {
         let clampedChars = Int64(min(max(0, characterCount), 50_000_000))
         let safetyHeadroom: Int64 = 150_000_000
-        let transientBytes = clampedChars * 3_200
+        let transientBytes = clampedChars * 20_000
         return safetyHeadroom + transientBytes
     }
 }
@@ -179,7 +180,9 @@ final class GenerationCheckpointStore: @unchecked Sendable {
         index: Int,
         samples: [Float],
         peak: Float,
-        voiceKey: String
+        voiceKey: String,
+        textHash: String? = nil,
+        chunkTotal: Int? = nil
     ) throws -> GenerationChunkRecord {
         guard !samples.isEmpty else {
             throw CocoaError(.fileWriteUnknown)
@@ -198,10 +201,16 @@ final class GenerationCheckpointStore: @unchecked Sendable {
 
         var manifest = loadManifestIgnoringValidation(identity: identity) ?? GenerationCheckpointManifest(
             identity: identity,
-            textHash: "",
-            chunkTotal: max(index + 1, 1),
+            textHash: textHash ?? "",
+            chunkTotal: chunkTotal ?? max(index + 1, 1),
             chunks: []
         )
+        if manifest.textHash.isEmpty, let textHash, !textHash.isEmpty {
+            manifest.textHash = textHash
+        }
+        if let chunkTotal, manifest.chunkTotal < chunkTotal {
+            manifest.chunkTotal = chunkTotal
+        }
         let record = GenerationChunkRecord(
             index: index,
             sampleCount: samples.count,
