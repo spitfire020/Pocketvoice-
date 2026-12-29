@@ -245,7 +245,7 @@ enum ArticleExtractor {
         return url
     }
 
-    fileprivate static func isBlockedHost(_ rawHost: String) -> Bool {
+    static func isBlockedHost(_ rawHost: String) -> Bool {
         NetworkSecurity.isBlockedHost(rawHost)
     }
 
