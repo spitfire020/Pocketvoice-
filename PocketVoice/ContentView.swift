@@ -211,7 +211,7 @@ struct ContentView: View {
     }
 
     private var phoneTabs: some View {
-        VStack(spacing: 0) {
+        ZStack(alignment: .bottom) {
             ZStack {
                 AppBackground()
                 tabPages
@@ -225,12 +225,27 @@ struct ContentView: View {
                             .matchedTransitionSource(id: "playback", in: playbackZoom)
                             .transition(reduceMotionPhone ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                     }
-                    FloatingTabBar()
+                    HStack(spacing: 10) {
+                        FloatingTabBar()
+                        Button {
+                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                            appState.importCoordinator.request(.addPicker)
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.title2.weight(.semibold))
+                                .foregroundStyle(Theme.onAccent)
+                                .frame(width: 58, height: 58)
+                                .background(Theme.accentColor, in: Circle())
+                                .shadow(color: Theme.accentColor.opacity(0.36), radius: 14, x: 0, y: 6)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(PressableButtonStyle())
+                        .accessibilityLabel("Add to Library")
+                        .accessibilityHint("Import a book, article, link, scan, or text")
+                    }
                 }
-                .padding(.horizontal, 12)
-                .padding(.top, 8)
-                .padding(.bottom, 6)
-                .background(Theme.backgroundColor)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
                 .animation(reduceMotionPhone ? nil : .spring(response: 0.35, dampingFraction: 0.85), value: hasActiveAudio)
             }
         }
@@ -400,19 +415,15 @@ struct NowPlayingBar: View {
         .padding(.leading, 10)
         .padding(.trailing, 8)
         .padding(.vertical, 8)
-        .frame(minHeight: 62)
-        .background(Theme.surfaceColor,
-                    in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .frame(minHeight: 58)
+        .floatingGlass(cornerRadius: 24)
         .overlay(alignment: .bottom) {
             if let progress {
-                PaperProgressBar(fraction: progress, height: 3)
-                    .padding(.horizontal, 14)
+                PaperProgressBar(fraction: progress, height: 2.5)
+                    .padding(.horizontal, 18)
                     .padding(.bottom, 2)
             }
         }
-        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous)
-            .strokeBorder(Theme.hairline, lineWidth: 0.75))
-        .shadow(color: .black.opacity(colorScheme == .dark ? 0.28 : 0.10), radius: 14, x: 0, y: 6)
         .gesture(
             DragGesture(minimumDistance: 16)
                 .onEnded { value in
@@ -454,7 +465,7 @@ struct NowPlayingBar: View {
     }
 }
 
-/// Floating tab bar on surface; selected tab is amber, others warm grey.
+/// Floating translucent warm-glass 3-tab capsule paired beside the detached amber + FAB.
 struct FloatingTabBar: View {
     @Environment(AppState.self) private var appState
     @Environment(\.colorScheme) private var colorScheme
@@ -496,33 +507,37 @@ struct FloatingTabBar: View {
                     appState.selectedTab = item.tab
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 } label: {
-                    VStack(spacing: 3) {
+                    VStack(spacing: 2.5) {
                         Image(systemName: tabIcon(item.icon, selected: selected))
-                            .font(.title3.weight(selected ? .semibold : .regular))
+                            .font(.system(size: 18, weight: selected ? .semibold : .regular))
                         Text(item.title)
-                            .font(.caption2.weight(selected ? .semibold : .regular))
+                            .font(.system(size: 10, weight: selected ? .semibold : .medium))
                             .lineLimit(1)
                             .minimumScaleFactor(0.8)
-                        Capsule().fill(selected ? Theme.accentColor : Color.clear)
-                            .frame(width: 18, height: 2.5)
+                        Circle()
+                            .fill(selected ? Theme.accentColor : Color.clear)
+                            .frame(width: 4, height: 4)
                     }
-                    .foregroundStyle(selected ? Theme.textPrimary : Theme.textSecondary.opacity(0.85))
+                    .foregroundStyle(selected ? Theme.textPrimary : Theme.textSecondary.opacity(0.82))
                     .frame(maxWidth: .infinity)
-                    .frame(minHeight: 56)
-                    .contentShape(Rectangle())
+                    .frame(minHeight: 50)
+                    .background(
+                        selected
+                            ? (colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.055))
+                            : Color.clear,
+                        in: Capsule()
+                    )
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(item.title)
                 .accessibilityAddTraits(selected ? [.isSelected] : [])
             }
         }
-        .padding(6)
-        .frame(minHeight: 68)
-        .background(Theme.surfaceColor,
-                    in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
-            .strokeBorder(Theme.hairline, lineWidth: 0.75))
-        .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.12), radius: 16, x: 0, y: 8)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
+        .frame(height: 58)
+        .floatingGlass(isCapsule: true)
     }
 }
 
@@ -586,43 +601,55 @@ struct HomeView: View {
             || continueClip != nil
     }
 
+    private var showActiveModelStatus: Bool {
+        switch appState.engine.modelState {
+        case .preparing, .loading, .failed: return true
+        case .ready, .notPrepared: return false
+        }
+    }
+
     var body: some View {
         NavigationStack {
             ZStack {
                 AppBackground()
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 22) {
+                    VStack(alignment: .leading, spacing: 24) {
                         homeHeader
-                        ModelStatusView()
-                        if !continueShelfClips.isEmpty {
+                        if showActiveModelStatus {
+                            ModelStatusView()
+                        }
+                        if hasContinueSource {
+                            continueListeningHero
+                        } else if appState.libraryStore.clips.isEmpty {
+                            emptyReadingRoomHero
+                        }
+                        if appState.pendingClipboardURLChangeCount != nil {
+                            clipboardURLPill
+                        }
+                        let shelfItems = continueShelfClips.count > 1
+                            ? Array(continueShelfClips.dropFirst())
+                            : recentClips
+                        if !shelfItems.isEmpty {
                             ContinueCoverShelf(
-                                clips: continueShelfClips,
+                                title: continueShelfClips.count > 1 ? "ON YOUR SHELF" : "RECENTLY ADDED",
+                                clips: shelfItems,
                                 downloadClipID: appState.libraryStore.downloadProgress?.clipID,
                                 downloadPercent: appState.libraryStore.downloadProgress?.percent
                             ) { clip in
                                 openClip(clip)
                             }
-                        } else if hasContinueSource {
-                            continueListeningHero
                         }
-                        if appState.pendingClipboardURLChangeCount != nil {
-                            clipboardURLPill
-                        }
-                        quickAddSection
                         if !safariTipDismissed && appState.libraryStore.clips.isEmpty {
                             safariTipBanner
                         }
                         if !appState.readerQueue.isEmpty || !appState.player.queue.isEmpty {
                             upNextCard
                         }
-                        if !recentClips.isEmpty {
-                            recentShelf
-                        }
                         streakSummaryCard
                     }
                     .padding(.horizontal, Theme.screenMargin)
                     .padding(.top, 10)
-                    .padding(.bottom, 28)
+                    .padding(.bottom, 140)
                 }
                 .scrollDismissesKeyboard(.interactively)
             }
@@ -661,7 +688,7 @@ struct HomeView: View {
                 SettingsGearButton { appState.presentSettings = true }
             }
             Text(greeting)
-                .font(.system(size: 34, weight: .semibold, design: .serif))
+                .font(.system(size: 36, weight: .semibold, design: .serif))
                 .foregroundStyle(Theme.textPrimary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
@@ -689,6 +716,38 @@ struct HomeView: View {
         .buttonStyle(.plain)
         .frame(maxWidth: 140, alignment: .trailing)
         .accessibilityLabel("Voices, current narrator \(appState.selectedVoice.name)")
+    }
+
+    private var emptyReadingRoomHero: some View {
+        Card(style: .hero, padding: 20) {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("YOUR READING ROOM")
+                    .font(.caption2.weight(.bold)).tracking(1.3)
+                    .foregroundStyle(Theme.accentText)
+                Text("A quiet shelf for everything you want to hear.")
+                    .font(.system(size: 24, weight: .semibold, design: .serif))
+                    .foregroundStyle(Theme.textPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("Import an EPUB, PDF, web article, or scan — narrated privately on this iPhone.")
+                    .font(.subheadline)
+                    .foregroundStyle(Theme.textSecondary)
+                Button {
+                    appState.importCoordinator.request(.addPicker)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "plus")
+                            .font(.subheadline.weight(.bold))
+                        Text("Add your first book or article")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .foregroundStyle(Theme.onAccent)
+                    .padding(.horizontal, 18)
+                    .frame(minHeight: 44)
+                    .background(Theme.accentColor, in: Capsule())
+                }
+                .buttonStyle(PressableButtonStyle())
+            }
+        }
     }
 
     // MARK: - Continue Listening Hero
@@ -721,9 +780,9 @@ struct HomeView: View {
                 _ = appState.resumeLastDocumentIfNeeded(autoplay: true)
             }
         } else if let clip = continueClip {
-            let progress: Double? = clip.durationSeconds.flatMap { d in
-                d > 0 ? min(1, max(0, clip.lastPosition / d)) : nil
-            }
+            let progress: Double? = clip.isBook
+                ? clip.bookProgressFraction
+                : clip.durationSeconds.flatMap { d in d > 0 ? min(1, max(0, clip.lastPosition / d)) : nil }
             heroCard(
                 eyebrow: (clip.isBook ? clip.isBookInProgress : clip.isClipInProgress) ? "CONTINUE READING" : "READY TO LISTEN",
                 badge: BookCoverArtwork.sourceBadge(sourceURL: clip.sourceURL, isDownloaded: clip.isDownloaded),
@@ -746,51 +805,61 @@ struct HomeView: View {
         isPlaying: Bool,
         action: @escaping () -> Void
     ) -> some View {
-        Button(action: action) {
-            Card(style: .hero, padding: 14) {
-                HStack(alignment: .center, spacing: 12) {
-                    BookCoverArtwork(
-                        title: title,
-                        badge: badge,
-                        width: 64,
-                        height: 86,
-                        cornerRadius: 10,
-                        progress: progress,
-                        image: continueHeroCover
-                    )
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Continue Reading")
+                .font(.system(.title3, design: .serif).weight(.semibold))
+                .foregroundStyle(Theme.textPrimary)
+            Button(action: action) {
+                Card(style: .hero, padding: 16) {
+                    HStack(alignment: .center, spacing: 16) {
+                        BookCoverArtwork(
+                            title: title,
+                            badge: badge,
+                            width: 84,
+                            height: 118,
+                            cornerRadius: 10,
+                            progress: nil,
+                            image: continueHeroCover
+                        )
+                        .shadow(color: .black.opacity(0.18), radius: 10, x: 0, y: 6)
 
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(eyebrow)
-                            .font(.caption2.weight(.bold)).tracking(1.1)
-                            .foregroundStyle(Theme.accentText)
-                        Text(title)
-                            .font(.system(.headline, design: .serif).weight(.semibold))
-                            .foregroundStyle(Theme.textPrimary)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-                        Text(subtitle)
-                            .font(.caption)
-                            .foregroundStyle(Theme.textSecondary)
-                            .lineLimit(1)
-                        if let progress, progress > 0.01 {
-                            PaperProgressBar(fraction: progress, height: 3)
-                                .padding(.top, 4)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(eyebrow)
+                                .font(.system(size: 10, weight: .bold)).tracking(1.1)
+                                .foregroundStyle(Theme.accentText)
+                            Text(title)
+                                .font(.system(.title3, design: .serif).weight(.semibold))
+                                .foregroundStyle(Theme.textPrimary)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                            Text(subtitle)
+                                .font(.caption)
+                                .foregroundStyle(Theme.textSecondary)
+                                .lineLimit(1)
+                            if let progress, progress > 0.01 {
+                                PaperProgressBar(fraction: progress, height: 3)
+                                    .padding(.top, 2)
+                            }
+                            HStack {
+                                Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                                    .font(.subheadline.weight(.bold))
+                                    .foregroundStyle(Theme.onAccent)
+                                    .offset(x: isPlaying ? 0 : 1)
+                                    .frame(width: 42, height: 42)
+                                    .background(Theme.accentColor, in: Circle())
+                                    .shadow(color: Theme.accentColor.opacity(0.32), radius: 8, x: 0, y: 4)
+                                    .accessibilityHidden(true)
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.top, 2)
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                    Image(systemName: isPlaying ? "pause.fill" : "play.fill")
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(Theme.onAccent)
-                        .offset(x: isPlaying ? 0 : 1)
-                        .frame(width: 44, height: 44)
-                        .background(Theme.accentColor, in: Circle())
-                        .accessibilityHidden(true)
                 }
             }
+            .buttonStyle(PressableButtonStyle())
+            .accessibilityLabel("\(eyebrow.capitalized): \(title), \(subtitle)")
         }
-        .buttonStyle(PressableButtonStyle())
-        .accessibilityLabel("\(eyebrow.capitalized): \(title), \(subtitle)")
     }
 
     // MARK: - Dismissible Safari Share Tip
@@ -831,11 +900,13 @@ struct HomeView: View {
 
     private var upNextCard: some View {
         let readerItems = appState.readerQueue.compactMap { appState.libraryStore.clip(withID: $0) }
+        let displayedReader = Array(readerItems.prefix(3))
+        let displayedPlayer = Array(appState.player.queue.prefix(3))
         let total = readerItems.count + appState.player.queue.count
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text("UP NEXT · \(total)")
-                    .font(.caption2.weight(.bold)).tracking(1.1)
+                    .font(.caption2.weight(.bold)).tracking(1.3)
                     .foregroundStyle(Theme.textSecondary)
                 Spacer()
                 Button("Clear") {
@@ -845,24 +916,30 @@ struct HomeView: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(Theme.accentText)
             }
-            .padding(.horizontal, 2)
-            ForEach(readerItems.prefix(3)) { clip in
-                HStack(spacing: 10) {
+            ForEach(Array(displayedReader.enumerated()), id: \.element.id) { idx, clip in
+                HStack(spacing: 12) {
+                    Text(String(format: "%02d", idx + 1))
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(Theme.textSecondary.opacity(0.75))
+                        .frame(width: 22, alignment: .leading)
                     Button {
                         appState.readerQueue.removeAll { $0 == clip.id }
                         appState.openLibraryClip(clip)
                     } label: {
-                        VStack(alignment: .leading, spacing: 1) {
+                        HStack(spacing: 8) {
                             Text(clip.displayTitle)
-                                .font(.subheadline.weight(.semibold))
+                                .font(.system(.subheadline, design: .serif).weight(.medium))
                                 .foregroundStyle(Theme.textPrimary)
                                 .lineLimit(1)
-                            Text(clip.voiceName)
-                                .font(.caption2)
+                            Text("· \(clip.voiceName)")
+                                .font(.caption)
                                 .foregroundStyle(Theme.textSecondary)
                                 .lineLimit(1)
+                            Spacer(minLength: 4)
+                            Image(systemName: "play.fill")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(Theme.textSecondary)
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -872,36 +949,43 @@ struct HomeView: View {
                     } label: {
                         Image(systemName: "xmark")
                             .font(.caption2.weight(.semibold))
-                            .foregroundStyle(Theme.textSecondary)
-                            .frame(width: 30, height: 30)
+                            .foregroundStyle(Theme.textSecondary.opacity(0.7))
+                            .frame(width: 28, height: 28)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Remove \(clip.displayTitle) from Up Next")
                 }
-                .padding(.vertical, 6)
+                .padding(.vertical, 9)
                 .overlay(alignment: .bottom) {
                     Divider().overlay(Theme.hairline)
                 }
             }
-            ForEach(appState.player.queue.prefix(3)) { item in
-                HStack(spacing: 10) {
+            ForEach(Array(displayedPlayer.enumerated()), id: \.element.id) { idx, item in
+                HStack(spacing: 12) {
+                    Text(String(format: "%02d", displayedReader.count + idx + 1))
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(Theme.textSecondary.opacity(0.75))
+                        .frame(width: 22, alignment: .leading)
                     Button {
                         appState.player.jumpToQueueItem(item)
                         appState.openNowPlayingInReader()
                     } label: {
-                        VStack(alignment: .leading, spacing: 1) {
+                        HStack(spacing: 8) {
                             Text(item.title)
-                                .font(.subheadline.weight(.semibold))
+                                .font(.system(.subheadline, design: .serif).weight(.medium))
                                 .foregroundStyle(Theme.textPrimary)
                                 .lineLimit(1)
                             if let sub = item.subtitle {
-                                Text(sub)
-                                    .font(.caption2)
+                                Text("· \(sub)")
+                                    .font(.caption)
                                     .foregroundStyle(Theme.textSecondary)
                                     .lineLimit(1)
                             }
+                            Spacer(minLength: 4)
+                            Image(systemName: "play.fill")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(Theme.textSecondary)
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -911,13 +995,13 @@ struct HomeView: View {
                     } label: {
                         Image(systemName: "xmark")
                             .font(.caption2.weight(.semibold))
-                            .foregroundStyle(Theme.textSecondary)
-                            .frame(width: 30, height: 30)
+                            .foregroundStyle(Theme.textSecondary.opacity(0.7))
+                            .frame(width: 28, height: 28)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Remove \(item.title) from Up Next")
                 }
-                .padding(.vertical, 6)
+                .padding(.vertical, 9)
                 .overlay(alignment: .bottom) {
                     Divider().overlay(Theme.hairline)
                 }

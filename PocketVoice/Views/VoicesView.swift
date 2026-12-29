@@ -10,6 +10,7 @@ struct VoicesView: View {
 
     @State private var segment: Segment = .voices
     @State private var compareMode = false
+    @State private var showSearch = false
     @State private var voiceToDelete: VoiceProfile?
     @State private var studioVoice: VoiceProfile?
     @State private var isPreviewingActive = false
@@ -20,20 +21,19 @@ struct VoicesView: View {
             ZStack {
                 AppBackground()
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 12) {
+                    LazyVStack(alignment: .leading, spacing: 18) {
                         voicesHeader
-                        PaperSegmentedPicker(
-                            options: Segment.allCases.map {
-                                (value: $0, title: $0.rawValue, systemImage: String?.none)
-                            },
-                            selection: $segment)
-                        .accessibilityLabel("Switch between voices and phrase board")
 
                         if segment == .phrases {
                             PhraseBoardView()
                                 .transition(.opacity)
                         } else {
-                            activeStudioCard
+                            cloneHeroBanner
+                            activeNarratorStrip
+                            Text("NARRATORS")
+                                .font(.caption2.weight(.bold)).tracking(1.3)
+                                .foregroundStyle(Theme.textSecondary)
+                                .padding(.top, 2)
                             VoicePickerGrid(
                                 selected: appState.selectedVoice,
                                 onSelect: { voice in
@@ -49,13 +49,14 @@ struct VoicesView: View {
                                     studioVoice = voice
                                 },
                                 showsTitle: false,
-                                externalCompareMode: $compareMode
+                                externalCompareMode: $compareMode,
+                                externalSearchVisible: showSearch
                             )
                         }
                     }
                     .padding(.horizontal, Theme.screenMargin)
                     .padding(.top, 8)
-                    .padding(.bottom, 28)
+                    .padding(.bottom, 140)
                     .animation(.easeInOut(duration: 0.2), value: segment)
                 }
                 .scrollDismissesKeyboard(.interactively)
@@ -101,101 +102,212 @@ struct VoicesView: View {
     }
 
     private var voicesHeader: some View {
-        HStack(alignment: .bottom, spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(segment == .voices ? "YOUR VOICES" : "QUICK PHRASES")
-                    .font(.caption2.weight(.bold)).tracking(1.4)
-                    .foregroundStyle(Theme.accentText)
-                Text(segment == .voices ? "Voices" : "Phrases")
-                    .font(.system(size: 34, weight: .semibold, design: .serif))
-                    .foregroundStyle(Theme.textPrimary)
-            }
+        HStack(alignment: .center, spacing: 8) {
+            Text(segment == .voices ? "Voices" : "Phrases")
+                .font(.system(size: 36, weight: .semibold, design: .serif))
+                .foregroundStyle(Theme.textPrimary)
             Spacer(minLength: 4)
             if segment == .voices {
+                languageMenuPill
                 Button {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        compareMode.toggle()
-                    }
+                    withAnimation(.easeInOut(duration: 0.2)) { showSearch.toggle() }
                 } label: {
-                    Label(compareMode ? "Done" : "A/B", systemImage: "arrow.left.arrow.right")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(compareMode ? Theme.accentText : Theme.textPrimary)
-                        .padding(.horizontal, 11)
-                        .frame(minHeight: 36)
-                        .background(compareMode ? Theme.accentColor.opacity(0.16) : Theme.elevatedColor, in: Capsule())
-                        .overlay(Capsule().strokeBorder(compareMode ? Theme.accentColor.opacity(0.55) : Theme.hairline, lineWidth: 0.75))
-                        .contentShape(Capsule())
+                    Image(systemName: showSearch ? "xmark" : "magnifyingglass")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                        .frame(width: 38, height: 38)
+                        .background(Theme.surfaceColor, in: Circle())
+                        .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(compareMode ? "Exit voice compare" : "Compare two voices")
+                .buttonStyle(PressableButtonStyle())
+                .accessibilityLabel(showSearch ? "Close voice search" : "Search voices")
             }
+            Menu {
+                Button {
+                    segment = .voices
+                } label: {
+                    Label("Narrators", systemImage: segment == .voices ? "checkmark" : "waveform")
+                }
+                Button {
+                    segment = .phrases
+                } label: {
+                    Label("Phrase board", systemImage: segment == .phrases ? "checkmark" : "text.quote")
+                }
+                if segment == .voices {
+                    Divider()
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) { compareMode.toggle() }
+                    } label: {
+                        Label(compareMode ? "Exit A/B compare" : "Compare two voices (A/B)",
+                              systemImage: "arrow.left.arrow.right")
+                    }
+                    Button {
+                        studioVoice = appState.selectedVoice
+                    } label: {
+                        Label("Voice Studio for \(appState.selectedVoice.name)…",
+                              systemImage: "slider.horizontal.3")
+                    }
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(compareMode ? Theme.accentText : Theme.textPrimary)
+                    .frame(width: 38, height: 38)
+                    .background(compareMode ? Theme.accentColor.opacity(0.14) : Theme.surfaceColor, in: Circle())
+                    .overlay(Circle().strokeBorder(compareMode ? Theme.accentColor.opacity(0.5) : Theme.hairline, lineWidth: 0.75))
+            }
+            .accessibilityLabel("Voices options")
             SettingsGearButton { appState.presentSettings = true }
         }
     }
 
-    private var activeStudioCard: some View {
+    private var languageMenuPill: some View {
+        Menu {
+            ForEach(SpeechLanguage.allCases) { lang in
+                Button {
+                    Task { await appState.engine.setLanguage(lang, autoPrepare: true) }
+                } label: {
+                    let cached = appState.engine.isLanguageCached(lang)
+                    let label = cached ? lang.displayName : "\(lang.displayName) (Download)"
+                    Label(label, systemImage: appState.engine.language == lang ? "checkmark" : (cached ? "internaldrive" : "arrow.down.circle"))
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(appState.engine.language.codeBadge)
+                    .font(.caption.weight(.bold))
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .bold))
+            }
+            .foregroundStyle(Theme.textPrimary)
+            .padding(.horizontal, 11)
+            .frame(minHeight: 38)
+            .background(Theme.surfaceColor, in: Capsule())
+            .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
+        }
+        .accessibilityLabel("Speech language: \(appState.engine.language.displayName)")
+    }
+
+    private var cloneHeroBanner: some View {
+        let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+        return Button {
+            appState.selectedTab = .clone
+        } label: {
+            ZStack(alignment: .trailing) {
+                // Dark espresso editorial backdrop with golden acoustic waves
+                shape.fill(
+                    LinearGradient(
+                        colors: [
+                            Color(red: 0.13, green: 0.10, blue: 0.08),
+                            Color(red: 0.09, green: 0.07, blue: 0.06)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+                Canvas { context, size in
+                    let waveCount = 7
+                    for i in 0..<waveCount {
+                        let phase = Double(i) * 0.42
+                        let amp = size.height * (0.14 + Double(i) * 0.042)
+                        var path = Path()
+                        for x in stride(from: size.width * 0.36, through: size.width, by: 3) {
+                            let nx = (x - size.width * 0.36) / (size.width * 0.64)
+                            let envelope = sin(nx * .pi)
+                            let y = size.height * 0.56 + sin(nx * 9.5 + phase) * amp * envelope
+                            if x == size.width * 0.36 {
+                                path.move(to: CGPoint(x: x, y: y))
+                            } else {
+                                path.addLine(to: CGPoint(x: x, y: y))
+                            }
+                        }
+                        let alpha = 0.12 + Double(i) * 0.045
+                        context.stroke(
+                            path,
+                            with: .color(PaperPalette.amberDark.color.opacity(alpha)),
+                            lineWidth: 1.0
+                        )
+                    }
+                }
+                .clipShape(shape)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Clone Your Voice")
+                        .font(.system(size: 24, weight: .semibold, design: .serif))
+                        .foregroundStyle(Color(red: 0.96, green: 0.94, blue: 0.90))
+                    Text("Record or upload 10 seconds · Private on-device")
+                        .font(.caption)
+                        .foregroundStyle(Color(red: 0.78, green: 0.74, blue: 0.68))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                    HStack(spacing: 6) {
+                        Text("Create")
+                            .font(.subheadline.weight(.bold))
+                        Image(systemName: "arrow.right")
+                            .font(.caption.weight(.bold))
+                    }
+                    .foregroundStyle(Color(red: 0.12, green: 0.09, blue: 0.06))
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 36)
+                    .background(PaperPalette.amberDark.color, in: Capsule())
+                    .padding(.top, 4)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(20)
+            }
+            .frame(minHeight: 140)
+            .shadow(color: .black.opacity(0.22), radius: 14, x: 0, y: 8)
+        }
+        .buttonStyle(PressableButtonStyle())
+        .accessibilityLabel("Clone Your Voice. Record or upload 10 seconds privately on-device.")
+    }
+
+    private var activeNarratorStrip: some View {
         let active = appState.selectedVoice
         let tuning = appState.voiceStore.tuning(for: active)
         let styleTitle = TTSEngine.Expressiveness(rawValue: tuning.stylePresetRaw)?.title ?? "Natural"
         let previewKey = "voice-preview-\(active.presetID ?? active.id.uuidString)"
         let isPlayingActive = appState.player.playingKey == previewKey && appState.player.isPlaying
-        return Card(style: .hero, padding: 12) {
-            HStack(spacing: 10) {
-                VoiceAvatar(name: active.name, size: 42, isCloned: active.isCloned)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("ACTIVE NARRATOR")
-                        .font(.caption2.weight(.bold)).tracking(0.8)
-                        .foregroundStyle(Theme.accentText)
-                        .lineLimit(1)
-                    Text(active.name)
-                        .font(.system(.headline, design: .serif).weight(.semibold))
-                        .foregroundStyle(Theme.textPrimary)
-                        .lineLimit(1)
-                    Text("\(active.toneDescription) · \(styleTitle) · \(PocketFormatters.speed(tuning.pace))")
-                        .font(.caption2)
-                        .foregroundStyle(Theme.textSecondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.82)
-                }
-                .layoutPriority(1)
-                Spacer(minLength: 2)
-                Button {
-                    toggleActivePreview(for: active, key: previewKey)
-                } label: {
-                    ZStack {
-                        Circle()
-                            .fill(isPlayingActive ? Theme.accentColor : Theme.elevatedColor)
-                            .frame(width: 34, height: 34)
-                            .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
-                        if isPreviewingActive {
-                            ProgressView().controlSize(.mini).tint(Theme.accentText)
-                        } else {
-                            Image(systemName: isPlayingActive ? "stop.fill" : "play.fill")
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(isPlayingActive ? Theme.onAccent : Theme.accentText)
-                                .offset(x: isPlayingActive ? 0 : 1)
-                        }
-                    }
-                    .frame(width: 38, height: 38)
-                    .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(isPlayingActive ? "Stop preview of \(active.name)" : "Play sample of \(active.name)")
-                Button {
-                    studioVoice = active
-                } label: {
-                    Label("Tune", systemImage: "slider.horizontal.3")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Theme.textPrimary)
-                        .padding(.horizontal, 11)
-                        .frame(minHeight: 34)
-                        .background(Theme.elevatedColor, in: Capsule())
-                        .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
-                }
-                .buttonStyle(PressableButtonStyle())
-                .accessibilityLabel("Open Voice Studio for \(active.name)")
+        return HStack(spacing: 10) {
+            AcousticVoiceOrb(name: active.name, size: 32, isCloned: active.isCloned, isActive: true)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("\(active.name) · \(styleTitle) · \(PocketFormatters.speed(tuning.pace))")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1)
+                Text("Active narrator")
+                    .font(.caption2)
+                    .foregroundStyle(Theme.textSecondary)
             }
+            Spacer(minLength: 4)
+            Button {
+                toggleActivePreview(for: active, key: previewKey)
+            } label: {
+                Image(systemName: isPlayingActive ? "stop.fill" : "play.fill")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(isPlayingActive ? Theme.onAccent : Theme.accentText)
+                    .frame(width: 32, height: 32)
+                    .background(isPlayingActive ? Theme.accentColor : Theme.elevatedColor, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isPlayingActive ? "Stop preview of \(active.name)" : "Play sample of \(active.name)")
+            Button {
+                studioVoice = active
+            } label: {
+                Label("Studio", systemImage: "slider.horizontal.3")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.textPrimary)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 32)
+                    .background(Theme.surfaceColor, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
+            }
+            .buttonStyle(PressableButtonStyle())
         }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Theme.surfaceColor.opacity(0.65), in: Capsule())
+        .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
     }
 
     private func toggleActivePreview(for voice: VoiceProfile, key: String) {
