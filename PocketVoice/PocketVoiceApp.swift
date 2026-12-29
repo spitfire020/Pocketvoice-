@@ -1,3 +1,4 @@
+import BackgroundTasks
 import Observation
 import SwiftUI
 import UIKit
@@ -27,6 +28,10 @@ final class AppState {
     let liveStream = LiveStreamPlayer()
     let pronunciationStore = PronunciationStore()
     let importCoordinator = ImportCoordinator()
+    let offlineQueue = OfflineGenerationQueue()
+    @ObservationIgnored private var queueTask: Task<Void, Never>?
+    @ObservationIgnored private var queuePausedForBackground = false
+    var isProcessingOfflineQueue = false
 
     var selectedTab: AppTab = .home {
         didSet {
@@ -1113,6 +1118,7 @@ final class AppState {
             player.stop(persistPosition: false)
         }
         lastSavedPositions.removeValue(forKey: clip.id)
+        offlineQueue.removeJobs(forClipID: clip.id)
         libraryStore.delete(clip)
     }
 
@@ -1124,6 +1130,275 @@ final class AppState {
         }
         lastSavedPositions.removeValue(forKey: clip.id)
         libraryStore.deleteDownload(clip)
+    }
+
+    // MARK: - Offline Generation Queue & BGProcessingTask
+
+    @discardableResult
+    func enqueueBookDownload(_ clip: LibraryClip) -> (added: Int, error: String?) {
+        guard let chapters = clip.chapters, !chapters.isEmpty else {
+            return (0, "This item does not have book chapters.")
+        }
+        if let freeBytes = TTSEngine.freeStorageBytes(),
+           freeBytes < GenerationQueuePolicy.minFreeBytesForEnqueue {
+            return (0, "Not enough free storage to queue offline audio (\(freeBytes / 1_000_000) MB free). Free up space and try again.")
+        }
+        let missing = chapters
+            .filter { !$0.needsOCR && libraryStore.savedChapterAudioURL(clipID: clip.id, chapterIndex: $0.index) == nil }
+            .map { (index: $0.index, title: $0.title) }
+        guard !missing.isEmpty else {
+            return (0, nil)
+        }
+        let resolved = resolveVoice(for: clip)
+        let added = offlineQueue.enqueueBookChapters(
+            clipID: clip.id,
+            bookTitle: clip.displayTitle,
+            chapters: missing,
+            voice: resolved.voice,
+            languageRaw: clip.preferredLanguageRaw ?? engine.language.rawValue
+        )
+        if added > 0 {
+            scheduleBackgroundGenerationIfNeeded()
+            startOfflineQueueIfNeeded()
+        }
+        return (added, nil)
+    }
+
+    func pauseOfflineQueue(forBackground: Bool = false) {
+        if forBackground {
+            guard queueTask != nil else { return }
+            queuePausedForBackground = true
+            queueTask?.cancel()
+            queueTask = nil
+            isProcessingOfflineQueue = false
+            return
+        }
+        queuePausedForBackground = false
+        queueTask?.cancel()
+        queueTask = nil
+        isProcessingOfflineQueue = false
+        offlineQueue.pauseAll()
+        scheduleBackgroundGenerationIfNeeded()
+    }
+
+    func resumeOfflineQueue() {
+        queuePausedForBackground = false
+        offlineQueue.resumeAll()
+        scheduleBackgroundGenerationIfNeeded()
+        startOfflineQueueIfNeeded()
+    }
+
+    func resumeOfflineQueueIfBackgroundPaused() {
+        guard queuePausedForBackground else { return }
+        queuePausedForBackground = false
+        startOfflineQueueIfNeeded()
+    }
+
+    func clearFailedOfflineJobs() {
+        offlineQueue.clearFailed()
+        scheduleBackgroundGenerationIfNeeded()
+    }
+
+    func startOfflineQueueIfNeeded() {
+        guard !offlineQueue.isPaused, queueTask == nil, offlineQueue.nextPendingJob() != nil else { return }
+        queueTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.drainOfflineQueue(notifyOnCompletion: true)
+            self.queueTask = nil
+            self.scheduleBackgroundGenerationIfNeeded()
+        }
+    }
+
+    func scheduleBackgroundGenerationIfNeeded() {
+        let shouldSchedule = GenerationQueuePolicy.shouldScheduleBackgroundTask(
+            pendingCount: offlineQueue.pendingCount,
+            isModelCached: engine.isLanguageCached(engine.language)
+        )
+        let scheduler = BGTaskScheduler.shared
+        guard shouldSchedule else {
+            scheduler.cancel(taskRequestWithIdentifier: GenerationQueuePolicy.taskIdentifier)
+            return
+        }
+        let request = BGProcessingTaskRequest(identifier: GenerationQueuePolicy.taskIdentifier)
+        request.requiresExternalPower = true
+        request.requiresNetworkConnectivity = false
+        request.earliestBeginDate = Date(timeIntervalSinceNow: 60)
+        try? scheduler.submit(request)
+    }
+
+    func runBackgroundProcessingTask(_ task: BGProcessingTask) {
+        let bgTask = Task { @MainActor [weak self] in
+            guard let self else {
+                task.setTaskCompleted(success: false)
+                return
+            }
+            guard self.engine.isLanguageCached(self.engine.language),
+                  self.offlineQueue.nextPendingJob() != nil else {
+                task.setTaskCompleted(success: true)
+                return
+            }
+            await self.engine.setBackgroundCPUMode(true)
+            let finishedAll = await self.drainOfflineQueue(notifyOnCompletion: true)
+            await self.engine.setBackgroundCPUMode(false)
+            self.scheduleBackgroundGenerationIfNeeded()
+            task.setTaskCompleted(success: finishedAll)
+        }
+        task.expirationHandler = {
+            bgTask.cancel()
+        }
+    }
+
+    private func resolveQueuedVoice(for job: GenerationQueueJob, fallbackClip: LibraryClip) -> VoiceProfile {
+        if let voiceID = job.voiceID,
+           let cloned = voiceStore.clonedVoices.first(where: { $0.id == voiceID }) {
+            return cloned
+        }
+        if let presetID = job.voicePresetID,
+           let preset = PresetVoices.all.first(where: { $0.presetID == presetID }) {
+            return preset
+        }
+        return resolveVoice(for: fallbackClip).voice
+    }
+
+    @discardableResult
+    private func drainOfflineQueue(notifyOnCompletion: Bool) async -> Bool {
+        guard !isProcessingOfflineQueue else { return false }
+        isProcessingOfflineQueue = true
+        defer { isProcessingOfflineQueue = false }
+        var completedAny = false
+
+        while !Task.isCancelled, let job = offlineQueue.nextPendingJob() {
+            guard let clip = libraryStore.clip(withID: job.clipID) else {
+                offlineQueue.markCompleted(job.id)
+                continue
+            }
+            let voice = resolveQueuedVoice(for: job, fallbackClip: clip)
+
+            if let rawLang = job.languageRaw ?? clip.preferredLanguageRaw,
+               let targetLang = SpeechLanguage(rawValue: rawLang),
+               targetLang != engine.language,
+               engine.isLanguageCached(targetLang) {
+                await engine.setLanguage(targetLang, autoPrepare: false)
+            }
+
+            if let chapterIndex = job.chapterIndex {
+                if libraryStore.savedChapterAudioURL(clipID: clip.id, chapterIndex: chapterIndex) != nil {
+                    offlineQueue.markCompleted(job.id)
+                    continue
+                }
+                guard let text = try? libraryStore.chapterText(clipID: clip.id, chapterIndex: chapterIndex),
+                      !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    offlineQueue.markFailedOrRetry(
+                        job.id,
+                        error: "Chapter \(chapterIndex + 1) has no readable text.",
+                        retryable: false
+                    )
+                    continue
+                }
+
+                offlineQueue.markRunning(job.id)
+                let checkpointID = GenerationStorage.checkpointIdentity(clipID: clip.id, chapterIndex: chapterIndex, text: text)
+                let spoken = SpeechTextNormalizer.normalize(text)
+                let paragraphs = SpeechTextNormalizer.paragraphs(from: spoken)
+                let chunkTotal = max(1, paragraphs.isEmpty ? 1 : paragraphs.count)
+                let isResuming = GenerationCheckpointStore().hasResumableProgress(
+                    identity: checkpointID,
+                    textHash: GenerationStorage.textHash(SpeechTextNormalizer.normalize(text.trimmingCharacters(in: .whitespacesAndNewlines))),
+                    chunkTotal: chunkTotal
+                )
+                libraryStore.beginDownload(clipID: clip.id, isResuming: isResuming)
+                defer { libraryStore.endDownload(clipID: clip.id) }
+
+                do {
+                    let synthesis = try await engine.synthesizeLong(
+                        text: text,
+                        voice: voice,
+                        progress: { _, _ in },
+                        onDetailedProgress: { [weak self] progress in
+                            self?.libraryStore.updateDownloadProgress(clipID: clip.id, progress: progress)
+                        },
+                        checkpointID: checkpointID,
+                        discardCheckpointOnSuccess: false
+                    )
+                    defer {
+                        if !synthesis.fromCache {
+                            try? FileManager.default.removeItem(at: synthesis.url)
+                        }
+                    }
+                    _ = try await libraryStore.saveChapterAudioAsM4AAsync(
+                        wavFileURL: synthesis.url,
+                        clipID: clip.id,
+                        chapterIndex: chapterIndex,
+                        disclosureVoiceName: voice.isCloned ? voice.name : nil
+                    )
+                    engine.discardCheckpoint(identity: checkpointID)
+                    offlineQueue.markCompleted(job.id)
+                    completedAny = true
+                } catch is CancellationError {
+                    offlineQueue.markFailedOrRetry(job.id, error: "Paused.", retryable: true, preserveAttempt: true)
+                    return false
+                } catch let err as TTSEngine.EngineError {
+                    if case .thermalPaused(let msg) = err {
+                        offlineQueue.markPaused(job.id, reason: msg, preserveAttempt: true)
+                        return false
+                    }
+                    offlineQueue.markFailedOrRetry(job.id, error: err.localizedDescription, retryable: true)
+                } catch {
+                    offlineQueue.markFailedOrRetry(job.id, error: TTSEngine.friendlyMessage(for: error), retryable: true)
+                }
+            } else {
+                if clip.isDownloaded {
+                    offlineQueue.markCompleted(job.id)
+                    continue
+                }
+                offlineQueue.markRunning(job.id)
+                let checkpointID = GenerationStorage.checkpointIdentity(clipID: clip.id, chapterIndex: nil, text: clip.text)
+                libraryStore.beginDownload(clipID: clip.id, isResuming: false)
+                defer { libraryStore.endDownload(clipID: clip.id) }
+                do {
+                    let synthesis = try await engine.synthesizeLong(
+                        text: clip.text,
+                        voice: voice,
+                        progress: { _, _ in },
+                        onDetailedProgress: { [weak self] progress in
+                            self?.libraryStore.updateDownloadProgress(clipID: clip.id, progress: progress)
+                        },
+                        checkpointID: checkpointID,
+                        discardCheckpointOnSuccess: false
+                    )
+                    defer {
+                        if !synthesis.fromCache {
+                            try? FileManager.default.removeItem(at: synthesis.url)
+                        }
+                    }
+                    let restored = try await libraryStore.restoreDownloadAsync(clip, wavFileURL: synthesis.url)
+                    if restored {
+                        engine.discardCheckpoint(identity: checkpointID)
+                        try await convertClipToM4A(clip)
+                    }
+                    offlineQueue.markCompleted(job.id)
+                    completedAny = true
+                } catch is CancellationError {
+                    offlineQueue.markFailedOrRetry(job.id, error: "Paused.", retryable: true, preserveAttempt: true)
+                    return false
+                } catch let err as TTSEngine.EngineError {
+                    if case .thermalPaused(let msg) = err {
+                        offlineQueue.markPaused(job.id, reason: msg, preserveAttempt: true)
+                        return false
+                    }
+                    offlineQueue.markFailedOrRetry(job.id, error: err.localizedDescription, retryable: true)
+                } catch {
+                    offlineQueue.markFailedOrRetry(job.id, error: TTSEngine.friendlyMessage(for: error), retryable: true)
+                }
+            }
+        }
+
+        let allDone = offlineQueue.pendingCount == 0 && !offlineQueue.isPaused
+        if allDone && completedAny && notifyOnCompletion {
+            BackgroundGeneration.shared.begin(title: "Offline downloads", requestNotifications: false)
+            BackgroundGeneration.shared.finish(success: true)
+        }
+        return allDone
     }
 
     func convertClipToM4A(_ clip: LibraryClip) async throws {
@@ -1218,6 +1493,24 @@ struct PocketVoiceApp: App {
         }
         UITableView.appearance().backgroundColor = paper
         UICollectionView.appearance().backgroundColor = paper
+        if !Self.isRunningUnitTests {
+            BGTaskScheduler.shared.register(
+                forTaskWithIdentifier: GenerationQueuePolicy.taskIdentifier,
+                using: nil
+            ) { task in
+                guard let processingTask = task as? BGProcessingTask else {
+                    task.setTaskCompleted(success: false)
+                    return
+                }
+                Task { @MainActor in
+                    guard let state = AppState.shared else {
+                        processingTask.setTaskCompleted(success: false)
+                        return
+                    }
+                    state.runBackgroundProcessingTask(processingTask)
+                }
+            }
+        }
     }
     @State private var appState = AppState()
     @Environment(\.scenePhase) private var scenePhase
@@ -1240,6 +1533,7 @@ struct PocketVoiceApp: App {
                         if phase == .active {
                             appState.player.setUIUpdatesPaused(false)
                             appState.liveReader.resumeGenerationIfNeeded()
+                            appState.resumeOfflineQueueIfBackgroundPaused()
                             appState.consumeSharedInbox()
                             appState.consumeClipboardShare()
                         } else if phase == .background {
@@ -1247,6 +1541,8 @@ struct PocketVoiceApp: App {
                             appState.player.persistCurrentPosition()
                             appState.libraryStore.flushPendingSave()
                             appState.liveReader.pauseGenerationIfNotPlaying()
+                            appState.pauseOfflineQueue(forBackground: true)
+                            appState.scheduleBackgroundGenerationIfNeeded()
                             GenerationGuard.shared.releaseAllKeepAwake()
                         } else if phase == .inactive {
                             appState.player.persistCurrentPosition()

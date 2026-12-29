@@ -126,6 +126,7 @@ final class TTSEngine {
         didSet { UserDefaults.standard.set(expressiveness.rawValue, forKey: Self.expressivenessDefaultsKey) }
     }
     private(set) var useCompatibilityComputeUnits: Bool
+    private(set) var isBackgroundCPUMode = false
 
     @ObservationIgnored private var manager: PocketTtsManager?
     @ObservationIgnored private var prepareTask: Task<Void, Never>?
@@ -214,6 +215,25 @@ final class TTSEngine {
         downloadPhaseText = "Preparing download…"
         modelState = .notPrepared
         await prepare()
+    }
+
+    /// Temporarily forces CPU-only compute units for `BGProcessingTask` runs
+    /// without persisting the setting, avoiding background Metal GPU denials.
+    func setBackgroundCPUMode(_ enabled: Bool) async {
+        guard enabled != isBackgroundCPUMode else { return }
+        switchGeneration += 1
+        let generation = switchGeneration
+        isBackgroundCPUMode = enabled
+        if let prepareTask {
+            prepareTask.cancel()
+            await prepareTask.value
+        }
+        await inferenceTail?.value
+        guard generation == switchGeneration else { return }
+        manager = nil
+        downloadProgress = nil
+        downloadPhaseText = "Preparing download…"
+        modelState = .notPrepared
     }
 
     /// Switches between fp16 and int8 FlowLM weights and reloads the model.
@@ -325,6 +345,7 @@ final class TTSEngine {
         let selectedLanguage = language
         let fluidLanguage = selectedLanguage.fluidLanguage
         let useCompat = useCompatibilityComputeUnits
+        let bgCPUMode = isBackgroundCPUMode
         modelState = .preparing
         downloadProgress = nil
         downloadPhaseText = "Checking model files…"
@@ -344,11 +365,14 @@ final class TTSEngine {
                         throw EngineError.insufficientStorage("Not enough free storage to download the \(selectedLanguage.displayName) pack (needs \(selectedLanguage.sizeLabel) plus headroom; \(freeBytes / 1_000_000) MB free). Free up space and try again.")
                     }
                 }
+                let computeUnits: PocketTtsComputeUnits = bgCPUMode
+                    ? .uniform(.cpuOnly)
+                    : (useCompat ? .avoidNeuralEngine : .default)
                 let manager = PocketTtsManager(
                     language: fluidLanguage,
                     precision: selectedPrecision.fluidPrecision,
                     placement: .gpu,
-                    computeUnits: useCompat ? .avoidNeuralEngine : .default
+                    computeUnits: computeUnits
                 )
                 // Download first so progress can be shown; initialize() then loads from cache.
                 // Retry transient network failures with backoff (2s, 4s).

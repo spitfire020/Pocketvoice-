@@ -774,4 +774,50 @@ final class SprintBReaderTests: XCTestCase {
         XCTAssertFalse(guardObj.isKeepAwakeActive)
         XCTAssertEqual(guardObj.activeReasonCount, 0)
     }
+
+    @MainActor
+    func testOfflineQueuePersistenceDedupeRecoveryAndRetryCeiling() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("QueueTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let queueURL = dir.appendingPathComponent("generation-queue.json")
+        let clipID = UUID()
+        let voice = PresetVoices.defaultVoice
+
+        let q1 = OfflineGenerationQueue(queueURL: queueURL)
+        XCTAssertTrue(q1.enqueue(clipID: clipID, chapterIndex: 0, title: "Ch 1", voice: voice, languageRaw: "en"))
+        XCTAssertFalse(q1.enqueue(clipID: clipID, chapterIndex: 0, title: "Ch 1 dup", voice: voice, languageRaw: "en"))
+        XCTAssertEqual(q1.pendingCount, 1)
+
+        let jobID = try XCTUnwrap(q1.nextPendingJob()?.id)
+        q1.markRunning(jobID)
+        XCTAssertEqual(q1.runningJob?.id, jobID)
+        XCTAssertEqual(q1.runningJob?.attempts, 1)
+
+        // Reload simulates unexpected termination: .running recovers to .pending without burning an attempt.
+        let q2 = OfflineGenerationQueue(queueURL: queueURL)
+        XCTAssertNil(q2.runningJob)
+        XCTAssertEqual(q2.pendingCount, 1)
+        XCTAssertEqual(q2.jobs.first?.attempts, 0)
+
+        // Retry ceiling transitions to .failed after maxAttempts.
+        for attempt in 1...GenerationQueuePolicy.maxAttempts {
+            let next = try XCTUnwrap(q2.nextPendingJob())
+            q2.markRunning(next.id)
+            q2.markFailedOrRetry(next.id, error: "err \(attempt)", retryable: true)
+        }
+        XCTAssertEqual(q2.pendingCount, 0)
+        XCTAssertEqual(q2.failedCount, 1)
+        XCTAssertEqual(q2.jobs.first?.status, .failed)
+        XCTAssertEqual(q2.jobs.first?.lastError, "err \(GenerationQueuePolicy.maxAttempts)")
+
+        q2.clearFailed()
+        XCTAssertTrue(q2.jobs.isEmpty)
+    }
+
+    func testBackgroundTaskSchedulingGate() {
+        XCTAssertFalse(GenerationQueuePolicy.shouldScheduleBackgroundTask(pendingCount: 0, isModelCached: true))
+        XCTAssertFalse(GenerationQueuePolicy.shouldScheduleBackgroundTask(pendingCount: 2, isModelCached: false))
+        XCTAssertTrue(GenerationQueuePolicy.shouldScheduleBackgroundTask(pendingCount: 2, isModelCached: true))
+    }
 }
