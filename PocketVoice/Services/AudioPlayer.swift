@@ -47,6 +47,8 @@ final class AudioPlayer: NSObject {
             if let item = currentItem, (player != nil || engine != nil), (engine != nil) != needsEngine {
                 let position = playbackTime(atRate: previousRate)
                 let wasPlaying = isPlaying
+                pendingText = item.text
+                pendingParagraphTimings = item.paragraphTimings
                 if wasPlaying {
                     _ = startWithQueueFallback(item, startAt: position)
                 } else {
@@ -306,6 +308,7 @@ final class AudioPlayer: NSObject {
         if let url { item.url = url }
         if let paragraphTimings {
             item.paragraphTimings = paragraphTimings
+            pendingParagraphTimings = paragraphTimings
             activeParagraphTimings = paragraphTimings
             sentenceStartTimes = SentenceTiming.startTimes(
                 text: activeText,
@@ -313,6 +316,7 @@ final class AudioPlayer: NSObject {
                 paragraphTimings: paragraphTimings
             )
         }
+        pendingText = item.text
         currentItem = item
         playingKey = newKey
         reportPosition(force: true)
@@ -414,8 +418,7 @@ final class AudioPlayer: NSObject {
             let totalDuration = Double(totalFrames) / sampleRate
             let clampedStartAt = min(max(0, startAt), max(0, totalDuration - 0.25))
             let startFrame = min(AVAudioFramePosition(clampedStartAt * sampleRate), totalFrames - 1)
-            let frames = AVAudioFrameCount(totalFrames - startFrame)
-            guard frames > 0 else {
+            guard let frames = AVAudioFrameCount(exactly: totalFrames - startFrame), frames > 0 else {
                 node.stop(); engine.stop()
                 clearPlaybackStateAfterFailure()
                 errorMessage = "This audio file is empty."

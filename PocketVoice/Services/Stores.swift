@@ -232,6 +232,7 @@ final class LibraryStore {
     nonisolated static let externalTextThreshold = 2_000
 
     @ObservationIgnored private var fileSizes: [UUID: Int64] = [:]
+    @ObservationIgnored private var bookAudioBytes: [UUID: Int64] = [:]
     @ObservationIgnored private var loadFailed = false
     @ObservationIgnored private var lastChapterProgressSaveAt: [UUID: Date] = [:]
     @ObservationIgnored private let libraryRoot: URL
@@ -924,6 +925,8 @@ final class LibraryStore {
         let dest = AppDirectories.chapterAudioURL(clipID: clipID, index: chapterIndex, under: libraryRoot)
         try? FileManager.default.removeItem(at: dest)
         try FileManager.default.copyItem(at: wavFileURL, to: dest)
+        refreshBookAudioBytes(for: clipID)
+        recomputeDownloadedBytes()
         return dest
     }
 
@@ -962,6 +965,7 @@ final class LibraryStore {
                 try FileManager.default.moveItem(at: staging, to: m4aDest)
             }
             try? FileManager.default.removeItem(at: wavDest)
+            refreshBookAudioBytes(for: clipID)
             recomputeDownloadedBytes()
             return m4aDest
         } catch {
@@ -1035,6 +1039,7 @@ final class LibraryStore {
                 try? FileManager.default.removeItem(at: staging)
             }
         }
+        refreshBookAudioBytes(for: clipID)
         recomputeDownloadedBytes()
         return (converted, savedBytes)
     }
@@ -1132,6 +1137,7 @@ final class LibraryStore {
         CoverArt.deleteCover(filename: clip.coverFilename, under: libraryRoot)
         clips.removeAll { $0.id == clip.id }
         fileSizes.removeValue(forKey: clip.id)
+        bookAudioBytes.removeValue(forKey: clip.id)
         lastChapterProgressSaveAt.removeValue(forKey: clip.id)
         recomputeDownloadedBytes()
         save()
@@ -1507,6 +1513,7 @@ final class LibraryStore {
             GenerationCheckpointStore().removeAll(clipID: clip.id)
             LiveReaderDiskStore().removeAll(clipID: clip.id)
             fileSizes.removeValue(forKey: clip.id)
+            bookAudioBytes.removeValue(forKey: clip.id)
             lastChapterProgressSaveAt.removeValue(forKey: clip.id)
         }
         clips.removeAll { $0.voiceID == voiceID }
@@ -1596,23 +1603,69 @@ final class LibraryStore {
     }
 
     func fileSize(of clip: LibraryClip) -> Int64? {
+        if clip.isBook, let bookBytes = bookAudioBytes[clip.id], bookBytes > 0 {
+            return bookBytes
+        }
         guard clip.isDownloaded else { return nil }
         return fileSizes[clip.id]
     }
 
+    private func refreshBookAudioBytes(for clipID: UUID) {
+        let dir = AppDirectories.bookAudioDirectory(for: clipID, under: libraryRoot)
+        let total = Self.directoryAudioBytes(at: dir)
+        if total > 0 {
+            bookAudioBytes[clipID] = total
+        } else {
+            bookAudioBytes.removeValue(forKey: clipID)
+        }
+    }
+
+    private nonisolated static func directoryAudioBytes(at dir: URL) -> Int64 {
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else { return 0 }
+        var total: Int64 = 0
+        for file in files {
+            let ext = file.pathExtension.lowercased()
+            guard ext == "m4a" || ext == "wav",
+                  let values = try? file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+                  values.isRegularFile == true else {
+                continue
+            }
+            total += Int64(values.fileSize ?? 0)
+        }
+        return total
+    }
+
     private func refreshFileSizes() {
         var sizes: [UUID: Int64] = [:]
-        for clip in clips where clip.isDownloaded {
-            if let size = (try? FileManager.default.attributesOfItem(atPath: url(for: clip).path)[.size] as? NSNumber)?.int64Value {
+        var bookSizes: [UUID: Int64] = [:]
+        for clip in clips {
+            if clip.isBook {
+                let dir = AppDirectories.bookAudioDirectory(for: clip.id, under: libraryRoot)
+                let total = Self.directoryAudioBytes(at: dir)
+                if total > 0 {
+                    bookSizes[clip.id] = total
+                }
+            } else if clip.isDownloaded,
+                      let size = (try? FileManager.default.attributesOfItem(atPath: url(for: clip).path)[.size] as? NSNumber)?.int64Value {
                 sizes[clip.id] = size
             }
         }
         fileSizes = sizes
+        bookAudioBytes = bookSizes
         recomputeDownloadedBytes()
     }
 
     private func recomputeDownloadedBytes() {
-        downloadedBytes = clips.filter(\.isDownloaded).reduce(0) { $0 + (fileSizes[$1.id] ?? 0) }
+        let singleBytes = clips.reduce(Int64(0)) { sum, clip in
+            guard clip.isDownloaded, !clip.isBook else { return sum }
+            return sum + (fileSizes[clip.id] ?? 0)
+        }
+        let bookBytes = bookAudioBytes.values.reduce(Int64(0), +)
+        downloadedBytes = singleBytes + bookBytes
     }
 
     private func load() {

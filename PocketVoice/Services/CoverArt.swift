@@ -161,23 +161,15 @@ enum CoverArt {
     }
 
     static func downloadImage(from url: URL) async -> Data? {
-        guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" else {
+        guard let data = await NetworkSecurity.fetchBoundedHTTPSData(
+            from: url,
+            maxBytes: maxImageDownloadBytes,
+            timeout: 12,
+            userAgent: "PocketReader/1.0"
+        ), UIImage(data: data) != nil else {
             return nil
         }
-        var request = URLRequest(url: url, timeoutInterval: 12)
-        request.setValue("PocketReader/1.0", forHTTPHeaderField: "User-Agent")
-        do {
-            let (data, response) = try await URLSession.shared.data(for: request)
-            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                return nil
-            }
-            guard !data.isEmpty, data.count <= maxImageDownloadBytes, UIImage(data: data) != nil else {
-                return nil
-            }
-            return data
-        } catch {
-            return nil
-        }
+        return data
     }
 
     // MARK: - EPUB metadata

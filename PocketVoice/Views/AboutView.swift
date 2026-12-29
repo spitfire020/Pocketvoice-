@@ -316,7 +316,9 @@ struct AboutView: View {
         iCloudSyncing = true
         defer { iCloudSyncing = false }
         let hasClips = !appState.libraryStore.clips.isEmpty
+        let hasCollections = !appState.libraryStore.collections.isEmpty
         let hasVoices = !appState.voiceStore.clonedVoices.isEmpty
+        let hasTunings = !appState.voiceStore.tunings.isEmpty
         let hasPronunciations = !appState.pronunciationStore.entries.isEmpty
         let libraryDir = AppDirectories.library
         let voicesDir = AppDirectories.voices
@@ -326,7 +328,9 @@ struct AboutView: View {
             let remote = container.appendingPathComponent("Documents/PocketVoiceSync", isDirectory: true)
             let sources: [(local: URL, name: String, hasData: Bool)] = [
                 (libraryDir.appendingPathComponent("clips.json"), "clips.json", hasClips),
+                (libraryDir.appendingPathComponent("collections.json"), "collections.json", hasCollections),
                 (voicesDir.appendingPathComponent("voices.json"), "voices.json", hasVoices),
+                (voicesDir.appendingPathComponent("voice_tunings.json"), "voice_tunings.json", hasTunings),
                 (documentsDir.appendingPathComponent("pronunciations.json"), "pronunciations.json", hasPronunciations),
                 (documentsDir.appendingPathComponent("reader-bookmarks.json"), "reader-bookmarks.json", Self.hasNonEmptyBookmarksJSON(at: documentsDir.appendingPathComponent("reader-bookmarks.json"))),
             ]
@@ -374,6 +378,73 @@ struct AboutView: View {
             iCloudStatus = "Backed up \(copied) item\(copied == 1 ? "" : "s") to iCloud."
         case .failure(let error):
             iCloudStatus = "Backup failed: \(error.localizedDescription)"
+        }
+    }
+
+    private func runICloudRestore() async {
+        guard let container = iCloudContainerURL else {
+            iCloudStatus = "iCloud restore isn't available on this install."
+            return
+        }
+        iCloudSyncing = true
+        defer { iCloudSyncing = false }
+        let libraryDir = AppDirectories.library
+        let voicesDir = AppDirectories.voices
+        let documentsDir = AppDirectories.documents
+        let result: Result<Int, Error> = await Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            let remote = container.appendingPathComponent("Documents/PocketVoiceSync", isDirectory: true)
+            guard fm.fileExists(atPath: remote.path) else { return .success(0) }
+            let files: [(remoteName: String, local: URL)] = [
+                ("clips.json", libraryDir.appendingPathComponent("clips.json")),
+                ("collections.json", libraryDir.appendingPathComponent("collections.json")),
+                ("voices.json", voicesDir.appendingPathComponent("voices.json")),
+                ("voice_tunings.json", voicesDir.appendingPathComponent("voice_tunings.json")),
+                ("pronunciations.json", documentsDir.appendingPathComponent("pronunciations.json")),
+                ("reader-bookmarks.json", documentsDir.appendingPathComponent("reader-bookmarks.json")),
+            ]
+            do {
+                var restored = 0
+                for item in files {
+                    let src = remote.appendingPathComponent(item.remoteName)
+                    guard fm.fileExists(atPath: src.path), !fm.fileExists(atPath: item.local.path) else {
+                        continue
+                    }
+                    try fm.createDirectory(at: item.local.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    let data = try Data(contentsOf: src)
+                    try data.write(to: item.local, options: .atomic)
+                    restored += 1
+                }
+                let folders: [(name: String, dest: URL)] = [
+                    ("LibraryAudio", libraryDir),
+                    ("VoiceFiles", voicesDir),
+                ]
+                for folder in folders {
+                    let srcDir = remote.appendingPathComponent(folder.name, isDirectory: true)
+                    try fm.createDirectory(at: folder.dest, withIntermediateDirectories: true)
+                    for file in (try? fm.contentsOfDirectory(at: srcDir, includingPropertiesForKeys: nil)) ?? []
+                    where !file.lastPathComponent.hasPrefix(".") {
+                        let dst = folder.dest.appendingPathComponent(file.lastPathComponent)
+                        if !fm.fileExists(atPath: dst.path) {
+                            try fm.copyItem(at: file, to: dst)
+                            restored += 1
+                        }
+                    }
+                }
+                restored += try ICloudBookSync.restoreBooks(from: remote, to: libraryDir)
+                restored += try ICloudBookSync.restoreTexts(from: remote, to: libraryDir)
+                return .success(restored)
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        switch result {
+        case .success(let restored):
+            iCloudStatus = restored > 0
+                ? "Restored \(restored) missing item\(restored == 1 ? "" : "s"). Relaunch Pocket Reader to refresh."
+                : "Everything from iCloud is already on this iPhone."
+        case .failure(let error):
+            iCloudStatus = "Restore failed: \(error.localizedDescription)"
         }
     }
 
@@ -850,7 +921,7 @@ struct AboutView: View {
     }
 
     private var storageFooterLine: some View {
-        Text("Model ~\(TTSEngine.ModelPrecision.full.approximateMB) MB · Library \(PocketFormatters.bytes(appState.libraryStore.downloadedBytes)) · Clones \(PocketFormatters.bytes(voicesBytes))")
+        Text("Model \(appState.engine.language.sizeLabel) · Library \(PocketFormatters.bytes(appState.libraryStore.downloadedBytes)) · Clones \(PocketFormatters.bytes(voicesBytes))")
             .font(.caption2.monospacedDigit())
             .foregroundStyle(Theme.textSecondary)
             .frame(maxWidth: .infinity, alignment: .center)
@@ -995,19 +1066,28 @@ struct AboutView: View {
                     .font(.caption2)
                     .foregroundStyle(Theme.textSecondary)
             } else {
-                HStack {
-                    Button {
-                        Task { await runICloudSync() }
-                    } label: {
-                        if iCloudSyncing {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Label("Back up now", systemImage: "arrow.triangle.2.circlepath.icloud")
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Button {
+                            Task { await runICloudSync() }
+                        } label: {
+                            if iCloudSyncing {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Label("Back up now", systemImage: "arrow.triangle.2.circlepath.icloud")
+                            }
                         }
+                        .buttonStyle(.bordered)
+                        .disabled(iCloudSyncing || !iCloudSyncEnabled)
+                        Button {
+                            Task { await runICloudRestore() }
+                        } label: {
+                            Label("Restore missing", systemImage: "icloud.and.arrow.down")
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(iCloudSyncing)
+                        Spacer()
                     }
-                    .buttonStyle(.bordered)
-                    .disabled(iCloudSyncing || !iCloudSyncEnabled)
-                    Spacer()
                     if iCloudLastSync > 0 {
                         Text("Last backed up \(Date(timeIntervalSince1970: iCloudLastSync).formatted(date: .abbreviated, time: .shortened))")
                             .font(.caption2)

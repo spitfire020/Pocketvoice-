@@ -920,49 +920,7 @@ struct FeedImporter {
     /// Localhost / private-range hosts are never fetched, mirroring the
     /// article extractor's guard (feeds are user-pasted URLs too).
     static func isBlockedHost(_ rawHost: String) -> Bool {
-        var host = rawHost.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-        if let zoneIndex = host.firstIndex(of: "%") {
-            host = String(host[..<zoneIndex])
-        }
-        while host.hasSuffix(".") {
-            host.removeLast()
-        }
-        if host.isEmpty || host == "localhost" || host.hasSuffix(".localhost")
-            || host.hasSuffix(".local") || host.hasSuffix(".internal") {
-            return true
-        }
-        var ipv4 = in_addr()
-        if inet_pton(AF_INET, host, &ipv4) == 1 {
-            let b = withUnsafeBytes(of: &ipv4) { Array($0) }
-            if b.count == 4, isBlockedIPv4Octets(b[0], b[1]) {
-                return true
-            }
-        }
-        var ipv6 = in6_addr()
-        if inet_pton(AF_INET6, host, &ipv6) == 1 {
-            let b = withUnsafeBytes(of: &ipv6) { Array($0) }
-            if b.count == 16 {
-                let isAllZero = b.allSatisfy { $0 == 0 }
-                let isLoopback = b[0..<15].allSatisfy { $0 == 0 } && b[15] == 1
-                if isAllZero || isLoopback { return true }
-                if (b[0] & 0xFE) == 0xFC { return true }
-                if b[0] == 0xFE && (b[1] & 0xC0) == 0x80 { return true }
-                if b[0..<10].allSatisfy({ $0 == 0 }) && b[10] == 0xFF && b[11] == 0xFF,
-                   isBlockedIPv4Octets(b[12], b[13]) {
-                    return true
-                }
-            }
-        }
-        return false
-    }
-
-    private static func isBlockedIPv4Octets(_ first: UInt8, _ second: UInt8) -> Bool {
-        if first == 0 || first == 10 || first == 127 { return true }
-        if first == 100 && (64...127).contains(second) { return true }
-        if first == 169 && second == 254 { return true }
-        if first == 172 && (16...31).contains(second) { return true }
-        if first == 192 && second == 168 { return true }
-        return false
+        NetworkSecurity.isBlockedHost(rawHost)
     }
 
     // MARK: Dates
@@ -1003,24 +961,7 @@ private final class FeedDateParser {
     }
 }
 
-private final class FeedRedirectGuard: NSObject, URLSessionTaskDelegate {
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping (URLRequest?) -> Void
-    ) {
-        guard let url = request.url,
-              url.scheme?.lowercased() == "https",
-              let host = url.host,
-              !FeedImporter.isBlockedHost(host) else {
-            completionHandler(nil)
-            return
-        }
-        completionHandler(request)
-    }
-}
+private typealias FeedRedirectGuard = NetworkSecurity.HTTPSRedirectGuard
 
 // MARK: - RSS / Atom XML parsing
 

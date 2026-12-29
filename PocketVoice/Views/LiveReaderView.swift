@@ -1140,11 +1140,11 @@ struct LiveReaderView: View {
     }
 
     private var modelDownloadStatus: String {
-        let precision = appState.engine.precision
-        let totalMB = precision.approximateMB
+        let lang = appState.engine.language
+        let totalMB = lang.approximateMB
         if let progress = appState.engine.downloadProgress {
             let done = Int((progress * Double(totalMB)).rounded())
-            var line = "Downloading voice model · \(done) of \(totalMB) MB"
+            var line = "Downloading \(lang.displayName) model · \(done) of \(totalMB) MB"
             if progress > 0.02, let started = modelDownloadStartedAt {
                 let elapsed = Date().timeIntervalSince(started)
                 let remaining = elapsed * (1 - progress) / progress
@@ -1160,7 +1160,7 @@ struct LiveReaderView: View {
         if !appState.engine.downloadPhaseText.isEmpty {
             return appState.engine.downloadPhaseText
         }
-        return "Preparing the \(precision.shortTitle) voice model…"
+        return "Preparing the \(lang.displayName) voice model…"
     }
 
     private var sentenceList: some View {

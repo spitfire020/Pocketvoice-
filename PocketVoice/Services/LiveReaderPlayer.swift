@@ -1155,7 +1155,12 @@ final class LiveReaderPlayer {
                 return nil
             }
             do {
-                try writer.write(contentsOf: Self.wavHeader(sampleCount: totalSamples, sampleRate: rate))
+                guard let header = Self.wavHeader(sampleCount: totalSamples, sampleRate: rate) else {
+                    try? writer.close()
+                    try? FileManager.default.removeItem(at: destination)
+                    return nil
+                }
+                try writer.write(contentsOf: header)
                 for entry in entries {
                     let reader = try FileHandle(forReadingFrom: entry.file)
                     defer { try? reader.close() }
@@ -1194,8 +1199,10 @@ final class LiveReaderPlayer {
             return nil
         }
         do {
-            try writer.write(contentsOf: Self.wavHeader(
-                sampleCount: totalSamples, sampleRate: Int(sampleRate)))
+            guard let header = Self.wavHeader(sampleCount: totalSamples, sampleRate: Int(sampleRate)) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            try writer.write(contentsOf: header)
             for i in sentences.indices {
                 guard let file = sentenceFiles[i], let count = sampleCounts[i] else {
                     throw CocoaError(.fileNoSuchFile)
@@ -1223,8 +1230,16 @@ final class LiveReaderPlayer {
         }
     }
 
-    private nonisolated static func wavHeader(sampleCount: Int, sampleRate: Int) -> Data {
-        let dataBytes = sampleCount * 2
+    private nonisolated static func wavHeader(sampleCount: Int, sampleRate: Int) -> Data? {
+        let (dataBytes, overflow) = sampleCount.multipliedReportingOverflow(by: 2)
+        guard !overflow,
+              sampleRate > 0,
+              let riffSize = UInt32(exactly: 36 + dataBytes),
+              let dataSize = UInt32(exactly: dataBytes),
+              let rate32 = UInt32(exactly: sampleRate),
+              let byteRate = UInt32(exactly: sampleRate * 2) else {
+            return nil
+        }
         var data = Data(capacity: 44)
         func append32(_ value: UInt32) {
             var little = value.littleEndian
@@ -1235,17 +1250,17 @@ final class LiveReaderPlayer {
             withUnsafeBytes(of: &little) { data.append(contentsOf: $0) }
         }
         data.append(Data("RIFF".utf8))
-        append32(UInt32(clamping: 36 + dataBytes))
+        append32(riffSize)
         data.append(Data("WAVEfmt ".utf8))
         append32(16)
         append16(1) // PCM
         append16(1) // mono
-        append32(UInt32(clamping: sampleRate))
-        append32(UInt32(clamping: sampleRate * 2))
+        append32(rate32)
+        append32(byteRate)
         append16(2)
         append16(16)
         data.append(Data("data".utf8))
-        append32(UInt32(clamping: dataBytes))
+        append32(dataSize)
         return data
     }
 

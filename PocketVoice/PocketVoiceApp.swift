@@ -1279,8 +1279,15 @@ final class AppState {
 
             if let rawLang = job.languageRaw ?? clip.preferredLanguageRaw,
                let targetLang = SpeechLanguage(rawValue: rawLang),
-               targetLang != engine.language,
-               engine.isLanguageCached(targetLang) {
+               targetLang != engine.language {
+                guard engine.isLanguageCached(targetLang) else {
+                    offlineQueue.markFailedOrRetry(
+                        job.id,
+                        error: "Download the \(targetLang.displayName) pack in Settings first.",
+                        retryable: false
+                    )
+                    continue
+                }
                 await engine.setLanguage(targetLang, autoPrepare: false)
             }
 
