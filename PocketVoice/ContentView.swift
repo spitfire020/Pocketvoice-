@@ -188,6 +188,15 @@ struct ContentView: View {
                     }
                     Section("More") {
                         Label("Clone a Voice", systemImage: "person.wave.2.fill").tag(AppTab.clone)
+                        Button {
+                            appState.pendingLibraryFilter = "Offline"
+                            appState.selectedTab = .library
+                        } label: {
+                            let activeCount = appState.offlineQueue.pendingCount + (appState.offlineQueue.runningJob != nil ? 1 : 0)
+                            Label(activeCount > 0 ? "Offline Queue (\(activeCount))" : "Offline Studio",
+                                  systemImage: "arrow.down.circle.fill")
+                                .foregroundStyle(activeCount > 0 ? Theme.accentText : Theme.textPrimary)
+                        }
                         Label("Listening Stats", systemImage: "chart.bar.fill").tag(AppTab.stats)
                         Label("Settings", systemImage: "gearshape.fill").tag(AppTab.about)
                     }
@@ -642,6 +651,9 @@ struct HomeView: View {
                         if showActiveModelStatus {
                             ModelStatusView()
                         }
+                        if appState.offlineQueue.hasActiveOrPausedJobs || appState.offlineQueue.failedCount > 0 || appState.libraryStore.downloadProgress != nil {
+                            homeOfflineQueueCard
+                        }
                         if hasContinueSource {
                             continueListeningHero
                         } else if appState.libraryStore.clips.isEmpty {
@@ -687,6 +699,101 @@ struct HomeView: View {
         df.dateFormat = "EEEE, d MMM"
         return df
     }()
+
+    // MARK: - Active Offline Queue Pill
+
+    private var homeOfflineQueueCard: some View {
+        let queue = appState.offlineQueue
+        let active = appState.libraryStore.downloadProgress
+        let percent = active?.percent ?? 0
+        let fraction = active.map { min(1, max(0, $0.progress.fraction)) } ?? 0
+        let titleText: String = {
+            if let running = queue.runningJob {
+                return "Offline · \(running.title)"
+            }
+            if let active, let clip = appState.libraryStore.clip(withID: active.clipID) {
+                return "Offline · \(clip.displayTitle)"
+            }
+            if queue.isPaused {
+                return "Offline queue paused"
+            }
+            if queue.failedCount > 0 {
+                return "\(queue.failedCount) offline job\(queue.failedCount == 1 ? "" : "s") need attention"
+            }
+            return "Offline queue"
+        }()
+        let subtitleText: String = {
+            if let active, let eta = active.progress.etaSeconds {
+                return "\(percent)% · \(PocketFormatters.eta(eta)) · Private"
+            }
+            return queue.statusSummary
+        }()
+        return HStack(spacing: 12) {
+            Button {
+                appState.pendingLibraryFilter = "Offline"
+                appState.selectedTab = .library
+            } label: {
+                HStack(spacing: 12) {
+                    ZStack {
+                        Circle()
+                            .stroke(Theme.accentColor.opacity(0.22), lineWidth: 2.5)
+                            .frame(width: 34, height: 34)
+                        if active != nil {
+                            Circle()
+                                .trim(from: 0, to: CGFloat(fraction))
+                                .stroke(Theme.accentColor, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                                .rotationEffect(.degrees(-90))
+                                .frame(width: 34, height: 34)
+                            Text("\(percent)%")
+                                .font(.system(size: 9, weight: .bold).monospacedDigit())
+                                .foregroundStyle(Theme.accentText)
+                        } else {
+                            Image(systemName: queue.isPaused ? "pause.fill" : (queue.failedCount > 0 ? "exclamationmark" : "arrow.down"))
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(queue.failedCount > 0 ? Theme.danger : Theme.accentText)
+                        }
+                    }
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(titleText)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                            .lineLimit(1)
+                        Text(subtitleText)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(Theme.textSecondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(titleText), \(subtitleText). Opens Offline Studio.")
+
+            if queue.hasActiveOrPausedJobs {
+                Button(queue.isPaused ? "Resume" : "Pause") {
+                    if queue.isPaused {
+                        appState.resumeOfflineQueue()
+                    } else {
+                        appState.pauseOfflineQueue()
+                    }
+                }
+                .font(.caption.weight(.bold))
+                .foregroundStyle(Theme.accentText)
+                .padding(.horizontal, 11)
+                .frame(minHeight: 30)
+                .background(Theme.accentColor.opacity(0.14), in: Capsule())
+                .buttonStyle(PressableButtonStyle())
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(Theme.surfaceColor, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Theme.accentColor.opacity(0.32), lineWidth: 0.9)
+        )
+    }
 
     // MARK: - Header
 
@@ -1514,6 +1621,7 @@ struct OnboardingView: View {
     @State private var sampleTask: Task<Void, Never>?
     @State private var showSampleDownloadConfirm = false
     @State private var notificationsAsked = false
+    @State private var showAllOnboardingVoices = false
 
     private enum SampleState { case idle, preparing, failed }
 
@@ -1695,47 +1803,67 @@ struct OnboardingView: View {
 
     private var narratorGrid: some View {
         let columns = [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
-        return LazyVGrid(columns: columns, spacing: 10) {
-            ForEach(PresetVoices.all) { voice in
-                let selected = appState.isSelected(voice)
-                let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-                Button {
-                    appState.select(voice)
-                    previewOnboardingVoice(voice)
-                } label: {
-                    HStack(spacing: 8) {
-                        VoiceAvatar(name: voice.name, size: 32, isCloned: false)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(voice.name)
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(Theme.textPrimary)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.85)
-                            Text(selected ? "Selected · \(PresetVoices.shortTone(for: voice))" : PresetVoices.shortTone(for: voice))
-                                .font(.caption2)
-                                .foregroundStyle(selected ? Theme.accentText : Theme.textSecondary)
-                                .lineLimit(1)
+        let featured = showAllOnboardingVoices ? PresetVoices.all : Array(PresetVoices.all.prefix(4))
+        return VStack(alignment: .leading, spacing: 10) {
+            LazyVGrid(columns: columns, spacing: 10) {
+                ForEach(featured) { voice in
+                    let selected = appState.isSelected(voice)
+                    let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    Button {
+                        appState.select(voice)
+                        previewOnboardingVoice(voice)
+                    } label: {
+                        HStack(spacing: 8) {
+                            AcousticVoiceOrb(name: voice.name, size: 34, isCloned: false, isActive: selected)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(voice.name)
+                                    .font(.system(.subheadline, design: .serif).weight(.semibold))
+                                    .foregroundStyle(Theme.textPrimary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                                Text(selected ? "Selected · \(PresetVoices.shortTone(for: voice))" : PresetVoices.shortTone(for: voice))
+                                    .font(.caption2)
+                                    .foregroundStyle(selected ? Theme.accentText : Theme.textSecondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 2)
+                            Image(systemName: selected ? "checkmark.circle.fill" : "play.circle")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(selected ? Theme.accentColor : Theme.textSecondary)
+                                .accessibilityHidden(true)
                         }
-                        Spacer(minLength: 2)
-                        Image(systemName: selected ? "checkmark.circle.fill" : "play.circle")
-                            .font(.body.weight(.semibold))
-                            .foregroundStyle(selected ? Theme.accentColor : Theme.textSecondary)
-                            .accessibilityHidden(true)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 10)
-                    .frame(minHeight: 54)
-                    .background(selected ? Theme.accentColor.opacity(0.08) : Theme.surfaceColor, in: shape)
-                    .overlay(
-                        shape.strokeBorder(
-                            selected ? Theme.accentColor : Theme.hairline,
-                            lineWidth: selected ? 1.5 : 0.75
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 10)
+                        .frame(minHeight: 58)
+                        .background(selected ? Theme.accentColor.opacity(0.08) : Theme.surfaceColor, in: shape)
+                        .overlay(
+                            shape.strokeBorder(
+                                selected ? Theme.accentColor : Theme.hairline,
+                                lineWidth: selected ? 1.5 : 0.75
+                            )
                         )
-                    )
-                    .contentShape(shape)
+                        .contentShape(shape)
+                    }
+                    .buttonStyle(PressableButtonStyle())
+                    .accessibilityLabel("\(voice.name), \(voice.toneDescription)\(selected ? ", selected" : "")")
                 }
-                .buttonStyle(PressableButtonStyle())
-                .accessibilityLabel("\(voice.name), \(voice.toneDescription)\(selected ? ", selected" : "")")
+            }
+            if PresetVoices.all.count > 4 {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showAllOnboardingVoices.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(showAllOnboardingVoices ? "Show fewer voices" : "Show all \(PresetVoices.all.count) voices")
+                        Image(systemName: showAllOnboardingVoices ? "chevron.up" : "chevron.down")
+                            .font(.caption2.weight(.bold))
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.accentText)
+                    .frame(maxWidth: .infinity, minHeight: 32)
+                }
+                .buttonStyle(.plain)
             }
         }
     }
@@ -1951,8 +2079,7 @@ struct OnboardingView: View {
             do {
                 let voice = appState.selectedVoice
                 let data = try await appState.engine.synthesize(
-                    text: "Welcome to Pocket Reader. Share any article or book, and I'll read it aloud — "
-                        + "privately on this phone.",
+                    text: "The mind that comes to rest grows still, like a quiet shore.",
                     voice: voice)
                 try Task.checkCancellation()
                 let url = FileManager.default.temporaryDirectory

@@ -82,7 +82,7 @@ struct PhraseBoardView: View {
         let accent = Theme.adaptiveAccent(for: colorScheme)
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 10) {
-                VoiceAvatar(name: appState.selectedVoice.name, size: 32, isCloned: appState.selectedVoice.isCloned)
+                AcousticVoiceOrb(name: appState.selectedVoice.name, size: 32, isCloned: appState.selectedVoice.isCloned, isActive: true)
                 HStack(spacing: 3) {
                     Text("Speaking as")
                         .foregroundStyle(Theme.textSecondary)
@@ -167,7 +167,7 @@ struct PhraseBoardView: View {
                 }
             }
 
-            Text("+ Add supports up to \(PhraseStore.maxCharacters) characters & \(PhraseStore.maxCategoryCharacters)-char categories.")
+            Text("Long-press any phrase to delete.")
                 .font(.caption2)
                 .foregroundStyle(Theme.textSecondary)
                 .frame(maxWidth: .infinity, alignment: .center)
@@ -207,58 +207,55 @@ struct PhraseBoardView: View {
         let isPlayingThis = appState.player.playingKey == key && appState.player.isPlaying
         let isLoading = speakingID == phrase.id
 
-        return Card(style: isPlayingThis ? .hero : .standard, padding: 14) {
-            HStack(spacing: 12) {
-                Button {
-                    speak(phrase)
-                } label: {
-                    HStack(spacing: 12) {
-                        ZStack {
-                            Circle()
-                                .fill(isPlayingThis ? accent : accent.opacity(colorScheme == .dark ? 0.18 : 0.11))
-                                .frame(width: 40, height: 40)
-                            if isLoading {
-                                ProgressView().controlSize(.small).tint(isPlayingThis ? Theme.onAccent : Theme.accentText)
-                            } else {
-                                Image(systemName: isPlayingThis ? "stop.fill" : "play.fill")
-                                    .font(.caption.weight(.bold))
-                                    .foregroundStyle(isPlayingThis ? Theme.onAccent : accent)
-                            }
+        return Card(style: isPlayingThis ? .hero : .standard, padding: 15) {
+            Button {
+                speak(phrase)
+            } label: {
+                HStack(spacing: 14) {
+                    ZStack {
+                        Circle()
+                            .fill(isPlayingThis ? accent : accent.opacity(colorScheme == .dark ? 0.18 : 0.11))
+                            .frame(width: 46, height: 46)
+                        if isLoading {
+                            ProgressView().controlSize(.small).tint(isPlayingThis ? Theme.onAccent : Theme.accentText)
+                        } else {
+                            Image(systemName: isPlayingThis ? "stop.fill" : "play.fill")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(isPlayingThis ? Theme.onAccent : accent)
+                                .offset(x: isPlayingThis ? 0 : 1)
                         }
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(phrase.text)
-                                .font(.body.weight(.medium))
-                                .foregroundStyle(Theme.textPrimary)
-                                .multilineTextAlignment(.leading)
-                            Text(phrase.category)
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(Theme.textSecondary)
-                        }
-                        Spacer(minLength: 4)
                     }
-                    .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
-                    .contentShape(Rectangle())
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(phrase.text)
+                            .font(.system(.headline, design: .serif).weight(.semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                            .multilineTextAlignment(.leading)
+                        Text(isPlayingThis ? "\(phrase.category) · Speaking…" : phrase.category)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(isPlayingThis ? Theme.accentText : Theme.textSecondary)
+                    }
+                    Spacer(minLength: 4)
+                    if isPlayingThis {
+                        MiniVoiceWaveform(seed: phrase.text, isActive: true, isPlaying: true)
+                    }
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(isLoading ? "Generating \(phrase.text)" : (isPlayingThis ? "Stop \(phrase.text)" : "Speak \(phrase.text)"))
-
-                Button(role: .destructive) {
-                    phraseToDelete = phrase
-                } label: {
-                    Image(systemName: "trash")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Theme.textSecondary)
-                        .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Delete \(phrase.text)")
+                .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isLoading ? "Generating \(phrase.text)" : (isPlayingThis ? "Stop \(phrase.text)" : "Speak \(phrase.text)"))
         }
         .overlay(
             RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
-                .strokeBorder(isPlayingThis ? accent.opacity(0.6) : .clear, lineWidth: 1.5)
+                .strokeBorder(isPlayingThis ? accent.opacity(0.65) : .clear, lineWidth: 1.5)
         )
+        .contextMenu {
+            Button(role: .destructive) {
+                phraseToDelete = phrase
+            } label: {
+                Label("Delete phrase", systemImage: "trash")
+            }
+        }
     }
 
     private func addPhraseSheet(accent: Color) -> some View {

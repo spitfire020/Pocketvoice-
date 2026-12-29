@@ -200,7 +200,7 @@ struct SpeakStickyGenerateBar: View {
         if isVisible {
             VStack(spacing: 0) {
                 HStack(spacing: 12) {
-                    VoiceAvatar(name: appState.selectedVoice.name, size: 32, isCloned: appState.selectedVoice.isCloned)
+                    AcousticVoiceOrb(name: appState.selectedVoice.name, size: 32, isCloned: appState.selectedVoice.isCloned, isActive: isGenerating)
                     VStack(alignment: .leading, spacing: 1) {
                         if isGenerating, let p = generationProgress {
                             Text("\(Int((p.fraction * 100).rounded()))% complete")

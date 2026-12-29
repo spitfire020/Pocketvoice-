@@ -274,6 +274,14 @@ final class OfflineGenerationQueue {
         jobs.contains { $0.status == .pending || $0.status == .running || $0.status == .paused }
     }
 
+    func hasActiveJob(forClipID clipID: UUID, chapterIndex: Int? = nil) -> Bool {
+        jobs.contains { job in
+            job.clipID == clipID
+                && (chapterIndex == nil || job.chapterIndex == chapterIndex)
+                && (job.status == .pending || job.status == .running || job.status == .paused)
+        }
+    }
+
     @discardableResult
     func enqueue(
         clipID: UUID,

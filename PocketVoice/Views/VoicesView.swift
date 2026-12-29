@@ -531,7 +531,12 @@ private struct VoiceStudioSheet: View {
 
     private var identityRow: some View {
         HStack(spacing: 12) {
-            VoiceAvatar(name: nameDraft.isEmpty ? voice.name : nameDraft, size: 52, isCloned: voice.isCloned)
+            AcousticVoiceOrb(
+                name: nameDraft.isEmpty ? voice.name : nameDraft,
+                size: 54,
+                isCloned: voice.isCloned,
+                isActive: appState.isSelected(voice)
+            )
             VStack(alignment: .leading, spacing: 4) {
                 if voice.isCloned {
                     TextField("Voice name", text: $nameDraft)

@@ -1202,6 +1202,74 @@ final class AppState {
         return (added, nil)
     }
 
+    @discardableResult
+    func enqueueClipDownload(_ clip: LibraryClip) -> (added: Int, error: String?) {
+        if clip.isBook {
+            return enqueueBookDownload(clip)
+        }
+        guard !clip.isDownloaded else {
+            return (0, nil)
+        }
+        let trimmed = clip.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return (0, "This item does not have text to generate audio from.")
+        }
+        if let freeBytes = TTSEngine.freeStorageBytes() {
+            let requiredBytes = GenerationStorage.estimatedRequiredBytes(characterCount: clip.text.count)
+            if freeBytes < requiredBytes {
+                return (0, "Not enough free storage to generate offline audio (needs about \(requiredBytes / 1_000_000) MB free including headroom; \(freeBytes / 1_000_000) MB available).")
+            }
+        }
+        let resolved = resolveVoice(for: clip)
+        let added = offlineQueue.enqueue(
+            clipID: clip.id,
+            chapterIndex: nil,
+            title: clip.displayTitle,
+            voice: resolved.voice,
+            languageRaw: clip.preferredLanguageRaw ?? engine.language.rawValue
+        )
+        if added {
+            scheduleBackgroundGenerationIfNeeded()
+            startOfflineQueueIfNeeded()
+            return (1, nil)
+        }
+        return (0, nil)
+    }
+
+    @discardableResult
+    func enqueueChapterDownload(_ clip: LibraryClip, chapterIndex: Int) -> (added: Bool, error: String?) {
+        guard let chapter = clip.chapters?.first(where: { $0.index == chapterIndex }) else {
+            return (false, "That chapter could not be found.")
+        }
+        guard !chapter.needsOCR else {
+            return (false, "This chapter needs OCR before audio can be generated.")
+        }
+        guard libraryStore.savedChapterAudioURL(clipID: clip.id, chapterIndex: chapter.index) == nil else {
+            return (false, nil)
+        }
+        if let freeBytes = TTSEngine.freeStorageBytes() {
+            let requiredBytes = GenerationStorage.estimatedRequiredBytes(characterCount: max(0, chapter.characterCount))
+            if freeBytes < requiredBytes {
+                return (false, "Not enough free storage to queue this chapter (needs about \(requiredBytes / 1_000_000) MB free including headroom; \(freeBytes / 1_000_000) MB available).")
+            }
+        }
+        let label = chapter.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let jobTitle = label.isEmpty ? "\(clip.displayTitle) — Ch \(chapter.index + 1)" : "\(clip.displayTitle) — \(label)"
+        let resolved = resolveVoice(for: clip)
+        let added = offlineQueue.enqueue(
+            clipID: clip.id,
+            chapterIndex: chapter.index,
+            title: jobTitle,
+            voice: resolved.voice,
+            languageRaw: clip.preferredLanguageRaw ?? engine.language.rawValue
+        )
+        if added {
+            scheduleBackgroundGenerationIfNeeded()
+            startOfflineQueueIfNeeded()
+        }
+        return (added, nil)
+    }
+
     func pauseOfflineQueue(forBackground: Bool = false) {
         queueBackoffTask?.cancel()
         queueBackoffTask = nil

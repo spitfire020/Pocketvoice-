@@ -1204,7 +1204,7 @@ struct BookCoverArtwork: View {
 
     private func clothContent(shape: RoundedRectangle, author: String?) -> some View {
         let p = Self.clothPalettes[titleHash % Self.clothPalettes.count]
-        let topPad = max(14, height * 0.14)
+        let topPad = max(32, height * 0.21)
         let leadPad = max(14, width * 0.13)
         let titleSize: CGFloat = width >= 140 ? 20 : (width >= 96 ? 16.5 : 12.5)
         return ZStack(alignment: .topLeading) {
