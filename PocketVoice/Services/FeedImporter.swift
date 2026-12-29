@@ -46,16 +46,16 @@ enum SubtitleParser {
         var paragraphBreakBefore: Bool
     }
 
-    private static let leadingTimestampRegex = try! NSRegularExpression(
+    private static let leadingTimestampRegex = try? NSRegularExpression(
         pattern: #"^\s*[\[\(]?\s*(\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?)\s*[\]\)]?\s*[-–—:]?\s+"#
     )
-    private static let firstTimestampRegex = try! NSRegularExpression(
+    private static let firstTimestampRegex = try? NSRegularExpression(
         pattern: #"\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?"#
     )
-    private static let assOverrideRegex = try! NSRegularExpression(
+    private static let assOverrideRegex = try? NSRegularExpression(
         pattern: #"\{\\[^}]*\}"#, options: [.caseInsensitive]
     )
-    private static let htmlTagRegex = try! NSRegularExpression(
+    private static let htmlTagRegex = try? NSRegularExpression(
         pattern: #"<[^>]+>"#, options: [.caseInsensitive]
     )
 
@@ -269,7 +269,7 @@ enum SubtitleParser {
 
     /// `[00:12:34]`, `(00:12)`, `00:12:34` or `12:34` at the start of a line.
     private static func leadingTimestamp(in line: String) -> (seconds: Double, restStart: String.Index)? {
-        guard let match = leadingTimestampRegex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
+        guard let match = leadingTimestampRegex?.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
               let stampRange = Range(match.range(at: 1), in: line),
               let fullRange = Range(match.range, in: line),
               let seconds = parseTimestamp(String(line[stampRange])) else {
@@ -288,7 +288,7 @@ enum SubtitleParser {
     }
 
     private static func firstTimestamp(in text: String) -> Double? {
-        guard let match = firstTimestampRegex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+        guard let match = firstTimestampRegex?.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
               let range = Range(match.range, in: text) else { return nil }
         return parseTimestamp(String(text[range]))
     }
@@ -310,10 +310,10 @@ enum SubtitleParser {
     private static func cleanCueText(_ raw: String) -> String {
         var text = raw
         // ASS/SSA override blocks and HTML/VTT tags (<c>, <v Speaker>, <b>…).
-        text = assOverrideRegex.stringByReplacingMatches(
-            in: text, range: NSRange(text.startIndex..., in: text), withTemplate: " ")
-        text = htmlTagRegex.stringByReplacingMatches(
-            in: text, range: NSRange(text.startIndex..., in: text), withTemplate: " ")
+        text = assOverrideRegex?.stringByReplacingMatches(
+            in: text, range: NSRange(text.startIndex..., in: text), withTemplate: " ") ?? text
+        text = htmlTagRegex?.stringByReplacingMatches(
+            in: text, range: NSRange(text.startIndex..., in: text), withTemplate: " ") ?? text
         text = FeedTextCleaner.decodeEntities(text)
         // Leading dialogue dash and music markers carry no speech.
         text = text.trimmingCharacters(in: .whitespaces)
@@ -350,14 +350,14 @@ enum SubtitleParser {
 // MARK: - Shared text cleaning
 
 enum FeedTextCleaner {
-    private static let scriptStyleRegex = try! NSRegularExpression(
+    private static let scriptStyleRegex = try? NSRegularExpression(
         pattern: #"(?is)<(script|style|noscript)[^>]*>.*?</\1\s*>"#
     )
-    private static let brTagRegex = try! NSRegularExpression(pattern: #"(?i)<br\s*/?>"#)
-    private static let blockCloseRegex = try! NSRegularExpression(pattern: #"(?i)</(p|div|li|h[1-6]|blockquote|tr)\s*>"#)
-    private static let liOpenRegex = try! NSRegularExpression(pattern: #"(?i)<li[^>]*>"#)
-    private static let htmlTagRegex = try! NSRegularExpression(pattern: #"<[^>]+>"#)
-    private static let entityRegex = try! NSRegularExpression(pattern: #"&(?:([a-zA-Z]+)|#(\d+)|#x([0-9a-fA-F]+));"#)
+    private static let brTagRegex = try? NSRegularExpression(pattern: #"(?i)<br\s*/?>"#)
+    private static let blockCloseRegex = try? NSRegularExpression(pattern: #"(?i)</(p|div|li|h[1-6]|blockquote|tr)\s*>"#)
+    private static let liOpenRegex = try? NSRegularExpression(pattern: #"(?i)<li[^>]*>"#)
+    private static let htmlTagRegex = try? NSRegularExpression(pattern: #"<[^>]+>"#)
+    private static let entityRegex = try? NSRegularExpression(pattern: #"&(?:([a-zA-Z]+)|#(\d+)|#x([0-9a-fA-F]+));"#)
 
     /// HTML fragment (show notes, HTML transcripts) to readable plain
     /// text with paragraph breaks preserved.
@@ -397,7 +397,7 @@ enum FeedTextCleaner {
             "hellip": "…", "copy": "©", "reg": "®", "trade": "™",
         ]
         var result = string
-        let matches = entityRegex.matches(in: result, range: NSRange(result.startIndex..., in: result))
+        let matches = entityRegex?.matches(in: result, range: NSRange(result.startIndex..., in: result)) ?? []
         for match in matches.reversed() {
             guard let fullRange = Range(match.range, in: result) else { continue }
             var replacement: String?
@@ -419,8 +419,9 @@ enum FeedTextCleaner {
         return result
     }
 
-    private static func replacing(_ regex: NSRegularExpression, in string: String, with template: String) -> String {
-        regex.stringByReplacingMatches(
+    private static func replacing(_ regex: NSRegularExpression?, in string: String, with template: String) -> String {
+        guard let regex else { return string }
+        return regex.stringByReplacingMatches(
             in: string, range: NSRange(string.startIndex..., in: string), withTemplate: template)
     }
 }

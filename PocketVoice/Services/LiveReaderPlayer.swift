@@ -234,6 +234,8 @@ final class LiveReaderPlayer {
     /// Fired once when every sentence is ready, so the host can promote
     /// the durable cache to saved offline audio.
     @ObservationIgnored var onAllGenerated: (() -> Void)?
+    @ObservationIgnored var onGenerationIdle: (() -> Void)?
+    var isGenerating: Bool { generationTask != nil }
     @ObservationIgnored private var listeningAnchorDate: Date?
     @ObservationIgnored private weak var engine: TTSEngine?
     /// Per-sentence WAV files on disk; samples live in RAM only for the
@@ -435,15 +437,18 @@ final class LiveReaderPlayer {
         settings: LiveReaderSettings,
         paragraphTimings: [ParagraphTiming]? = nil,
         startAt: Double = 0,
-        autoplay: Bool = true
+        autoplay: Bool = true,
+        engine: TTSEngine? = nil,
+        persistenceIdentity: String? = nil
     ) {
         let preservedChapter = chapterContext
         stop(deactivateSession: false)
         chapterContext = preservedChapter
+        self.engine = engine
         self.sessionText = text
         self.title = title
         self.settings = settings
-        persistenceIdentity = nil
+        self.persistenceIdentity = persistenceIdentity
         isOfflinePlayback = true
         offlineParagraphTimings = paragraphTimings
         let spans = SentenceTiming.spans(for: text)
@@ -775,6 +780,9 @@ final class LiveReaderPlayer {
             currentIndex: currentIndex
         )
         guard !affected.isEmpty else { return [] }
+        if isOfflinePlayback, let current = settings, engine != nil {
+            _ = transitionOfflineToLive(newSettings: current, startHardware: true)
+        }
         for index in affected {
             sentenceGenerationTokens[index, default: 0] += 1
             if isReady(index) || states[index] == .failed {
@@ -795,12 +803,54 @@ final class LiveReaderPlayer {
         return affected
     }
 
+    @discardableResult
+    func transitionOfflineToLive(newSettings: LiveReaderSettings, startHardware: Bool = true) -> Bool {
+        guard isOfflinePlayback else { return false }
+        let resumeIdx = min(max(0, currentIndex), max(0, sentences.count - 1))
+        let shouldPlay = isPlaying
+        let artwork = nowPlayingArtwork
+        let author = nowPlayingAuthor
+        let savedEngine = engine
+        let savedIdentity = persistenceIdentity
+        let savedText = sessionText
+        let savedTitle = title
+        if startHardware {
+            guard let savedEngine else { return false }
+            start(
+                text: savedText,
+                title: savedTitle,
+                settings: newSettings,
+                engine: savedEngine,
+                persistenceIdentity: savedIdentity
+            )
+            nowPlayingArtwork = artwork
+            nowPlayingAuthor = author
+            if resumeIdx > 0 {
+                seek(toSentence: resumeIdx, autoplay: shouldPlay)
+            } else if !shouldPlay {
+                pause()
+            }
+            return true
+        }
+        isOfflinePlayback = false
+        settings = newSettings
+        states = Dictionary(uniqueKeysWithValues: sentences.map { ($0.id, SentenceState.pending) })
+        currentIndex = resumeIdx
+        isPlaying = shouldPlay
+        wantsPlayback = shouldPlay
+        return true
+    }
+
     // MARK: - Settings (apply to unplayed sentences only)
 
     func applySettings(_ newSettings: LiveReaderSettings) {
         guard let current = settings, newSettings != current else { return }
         if isOfflinePlayback {
-            settings = newSettings
+            if engine != nil {
+                _ = transitionOfflineToLive(newSettings: newSettings, startHardware: true)
+            } else {
+                settings = newSettings
+            }
             return
         }
         let voiceOnlyChange = Self.isVoiceOnlyChange(from: current, to: newSettings)
@@ -973,6 +1023,7 @@ final class LiveReaderPlayer {
                 generationTask = nil
                 generatingIndex = nil
                 BackgroundGeneration.shared.endKeepalive(key: "live-reader")
+                onGenerationIdle?()
             }
         }
         while !Task.isCancelled, sessionToken == token {
@@ -1545,6 +1596,22 @@ final class LiveReaderPlayer {
         isFinished = false
         isPlaying = true
         wantsPlayback = true
+    }
+
+    func configureOfflineSessionForTesting(text: String, settings: LiveReaderSettings, currentIndex: Int = 0) {
+        let spans = SentenceTiming.spans(for: text)
+        sessionText = text
+        self.settings = settings
+        sentences = spans.map {
+            Sentence(id: $0.id, text: $0.text, paragraphIndex: $0.paragraphIndex, blockKind: $0.blockKind,
+                     estimatedDuration: 1.0)
+        }
+        states = Dictionary(uniqueKeysWithValues: sentences.map { ($0.id, SentenceState.ready(duration: 1.0)) })
+        isOfflinePlayback = true
+        self.currentIndex = min(max(0, currentIndex), max(0, sentences.count - 1))
+        isPlaying = false
+        wantsPlayback = false
+        isFinished = false
     }
 
     private func startPositionTimer() {

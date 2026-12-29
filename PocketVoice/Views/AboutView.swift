@@ -483,13 +483,22 @@ struct AboutView: View {
 
     private var speechEngineStorageCard: some View {
         let cacheBytes = tempBytes + synthesisCacheBytes
-        let modelBytes = Int64(appState.engine.language.approximateMB) * 1_000_000
+        let downloadedLangBytes = appState.engine.downloadedLanguages.reduce(Int64(0)) {
+            $0 + Int64($1.approximateMB) * 1_000_000
+        }
+        let modelBytes: Int64 = downloadedLangBytes > 0
+            ? downloadedLangBytes
+            : (appState.engine.modelState == .ready
+                ? Int64(appState.engine.language.approximateMB) * 1_000_000
+                : 0)
         let audioBytes = appState.libraryStore.downloadedBytes
         let totalBytes = max(1, modelBytes + audioBytes + voicesBytes + cacheBytes)
-        let modelFrac = CGFloat(modelBytes) / CGFloat(totalBytes)
-        let audioFrac = CGFloat(audioBytes) / CGFloat(totalBytes)
-        let clonesFrac = CGFloat(voicesBytes) / CGFloat(totalBytes)
-        let cacheFrac = CGFloat(cacheBytes) / CGFloat(totalBytes)
+        let activeSegments: [(color: Color, bytes: Int64)] = [
+            (Theme.accentText, modelBytes),
+            (Theme.accentColor, audioBytes),
+            (Theme.textSecondary, voicesBytes),
+            (Theme.textSecondary.opacity(0.35), cacheBytes)
+        ].filter { $0.bytes > 0 }
 
         return Card(style: .standard, padding: 14) {
             VStack(alignment: .leading, spacing: 0) {
@@ -522,17 +531,17 @@ struct AboutView: View {
                     // Color-matched segmented storage bar
                     VStack(alignment: .leading, spacing: 6) {
                         GeometryReader { geo in
-                            let w = max(0, geo.size.width - 4.5)
-                            HStack(spacing: 1.5) {
-                                Rectangle().fill(Theme.accentText).frame(width: max(4, w * modelFrac))
-                                if audioBytes > 0 {
-                                    Rectangle().fill(Theme.accentColor).frame(width: max(3, w * audioFrac))
-                                }
-                                if voicesBytes > 0 {
-                                    Rectangle().fill(Theme.textSecondary).frame(width: max(3, w * clonesFrac))
-                                }
-                                if cacheBytes > 0 {
-                                    Rectangle().fill(Theme.hairline).frame(width: max(3, w * cacheFrac))
+                            let spacing: CGFloat = 1.5
+                            let count = activeSegments.count
+                            let available = max(0, geo.size.width - spacing * CGFloat(max(0, count - 1)))
+                            let minW = min(4, available / CGFloat(max(1, count)))
+                            let extra = max(0, available - minW * CGFloat(count))
+                            HStack(spacing: spacing) {
+                                ForEach(Array(activeSegments.enumerated()), id: \.offset) { _, seg in
+                                    let segWidth = minW + extra * CGFloat(seg.bytes) / CGFloat(totalBytes)
+                                    Rectangle()
+                                        .fill(seg.color)
+                                        .frame(width: max(0, segWidth))
                                 }
                                 Spacer(minLength: 0)
                             }
@@ -540,13 +549,17 @@ struct AboutView: View {
                             .background(Theme.elevatedColor, in: Capsule())
                         }
                         .frame(height: 8)
-                        HStack(spacing: 12) {
-                            storageLegendDot(color: Theme.accentText, label: "Model \(appState.engine.language.sizeLabel)")
+                        LazyVGrid(
+                            columns: [GridItem(.flexible(), spacing: 8, alignment: .leading),
+                                      GridItem(.flexible(), spacing: 8, alignment: .leading)],
+                            alignment: .leading,
+                            spacing: 4
+                        ) {
+                            storageLegendDot(color: Theme.accentText, label: "Model \(PocketFormatters.bytes(modelBytes))")
                             storageLegendDot(color: Theme.accentColor, label: "Audio \(PocketFormatters.bytes(audioBytes))")
                             storageLegendDot(color: Theme.textSecondary, label: "Clones \(PocketFormatters.bytes(voicesBytes))")
+                            storageLegendDot(color: Theme.textSecondary.opacity(0.35), label: "Cache \(PocketFormatters.bytes(cacheBytes))")
                         }
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.75)
                     }
                     .padding(.top, 4)
                 }

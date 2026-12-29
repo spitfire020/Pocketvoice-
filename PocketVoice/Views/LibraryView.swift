@@ -145,8 +145,30 @@ struct LibraryView: View {
 
     private func enqueueAllOffline() {
         errorMessage = nil
+        let targets = undownloadedLibraryClips
+        var itemCharCounts: [Int] = []
+        for clip in targets {
+            if clip.isBook {
+                let missingCounts = (clip.chapters ?? [])
+                    .filter { !$0.needsOCR && appState.libraryStore.savedChapterAudioURL(clipID: clip.id, chapterIndex: $0.index) == nil }
+                    .map { max(0, $0.characterCount) }
+                itemCharCounts.append(contentsOf: missingCounts)
+            } else {
+                let trimmed = clip.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    itemCharCounts.append(clip.text.count)
+                }
+            }
+        }
+        if !itemCharCounts.isEmpty, let freeBytes = TTSEngine.freeStorageBytes() {
+            let requiredBytes = GenerationStorage.estimatedBatchQueueRequiredBytes(itemCharacterCounts: itemCharCounts)
+            if freeBytes < requiredBytes {
+                errorMessage = "Not enough free storage to queue everything (needs about \(requiredBytes / 1_000_000) MB free including headroom; \(freeBytes / 1_000_000) MB available)."
+                return
+            }
+        }
         var totalAdded = 0
-        for clip in undownloadedLibraryClips {
+        for clip in targets {
             let result = appState.enqueueClipDownload(clip)
             if let err = result.error {
                 errorMessage = err
@@ -509,6 +531,7 @@ struct LibraryView: View {
             .onChange(of: appState.pendingLibraryFilter) { _, _ in consumePendingFilter() }
             .onAppear {
                 hasSavedDraft = SpeakDraftStore().load() != nil
+                consumePendingFilter()
             }
             .onChange(of: appState.importCoordinator.activeSheet) { _, newSheet in
                 if newSheet == nil {
@@ -598,6 +621,11 @@ struct LibraryView: View {
         guard let raw = appState.pendingLibraryFilter,
               let option = Filter(rawValue: raw) else { return }
         filter = option
+        if option == .offline {
+            searchText = ""
+            showSearchField = false
+            selectedCollectionID = nil
+        }
         appState.pendingLibraryFilter = nil
     }
 
@@ -1360,7 +1388,7 @@ struct LibraryView: View {
 
     @ViewBuilder
     private func offlineStudioSection(accent: Color) -> some View {
-        let ready = visibleClips
+        let ready = visibleClips.filter { missingChapterCount(for: $0) == 0 }
         let pending = undownloadedLibraryClips
         if ready.isEmpty && pending.isEmpty {
             EmptyStateView(
@@ -1429,6 +1457,8 @@ struct LibraryView: View {
 
     private func offlineStudioRow(clip: LibraryClip, isReady: Bool, accent: Color) -> some View {
         let missing = missingChapterCount(for: clip)
+        let speakableCount = clip.isBook ? (clip.chapters?.filter { !$0.needsOCR }.count ?? 0) : 1
+        let savedCount = max(0, speakableCount - missing)
         let isDownloading = downloadProgress?.clipID == clip.id
         let isQueued = appState.offlineQueue.hasActiveJob(forClipID: clip.id)
         let subtitle: String = {
@@ -1436,14 +1466,19 @@ struct LibraryView: View {
                 let bytes = appState.libraryStore.fileSize(of: clip) ?? 0
                 let sizeStr = bytes > 0 ? PocketFormatters.bytes(bytes) : "Saved"
                 return clip.isBook
-                    ? (missing > 0 ? "\(sizeStr) · \(missing) ch left" : "\(sizeStr) · All chapters")
+                    ? "\(sizeStr) · All chapters"
                     : "\(sizeStr) · Offline"
             }
             let chars = clip.isBook
                 ? (clip.chapters?.filter { !$0.needsOCR && appState.libraryStore.savedChapterAudioURL(clipID: clip.id, chapterIndex: $0.index) == nil }.reduce(0) { $0 + max(0, $1.characterCount) } ?? 0)
                 : clip.text.count
-            let estMB = max(1, Int((Double(GenerationStorage.estimatedRequiredBytes(characterCount: chars)) / 1_000_000.0).rounded()))
-            return clip.isBook ? "~\(estMB) MB · \(missing) ch left" : "~\(estMB) MB · \(CoverArt.readingTimeLabel(characterCount: chars))"
+            let estMB = max(1, Int((Double(GenerationStorage.estimatedCompressedAudioBytes(characterCount: chars)) / 1_000_000.0).rounded()))
+            if clip.isBook {
+                return savedCount > 0
+                    ? "Saved \(savedCount)/\(speakableCount) ch · ~\(estMB) MB left"
+                    : "~\(estMB) MB · \(missing) ch left"
+            }
+            return "~\(estMB) MB · \(CoverArt.readingTimeLabel(characterCount: chars))"
         }()
         return HStack(spacing: 12) {
             Button { openClip(clip) } label: {
@@ -1490,7 +1525,7 @@ struct LibraryView: View {
                     HStack(spacing: 4) {
                         Image(systemName: "arrow.down")
                             .font(.caption2.weight(.bold))
-                        Text("Generate")
+                        Text((clip.isBook && savedCount > 0) ? "Finish" : "Generate")
                             .font(.caption2.weight(.bold))
                     }
                     .foregroundStyle(Theme.accentText)

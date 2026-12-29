@@ -690,6 +690,11 @@ final class AppState {
     private static let sharedTitleKey = "pendingShareSpeakTitle"
     private static let sharedSourceURLKey = "pendingShareSpeakSourceURL"
     @ObservationIgnored private var lastSavedPositions: [UUID: TimeInterval] = [:]
+    @ObservationIgnored private var queueDeferredForForeground = false
+
+    var isForegroundSynthesisBusy: Bool {
+        engine.activeForegroundWaiters > 0 || liveReader.isGenerating
+    }
 
     init() {
         selectedVoiceKey = UserDefaults.standard.string(forKey: Self.selectedVoiceDefaultsKey)
@@ -709,6 +714,9 @@ final class AppState {
             let perVoice = self.voiceStore.applyVoicePronunciations(to: raw, voiceKey: self.selectedVoiceKey)
             return self.pronunciationStore.apply(to: perVoice)
         }
+        engine.onForegroundIdle = { [weak self] in
+            self?.resumeDeferredOfflineQueueIfIdle()
+        }
         // Every reader stop path (mini-player, Stop and close, clip
         // playback taking over, a fresh session replacing the old one)
         // releases the lock-screen remote commands back to AudioPlayer.
@@ -720,6 +728,9 @@ final class AppState {
         }
         liveReader.onAllGenerated = { [weak self] in
             self?.promoteLiveReaderAudioIfNeeded()
+        }
+        liveReader.onGenerationIdle = { [weak self] in
+            self?.resumeDeferredOfflineQueueIfIdle()
         }
         player.onListeningSeconds = { [weak self] seconds in
             self?.recordListeningSeconds(seconds)
@@ -1179,9 +1190,10 @@ final class AppState {
         guard !missingChapters.isEmpty else {
             return (0, nil)
         }
-        let missingChars = missingChapters.reduce(0) { $0 + max(0, $1.characterCount) }
         if let freeBytes = TTSEngine.freeStorageBytes() {
-            let requiredBytes = GenerationStorage.estimatedRequiredBytes(characterCount: missingChars)
+            let requiredBytes = GenerationStorage.estimatedBatchQueueRequiredBytes(
+                itemCharacterCounts: missingChapters.map { max(0, $0.characterCount) }
+            )
             if freeBytes < requiredBytes {
                 return (0, "Not enough free storage to queue these chapters (needs about \(requiredBytes / 1_000_000) MB free including headroom; \(freeBytes / 1_000_000) MB available).")
             }
@@ -1279,6 +1291,7 @@ final class AppState {
             queueTask?.cancel()
             return
         }
+        queueDeferredForForeground = false
         queuePausedForBackground = false
         queueTask?.cancel()
         offlineQueue.pauseAll()
@@ -1298,6 +1311,14 @@ final class AppState {
         startOfflineQueueIfNeeded()
     }
 
+    func resumeDeferredOfflineQueueIfIdle() {
+        guard queueDeferredForForeground,
+              !isForegroundSynthesisBusy,
+              !offlineQueue.isPaused else { return }
+        queueDeferredForForeground = false
+        startOfflineQueueIfNeeded()
+    }
+
     func clearFailedOfflineJobs() {
         offlineQueue.clearFailed()
         scheduleBackgroundGenerationIfNeeded()
@@ -1305,6 +1326,10 @@ final class AppState {
 
     func startOfflineQueueIfNeeded() {
         guard !offlineQueue.isPaused, offlineQueue.nextPendingJob() != nil else { return }
+        if isForegroundSynthesisBusy {
+            queueDeferredForForeground = true
+            return
+        }
         if queueTask != nil && !queueTask!.isCancelled {
             return
         }
@@ -1412,9 +1437,16 @@ final class AppState {
                 isProcessingOfflineQueue = false
             }
         }
+        let priorLanguage = engine.language
         var completedAny = false
+        var interrupted = false
 
         while !Task.isCancelled, let job = offlineQueue.nextPendingJob(respectBackoff: true) {
+            if isForegroundSynthesisBusy {
+                queueDeferredForForeground = true
+                interrupted = true
+                break
+            }
             guard let clip = libraryStore.clip(withID: job.clipID) else {
                 offlineQueue.markCompleted(job.id)
                 continue
@@ -1457,13 +1489,14 @@ final class AppState {
                 let chunkTotal = max(1, paragraphs.isEmpty ? 1 : paragraphs.count)
                 let isResuming = GenerationCheckpointStore().hasResumableProgress(
                     identity: checkpointID,
-                    textHash: GenerationStorage.textHash(SpeechTextNormalizer.normalize(text.trimmingCharacters(in: .whitespacesAndNewlines))),
+                    textHash: engine.preparedTextHash(for: text),
                     chunkTotal: chunkTotal
                 )
                 libraryStore.beginDownload(clipID: clip.id, isResuming: isResuming)
                 defer { libraryStore.endDownload(clipID: clip.id) }
 
                 do {
+                    var capturedTimings: [ParagraphTiming]?
                     let synthesis = try await engine.synthesizeLong(
                         text: text,
                         voice: voice,
@@ -1471,8 +1504,10 @@ final class AppState {
                         onDetailedProgress: { [weak self] progress in
                             self?.libraryStore.updateDownloadProgress(clipID: clip.id, progress: progress)
                         },
+                        onParagraphTimings: { capturedTimings = $0 },
                         checkpointID: checkpointID,
-                        discardCheckpointOnSuccess: false
+                        discardCheckpointOnSuccess: false,
+                        isBackgroundJob: true
                     )
                     defer {
                         if !synthesis.fromCache {
@@ -1483,18 +1518,24 @@ final class AppState {
                         wavFileURL: synthesis.url,
                         clipID: clip.id,
                         chapterIndex: chapterIndex,
-                        disclosureVoiceName: voice.isCloned ? voice.name : nil
+                        disclosureVoiceName: voice.isCloned ? voice.name : nil,
+                        paragraphTimings: capturedTimings
                     )
                     engine.discardCheckpoint(identity: checkpointID)
                     offlineQueue.markCompleted(job.id)
                     completedAny = true
                 } catch is CancellationError {
-                    offlineQueue.markFailedOrRetry(job.id, error: "Paused.", retryable: true, preserveAttempt: true)
-                    return false
+                    offlineQueue.yieldRunningJobToPending(job.id)
+                    if isForegroundSynthesisBusy && !offlineQueue.isPaused {
+                        queueDeferredForForeground = true
+                    }
+                    interrupted = true
+                    break
                 } catch let err as TTSEngine.EngineError {
                     if case .thermalPaused(let msg) = err {
                         offlineQueue.markPaused(job.id, reason: msg, preserveAttempt: true)
-                        return false
+                        interrupted = true
+                        break
                     }
                     offlineQueue.markFailedOrRetry(job.id, error: err.localizedDescription, retryable: true, backoffSeconds: 10.0 * Double(max(1, job.attempts + 1)))
                 } catch {
@@ -1507,9 +1548,18 @@ final class AppState {
                 }
                 offlineQueue.markRunning(job.id)
                 let checkpointID = GenerationStorage.checkpointIdentity(clipID: clip.id, chapterIndex: nil, text: clip.text)
-                libraryStore.beginDownload(clipID: clip.id, isResuming: false)
+                let spoken = SpeechTextNormalizer.normalize(clip.text)
+                let paragraphs = SpeechTextNormalizer.paragraphs(from: spoken)
+                let chunkTotal = max(1, paragraphs.isEmpty ? 1 : paragraphs.count)
+                let isResuming = GenerationCheckpointStore().hasResumableProgress(
+                    identity: checkpointID,
+                    textHash: engine.preparedTextHash(for: clip.text),
+                    chunkTotal: chunkTotal
+                )
+                libraryStore.beginDownload(clipID: clip.id, isResuming: isResuming)
                 defer { libraryStore.endDownload(clipID: clip.id) }
                 do {
+                    var capturedTimings: [ParagraphTiming]?
                     let synthesis = try await engine.synthesizeLong(
                         text: clip.text,
                         voice: voice,
@@ -1517,28 +1567,39 @@ final class AppState {
                         onDetailedProgress: { [weak self] progress in
                             self?.libraryStore.updateDownloadProgress(clipID: clip.id, progress: progress)
                         },
+                        onParagraphTimings: { capturedTimings = $0 },
                         checkpointID: checkpointID,
-                        discardCheckpointOnSuccess: false
+                        discardCheckpointOnSuccess: false,
+                        isBackgroundJob: true
                     )
                     defer {
                         if !synthesis.fromCache {
                             try? FileManager.default.removeItem(at: synthesis.url)
                         }
                     }
-                    let restored = try await libraryStore.restoreDownloadAsync(clip, wavFileURL: synthesis.url)
+                    let restored = try await libraryStore.restoreDownloadAsync(
+                        clip,
+                        wavFileURL: synthesis.url,
+                        paragraphTimings: capturedTimings
+                    )
                     if restored {
                         engine.discardCheckpoint(identity: checkpointID)
-                        try await convertClipToM4A(clip)
+                        try? await convertClipToM4A(clip)
                     }
                     offlineQueue.markCompleted(job.id)
                     completedAny = true
                 } catch is CancellationError {
-                    offlineQueue.markFailedOrRetry(job.id, error: "Paused.", retryable: true, preserveAttempt: true)
-                    return false
+                    offlineQueue.yieldRunningJobToPending(job.id)
+                    if isForegroundSynthesisBusy && !offlineQueue.isPaused {
+                        queueDeferredForForeground = true
+                    }
+                    interrupted = true
+                    break
                 } catch let err as TTSEngine.EngineError {
                     if case .thermalPaused(let msg) = err {
                         offlineQueue.markPaused(job.id, reason: msg, preserveAttempt: true)
-                        return false
+                        interrupted = true
+                        break
                     }
                     offlineQueue.markFailedOrRetry(job.id, error: err.localizedDescription, retryable: true, backoffSeconds: 10.0 * Double(max(1, job.attempts + 1)))
                 } catch {
@@ -1547,6 +1608,12 @@ final class AppState {
             }
         }
 
+        if engine.language != priorLanguage && !isForegroundSynthesisBusy {
+            await engine.setLanguage(priorLanguage, autoPrepare: false)
+        }
+        if interrupted {
+            return false
+        }
         let allDone = offlineQueue.pendingCount == 0 && !offlineQueue.isPaused
         if allDone && completedAny && notifyOnCompletion {
             BackgroundGeneration.shared.finish(title: "Offline downloads", success: true)

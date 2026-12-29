@@ -104,6 +104,22 @@ enum GenerationStorage {
         let transientBytes = clampedChars * 20_000
         return safetyHeadroom + transientBytes
     }
+
+    /// Approximate final compressed M4A/AAC size on disk (~64 kbps at ~13.5 chars/sec ≈ 650 B/char).
+    static func estimatedCompressedAudioBytes(characterCount: Int) -> Int64 {
+        let clampedChars = Int64(min(max(0, characterCount), 50_000_000))
+        return clampedChars * 650
+    }
+
+    /// Peak free bytes required for a sequential batch of items/chapters where each item
+    /// deletes its transient WAV/checkpoints after committing compressed M4A audio.
+    static func estimatedBatchQueueRequiredBytes(itemCharacterCounts: [Int]) -> Int64 {
+        let positive = itemCharacterCounts.map { max(0, $0) }.filter { $0 > 0 }
+        guard let largest = positive.max() else { return 0 }
+        let totalChars = positive.reduce(0, +)
+        return estimatedCompressedAudioBytes(characterCount: totalChars)
+            + estimatedRequiredBytes(characterCount: largest)
+    }
 }
 
 /// Crash-safe on-disk paragraph checkpoints. All methods are safe to call

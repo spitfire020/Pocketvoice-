@@ -525,6 +525,11 @@ enum AppDirectories {
             .appendingPathComponent("\(index).\(ext)")
     }
 
+    static func chapterTimingsURL(clipID: UUID, index: Int, under libraryRoot: URL = library) -> URL {
+        bookAudioDirectory(for: clipID, under: libraryRoot)
+            .appendingPathComponent("\(index).timings.json")
+    }
+
     static func bookSourcePDFURL(for clipID: UUID, under libraryRoot: URL = library) -> URL {
         bookDirectory(for: clipID, under: libraryRoot)
             .appendingPathComponent("source.pdf")

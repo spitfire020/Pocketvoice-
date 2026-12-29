@@ -140,6 +140,9 @@ final class TTSEngine {
     /// E5RT (unordered_map::at); actor isolation does not prevent
     /// re-entrancy at suspension points, so queue explicitly.
     @ObservationIgnored private var inferenceTail: Task<Void, Never>?
+    @ObservationIgnored private(set) var activeForegroundWaiters: Int = 0
+    @ObservationIgnored private var activeBackgroundCancel: (id: UUID, cancel: () -> Void)?
+    @ObservationIgnored var onForegroundIdle: (() -> Void)?
     @ObservationIgnored private(set) var activeTempURLs: Set<URL> = []
     /// Unload the resident model after this long without synthesis.
     private static let idleUnloadSeconds: UInt64 = 180
@@ -553,15 +556,39 @@ final class TTSEngine {
         }
     }
 
-    func withInferenceGate<T>(_ operation: @escaping () async throws -> T) async throws -> T {
+    func withInferenceGate<T>(
+        isBackgroundJob: Bool = false,
+        _ operation: @escaping () async throws -> T
+    ) async throws -> T {
         try Task.checkCancellation()
+        if !isBackgroundJob {
+            activeForegroundWaiters += 1
+            activeBackgroundCancel?.cancel()
+        }
+        defer {
+            if !isBackgroundJob {
+                activeForegroundWaiters = max(0, activeForegroundWaiters - 1)
+                if activeForegroundWaiters == 0 {
+                    onForegroundIdle?()
+                }
+            }
+        }
         let previous = inferenceTail
+        let bgID = isBackgroundJob ? UUID() : nil
         let task = Task { @MainActor in
             await previous?.value
             try Task.checkCancellation()
             return try await operation()
         }
+        if let bgID {
+            activeBackgroundCancel = (bgID, { task.cancel() })
+        }
         inferenceTail = Task { _ = try? await task.value }
+        defer {
+            if let bgID, activeBackgroundCancel?.id == bgID {
+                activeBackgroundCancel = nil
+            }
+        }
         return try await withTaskCancellationHandler {
             try await task.value
         } onCancel: {
@@ -599,6 +626,10 @@ final class TTSEngine {
         let base = shouldNormalize ? SpeechTextNormalizer.normalize(trimmed) : trimmed
         return (pronunciationTransform?(base) ?? base)
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func preparedTextHash(for raw: String, normalize: Bool = true) -> String {
+        GenerationStorage.textHash(prepareSpokenText(raw, normalize: normalize))
     }
 
     private static func effectiveTemperature(for expressiveness: Expressiveness, language: SpeechLanguage) -> Float {
@@ -660,9 +691,10 @@ final class TTSEngine {
         onParagraphTimings: (([ParagraphTiming]) -> Void)? = nil,
         checkpointID: String? = nil,
         voiceProvider: (() -> VoiceProfile)? = nil,
-        discardCheckpointOnSuccess: Bool = true
+        discardCheckpointOnSuccess: Bool = true,
+        isBackgroundJob: Bool = false
     ) async throws -> (url: URL, fromCache: Bool) {
-        try await withInferenceGate {
+        try await withInferenceGate(isBackgroundJob: isBackgroundJob) {
             try await self.synthesizeLongLocked(
                 text: text, voice: voice, progress: progress,
                 onDetailedProgress: onDetailedProgress, normalizeText: normalizeText,

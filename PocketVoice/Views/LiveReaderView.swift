@@ -948,9 +948,14 @@ struct LiveReaderView: View {
     }
 
     private func applyReaderSettings(_ updated: LiveReaderSettings) {
+        let wasOffline = reader.isOfflinePlayback
         settings = updated
         appState.liveReaderSettings = updated
         reader.applySettings(updated)
+        if wasOffline && !reader.isOfflinePlayback {
+            installReaderRemoteHandler()
+            offlineNotice = "Switched to live voice so your changes apply right away."
+        }
     }
 
     private func startReaderSession(text: String, title: String, resumeSentence: Int, autoplay: Bool) {
@@ -958,26 +963,38 @@ struct LiveReaderView: View {
         reader.nowPlayingAuthor = bookClip?.author ?? matchingOfflineClip?.author
         if let url = offlineAudioURL {
             let clip = matchingOfflineClip ?? bookClip
+            let resolvedTimings: [ParagraphTiming]? = {
+                if isBookMode, let bookClipID {
+                    return appState.libraryStore.savedChapterTimings(clipID: bookClipID, chapterIndex: currentChapterIndex)
+                }
+                return clip?.paragraphTimings
+            }()
             let startAt: Double = {
                 if resumeSentence > 0, let duration = clip?.durationSeconds, duration > 0 {
                     let sentences = LiveReaderPlayer.sentences(for: text)
                     let frac = LiveReaderPlayer.audioFraction(
                         forSentenceIndex: resumeSentence,
                         in: sentences,
-                        paragraphTimings: clip?.paragraphTimings
+                        paragraphTimings: resolvedTimings
                     )
                     return frac * duration
                 }
-                return clip?.lastPosition ?? 0
+                return isBookMode ? 0 : (clip?.lastPosition ?? 0)
             }()
             reader.startOffline(
                 url: url,
                 text: text,
                 title: title,
                 settings: settings,
-                paragraphTimings: clip?.paragraphTimings,
+                paragraphTimings: resolvedTimings,
                 startAt: startAt,
-                autoplay: autoplay
+                autoplay: autoplay,
+                engine: appState.engine,
+                persistenceIdentity: GenerationStorage.liveReaderIdentity(
+                    clipID: appState.liveReaderClipID,
+                    chapterIndex: appState.liveReaderChapterIndex,
+                    text: text
+                )
             )
             if resumeSentence > 0, reader.currentIndex != resumeSentence {
                 reader.seek(
@@ -2711,8 +2728,10 @@ struct LiveReaderView: View {
                     }
                     PaperSheetSection {
                         Label(
-                            "Applies from sentence \(min(reader.sentences.count, reader.appliesFromIndex + 1)) — the current sentence keeps playing uninterrupted.",
-                            systemImage: "arrow.turn.down.right"
+                            reader.isOfflinePlayback
+                                ? "Playing saved offline audio — changing voice, delivery, pitch, or pronunciation switches seamlessly to live speech."
+                                : "Applies from sentence \(min(reader.sentences.count, reader.appliesFromIndex + 1)) — the current sentence keeps playing uninterrupted.",
+                            systemImage: reader.isOfflinePlayback ? "waveform" : "arrow.turn.down.right"
                         )
                         .font(.subheadline)
                         .foregroundStyle(accent)
@@ -3032,7 +3051,11 @@ struct LiveReaderView: View {
         // Adding an existing word replaces its spoken form (store
         // behaviour), so the changed word is the same either way.
         appState.pronunciationStore.add(word: word, spoken: spoken)
+        let wasOffline = reader.isOfflinePlayback
         let affected = reader.invalidateUnplayedSentences(containingWords: [word])
+        if wasOffline && !reader.isOfflinePlayback {
+            installReaderRemoteHandler()
+        }
         pronunciationNotice = affected.isEmpty
             ? "\u{201C}\(word)\u{201D} saved. No unplayed sentences contain it."
             : "\u{201C}\(word)\u{201D} saved. Regenerating \(affected.count) unplayed \(affected.count == 1 ? "sentence" : "sentences") containing it."
@@ -3043,7 +3066,11 @@ struct LiveReaderView: View {
 
     private func deletePronunciation(_ entry: PronunciationEntry) {
         appState.pronunciationStore.delete(entry)
+        let wasOffline = reader.isOfflinePlayback
         let affected = reader.invalidateUnplayedSentences(containingWords: [entry.word])
+        if wasOffline && !reader.isOfflinePlayback {
+            installReaderRemoteHandler()
+        }
         pronunciationNotice = affected.isEmpty
             ? "Removed \u{201C}\(entry.word)\u{201D}. No unplayed sentences contain it."
             : "Removed \u{201C}\(entry.word)\u{201D}. Regenerating \(affected.count) unplayed \(affected.count == 1 ? "sentence" : "sentences") containing it."
