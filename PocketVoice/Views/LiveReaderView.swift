@@ -265,7 +265,14 @@ struct LiveReaderView: View {
             }
         }
         .onChange(of: reader.isPlaying) { _, playing in
-            if playing && listeningMode != .focus { scheduleChromeFade() } else { showChrome() }
+            if playing && listeningMode != .focus && !isAudioDisplayMode { scheduleChromeFade() } else { showChrome() }
+        }
+        .onChange(of: isAudioDisplayMode) { _, isAudio in
+            if isAudio {
+                showChrome()
+            } else if reader.isPlaying && listeningMode != .focus {
+                scheduleChromeFade()
+            }
         }
         .onChange(of: isScrubbing) { _, active in
             if !active && scrubPreviewIndex != nil {
@@ -504,9 +511,19 @@ struct LiveReaderView: View {
                 .accessibilityHint("Switches to Page mode")
             }
 
-            Spacer(minLength: 14)
+            if isBookMode && bookChapters.count > 1 {
+                bookChapterBar
+                    .padding(.horizontal, 20)
+                    .padding(.top, 8)
+            }
+
+            Spacer(minLength: 10)
 
             VStack(spacing: 6) {
+                if scrubPreviewIndex != nil {
+                    scrubberPreview
+                        .padding(.bottom, 4)
+                }
                 liveSentenceWaveform(count: count, currentIndex: currentIdx, generatedCount: generatedUpTo)
                     .frame(height: 44)
                 HStack {
@@ -600,14 +617,30 @@ struct LiveReaderView: View {
                 }
                 .buttonStyle(.plain)
 
-                Button {
-                    let all = ListeningMode.allCases
-                    let idx = all.firstIndex(of: listeningMode) ?? 0
-                    applyListeningMode(all[(idx + 1) % all.count])
+                Menu {
+                    Button("Off") {
+                        reader.cancelSleepTimer()
+                    }
+                    ForEach([5, 10, 15, 30, 45, 60], id: \.self) { minutes in
+                        Button("\(minutes) minutes") {
+                            reader.setSleepTimer(minutes: minutes)
+                        }
+                    }
+                    Button("End of chapter") {
+                        let target = ReaderContents.nextChapterStart(
+                            after: reader.currentIndex, chapters: chapters)
+                            ?? reader.sentences.count
+                        reader.setSleepTimer(stopAtSentence: target)
+                    }
                 } label: {
-                    audioDockItem(icon: listeningMode == .sleep ? "moon.zzz.fill" : "moon.zzz", title: "Sleep", subtitle: nil)
+                    audioDockItem(
+                        icon: reader.isSleepTimerActive ? "moon.zzz.fill" : "moon.zzz",
+                        title: reader.isSleepTimerActive ? sleepLabel(now: Date()) : "Sleep",
+                        subtitle: nil,
+                        tint: reader.isSleepTimerActive ? Theme.accentText : Theme.textSecondary
+                    )
                 }
-                .buttonStyle(.plain)
+                .accessibilityLabel("Sleep timer")
 
                 Button {
                     contentsTab = .contents
@@ -623,7 +656,7 @@ struct LiveReaderView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func audioDockItem(icon: String?, title: String, subtitle: String?) -> some View {
+    private func audioDockItem(icon: String?, title: String, subtitle: String?, tint: Color = Theme.textSecondary) -> some View {
         VStack(spacing: 4) {
             if let icon {
                 Image(systemName: icon)
@@ -641,14 +674,15 @@ struct LiveReaderView: View {
                     .lineLimit(1)
             }
         }
-        .foregroundStyle(Theme.textSecondary)
+        .foregroundStyle(tint)
         .frame(maxWidth: .infinity, minHeight: 44)
         .contentShape(Rectangle())
     }
 
     private func liveSentenceWaveform(count: Int, currentIndex: Int, generatedCount: Int) -> some View {
         let barCount = 40
-        let playedFrac = Double(currentIndex + 1) / Double(max(1, count))
+        let displayIndex = scrubPreviewIndex ?? currentIndex
+        let playedFrac = Double(displayIndex + 1) / Double(max(1, count))
         let generatedFrac = Double(generatedCount) / Double(max(1, count))
         return GeometryReader { geo in
             let width = max(1, geo.size.width)
@@ -677,10 +711,25 @@ struct LiveReaderView: View {
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)
-                    .onEnded { value in
+                    .updating($isScrubbing) { _, state, _ in state = true }
+                    .onChanged { value in
                         let frac = max(0, min(1, Double(value.location.x / width)))
                         let target = min(count - 1, max(0, Int((frac * Double(count - 1)).rounded())))
+                        if target != scrubPreviewIndex {
+                            scrubPreviewIndex = target
+                            if hapticTicks {
+                                #if canImport(UIKit)
+                                UISelectionFeedbackGenerator().selectionChanged()
+                                #endif
+                            }
+                        }
+                    }
+                    .onEnded { value in
+                        let frac = max(0, min(1, Double(value.location.x / width)))
+                        let fallback = min(count - 1, max(0, Int((frac * Double(count - 1)).rounded())))
+                        let target = scrubPreviewIndex ?? fallback
                         reader.seek(toSentence: target)
+                        scrubPreviewIndex = nil
                     }
             )
         }
@@ -720,7 +769,7 @@ struct LiveReaderView: View {
     // on `bottomControls` with the pills they animate.
     private var zeroChromeOverlay: some View {
         Group {
-            if !chromeVisible {
+            if !chromeVisible && !isAudioDisplayMode {
                 ZeroChromeOverlay(
                     playedFraction: reader.playedFraction,
                     onShowControls: { showChrome() }
@@ -1144,6 +1193,26 @@ struct LiveReaderView: View {
                     }
                 }
 
+                if isAudioDisplayMode {
+                    let isBookmarked = bookmarkedIndices.contains(reader.currentIndex)
+                    Button {
+                        haptic()
+                        if reader.sentences.indices.contains(reader.currentIndex) {
+                            toggleBookmark(reader.sentences[reader.currentIndex])
+                        }
+                    } label: {
+                        Image(systemName: isBookmarked ? "bookmark.fill" : "bookmark")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(isBookmarked ? Theme.accentText : Theme.textPrimary)
+                            .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
+                            .background(Theme.surfaceColor, in: Circle())
+                            .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(PressableButtonStyle())
+                    .accessibilityLabel(isBookmarked ? "Remove bookmark" : "Bookmark sentence")
+                }
+
                 Menu {
                     Button {
                         withAnimation(.easeInOut(duration: 0.22)) {
@@ -1155,6 +1224,11 @@ struct LiveReaderView: View {
                     }
                     Button {
                         haptic()
+                        if isAudioDisplayMode {
+                            withAnimation(.easeInOut(duration: 0.22)) {
+                                isAudioDisplayMode = false
+                            }
+                        }
                         showSearch = true
                         searchFieldFocused = true
                         showChrome()
@@ -1164,6 +1238,22 @@ struct LiveReaderView: View {
                     Button { followPlayback.toggle() } label: {
                         Label(followPlayback ? "Stop auto-scroll" : "Follow playback",
                               systemImage: followPlayback ? "hand.tap" : "arrow.down.to.line")
+                    }
+                    Menu {
+                        ForEach(ListeningMode.allCases, id: \.self) { mode in
+                            Button {
+                                applyListeningMode(mode)
+                            } label: {
+                                if listeningMode == mode {
+                                    Label(mode.title, systemImage: "checkmark")
+                                } else {
+                                    Text(mode.title)
+                                }
+                            }
+                        }
+                    } label: {
+                        Label("Listening mode: \(listeningMode.title)",
+                              systemImage: listeningMode == .sleep ? "moon.zzz" : "sun.max")
                     }
                     Button { activeSheet = .appearance } label: {
                         Label("Appearance", systemImage: "textformat.size")
@@ -1682,11 +1772,11 @@ struct LiveReaderView: View {
     }
 
     private func scheduleChromeFade() {
-        guard listeningMode != .focus else { return }
+        guard listeningMode != .focus, !isAudioDisplayMode else { return }
         chromeTask?.cancel()
         chromeTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 4_000_000_000)
-            guard !Task.isCancelled, listeningMode != .focus, reader.isPlaying,
+            guard !Task.isCancelled, listeningMode != .focus, !isAudioDisplayMode, reader.isPlaying,
                   activeSheet == nil, !showSearch,
                   scrubPreviewIndex == nil else { return }
             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.4)) {

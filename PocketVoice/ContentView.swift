@@ -173,6 +173,15 @@ struct ContentView: View {
             NavigationSplitView {
                 List(selection: sidebarSelectionBinding) {
                     Section {
+                        Button {
+                            appState.importCoordinator.request(.addPicker)
+                        } label: {
+                            Label("Add to Library", systemImage: "plus.circle.fill")
+                                .foregroundStyle(Theme.accentText)
+                        }
+                        .accessibilityHint("Import a book, article, link, scan, or text")
+                    }
+                    Section {
                         Label("Home", systemImage: "house.fill").tag(AppTab.home)
                         Label("Library", systemImage: "books.vertical.fill").tag(AppTab.library)
                         Label("Voices", systemImage: "waveform").tag(AppTab.voices)
@@ -547,8 +556,6 @@ struct HomeView: View {
     @Environment(AppState.self) private var appState
     @AppStorage("dailyListeningGoalMinutes") private var dailyGoalMinutes = 30
     @AppStorage("homeSafariTipDismissed") private var safariTipDismissed = false
-    @State private var quickLinkText = ""
-    @FocusState private var quickLinkFocused: Bool
 
     private var greeting: String {
         let hour = Calendar.current.component(.hour, from: Date())
@@ -655,15 +662,6 @@ struct HomeView: View {
             }
             .navigationTitle("Pocket Reader")
             .toolbar(.hidden, for: .navigationBar)
-            .toolbar {
-                ToolbarItemGroup(placement: .keyboard) {
-                    Spacer()
-                    Button("Done") { quickLinkFocused = false }
-                }
-            }
-            .onChange(of: appState.selectedTab) { _, tab in
-                if tab != .home { quickLinkFocused = false }
-            }
         }
     }
 
@@ -1061,97 +1059,6 @@ struct HomeView: View {
         )
     }
 
-    // MARK: - Quick Add
-
-    private var quickAddSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Quick Add")
-                .font(.system(.title3, design: .serif).weight(.semibold))
-                .foregroundStyle(Theme.textPrimary)
-            HStack(spacing: 8) {
-                QuickAddTile(title: "Paste", systemImage: "doc.on.clipboard") {
-                    appState.importCoordinator.request(.paste)
-                }
-                QuickAddTile(title: "URL", systemImage: "link") {
-                    appState.importCoordinator.request(.url(prefill: nil))
-                }
-                QuickAddTile(title: "Book", systemImage: "book") {
-                    appState.importCoordinator.request(.file(subtitlesOnly: false))
-                }
-                if DocumentScanView.isAvailable {
-                    QuickAddTile(title: "Scan", systemImage: "viewfinder") {
-                        appState.importCoordinator.request(.scan)
-                    }
-                }
-                QuickAddTile(title: "Feed", systemImage: "dot.radiowaves.left.and.right") {
-                    appState.importCoordinator.request(.feed(initialURL: nil))
-                }
-            }
-        }
-    }
-
-    // MARK: - Recent Shelf
-
-    private var recentShelf: some View {
-        let columns = [
-            GridItem(.flexible(), spacing: 10),
-            GridItem(.flexible(), spacing: 10),
-            GridItem(.flexible(), spacing: 10),
-        ]
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("RECENT")
-                    .font(.caption2.weight(.bold)).tracking(1.2)
-                    .foregroundStyle(Theme.textSecondary)
-                Spacer()
-                Button("Library ›") {
-                    appState.selectedTab = .library
-                }
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(Theme.accentText)
-            }
-            LazyVGrid(columns: columns, spacing: 10) {
-                ForEach(recentClips.prefix(3)) { clip in
-                    let dur: String? = clip.durationSeconds.flatMap { d in
-                        d >= 60 ? "\(Int((d / 60).rounded()))m" : (d > 0 ? "\(Int(d.rounded()))s" : nil)
-                    }
-                    let frac: Double? = clip.durationSeconds.flatMap { d in
-                        d > 0 ? min(1, max(0, clip.lastPosition / d)) : nil
-                    }
-                    Button { openClip(clip) } label: {
-                        VStack(alignment: .leading, spacing: 6) {
-                            GeometryReader { geo in
-                                BookCoverArtwork(
-                                    title: clip.displayTitle,
-                                    badge: BookCoverArtwork.sourceBadge(sourceURL: clip.sourceURL, isDownloaded: clip.isDownloaded),
-                                    durationLabel: dur,
-                                    width: geo.size.width,
-                                    height: 148,
-                                    cornerRadius: 12,
-                                    progress: frac,
-                                    image: CoverArt.image(for: clip)
-                                )
-                            }
-                            .frame(height: 148)
-                            Text(clip.displayTitle)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(Theme.textPrimary)
-                                .lineLimit(2)
-                            if let author = clip.author, !author.isEmpty {
-                                Text(author)
-                                    .font(.caption2)
-                                    .foregroundStyle(Theme.textSecondary)
-                                    .lineLimit(1)
-                            }
-                        }
-                    }
-                    .buttonStyle(PressableButtonStyle())
-                    .accessibilityLabel("\(clip.displayTitle), \(clip.voiceName)")
-                }
-            }
-        }
-    }
-
     // MARK: - Listening Streak Footer
 
     private var streakSummaryCard: some View {
@@ -1189,14 +1096,6 @@ struct HomeView: View {
     }
 
     // MARK: - Helpers
-
-    private func submitQuickLink() {
-        let trimmed = quickLinkText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        quickLinkFocused = false
-        quickLinkText = ""
-        appState.importCoordinator.extractURL(trimmed, shared: false)
-    }
 
     private func continueClipSubtitle(_ clip: LibraryClip) -> String {
         var parts = [clip.voiceName]
@@ -1366,7 +1265,7 @@ struct StatsView: View {
                     }
                     .padding(.horizontal, Theme.screenMargin)
                     .padding(.top, 8)
-                    .padding(.bottom, 28)
+                    .padding(.bottom, isSheet ? 28 : 140)
                 }
             }
             .navigationTitle("Stats")

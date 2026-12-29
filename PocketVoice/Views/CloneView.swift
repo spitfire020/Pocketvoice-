@@ -137,7 +137,7 @@ struct CloneView: View {
                     }
                     .padding(.horizontal, Theme.screenMargin)
                     .padding(.top, replacingVoice != nil ? 16 : 8)
-                    .padding(.bottom, 32)
+                    .padding(.bottom, replacingVoice != nil ? 32 : 140)
                     .animation(.spring(response: 0.32, dampingFraction: 0.86), value: currentStep)
                     .animation(.easeInOut(duration: 0.2), value: isExtractingImport)
                 }

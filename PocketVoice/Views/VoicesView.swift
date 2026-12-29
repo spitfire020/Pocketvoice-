@@ -8,6 +8,7 @@ struct VoicesView: View {
         case phrases = "Phrases"
     }
 
+    @AppStorage("voicePickerLayout") private var layoutRaw = VoicePickerGrid.Layout.grid.rawValue
     @State private var segment: Segment = .voices
     @State private var compareMode = false
     @State private var showSearch = false
@@ -103,9 +104,30 @@ struct VoicesView: View {
 
     private var voicesHeader: some View {
         HStack(alignment: .center, spacing: 8) {
+            if segment == .phrases {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) { segment = .voices }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.left")
+                            .font(.caption.weight(.bold))
+                        Text("Voices")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .foregroundStyle(Theme.accentText)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 36)
+                    .background(Theme.surfaceColor, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                }
+                .buttonStyle(PressableButtonStyle())
+                .accessibilityLabel("Back to Voices")
+            }
             Text(segment == .voices ? "Voices" : "Phrases")
-                .font(.system(size: 36, weight: .semibold, design: .serif))
+                .font(.system(size: segment == .phrases ? 28 : 36, weight: .semibold, design: .serif))
                 .foregroundStyle(Theme.textPrimary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
             Spacer(minLength: 4)
             if segment == .voices {
                 languageMenuPill
@@ -134,6 +156,15 @@ struct VoicesView: View {
                     Label("Phrase board", systemImage: segment == .phrases ? "checkmark" : "text.quote")
                 }
                 if segment == .voices {
+                    Divider()
+                    Picker("Layout", selection: $layoutRaw) {
+                        Label("Grid", systemImage: "square.grid.2x2")
+                            .tag(VoicePickerGrid.Layout.grid.rawValue)
+                        Label("List", systemImage: "list.bullet")
+                            .tag(VoicePickerGrid.Layout.list.rawValue)
+                        Label("Carousel", systemImage: "circle.circle")
+                            .tag(VoicePickerGrid.Layout.carousel.rawValue)
+                    }
                     Divider()
                     Button {
                         withAnimation(.easeInOut(duration: 0.2)) { compareMode.toggle() }
@@ -283,14 +314,23 @@ struct VoicesView: View {
             Button {
                 toggleActivePreview(for: active, key: previewKey)
             } label: {
-                Image(systemName: isPlayingActive ? "stop.fill" : "play.fill")
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(isPlayingActive ? Theme.onAccent : Theme.accentText)
-                    .frame(width: 32, height: 32)
-                    .background(isPlayingActive ? Theme.accentColor : Theme.elevatedColor, in: Circle())
+                ZStack {
+                    Circle()
+                        .fill((isPlayingActive || isPreviewingActive) ? Theme.accentColor : Theme.elevatedColor)
+                        .frame(width: 32, height: 32)
+                    if isPreviewingActive {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(Theme.onAccent)
+                    } else {
+                        Image(systemName: isPlayingActive ? "stop.fill" : "play.fill")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(isPlayingActive ? Theme.onAccent : Theme.accentText)
+                    }
+                }
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(isPlayingActive ? "Stop preview of \(active.name)" : "Play sample of \(active.name)")
+            .accessibilityLabel((isPlayingActive || isPreviewingActive) ? "Stop preview of \(active.name)" : "Play sample of \(active.name)")
             Button {
                 studioVoice = active
             } label: {

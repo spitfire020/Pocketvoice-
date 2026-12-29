@@ -146,6 +146,39 @@ struct LibraryView: View {
                 } label: {
                     Label("New collection…", systemImage: "folder.badge.plus")
                 }
+                if let active = selectedCollection {
+                    Divider()
+                    Button {
+                        beginEditCollection(active)
+                    } label: {
+                        Label("Edit \"\(active.name)\"…", systemImage: "pencil")
+                    }
+                    Button(role: .destructive) {
+                        selectedCollectionID = nil
+                        appState.libraryStore.deleteCollection(active)
+                    } label: {
+                        Label("Delete \"\(active.name)\"", systemImage: "trash")
+                    }
+                }
+                if !appState.libraryStore.collections.isEmpty {
+                    Menu {
+                        ForEach(appState.libraryStore.collections) { col in
+                            Button {
+                                beginEditCollection(col)
+                            } label: {
+                                Label("Edit \(col.name)", systemImage: "pencil")
+                            }
+                            Button(role: .destructive) {
+                                if selectedCollectionID == col.id { selectedCollectionID = nil }
+                                appState.libraryStore.deleteCollection(col)
+                            } label: {
+                                Label("Delete \(col.name)", systemImage: "trash")
+                            }
+                        }
+                    } label: {
+                        Label("Manage collections", systemImage: "folder.badge.gearshape")
+                    }
+                }
             }
             if !downloadedVisibleClips.isEmpty {
                 Section("Queue") {
@@ -260,6 +293,19 @@ struct LibraryView: View {
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityLabel("Clear collection filter \(activeCollection.name)")
+                                .contextMenu {
+                                    Button {
+                                        beginEditCollection(activeCollection)
+                                    } label: {
+                                        Label("Edit collection", systemImage: "pencil")
+                                    }
+                                    Button(role: .destructive) {
+                                        selectedCollectionID = nil
+                                        appState.libraryStore.deleteCollection(activeCollection)
+                                    } label: {
+                                        Label("Delete collection", systemImage: "trash")
+                                    }
+                                }
                             }
                         }
 
@@ -356,10 +402,7 @@ struct LibraryView: View {
                         } else if showAllClips {
                             editorialArticlesList(visibleClips, title: "ALL SAVED · \(visibleClips.count)", accent: accent)
                         } else if filter == .books {
-                            editorialBooksShelf(bookClips, showHeader: true)
-                            if bookClips.count > 3 {
-                                bookshelfGrid
-                            }
+                            editorialBooksGrid(bookClips)
                         } else if filter == .articles {
                             editorialArticlesList(articleClips, title: "ARTICLES · \(articleClips.count)", accent: accent)
                         } else {
@@ -368,9 +411,6 @@ struct LibraryView: View {
                             }
                             if !articleClips.isEmpty {
                                 editorialArticlesList(articleClips, title: "ARTICLES", accent: accent)
-                            }
-                            if bookClips.isEmpty && articleClips.isEmpty {
-                                bookshelfGrid
                             }
                         }
                         if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1246,6 +1286,91 @@ struct LibraryView: View {
         }
     }
 
+    private func editorialBooksGrid(_ books: [LibraryClip]) -> some View {
+        let columns = [
+            GridItem(.adaptive(minimum: horizontalSizeClass == .regular ? 140 : 104), spacing: 14)
+        ]
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("BOOKS · \(books.count)")
+                .font(.caption2.weight(.bold)).tracking(1.3)
+                .foregroundStyle(Theme.textSecondary)
+            LazyVGrid(columns: columns, alignment: .leading, spacing: 16) {
+                ForEach(books) { clip in
+                    let frac = fraction(of: clip)
+                    let shortDur = clip.durationSeconds.flatMap { d in
+                        d >= 60 ? "\(Int((d / 60).rounded()))m" : (d > 0 ? "\(Int(d.rounded()))s" : nil)
+                    } ?? (clip.isDownloaded ? "Audio" : "Read")
+                    Button { openClip(clip) } label: {
+                        VStack(alignment: .leading, spacing: 6) {
+                            GeometryReader { geo in
+                                ZStack(alignment: .topTrailing) {
+                                    BookCoverArtwork(
+                                        title: clip.displayTitle,
+                                        badge: clip.bookSourceKind?.rawValue.uppercased() ?? "BOOK",
+                                        width: geo.size.width,
+                                        height: 152,
+                                        cornerRadius: 8,
+                                        progress: frac > 0.01 ? frac : nil,
+                                        image: CoverArt.image(for: clip)
+                                    )
+                                    .shadow(
+                                        color: .black.opacity(colorScheme == .dark ? 0.45 : 0.16),
+                                        radius: 8, x: 0, y: 6
+                                    )
+                                    if downloadProgress?.clipID == clip.id {
+                                        Text("\(downloadProgress?.percent ?? 0)%")
+                                            .font(.caption2.weight(.bold).monospacedDigit())
+                                            .foregroundStyle(Theme.onCover)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 3)
+                                            .background(Color.black.opacity(0.5), in: Capsule())
+                                            .padding(6)
+                                    } else if clip.isDownloaded || (appState.libraryStore.fileSize(of: clip) ?? 0) > 0 {
+                                        Image(systemName: "arrow.down.circle.fill")
+                                            .font(.caption.weight(.bold))
+                                            .foregroundStyle(.white.opacity(0.92), Color.black.opacity(0.45))
+                                            .padding(6)
+                                    }
+                                }
+                            }
+                            .frame(height: 152)
+                            HStack(spacing: 4) {
+                                if clip.isFavourite {
+                                    Image(systemName: "heart.fill")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(Theme.accentText)
+                                }
+                                Text(clip.displayTitle)
+                                    .font(.system(.caption, design: .serif).weight(.semibold))
+                                    .foregroundStyle(Theme.textPrimary)
+                                    .lineLimit(2)
+                            }
+                            Text(downloadProgress?.clipID == clip.id
+                                 ? (downloadStatusText(for: clip) ?? "Downloading…")
+                                 : (clip.author.flatMap { $0.isEmpty ? nil : $0 } ?? shortDur))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(Theme.textSecondary)
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(PressableButtonStyle())
+                    .accessibilityLabel("\(clip.displayTitle), \(clipMeta(clip))\(clip.isDownloaded ? "" : ", not downloaded")")
+                    .accessibilityHint("Opens in the reader")
+                    .contextMenu {
+                        clipMenuContent(
+                            clip: clip,
+                            url: appState.libraryStore.url(for: clip),
+                            isBusy: isBusy(clip),
+                            isConverting: appState.libraryStore.convertingIDs.contains(clip.id)
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     private func editorialBooksShelf(_ books: [LibraryClip], showHeader: Bool) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             if showHeader {
@@ -1280,7 +1405,15 @@ struct LibraryView: View {
                                     color: .black.opacity(colorScheme == .dark ? 0.50 : 0.20),
                                     radius: 10, x: 0, y: 8
                                 )
-                                if clip.isDownloaded || (appState.libraryStore.fileSize(of: clip) ?? 0) > 0 {
+                                if downloadProgress?.clipID == clip.id {
+                                    Text("\(downloadProgress?.percent ?? 0)%")
+                                        .font(.caption2.weight(.bold).monospacedDigit())
+                                        .foregroundStyle(Theme.onCover)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 3)
+                                        .background(Color.black.opacity(0.5), in: Capsule())
+                                        .padding(6)
+                                } else if clip.isDownloaded || (appState.libraryStore.fileSize(of: clip) ?? 0) > 0 {
                                     Image(systemName: "arrow.down.circle.fill")
                                         .font(.caption.weight(.bold))
                                         .foregroundStyle(.white.opacity(0.92), Color.black.opacity(0.45))
@@ -1386,7 +1519,7 @@ struct LibraryView: View {
             : (ringProgress > 0.02 ? "\(Int((ringProgress * 100).rounded()))%" : nil)
         let meta = [sourceLabel, readOrDur, progressText].compactMap { $0 }.joined(separator: " · ")
 
-        return HStack(spacing: 12) {
+        return HStack(spacing: 8) {
             Button {
                 guard !isConverting else { return }
                 openClip(clip)
@@ -1400,14 +1533,26 @@ struct LibraryView: View {
                         image: CoverArt.image(for: clip)
                     )
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(clip.displayTitle)
-                            .font(.system(.subheadline, design: .serif).weight(.semibold))
-                            .foregroundStyle(isPlayingThis ? Theme.accentText : Theme.textPrimary)
-                            .lineLimit(2)
+                        HStack(spacing: 4) {
+                            if clip.isFavourite {
+                                Image(systemName: "heart.fill")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(Theme.accentText)
+                                    .accessibilityLabel("Favourite")
+                            }
+                            Text(clip.displayTitle)
+                                .font(.system(.subheadline, design: .serif).weight(.semibold))
+                                .foregroundStyle(isPlayingThis ? Theme.accentText : Theme.textPrimary)
+                                .lineLimit(2)
+                        }
                         Text(meta)
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(Theme.textSecondary)
                             .lineLimit(1)
+                        if let downloadProgress, downloadProgress.clipID == clip.id {
+                            ProgressView(value: min(1, max(0, downloadProgress.progress.fraction)), total: 1)
+                                .tint(accent)
+                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -1454,6 +1599,23 @@ struct LibraryView: View {
             }
             .buttonStyle(PressableButtonStyle())
             .accessibilityLabel(isPlayingThis ? "Pause \(clip.displayTitle)" : "Play \(clip.displayTitle)")
+
+            Menu {
+                clipMenuContent(
+                    clip: clip,
+                    url: appState.libraryStore.url(for: clip),
+                    isBusy: isBusy,
+                    isConverting: isConverting
+                )
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.textSecondary)
+                    .frame(width: 28, height: Theme.minTouchTarget)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("More actions for \(clip.displayTitle)")
         }
         .padding(.vertical, 8)
     }
