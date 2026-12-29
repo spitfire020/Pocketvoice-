@@ -24,8 +24,6 @@ final class ShareViewController: UIViewController {
     private static let pendingSourceURLKey = "pendingShareSpeakSourceURL"
     private static let autoCopyKey = "autoCopySharedText"
     /// Deep-link payloads stay short: full text travels via the App Group.
-    private static let maxDeepLinkCharacters = 2_000
-    private static let maxDeepLinkEncodedLength = 6_000
     private static let maxStoredCharacters = 2_000_000
     private static let maxAttachmentBytes = 12_000_000
 
@@ -750,19 +748,6 @@ final class ShareViewController: UIViewController {
         // alongside the full clipboard payload.
         components.host = storedInAppGroup ? "inbox" : "paste-share"
         open(components, title: title, storedInAppGroup: storedInAppGroup)
-    }
-
-    /// Cap by characters and by percent-encoded length (non-ASCII text
-    /// expands several-fold once encoded). URLComponents percent-encodes
-    /// the query value, so `&`, `=`, spaces etc. in the text are safe.
-    private static func cappedForDeepLink(_ text: String) -> String {
-        var capped = String(text.prefix(maxDeepLinkCharacters))
-        while capped.count > 100,
-              (capped.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)?.count ?? 0)
-                > maxDeepLinkEncodedLength {
-            capped = String(capped.dropLast(100))
-        }
-        return capped
     }
 
     private func open(_ components: URLComponents, title: String?, storedInAppGroup: Bool) {

@@ -33,6 +33,8 @@ final class VoiceStore {
         voicesDirectory.appendingPathComponent("voice_tunings.json")
     }
     @ObservationIgnored private var loadFailed = false
+    @ObservationIgnored private var tuningsLoadFailed = false
+    @ObservationIgnored private var pronunciationRegexCache: [String: (entries: [PronunciationEntry], regex: NSRegularExpression, map: [String: String])] = [:]
 
     init(voicesDirectory: URL = AppDirectories.voices) {
         self.voicesDirectory = voicesDirectory
@@ -59,24 +61,32 @@ final class VoiceStore {
     func setTuning(_ tuning: VoiceStudioTuning, for voice: VoiceProfile) {
         let key = Self.favouriteKey(for: voice)
         tunings[key] = tuning
+        pronunciationRegexCache.removeValue(forKey: key)
         saveTunings()
     }
 
     func applyVoicePronunciations(to text: String, voiceKey: String) -> String {
         guard let list = tunings[voiceKey]?.pronunciations, !list.isEmpty else { return text }
-        let sorted = list.sorted { $0.word.count > $1.word.count }
-        var map: [String: String] = [:]
-        for entry in sorted {
-            map[entry.word.lowercased()] = entry.spoken
+        let compiled: (regex: NSRegularExpression, map: [String: String])
+        if let cached = pronunciationRegexCache[voiceKey], cached.entries == list {
+            compiled = (cached.regex, cached.map)
+        } else {
+            let sorted = list.sorted { $0.word.count > $1.word.count }
+            var map: [String: String] = [:]
+            for entry in sorted {
+                map[entry.word.lowercased()] = entry.spoken
+            }
+            let alternation = sorted.map { NSRegularExpression.escapedPattern(for: $0.word) }.joined(separator: "|")
+            let pattern = "(?i)(?<![\\p{L}\\p{N}])(?:" + alternation + ")(?![\\p{L}\\p{N}])"
+            guard let re = try? NSRegularExpression(pattern: pattern) else { return text }
+            pronunciationRegexCache[voiceKey] = (entries: list, regex: re, map: map)
+            compiled = (re, map)
         }
-        let alternation = sorted.map { NSRegularExpression.escapedPattern(for: $0.word) }.joined(separator: "|")
-        let pattern = "(?i)(?<![\\p{L}\\p{N}])(?:" + alternation + ")(?![\\p{L}\\p{N}])"
-        guard let re = try? NSRegularExpression(pattern: pattern) else { return text }
         var result = text
-        let matches = re.matches(in: result, range: NSRange(result.startIndex..., in: result))
+        let matches = compiled.regex.matches(in: result, range: NSRange(result.startIndex..., in: result))
         for match in matches.reversed() {
             guard let range = Range(match.range, in: result),
-                  let replacement = map[result[range].lowercased()] else { continue }
+                  let replacement = compiled.map[result[range].lowercased()] else { continue }
             result.replaceSubrange(range, with: replacement)
         }
         return result
@@ -130,10 +140,10 @@ final class VoiceStore {
         let oldRef = clonedVoices[index].referenceFilename
         let oldData = clonedVoices[index].voiceDataFilename
         if let oldRef, oldRef != referenceFilename {
-            try? FileManager.default.removeItem(at: AppDirectories.voices.appendingPathComponent(oldRef))
+            try? FileManager.default.removeItem(at: voicesDirectory.appendingPathComponent(oldRef))
         }
         if let oldData, oldData != voiceDataFilename {
-            try? FileManager.default.removeItem(at: AppDirectories.voices.appendingPathComponent(oldData))
+            try? FileManager.default.removeItem(at: voicesDirectory.appendingPathComponent(oldData))
         }
         clonedVoices[index].referenceFilename = referenceFilename
         clonedVoices[index].voiceDataFilename = voiceDataFilename
@@ -144,11 +154,12 @@ final class VoiceStore {
         guard voice.isCloned else { return }
         for filename in [voice.referenceFilename, voice.voiceDataFilename].compactMap({ $0 }) {
             try? FileManager.default.removeItem(
-                at: AppDirectories.voices.appendingPathComponent(filename)
+                at: voicesDirectory.appendingPathComponent(filename)
             )
         }
         let key = Self.favouriteKey(for: voice)
         clonedVoices.removeAll { $0.id == voice.id }
+        pronunciationRegexCache.removeValue(forKey: key)
         if tunings.removeValue(forKey: key) != nil {
             saveTunings()
         }
@@ -183,17 +194,35 @@ final class VoiceStore {
     }
 
     private func loadTunings() {
-        guard FileManager.default.fileExists(atPath: tuningsURL.path) else { return }
-        if let data = try? Data(contentsOf: tuningsURL),
-           let decoded = try? JSONDecoder().decode([String: VoiceStudioTuning].self, from: data) {
+        let result: ResilientJSONStore.LoadResult<[String: VoiceStudioTuning]> = ResilientJSONStore.load(
+            from: tuningsURL,
+            label: "voice settings"
+        )
+        switch result {
+        case .missing:
+            tuningsLoadFailed = false
+        case .loaded(let decoded):
             tunings = decoded
+            tuningsLoadFailed = false
+        case .recovered(let decoded, let notice):
+            tunings = decoded
+            tuningsLoadFailed = false
+            recoveryNotice = recoveryNotice ?? notice
+        case .failed(let message):
+            tuningsLoadFailed = true
+            errorMessage = errorMessage ?? message
         }
     }
 
     private func saveTunings() {
-        if let data = try? JSONEncoder().encode(tunings) {
-            try? data.write(to: tuningsURL, options: .atomic)
+        if tuningsLoadFailed {
+            guard backupCorruptFile(at: tuningsURL) else {
+                errorMessage = "Could not back up corrupted voice settings; save aborted."
+                return
+            }
+            tuningsLoadFailed = false
         }
+        try? ResilientJSONStore.save(tunings, to: tuningsURL, prettyPrinted: true)
     }
 
     @discardableResult
@@ -448,7 +477,7 @@ final class LibraryStore {
     ) throws -> LibraryClip {
         let id = UUID()
         let filename = "\(id.uuidString).wav"
-        let destination = AppDirectories.library.appendingPathComponent(filename)
+        let destination = libraryRoot.appendingPathComponent(filename)
         try? FileManager.default.removeItem(at: destination)
         if Self.fileSize(at: wavFileURL) <= 25_000_000,
            let raw = try? Data(contentsOf: wavFileURL) {
@@ -505,7 +534,7 @@ final class LibraryStore {
     ) async throws -> LibraryClip {
         let id = UUID()
         let filename = "\(id.uuidString).wav"
-        let destination = AppDirectories.library.appendingPathComponent(filename)
+        let destination = libraryRoot.appendingPathComponent(filename)
         let polish = VoicePolishPreset.preferred
         let (size, duration) = try await Task.detached(priority: .userInitiated) { () -> (Int64, TimeInterval?) in
             try? FileManager.default.removeItem(at: destination)
@@ -1057,9 +1086,9 @@ final class LibraryStore {
             return nil
         }
         let filename = "\(current.id.uuidString).wav"
-        let destination = AppDirectories.library.appendingPathComponent(filename)
+        let destination = libraryRoot.appendingPathComponent(filename)
         let previousURL = url(for: current)
-        let staging = AppDirectories.library.appendingPathComponent(".\(current.id.uuidString)-\(UUID().uuidString).wav.tmp")
+        let staging = libraryRoot.appendingPathComponent(".\(current.id.uuidString)-\(UUID().uuidString).wav.tmp")
         let polish = VoicePolishPreset.preferred
         let isCloned = voice.isCloned
         let voiceName = voice.name
@@ -1369,9 +1398,9 @@ final class LibraryStore {
             return false
         }
         let filename = "\(current.id.uuidString).wav"
-        let destination = AppDirectories.library.appendingPathComponent(filename)
+        let destination = libraryRoot.appendingPathComponent(filename)
         let previousURL = url(for: current)
-        let staging = AppDirectories.library.appendingPathComponent(".\(current.id.uuidString)-\(UUID().uuidString).wav.tmp")
+        let staging = libraryRoot.appendingPathComponent(".\(current.id.uuidString)-\(UUID().uuidString).wav.tmp")
         do {
             if Self.fileSize(at: wavFileURL) <= 25_000_000,
                let raw = try? Data(contentsOf: wavFileURL) {
@@ -1458,8 +1487,8 @@ final class LibraryStore {
         let originalFilename = current.filename
         guard FileManager.default.fileExists(atPath: source.path) else { return }
         let newName = "\(current.id.uuidString).m4a"
-        let destination = AppDirectories.library.appendingPathComponent(newName)
-        let staging = AppDirectories.library.appendingPathComponent(".\(current.id.uuidString)-\(UUID().uuidString).tmp.m4a")
+        let destination = libraryRoot.appendingPathComponent(newName)
+        let staging = libraryRoot.appendingPathComponent(".\(current.id.uuidString)-\(UUID().uuidString).tmp.m4a")
         convertingIDs.insert(clip.id)
         defer { convertingIDs.remove(clip.id) }
         do {
@@ -1503,21 +1532,6 @@ final class LibraryStore {
             try? FileManager.default.removeItem(at: staging)
             throw error
         }
-    }
-
-    /// Deletes every clip generated with a cloned voice (voice deletion).
-    func deleteClips(forVoiceID voiceID: UUID) {
-        for clip in clips where clip.voiceID == voiceID {
-            try? FileManager.default.removeItem(at: url(for: clip))
-            try? FileManager.default.removeItem(at: AppDirectories.bookDirectory(for: clip.id, under: libraryRoot))
-            GenerationCheckpointStore().removeAll(clipID: clip.id)
-            LiveReaderDiskStore().removeAll(clipID: clip.id)
-            fileSizes.removeValue(forKey: clip.id)
-            bookAudioBytes.removeValue(forKey: clip.id)
-            lastChapterProgressSaveAt.removeValue(forKey: clip.id)
-        }
-        clips.removeAll { $0.voiceID == voiceID }
-        recomputeDownloadedBytes(); save()
     }
 
     func addBookmark(_ clip: LibraryClip, position: Double, label: String) {
@@ -1929,10 +1943,14 @@ struct PronunciationEntry: Identifiable, Codable, Equatable {
 final class PronunciationStore {
     private(set) var entries: [PronunciationEntry] = []
     var errorMessage: String?
+    var recoveryNotice: String?
     @ObservationIgnored private var loadFailed = false
-    private var url: URL { AppDirectories.documents.appendingPathComponent("pronunciations.json") }
+    @ObservationIgnored private let url: URL
+    @ObservationIgnored private var cachedRegex: NSRegularExpression?
+    @ObservationIgnored private var cachedMap: [String: String] = [:]
 
-    init() {
+    init(fileURL: URL = AppDirectories.documents.appendingPathComponent("pronunciations.json")) {
+        self.url = fileURL
         load()
     }
 
@@ -1943,16 +1961,34 @@ final class PronunciationStore {
         entries.removeAll { $0.word.localizedCaseInsensitiveCompare(w) == .orderedSame }
         entries.append(PronunciationEntry(word: w, spoken: s))
         entries.sort { $0.word.localizedCaseInsensitiveCompare($1.word) == .orderedAscending }
+        rebuildRegexCache()
         save()
     }
 
     func delete(_ entry: PronunciationEntry) {
         entries.removeAll { $0.id == entry.id }
+        rebuildRegexCache()
         save()
     }
 
     func apply(to text: String) -> String {
-        guard !entries.isEmpty else { return text }
+        guard !entries.isEmpty, let re = cachedRegex else { return text }
+        var result = text
+        let matches = re.matches(in: result, range: NSRange(result.startIndex..., in: result))
+        for match in matches.reversed() {
+            guard let range = Range(match.range, in: result),
+                  let replacement = cachedMap[result[range].lowercased()] else { continue }
+            result.replaceSubrange(range, with: replacement)
+        }
+        return result
+    }
+
+    private func rebuildRegexCache() {
+        guard !entries.isEmpty else {
+            cachedRegex = nil
+            cachedMap = [:]
+            return
+        }
         let sorted = entries.sorted { $0.word.count > $1.word.count }
         var map: [String: String] = [:]
         for entry in sorted {
@@ -1960,26 +1996,32 @@ final class PronunciationStore {
         }
         let alternation = sorted.map { NSRegularExpression.escapedPattern(for: $0.word) }.joined(separator: "|")
         let pattern = "(?i)(?<![\\p{L}\\p{N}])(?:" + alternation + ")(?![\\p{L}\\p{N}])"
-        guard let re = try? NSRegularExpression(pattern: pattern) else { return text }
-        var result = text
-        let matches = re.matches(in: result, range: NSRange(result.startIndex..., in: result))
-        for match in matches.reversed() {
-            guard let range = Range(match.range, in: result),
-                  let replacement = map[result[range].lowercased()] else { continue }
-            result.replaceSubrange(range, with: replacement)
-        }
-        return result
+        cachedRegex = try? NSRegularExpression(pattern: pattern)
+        cachedMap = map
     }
 
     private func load() {
-        guard FileManager.default.fileExists(atPath: url.path) else { return }
-        do {
-            let data = try Data(contentsOf: url)
-            entries = try JSONDecoder().decode([PronunciationEntry].self, from: data)
+        let result: ResilientJSONStore.LoadResult<[PronunciationEntry]> = ResilientJSONStore.load(
+            from: url,
+            label: "pronunciations"
+        )
+        switch result {
+        case .missing:
             loadFailed = false
-        } catch {
+            rebuildRegexCache()
+        case .loaded(let items):
+            entries = items
+            loadFailed = false
+            rebuildRegexCache()
+        case .recovered(let items, let notice):
+            entries = items
+            loadFailed = false
+            recoveryNotice = notice
+            rebuildRegexCache()
+        case .failed(let message):
             loadFailed = true
-            errorMessage = "Pronunciations could not be loaded: \(error.localizedDescription)"
+            errorMessage = message
+            rebuildRegexCache()
         }
     }
 
@@ -1992,7 +2034,7 @@ final class PronunciationStore {
             loadFailed = false
         }
         do {
-            try JSONEncoder().encode(entries).write(to: url, options: .atomic)
+            try ResilientJSONStore.save(entries, to: url, prettyPrinted: true)
         } catch {
             errorMessage = "Pronunciations could not be saved: \(error.localizedDescription)"
         }

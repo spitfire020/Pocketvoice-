@@ -1016,4 +1016,85 @@ final class SprintBReaderTests: XCTestCase {
         reloaded.delete(reloadedBook)
         XCTAssertEqual(reloaded.downloadedBytes, 0)
     }
+
+    @MainActor
+    func testOfflineQueueRetryRotationAndBackoff() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("QueueRotateTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let queue = OfflineGenerationQueue(queueURL: dir.appendingPathComponent("generation-queue.json"))
+        let clipID = UUID()
+        let voice = PresetVoices.defaultVoice
+
+        XCTAssertTrue(queue.enqueue(clipID: clipID, chapterIndex: 0, title: "Ch 1", voice: voice))
+        XCTAssertTrue(queue.enqueue(clipID: clipID, chapterIndex: 1, title: "Ch 2", voice: voice))
+
+        let first = try XCTUnwrap(queue.nextPendingJob(respectBackoff: true))
+        XCTAssertEqual(first.chapterIndex, 0)
+        queue.markRunning(first.id)
+        queue.markFailedOrRetry(first.id, error: "transient", retryable: true, backoffSeconds: 60)
+
+        let second = try XCTUnwrap(queue.nextPendingJob(respectBackoff: true))
+        XCTAssertEqual(second.chapterIndex, 1, "Healthy chapter should run before rotated failing chapter")
+        XCTAssertEqual(queue.jobs.last?.id, first.id)
+        XCTAssertNotNil(queue.jobs.last?.nextAttemptAt)
+    }
+
+    @MainActor
+    func testVoiceStoreTuningsRecoverFromBackup() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TuningsRecoverTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let url = dir.appendingPathComponent("voice_tunings.json")
+        let initial: [String: VoiceStudioTuning] = [
+            "alba": VoiceStudioTuning(pace: 1.25, stylePresetRaw: "warm", pronunciations: [])
+        ]
+        try ResilientJSONStore.save(initial, to: url, prettyPrinted: true)
+        try ResilientJSONStore.save(initial, to: url, prettyPrinted: true)
+        try Data("{corrupt".utf8).write(to: url, options: .atomic)
+
+        let store = VoiceStore(voicesDirectory: dir)
+        XCTAssertEqual(store.tunings["alba"]?.pace, 1.25)
+        XCTAssertNotNil(store.recoveryNotice)
+    }
+
+    @MainActor
+    func testPronunciationStoreRecoversFromBackupAndCachesRegex() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PronRecoverTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let url = dir.appendingPathComponent("pronunciations.json")
+        let seed = [PronunciationEntry(word: "Kyutai", spoken: "Q-tie")]
+        try ResilientJSONStore.save(seed, to: url, prettyPrinted: true)
+        try ResilientJSONStore.save(seed, to: url, prettyPrinted: true)
+        try Data("not-json".utf8).write(to: url, options: .atomic)
+
+        let store = PronunciationStore(fileURL: url)
+        XCTAssertEqual(store.entries.count, 1)
+        XCTAssertNotNil(store.recoveryNotice)
+        XCTAssertEqual(store.apply(to: "Kyutai builds models."), "Q-tie builds models.")
+        store.add(word: "Alba", spoken: "AHL-bah")
+        XCTAssertEqual(store.apply(to: "Alba and Kyutai."), "AHL-bah and Q-tie.")
+    }
+
+    @MainActor
+    func testLibraryStoreAddUsesCustomRoot() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CustomRootTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let wavURL = dir.appendingPathComponent("src.wav")
+        try VoiceAudioProcessor.encodeWAV(samples: [Float](repeating: 0.1, count: 1_200), sampleRate: 24_000)
+            .write(to: wavURL)
+
+        let store = LibraryStore(libraryRoot: dir)
+        let clip = try store.add(wavFileURL: wavURL, text: "Custom root test", voiceName: "Alba", voicePresetID: "alba")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appendingPathComponent(clip.filename).path))
+        XCTAssertEqual(store.url(for: clip).deletingLastPathComponent().standardizedFileURL, dir.standardizedFileURL)
+    }
 }

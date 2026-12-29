@@ -33,7 +33,7 @@ struct NowPlayingProvider: TimelineProvider {
     func getTimeline(in context: Context, completion: @escaping (Timeline<NowPlayingEntry>) -> Void) {
         let snapshot = entry()
         if snapshot.isPlaying {
-            completion(Timeline(entries: [snapshot], policy: .after(Date().addingTimeInterval(15))))
+            completion(Timeline(entries: [snapshot], policy: .after(Date().addingTimeInterval(60))))
         } else {
             completion(Timeline(entries: [snapshot], policy: .never))
         }

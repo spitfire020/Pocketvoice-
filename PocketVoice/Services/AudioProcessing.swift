@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreMedia
 import Foundation
+import os
 
 /// Optional mastering preset applied when saving/polishing generated speech.
 enum VoicePolishPreset: String, CaseIterable, Identifiable {
@@ -369,54 +370,115 @@ enum AudioProcessing {
         writer.startSession(atSourceTime: .zero)
 
         if let metadataInput, let metadataAdaptor {
+            let logger = Logger(subsystem: "com.vignesh.pocketvoice", category: "AudioProcessing")
+            var droppedMarkers = 0
             for group in chapterGroups {
+                try Task.checkCancellation()
                 var spin = 0
                 while !metadataInput.isReadyForMoreMediaData && spin < 200 {
                     try? await Task.sleep(nanoseconds: 5_000_000)
+                    try Task.checkCancellation()
                     spin += 1
                 }
-                if !metadataAdaptor.append(group) { break }
+                if !metadataAdaptor.append(group) {
+                    droppedMarkers += 1
+                    if writer.status == .failed {
+                        logger.error("M4B chapter metadata append failed because writer failed: \(writer.error?.localizedDescription ?? "unknown", privacy: .private)")
+                        break
+                    }
+                }
+            }
+            if droppedMarkers > 0 {
+                logger.error("M4B export skipped \(droppedMarkers, privacy: .public) chapter marker(s)")
             }
             metadataInput.markAsFinished()
         }
 
-        let transferQueue = DispatchQueue(label: "com.pocketvoice.m4b-export")
-        do {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                var didResume = false
-                func finish(_ result: Result<Void, Error>) {
-                    guard !didResume else { return }
-                    didResume = true
-                    continuation.resume(with: result)
+        final class TransferState: @unchecked Sendable {
+            private let lock = NSLock()
+            private var didResume = false
+            private var continuation: CheckedContinuation<Void, Error>?
+
+            func attach(_ continuation: CheckedContinuation<Void, Error>) {
+                lock.lock()
+                if didResume {
+                    lock.unlock()
+                    continuation.resume(throwing: CancellationError())
+                    return
                 }
-                audioInput.requestMediaDataWhenReady(on: transferQueue) {
-                    while audioInput.isReadyForMoreMediaData {
-                        if let sampleBuffer = readerOutput.copyNextSampleBuffer() {
-                            if !audioInput.append(sampleBuffer) {
+                self.continuation = continuation
+                lock.unlock()
+            }
+
+            func finish(_ result: Result<Void, Error>) {
+                lock.lock()
+                guard !didResume else {
+                    lock.unlock()
+                    return
+                }
+                didResume = true
+                let cont = continuation
+                continuation = nil
+                lock.unlock()
+                cont?.resume(with: result)
+            }
+        }
+
+        let transferQueue = DispatchQueue(label: "com.pocketvoice.m4b-export")
+        let transferState = TransferState()
+        do {
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    transferState.attach(continuation)
+                    if Task.isCancelled {
+                        audioInput.markAsFinished()
+                        reader.cancelReading()
+                        writer.cancelWriting()
+                        transferState.finish(.failure(CancellationError()))
+                        return
+                    }
+                    audioInput.requestMediaDataWhenReady(on: transferQueue) {
+                        while audioInput.isReadyForMoreMediaData {
+                            if Task.isCancelled {
+                                audioInput.markAsFinished()
                                 reader.cancelReading()
-                                finish(.failure(writer.error ?? NSError(
-                                    domain: "PocketVoice",
-                                    code: 17,
-                                    userInfo: [NSLocalizedDescriptionKey: "Failed while encoding audiobook audio."]
-                                )))
+                                writer.cancelWriting()
+                                transferState.finish(.failure(CancellationError()))
                                 return
                             }
-                        } else {
-                            audioInput.markAsFinished()
-                            if reader.status == .failed {
-                                finish(.failure(reader.error ?? NSError(
-                                    domain: "PocketVoice",
-                                    code: 18,
-                                    userInfo: [NSLocalizedDescriptionKey: "Failed while reading audiobook chapters."]
-                                )))
+                            if let sampleBuffer = readerOutput.copyNextSampleBuffer() {
+                                if !audioInput.append(sampleBuffer) {
+                                    reader.cancelReading()
+                                    transferState.finish(.failure(writer.error ?? NSError(
+                                        domain: "PocketVoice",
+                                        code: 17,
+                                        userInfo: [NSLocalizedDescriptionKey: "Failed while encoding audiobook audio."]
+                                    )))
+                                    return
+                                }
                             } else {
-                                finish(.success(()))
+                                audioInput.markAsFinished()
+                                if reader.status == .failed {
+                                    transferState.finish(.failure(reader.error ?? NSError(
+                                        domain: "PocketVoice",
+                                        code: 18,
+                                        userInfo: [NSLocalizedDescriptionKey: "Failed while reading audiobook chapters."]
+                                    )))
+                                } else {
+                                    transferState.finish(.success(()))
+                                }
+                                return
                             }
-                            return
                         }
                     }
                 }
+            } onCancel: {
+                audioInput.markAsFinished()
+                reader.cancelReading()
+                writer.cancelWriting()
+                transferState.finish(.failure(CancellationError()))
             }
+            try Task.checkCancellation()
             await writer.finishWriting()
             guard writer.status == .completed else {
                 throw writer.error ?? NSError(
