@@ -637,6 +637,7 @@ final class AppState {
     @ObservationIgnored var onSaveActiveSpeak: (@MainActor () async -> LibraryClip?)?
     @ObservationIgnored private var togglePlaybackObserver: NSObjectProtocol?
     @ObservationIgnored private var sharedInboxObserver: NSObjectProtocol?
+    @ObservationIgnored private var continueListeningObserver: NSObjectProtocol?
     @ObservationIgnored private var isCheckingClipboardShare = false
 
     var protectedTempURLs: Set<URL> {
@@ -776,7 +777,7 @@ final class AppState {
                 self?.consumeSharedInbox()
             }
         }
-        NotificationCenter.default.addObserver(
+        continueListeningObserver = NotificationCenter.default.addObserver(
             forName: .pocketVoiceContinueListening,
             object: nil,
             queue: .main
@@ -795,6 +796,9 @@ final class AppState {
         }
         if let sharedInboxObserver {
             NotificationCenter.default.removeObserver(sharedInboxObserver)
+        }
+        if let continueListeningObserver {
+            NotificationCenter.default.removeObserver(continueListeningObserver)
         }
     }
 
@@ -883,7 +887,8 @@ final class AppState {
             pasteboardTypes: [ClipboardSharePayload.pasteboardType]
         )
         isCheckingClipboardShare = true
-        Task { @MainActor [self] in
+        Task { @MainActor [weak self] in
+            guard let self else { return }
             var handedOffToRecheck = false
             defer { if !handedOffToRecheck { isCheckingClipboardShare = false } }
             let detectedProbableWebURL: Bool = await withCheckedContinuation { continuation in
@@ -1270,7 +1275,7 @@ final class AppState {
         defer { isProcessingOfflineQueue = false }
         var completedAny = false
 
-        while !Task.isCancelled, let job = offlineQueue.nextPendingJob() {
+        while !Task.isCancelled, let job = offlineQueue.nextPendingJob(respectBackoff: true) {
             guard let clip = libraryStore.clip(withID: job.clipID) else {
                 offlineQueue.markCompleted(job.id)
                 continue
@@ -1352,9 +1357,9 @@ final class AppState {
                         offlineQueue.markPaused(job.id, reason: msg, preserveAttempt: true)
                         return false
                     }
-                    offlineQueue.markFailedOrRetry(job.id, error: err.localizedDescription, retryable: true)
+                    offlineQueue.markFailedOrRetry(job.id, error: err.localizedDescription, retryable: true, backoffSeconds: 10.0 * Double(max(1, job.attempts + 1)))
                 } catch {
-                    offlineQueue.markFailedOrRetry(job.id, error: TTSEngine.friendlyMessage(for: error), retryable: true)
+                    offlineQueue.markFailedOrRetry(job.id, error: TTSEngine.friendlyMessage(for: error), retryable: true, backoffSeconds: 10.0 * Double(max(1, job.attempts + 1)))
                 }
             } else {
                 if clip.isDownloaded {
@@ -1396,17 +1401,16 @@ final class AppState {
                         offlineQueue.markPaused(job.id, reason: msg, preserveAttempt: true)
                         return false
                     }
-                    offlineQueue.markFailedOrRetry(job.id, error: err.localizedDescription, retryable: true)
+                    offlineQueue.markFailedOrRetry(job.id, error: err.localizedDescription, retryable: true, backoffSeconds: 10.0 * Double(max(1, job.attempts + 1)))
                 } catch {
-                    offlineQueue.markFailedOrRetry(job.id, error: TTSEngine.friendlyMessage(for: error), retryable: true)
+                    offlineQueue.markFailedOrRetry(job.id, error: TTSEngine.friendlyMessage(for: error), retryable: true, backoffSeconds: 10.0 * Double(max(1, job.attempts + 1)))
                 }
             }
         }
 
         let allDone = offlineQueue.pendingCount == 0 && !offlineQueue.isPaused
         if allDone && completedAny && notifyOnCompletion {
-            BackgroundGeneration.shared.begin(title: "Offline downloads", requestNotifications: false)
-            BackgroundGeneration.shared.finish(success: true)
+            BackgroundGeneration.shared.finish(title: "Offline downloads", success: true)
         }
         return allDone
     }

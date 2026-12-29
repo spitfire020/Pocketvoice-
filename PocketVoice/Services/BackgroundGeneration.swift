@@ -10,8 +10,12 @@ import UserNotifications
 @MainActor
 final class BackgroundGeneration {
     static let shared = BackgroundGeneration()
-    private var activeTaskBox: TaskIDBox?
-    private var title = "Speech"
+    private struct TaskEntry {
+        let box: TaskIDBox
+        var title: String
+    }
+    private var tasks: [String: TaskEntry] = [:]
+    private var lastTitle = "Speech"
 
     private init() {}
 
@@ -26,49 +30,74 @@ final class BackgroundGeneration {
         }
     }
 
-    /// Acquires a background task keepalive without prompting for notification
+    /// Acquires a keyed background task keepalive without prompting for notification
     /// permission (used by `LiveReaderPlayer` while synthesizing lookahead sentences).
-    func beginKeepalive(title: String, onExpiration: (@MainActor @Sendable () -> Void)? = nil) {
-        begin(title: title, requestNotifications: false, onExpiration: onExpiration)
+    func beginKeepalive(
+        title: String,
+        key: String = "live-reader",
+        onExpiration: (@MainActor @Sendable () -> Void)? = nil
+    ) {
+        begin(title: title, key: key, requestNotifications: false, onExpiration: onExpiration)
     }
 
-    /// Releases the active background task keepalive without posting a notification.
-    func endKeepalive() {
-        endBackgroundTask()
+    /// Releases the keyed background task keepalive without posting a notification.
+    func endKeepalive(key: String = "live-reader") {
+        endBackgroundTask(forKey: key)
     }
 
-    func begin(title: String, requestNotifications: Bool = true, onExpiration: (@MainActor @Sendable () -> Void)? = nil) {
-        self.title = title
+    func begin(
+        title: String,
+        key: String = "default",
+        requestNotifications: Bool = true,
+        onExpiration: (@MainActor @Sendable () -> Void)? = nil
+    ) {
+        lastTitle = title
         if requestNotifications {
             requestNotificationPermissionIfNeeded()
         }
-        endBackgroundTask()
+        endBackgroundTask(forKey: key)
         let box = TaskIDBox()
-        let id = UIApplication.shared.beginBackgroundTask(withName: "PocketVoice generation") { [weak self] in
+        let id = UIApplication.shared.beginBackgroundTask(withName: "PocketVoice generation (\(key))") { [weak self] in
             let expiredID = box.take()
-            if expiredID != .invalid {
-                let finishExpired: @MainActor () -> Void = {
-                    onExpiration?()
-                    UIApplication.shared.endBackgroundTask(expiredID)
-                    if self?.activeTaskBox === box {
-                        self?.activeTaskBox = nil
-                    }
-                }
-                if Thread.isMainThread {
-                    MainActor.assumeIsolated { finishExpired() }
-                } else {
-                    DispatchQueue.main.sync {
-                        MainActor.assumeIsolated { finishExpired() }
-                    }
+            guard expiredID != .invalid else { return }
+            let cleanup: @MainActor () -> Void = {
+                onExpiration?()
+                if self?.tasks[key]?.box === box {
+                    self?.tasks.removeValue(forKey: key)
                 }
             }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { cleanup() }
+            } else {
+                Task { @MainActor in cleanup() }
+            }
+            // End promptly inside the expiration handler without blocking on main.sync.
+            UIApplication.shared.endBackgroundTask(expiredID)
         }
         box.set(id)
-        activeTaskBox = (id != .invalid) ? box : nil
+        if id != .invalid {
+            tasks[key] = TaskEntry(box: box, title: title)
+        }
     }
 
-    func finish(success: Bool) {
-        endBackgroundTask()
+    func finish(success: Bool, key: String = "default") {
+        let resolvedTitle = tasks[key]?.title ?? lastTitle
+        endBackgroundTask(forKey: key)
+        postCompletionNotificationIfBackgrounded(title: resolvedTitle, success: success)
+    }
+
+    /// Posts a completion notification without acquiring a dummy background task.
+    func finish(title: String, success: Bool) {
+        lastTitle = title
+        postCompletionNotificationIfBackgrounded(title: title, success: success)
+    }
+
+    /// Explicit ask (onboarding): only prompts when undetermined.
+    func requestNotificationPermission() {
+        requestNotificationPermissionIfNeeded()
+    }
+
+    private func postCompletionNotificationIfBackgrounded(title: String, success: Bool) {
         guard success, UIApplication.shared.applicationState != .active else { return }
         let content = UNMutableNotificationContent()
         content.title = "Pocket Reader"
@@ -76,11 +105,6 @@ final class BackgroundGeneration {
         content.sound = .default
         let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
         UNUserNotificationCenter.current().add(request)
-    }
-
-    /// Explicit ask (onboarding): only prompts when undetermined.
-    func requestNotificationPermission() {
-        requestNotificationPermissionIfNeeded()
     }
 
     private func requestNotificationPermissionIfNeeded() {
@@ -92,10 +116,9 @@ final class BackgroundGeneration {
         }
     }
 
-    private func endBackgroundTask() {
-        guard let box = activeTaskBox else { return }
-        activeTaskBox = nil
-        let id = box.take()
+    private func endBackgroundTask(forKey key: String) {
+        guard let entry = tasks.removeValue(forKey: key) else { return }
+        let id = entry.box.take()
         if id != .invalid {
             UIApplication.shared.endBackgroundTask(id)
         }
@@ -211,6 +234,7 @@ struct GenerationQueueJob: Codable, Identifiable, Equatable, Sendable {
     var status: Status
     var attempts: Int = 0
     var lastError: String? = nil
+    var nextAttemptAt: Date? = nil
     var createdAt: Date = Date()
     var updatedAt: Date = Date()
 }
@@ -218,7 +242,6 @@ struct GenerationQueueJob: Codable, Identifiable, Equatable, Sendable {
 enum GenerationQueuePolicy {
     static let maxAttempts = 3
     static let taskIdentifier = "com.vignesh.pocketvoice.generation"
-    static let minFreeBytesForEnqueue: Int64 = 200_000_000
 
     static func shouldScheduleBackgroundTask(pendingCount: Int, isModelCached: Bool) -> Bool {
         pendingCount > 0 && isModelCached
@@ -302,9 +325,15 @@ final class OfflineGenerationQueue {
         return added
     }
 
-    func nextPendingJob() -> GenerationQueueJob? {
+    func nextPendingJob(now: Date = Date(), respectBackoff: Bool = false) -> GenerationQueueJob? {
         guard !isPaused else { return nil }
-        return jobs.first(where: { $0.status == .pending })
+        return jobs.first { job in
+            guard job.status == .pending else { return false }
+            if respectBackoff, let next = job.nextAttemptAt, next > now {
+                return false
+            }
+            return true
+        }
     }
 
     func markRunning(_ id: UUID) {
@@ -312,6 +341,7 @@ final class OfflineGenerationQueue {
         jobs[idx].status = .running
         jobs[idx].attempts += 1
         jobs[idx].lastError = nil
+        jobs[idx].nextAttemptAt = nil
         jobs[idx].updatedAt = Date()
         save()
     }
@@ -320,6 +350,7 @@ final class OfflineGenerationQueue {
         guard let idx = jobs.firstIndex(where: { $0.id == id }) else { return }
         jobs[idx].status = .completed
         jobs[idx].lastError = nil
+        jobs[idx].nextAttemptAt = nil
         jobs[idx].updatedAt = Date()
         save()
     }
@@ -331,22 +362,38 @@ final class OfflineGenerationQueue {
             jobs[idx].attempts -= 1
         }
         jobs[idx].lastError = reason
+        jobs[idx].nextAttemptAt = nil
         jobs[idx].updatedAt = Date()
         save()
     }
 
-    func markFailedOrRetry(_ id: UUID, error: String, retryable: Bool, preserveAttempt: Bool = false) {
+    func markFailedOrRetry(
+        _ id: UUID,
+        error: String,
+        retryable: Bool,
+        preserveAttempt: Bool = false,
+        backoffSeconds: TimeInterval = 0
+    ) {
         guard let idx = jobs.firstIndex(where: { $0.id == id }) else { return }
         if preserveAttempt && jobs[idx].attempts > 0 {
             jobs[idx].attempts -= 1
         }
-        if retryable && jobs[idx].attempts < GenerationQueuePolicy.maxAttempts {
+        let now = Date()
+        let willRetry = retryable && jobs[idx].attempts < GenerationQueuePolicy.maxAttempts
+        if willRetry {
             jobs[idx].status = .pending
+            jobs[idx].nextAttemptAt = backoffSeconds > 0 ? now.addingTimeInterval(backoffSeconds) : nil
         } else {
             jobs[idx].status = .failed
+            jobs[idx].nextAttemptAt = nil
         }
         jobs[idx].lastError = error
-        jobs[idx].updatedAt = Date()
+        jobs[idx].updatedAt = now
+        if willRetry && !preserveAttempt && idx < jobs.count - 1 {
+            // Rotate retried jobs to the tail so healthy pending chapters finish first.
+            let rotated = jobs.remove(at: idx)
+            jobs.append(rotated)
+        }
         save()
     }
 
@@ -360,6 +407,7 @@ final class OfflineGenerationQueue {
             }
             jobs[idx].status = .paused
             if let reason { jobs[idx].lastError = reason }
+            jobs[idx].nextAttemptAt = nil
             jobs[idx].updatedAt = now
             changed = true
         }
@@ -373,6 +421,7 @@ final class OfflineGenerationQueue {
         for idx in jobs.indices where jobs[idx].status == .paused {
             jobs[idx].status = .pending
             jobs[idx].lastError = nil
+            jobs[idx].nextAttemptAt = nil
             jobs[idx].updatedAt = now
             changed = true
         }
@@ -430,6 +479,7 @@ final class OfflineGenerationQueue {
                 jobs[idx].status = .pending
                 jobs[idx].attempts = 0
                 jobs[idx].lastError = nil
+                jobs[idx].nextAttemptAt = nil
                 jobs[idx].updatedAt = now
                 return true
             }
@@ -446,6 +496,7 @@ final class OfflineGenerationQueue {
             status: .pending,
             attempts: 0,
             lastError: nil,
+            nextAttemptAt: nil,
             createdAt: now,
             updatedAt: now
         ))

@@ -236,26 +236,6 @@ final class TTSEngine {
         modelState = .notPrepared
     }
 
-    /// Switches between fp16 and int8 FlowLM weights and reloads the model.
-    func setPrecision(_ newPrecision: ModelPrecision) async {
-        guard newPrecision != precision else { return }
-        switchGeneration += 1
-        let generation = switchGeneration
-        precision = newPrecision
-        UserDefaults.standard.set(newPrecision.rawValue, forKey: Self.precisionDefaultsKey)
-        if let prepareTask {
-            prepareTask.cancel()
-            await prepareTask.value
-        }
-        await inferenceTail?.value
-        guard generation == switchGeneration else { return }
-        manager = nil
-        downloadProgress = nil
-        downloadPhaseText = "Preparing download…"
-        modelState = .notPrepared
-        await prepare()
-    }
-
     private static func cacheRootKey(for precision: ModelPrecision, language: SpeechLanguage) -> String {
         language == .english
             ? "cachedModelRoot_\(precision.rawValue)"
@@ -823,6 +803,8 @@ final class TTSEngine {
         }
 
         let startedAt = Date()
+        var newlySynthesizedAudioSeconds: Double = 0
+        var activeInferenceElapsedSeconds: Double = 0
         var lastProgressEmit = Date.distantPast
         var peak: Float = 0
         var sampleCount = 0
@@ -932,6 +914,7 @@ final class TTSEngine {
             }
             let start = sampleCount
             let estimatedParagraphAudio = max(1.0, Double(paragraphs[index].count) / baseCPS)
+            let inferenceStartedAt = Date()
             let paragraphSamples: [Float]
             do {
                 paragraphSamples = try await synthesizeParagraphSamples(
@@ -950,6 +933,7 @@ final class TTSEngine {
                 }
                 try await Task.sleep(nanoseconds: 500_000_000)
                 try Task.checkCancellation()
+                let retryStartedAt = Date()
                 paragraphSamples = try await synthesizeParagraphSamples(
                     text: paragraphs[index],
                     voice: paragraphVoice,
@@ -957,9 +941,12 @@ final class TTSEngine {
                     temperature: temperature,
                     estimatedAudioSeconds: estimatedParagraphAudio
                 )
+                activeInferenceElapsedSeconds += max(0, Date().timeIntervalSince(retryStartedAt))
             }
+            activeInferenceElapsedSeconds += max(0, Date().timeIntervalSince(inferenceStartedAt))
             try Task.checkCancellation()
             guard !paragraphSamples.isEmpty else { throw EngineError.emptyAudio }
+            newlySynthesizedAudioSeconds += Double(paragraphSamples.count) / Double(sampleRate)
             let paragraphPeak = GenerationAudioIO.peak(of: paragraphSamples)
             let voiceKey = GenerationStorage.voiceKey(for: paragraphVoice)
             let record = try await Task.detached(priority: .userInitiated) {
@@ -1002,12 +989,22 @@ final class TTSEngine {
 
         let totalElapsed = max(0.05, Date().timeIntervalSince(startedAt))
         let totalAudio = Double(sampleCount) / Double(sampleRate)
-        Self.recordCalibration(charCount: trimmed.count, audioSeconds: totalAudio, elapsedSeconds: totalElapsed, precision: activePrecision)
+        let activeRTFx = (newlySynthesizedAudioSeconds > 0 && activeInferenceElapsedSeconds >= 0.05)
+            ? (newlySynthesizedAudioSeconds / activeInferenceElapsedSeconds)
+            : (totalAudio / totalElapsed)
+        if newlySynthesizedAudioSeconds > 0 && activeInferenceElapsedSeconds >= 0.05 {
+            Self.recordCalibration(
+                charCount: trimmed.count,
+                audioSeconds: newlySynthesizedAudioSeconds,
+                elapsedSeconds: activeInferenceElapsedSeconds,
+                precision: activePrecision
+            )
+        }
         progress(chunkTotal, chunkTotal)
         onDetailedProgress?(GenerationProgress(
             fraction: 1.0, chunkDone: chunkTotal, chunkTotal: chunkTotal,
             generatedAudioSeconds: totalAudio, estimatedTotalAudioSeconds: totalAudio,
-            elapsedSeconds: totalElapsed, etaSeconds: 0, speedRTFx: totalAudio / totalElapsed
+            elapsedSeconds: totalElapsed, etaSeconds: 0, speedRTFx: activeRTFx
         ))
 
         try rawHandle.close()
@@ -1029,9 +1026,9 @@ final class TTSEngine {
                     try FileManager.default.copyItem(at: outURL, to: stagingURL)
                     if Self.fileSize(at: stagingURL) > 44 {
                         if FileManager.default.fileExists(atPath: cacheURL.path) {
-                            _ = try? FileManager.default.replaceItemAt(cacheURL, withItemAt: stagingURL)
+                            _ = try FileManager.default.replaceItemAt(cacheURL, withItemAt: stagingURL)
                         } else {
-                            try? FileManager.default.moveItem(at: stagingURL, to: cacheURL)
+                            try FileManager.default.moveItem(at: stagingURL, to: cacheURL)
                         }
                         if !timingsToCache.isEmpty {
                             Self.saveTimings(timingsToCache, to: Self.timingsCacheURL(for: cacheURL))
@@ -1065,29 +1062,6 @@ final class TTSEngine {
         temperature: Float,
         estimatedAudioSeconds: Double
     ) async throws -> [Float] {
-        let stream: AsyncThrowingStream<PocketTtsSynthesizer.AudioFrame, Error>
-        switch voice.kind {
-        case .preset:
-            let presetID = voice.presetID ?? PresetVoices.defaultVoice.presetID ?? "alba"
-            stream = try await manager.synthesizeStreaming(
-                text: text,
-                voice: presetID,
-                temperature: temperature,
-                maxTokensPerChunk: PocketTtsConstants.preferredTokensPerChunk
-            )
-        case .cloned:
-            let voiceData = try await Task.detached(priority: .userInitiated) {
-                try Self.loadClonedVoiceData(for: voice, using: manager)
-            }.value
-            try Task.checkCancellation()
-            stream = try await manager.synthesizeStreaming(
-                text: text,
-                voiceData: voiceData,
-                temperature: temperature,
-                maxTokensPerChunk: PocketTtsConstants.preferredTokensPerChunk
-            )
-        }
-
         let firstFrameLimit = GenerationThermalPolicy.watchdogTimeoutSeconds(estimatedAudioSeconds: estimatedAudioSeconds)
         let stallLimit = GenerationThermalPolicy.stalledStreamSeconds
         let watchdogBox = StallClock()
@@ -1112,6 +1086,35 @@ final class TTSEngine {
                     let consumerTask = Task { @MainActor in
                         var samples: [Float] = []
                         do {
+                            let stream: AsyncThrowingStream<PocketTtsSynthesizer.AudioFrame, Error>
+                            switch voice.kind {
+                            case .preset:
+                                let presetID = voice.presetID ?? PresetVoices.defaultVoice.presetID ?? "alba"
+                                stream = try await manager.synthesizeStreaming(
+                                    text: text,
+                                    voice: presetID,
+                                    temperature: temperature,
+                                    maxTokensPerChunk: PocketTtsConstants.preferredTokensPerChunk
+                                )
+                            case .cloned:
+                                let voiceData = try await Task.detached(priority: .userInitiated) {
+                                    try Self.loadClonedVoiceData(for: voice, using: manager)
+                                }.value
+                                try Task.checkCancellation()
+                                stream = try await manager.synthesizeStreaming(
+                                    text: text,
+                                    voiceData: voiceData,
+                                    temperature: temperature,
+                                    maxTokensPerChunk: PocketTtsConstants.preferredTokensPerChunk
+                                )
+                            }
+                            try Task.checkCancellation()
+                            if watchdogBox.wasTripped {
+                                state.resolve(.failure(EngineError.timedOut(
+                                    "Generation stopped responding. Progress is saved — retry or enable Compatibility mode in Settings."
+                                )))
+                                return
+                            }
                             for try await frame in stream {
                                 try Task.checkCancellation()
                                 if watchdogBox.wasTripped {

@@ -936,14 +936,22 @@ final class LiveReaderPlayer {
             states[idx] = .pending
         }
         generatingIndex = nil
-        BackgroundGeneration.shared.endKeepalive()
+        BackgroundGeneration.shared.endKeepalive(key: "live-reader")
     }
+
+    private static let backgroundPauseNotice = "Unlock Pocket Reader to continue generating ahead."
 
     /// Resumes lookahead synthesis that was paused for backgrounding or expiration.
     func resumeGenerationIfNeeded() {
         guard isGenerationPausedForBackground else { return }
         isGenerationPausedForBackground = false
+        if errorMessage == Self.backgroundPauseNotice {
+            errorMessage = nil
+        }
         kickGeneration()
+        if wantsPlayback && !isPlaying && !isFinished {
+            playCurrentIfReady()
+        }
     }
 
     private func kickGeneration() {
@@ -957,14 +965,14 @@ final class LiveReaderPlayer {
     }
 
     private func generationLoop(token: Int, id: Int) async {
-        BackgroundGeneration.shared.beginKeepalive(title: title) { [weak self] in
+        BackgroundGeneration.shared.beginKeepalive(title: title, key: "live-reader") { [weak self] in
             self?.pauseGenerationForBackground()
         }
         defer {
             if generationID == id {
                 generationTask = nil
                 generatingIndex = nil
-                BackgroundGeneration.shared.endKeepalive()
+                BackgroundGeneration.shared.endKeepalive(key: "live-reader")
             }
         }
         while !Task.isCancelled, sessionToken == token {
@@ -1100,13 +1108,15 @@ final class LiveReaderPlayer {
         }
     }
 
+    private static let markupRegex = try? NSRegularExpression(
+        pattern: #"\[pause(?:\s+(\d+(?:\.\d+)?)\s*(ms|s)?)?\]"#,
+        options: [.caseInsensitive]
+    )
+
     private static func stripMarkup(_ text: String) -> (String, Double) {
         var pause = 0.0
         var result = text
-        if let regex = try? NSRegularExpression(
-            pattern: #"\[pause(?:\s+(\d+(?:\.\d+)?)\s*(ms|s)?)?\]"#,
-            options: [.caseInsensitive]
-        ) {
+        if let regex = Self.markupRegex {
             let range = NSRange(result.startIndex..., in: result)
             for match in regex.matches(in: result, range: range) {
                 let value = Range(match.range(at: 1), in: result)
@@ -1123,17 +1133,13 @@ final class LiveReaderPlayer {
         return (result.trimmingCharacters(in: .whitespacesAndNewlines), pause)
     }
 
-    /// Stream the per-sentence cache files into one WAV on disk once every
-    /// sentence is generated (for Save/Share). Copies PCM payloads in
-    /// chunks, so a long article never sits in RAM as one sample array.
-    /// The caller owns the returned file.
     /// Generated audio for the current sentence, if ready (share export).
     func currentSentenceAudioURL() -> URL? {
         sentenceFiles[currentIndex]
     }
 
-    /// Async variant of `assembledWAVFileURL()` that stitches per-sentence
-    /// WAV files on a background task so saving never blocks the main actor.
+    /// Streams per-sentence cache files into one WAV on disk on a background task
+    /// once every sentence is generated (for Save/Share). The caller owns the returned file.
     func assembledWAVFileURLAsync() async -> URL? {
         guard allGenerated else { return nil }
         var entries: [(file: URL, sampleCount: Int)] = []
@@ -1183,51 +1189,6 @@ final class LiveReaderPlayer {
                 return nil
             }
         }.value
-    }
-
-    func assembledWAVFileURL() -> URL? {
-        guard allGenerated else { return nil }
-        var totalSamples = 0
-        for i in sentences.indices {
-            guard let count = sampleCounts[i], hasCachedAudio(i) else { return nil }
-            totalSamples += count
-        }
-        let destination = FileManager.default.temporaryDirectory
-            .appendingPathComponent("LiveReaderSave-\(UUID().uuidString).wav")
-        guard FileManager.default.createFile(atPath: destination.path, contents: nil),
-              let writer = try? FileHandle(forWritingTo: destination) else {
-            return nil
-        }
-        do {
-            guard let header = Self.wavHeader(sampleCount: totalSamples, sampleRate: Int(sampleRate)) else {
-                throw CocoaError(.fileWriteUnknown)
-            }
-            try writer.write(contentsOf: header)
-            for i in sentences.indices {
-                guard let file = sentenceFiles[i], let count = sampleCounts[i] else {
-                    throw CocoaError(.fileNoSuchFile)
-                }
-                let reader = try FileHandle(forReadingFrom: file)
-                defer { try? reader.close() }
-                // Our sentence files are canonical 44-byte-header PCM16 WAVs.
-                try reader.seek(toOffset: 44)
-                var remaining = count * 2
-                while remaining > 0 {
-                    guard let chunk = try reader.read(
-                        upToCount: min(256 * 1024, remaining)), !chunk.isEmpty else {
-                        throw CocoaError(.fileReadCorruptFile)
-                    }
-                    try writer.write(contentsOf: chunk)
-                    remaining -= chunk.count
-                }
-            }
-            try writer.close()
-            return destination
-        } catch {
-            try? writer.close()
-            try? FileManager.default.removeItem(at: destination)
-            return nil
-        }
     }
 
     private nonisolated static func wavHeader(sampleCount: Int, sampleRate: Int) -> Data? {
@@ -1415,6 +1376,12 @@ final class LiveReaderPlayer {
                 sentenceFiles[currentIndex] = nil
                 sampleCounts[currentIndex] = nil
             }
+            if isGenerationPausedForBackground {
+                isBuffering = false
+                isPlaying = false
+                errorMessage = Self.backgroundPauseNotice
+                return
+            }
             isBuffering = true
             isPlaying = false
             priorityIndex = currentIndex
@@ -1509,6 +1476,7 @@ final class LiveReaderPlayer {
         } else {
             isPlaying = false
             isBuffering = false
+            wantsPlayback = false
             isFinished = true
             positionInSentence = duration(of: index)
             positionTimer?.invalidate()

@@ -22,6 +22,7 @@ final class LiveStreamPlayer {
                 playbackRate = clamped
                 return
             }
+            flushElapsedAnchor()
             timePitchNode?.rate = clamped
             if isActive {
                 updateNowPlayingInfo()
@@ -41,6 +42,8 @@ final class LiveStreamPlayer {
     @ObservationIgnored private var scheduledCount = 0
     @ObservationIgnored private var hasStartedNode = false
     @ObservationIgnored private var didFinishScheduling = false
+    @ObservationIgnored private var elapsedAnchorSeconds: TimeInterval = 0
+    @ObservationIgnored private var playAnchorDate: Date?
     @ObservationIgnored private var progressTimer: Timer?
     @ObservationIgnored private var tailWatchdog: Task<Void, Never>?
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
@@ -103,6 +106,8 @@ final class LiveStreamPlayer {
             self.isActive = true
             self.isPaused = false
             self.elapsedSeconds = 0
+            self.elapsedAnchorSeconds = 0
+            self.playAnchorDate = nil
             self.estimatedDuration = estimatedDuration.isFinite ? max(0, estimatedDuration) : 0
             self.nowPlayingTitle = title
             self.nowPlayingSubtitle = subtitle
@@ -127,6 +132,7 @@ final class LiveStreamPlayer {
 
     func pause() {
         guard isActive, !isPaused else { return }
+        flushElapsedAnchor(keepRunning: false)
         isPaused = true
         playerNode?.pause()
         stopProgressTimer()
@@ -145,6 +151,7 @@ final class LiveStreamPlayer {
             isPaused = false
             if hasStartedNode || didFinishScheduling {
                 hasStartedNode = true
+                playAnchorDate = Date()
                 playerNode?.play()
             }
             startProgressTimer()
@@ -160,8 +167,16 @@ final class LiveStreamPlayer {
               !samples.isEmpty,
               let format,
               let playerNode,
-              let engine,
-              engine.isRunning else { return }
+              let engine else { return }
+        if !engine.isRunning {
+            guard !isPaused else { return }
+            do {
+                try engine.start()
+            } catch {
+                errorMessage = "Live audio output paused: \(error.localizedDescription)"
+                return
+            }
+        }
 
         let frameCount = AVAudioFrameCount(samples.count)
         guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount),
@@ -189,6 +204,7 @@ final class LiveStreamPlayer {
 
         if !isPaused && !hasStartedNode && scheduledCount >= prebufferFrames {
             hasStartedNode = true
+            playAnchorDate = Date()
             playerNode.play()
         }
     }
@@ -204,6 +220,7 @@ final class LiveStreamPlayer {
         }
         if !isPaused && !hasStartedNode, let playerNode {
             hasStartedNode = true
+            playAnchorDate = Date()
             playerNode.play()
         }
         let token = sessionToken
@@ -246,6 +263,8 @@ final class LiveStreamPlayer {
         isActive = false
         isPaused = false
         elapsedSeconds = 0
+        elapsedAnchorSeconds = 0
+        playAnchorDate = nil
         estimatedDuration = 0
         nowPlayingTitle = nil
         nowPlayingSubtitle = nil
@@ -270,12 +289,30 @@ final class LiveStreamPlayer {
         }
     }
 
+    private func flushElapsedAnchor(keepRunning: Bool = true) {
+        if let anchor = playAnchorDate {
+            let delta = max(0, Date().timeIntervalSince(anchor))
+            elapsedAnchorSeconds += delta * Double(playbackRate)
+            elapsedSeconds = elapsedAnchorSeconds
+            playAnchorDate = keepRunning ? Date() : nil
+        } else {
+            elapsedSeconds = elapsedAnchorSeconds
+        }
+    }
+
     private func startProgressTimer() {
         stopProgressTimer()
         let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.isActive, !self.isPaused, self.hasStartedNode else { return }
-                self.elapsedSeconds += 0.25 * Double(self.playbackRate)
+                guard self.engine?.isRunning == true else {
+                    self.flushElapsedAnchor(keepRunning: false)
+                    return
+                }
+                if self.playAnchorDate == nil {
+                    self.playAnchorDate = Date()
+                }
+                self.flushElapsedAnchor(keepRunning: true)
                 if self.estimatedDuration > 0 && self.elapsedSeconds > self.estimatedDuration {
                     self.estimatedDuration = self.elapsedSeconds
                 }
