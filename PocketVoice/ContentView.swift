@@ -16,6 +16,7 @@ struct ContentView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotionPhone
     @State private var isKeyboardVisible = false
     @State private var lastNonSettingsTab: AppTab = .home
+    @State private var visitedTabs: Set<AppTab> = [.home]
     @Namespace private var playbackZoom
 
     var body: some View {
@@ -36,8 +37,16 @@ struct ContentView: View {
                 if tab == .about && horizontalSizeClass != .regular {
                     appState.selectedTab = lastNonSettingsTab
                     appState.presentSettings = true
-                } else if tab != .about {
-                    lastNonSettingsTab = tab
+                } else {
+                    visitedTabs.insert(tab)
+                    if tab != .about {
+                        lastNonSettingsTab = tab
+                    }
+                }
+            }
+            .onChange(of: appState.pendingLibraryFilter) { _, filter in
+                if filter != nil {
+                    visitedTabs.insert(.library)
                 }
             }
             .sheet(isPresented: settingsPresentationBinding) { settingsSheetContent }
@@ -46,9 +55,14 @@ struct ContentView: View {
             // reader are mutually exclusive, so they share one cover.
             .fullScreenCover(isPresented: coverPresentationBinding) { coverContent }
             .task {
+                if appState.pendingLibraryFilter != nil {
+                    visitedTabs.insert(.library)
+                }
                 if appState.selectedTab == .about && horizontalSizeClass != .regular {
                     appState.selectedTab = lastNonSettingsTab
                     appState.presentSettings = true
+                } else {
+                    visitedTabs.insert(appState.selectedTab)
                 }
                 // Book-first: reopen the last document, paused in place.
                 if hasSeenOnboarding {
@@ -159,11 +173,21 @@ struct ContentView: View {
     private var tabPages: some View {
         ZStack {
             HomeView().tabPage(appState.selectedTab == .home)
-            LibraryView().tabPage(appState.selectedTab == .library)
-            VoicesView().tabPage(appState.selectedTab == .voices)
-            CloneView().tabPage(appState.selectedTab == .clone)
-            StatsView().tabPage(appState.selectedTab == .stats)
-            AboutView().tabPage(appState.selectedTab == .about)
+            if visitedTabs.contains(.library) || appState.selectedTab == .library {
+                LibraryView().tabPage(appState.selectedTab == .library)
+            }
+            if visitedTabs.contains(.voices) || appState.selectedTab == .voices {
+                VoicesView().tabPage(appState.selectedTab == .voices)
+            }
+            if visitedTabs.contains(.clone) || appState.selectedTab == .clone {
+                CloneView().tabPage(appState.selectedTab == .clone)
+            }
+            if visitedTabs.contains(.stats) || appState.selectedTab == .stats {
+                StatsView().tabPage(appState.selectedTab == .stats)
+            }
+            if horizontalSizeClass == .regular && (visitedTabs.contains(.about) || appState.selectedTab == .about) {
+                AboutView().tabPage(appState.selectedTab == .about)
+            }
         }
     }
 

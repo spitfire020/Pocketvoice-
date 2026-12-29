@@ -399,6 +399,20 @@ final class OfflineGenerationQueue {
         save()
     }
 
+    /// Returns an interrupted `.running` job to `.pending` (or `.paused` if the queue was paused)
+    /// without recording a failure or double-decrementing attempts after `pauseAll()`.
+    func yieldRunningJobToPending(_ id: UUID) {
+        guard let idx = jobs.firstIndex(where: { $0.id == id }) else { return }
+        guard jobs[idx].status == .running else { return }
+        if jobs[idx].attempts > 0 {
+            jobs[idx].attempts -= 1
+        }
+        jobs[idx].status = isPaused ? .paused : .pending
+        jobs[idx].nextAttemptAt = nil
+        jobs[idx].updatedAt = Date()
+        save()
+    }
+
     func markFailedOrRetry(
         _ id: UUID,
         error: String,

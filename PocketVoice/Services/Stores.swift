@@ -967,7 +967,8 @@ final class LibraryStore {
         wavFileURL: URL,
         clipID: UUID,
         chapterIndex: Int,
-        disclosureVoiceName: String? = nil
+        disclosureVoiceName: String? = nil,
+        paragraphTimings: [ParagraphTiming]? = nil
     ) async throws -> URL {
         let dir = AppDirectories.bookAudioDirectory(for: clipID, under: libraryRoot)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -995,13 +996,39 @@ final class LibraryStore {
                 try FileManager.default.moveItem(at: staging, to: m4aDest)
             }
             try? FileManager.default.removeItem(at: wavDest)
+            if let paragraphTimings {
+                saveChapterTimings(paragraphTimings, clipID: clipID, chapterIndex: chapterIndex)
+            }
             refreshBookAudioBytes(for: clipID)
             recomputeDownloadedBytes()
             return m4aDest
         } catch {
             try? FileManager.default.removeItem(at: staging)
-            return try saveChapterAudio(wavFileURL: wavFileURL, clipID: clipID, chapterIndex: chapterIndex)
+            let fallback = try saveChapterAudio(wavFileURL: wavFileURL, clipID: clipID, chapterIndex: chapterIndex)
+            if let paragraphTimings {
+                saveChapterTimings(paragraphTimings, clipID: clipID, chapterIndex: chapterIndex)
+            }
+            return fallback
         }
+    }
+
+    func saveChapterTimings(_ timings: [ParagraphTiming], clipID: UUID, chapterIndex: Int) {
+        let dir = AppDirectories.bookAudioDirectory(for: clipID, under: libraryRoot)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = AppDirectories.chapterTimingsURL(clipID: clipID, index: chapterIndex, under: libraryRoot)
+        if timings.isEmpty {
+            try? FileManager.default.removeItem(at: url)
+            return
+        }
+        if let data = try? JSONEncoder().encode(timings) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    func savedChapterTimings(clipID: UUID, chapterIndex: Int) -> [ParagraphTiming]? {
+        let url = AppDirectories.chapterTimingsURL(clipID: clipID, index: chapterIndex, under: libraryRoot)
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode([ParagraphTiming].self, from: data)
     }
 
     /// Lists legacy `.wav` offline chapter audio files for a book.
@@ -1190,7 +1217,7 @@ final class LibraryStore {
         try? FileManager.default.removeItem(at: url(for: clip))
         GenerationCheckpointStore().removeAll(clipID: clip.id)
         fileSizes.removeValue(forKey: clip.id)
-        update(clip.id) { $0.isDownloaded = false; $0.lastPosition = 0 }
+        update(clip.id) { $0.isDownloaded = false; $0.lastPosition = 0; $0.paragraphTimings = nil }
         recomputeDownloadedBytes()
     }
 
@@ -1319,7 +1346,11 @@ final class LibraryStore {
     /// Async variant of `restoreDownload` that runs WAV audio processing and
     /// disk writes off the main actor before committing metadata.
     @discardableResult
-    func restoreDownloadAsync(_ clip: LibraryClip, wavFileURL: URL) async throws -> Bool {
+    func restoreDownloadAsync(
+        _ clip: LibraryClip,
+        wavFileURL: URL,
+        paragraphTimings: [ParagraphTiming]? = nil
+    ) async throws -> Bool {
         guard let current = clips.first(where: { $0.id == clip.id }) else {
             return false
         }
@@ -1369,12 +1400,14 @@ final class LibraryStore {
             let previousFilename = stillPresent.filename
             let previousDownloaded = stillPresent.isDownloaded
             let previousDuration = stillPresent.durationSeconds
+            let previousTimings = stillPresent.paragraphTimings
             let previousSize = fileSizes[stillPresent.id]
             fileSizes[stillPresent.id] = staged.size
             let saved = update(stillPresent.id) {
                 $0.filename = filename
                 $0.isDownloaded = true
                 $0.durationSeconds = staged.duration
+                $0.paragraphTimings = paragraphTimings
             }
             guard saved else {
                 if !previousDownloaded {
@@ -1385,6 +1418,7 @@ final class LibraryStore {
                     clips[idx].filename = previousFilename
                     clips[idx].isDownloaded = previousDownloaded
                     clips[idx].durationSeconds = previousDuration
+                    clips[idx].paragraphTimings = previousTimings
                 }
                 recomputeDownloadedBytes()
                 throw NSError(domain: "PocketVoice", code: 6,

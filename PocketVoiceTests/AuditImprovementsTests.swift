@@ -412,4 +412,130 @@ final class AuditImprovementsTests: XCTestCase {
         XCTAssertEqual(doneRes.added, 0)
         XCTAssertNil(doneRes.error)
     }
+
+    @MainActor
+    func testOfflineQueueYieldRunningJobToPending() throws {
+        let dir = try makeTempDir(prefix: "OfflineYield")
+        let queue = OfflineGenerationQueue(queueURL: dir.appendingPathComponent("generation-queue.json"))
+        let clipID = UUID()
+
+        XCTAssertTrue(queue.enqueue(clipID: clipID, chapterIndex: 0, title: "Ch 1", voice: PresetVoices.defaultVoice))
+        let job = try XCTUnwrap(queue.nextPendingJob())
+        queue.markRunning(job.id)
+        XCTAssertEqual(queue.jobs.first?.attempts, 1)
+
+        // Foreground preemption returns running job to pending without incrementing attempts or error.
+        queue.yieldRunningJobToPending(job.id)
+        XCTAssertEqual(queue.jobs.first?.status, .pending)
+        XCTAssertEqual(queue.jobs.first?.attempts, 0)
+        XCTAssertNil(queue.jobs.first?.lastError)
+
+        // If queue is already paused, yielding keeps it paused without double-decrementing attempts.
+        queue.markRunning(job.id)
+        queue.pauseAll(reason: "User pause")
+        XCTAssertEqual(queue.jobs.first?.status, .paused)
+        XCTAssertEqual(queue.jobs.first?.attempts, 0)
+        queue.yieldRunningJobToPending(job.id)
+        XCTAssertEqual(queue.jobs.first?.status, .paused)
+        XCTAssertEqual(queue.jobs.first?.attempts, 0)
+    }
+
+    func testBatchQueueStorageEstimators() {
+        XCTAssertEqual(GenerationStorage.estimatedCompressedAudioBytes(characterCount: -10), 0)
+        XCTAssertEqual(GenerationStorage.estimatedCompressedAudioBytes(characterCount: 10_000), 6_500_000)
+        XCTAssertEqual(GenerationStorage.estimatedBatchQueueRequiredBytes(itemCharacterCounts: []), 0)
+        let counts = [5_000, 10_000, 4_000]
+        let expected = GenerationStorage.estimatedCompressedAudioBytes(characterCount: 19_000)
+            + GenerationStorage.estimatedRequiredBytes(characterCount: 10_000)
+        XCTAssertEqual(GenerationStorage.estimatedBatchQueueRequiredBytes(itemCharacterCounts: counts), expected)
+        // Original single-item estimator contract remains untouched.
+        XCTAssertEqual(GenerationStorage.estimatedRequiredBytes(characterCount: 10_000), 350_000_000)
+    }
+
+    @MainActor
+    func testLibraryStoreChapterTimingsRoundTripAndCleanup() throws {
+        let dir = try makeTempDir(prefix: "ChapterTimings")
+        let store = LibraryStore(libraryRoot: dir)
+        let (book, _) = try store.addBook(
+            title: "Timed Book",
+            sourceKind: .epub,
+            chapters: [ImportedChapter(title: "Ch 1", text: "First paragraph.\n\nSecond paragraph.")],
+            voice: PresetVoices.defaultVoice
+        )
+        let dummyWAV = dir.appendingPathComponent("dummy.wav")
+        try Data(repeating: 1, count: 128).write(to: dummyWAV)
+        _ = try store.saveChapterAudio(wavFileURL: dummyWAV, clipID: book.id, chapterIndex: 0)
+        let sizeBefore = store.fileSize(of: book)
+
+        let timings = [
+            ParagraphTiming(paragraphIndex: 0, startFraction: 0.0, endFraction: 0.45),
+            ParagraphTiming(paragraphIndex: 1, startFraction: 0.45, endFraction: 1.0)
+        ]
+        store.saveChapterTimings(timings, clipID: book.id, chapterIndex: 0)
+        XCTAssertEqual(store.savedChapterTimings(clipID: book.id, chapterIndex: 0), timings)
+        XCTAssertEqual(store.fileSize(of: book), sizeBefore)
+
+        store.deleteDownload(book)
+        XCTAssertNil(store.savedChapterTimings(clipID: book.id, chapterIndex: 0))
+    }
+
+    @MainActor
+    func testTTSEngineInferenceGateForegroundPreemption() async throws {
+        let engine = TTSEngine()
+        var idleCount = 0
+        engine.onForegroundIdle = { idleCount += 1 }
+        let bgStarted = expectation(description: "bg started")
+        let bgCancelled = expectation(description: "bg cancelled")
+
+        let bgTask = Task {
+            do {
+                try await engine.withInferenceGate(isBackgroundJob: true) {
+                    bgStarted.fulfill()
+                    try await Task.sleep(nanoseconds: 5_000_000_000)
+                }
+            } catch is CancellationError {
+                bgCancelled.fulfill()
+            }
+        }
+
+        await fulfillment(of: [bgStarted], timeout: 2.0)
+        let fgResult = try await engine.withInferenceGate(isBackgroundJob: false) {
+            return "foreground-ok"
+        }
+        XCTAssertEqual(fgResult, "foreground-ok")
+        await fulfillment(of: [bgCancelled], timeout: 2.0)
+        _ = await bgTask.result
+        XCTAssertEqual(engine.activeForegroundWaiters, 0)
+        XCTAssertGreaterThanOrEqual(idleCount, 1)
+    }
+
+    @MainActor
+    func testLiveReaderOfflineToLiveTransition() {
+        let reader = LiveReaderPlayer()
+        let initial = LiveReaderSettings(
+            voice: PresetVoices.all[0],
+            secondVoice: PresetVoices.all[1],
+            controls: VoiceControls(speed: 1.0, pitchSemitones: 0),
+            expressiveness: .natural,
+            dialogue: false
+        )
+        var updated = initial
+        updated.voice = PresetVoices.all[1]
+
+        reader.configureOfflineSessionForTesting(
+            text: "First sentence. Second sentence. Third sentence.",
+            settings: initial,
+            currentIndex: 1
+        )
+        XCTAssertTrue(reader.isOfflinePlayback)
+        XCTAssertEqual(reader.currentIndex, 1)
+
+        XCTAssertTrue(reader.transitionOfflineToLive(newSettings: updated, startHardware: false))
+        XCTAssertFalse(reader.isOfflinePlayback)
+        XCTAssertEqual(reader.currentIndex, 1)
+        XCTAssertEqual(reader.settings?.voice, PresetVoices.all[1])
+        XCTAssertEqual(reader.states[0], .pending)
+        XCTAssertEqual(reader.states[1], .pending)
+        XCTAssertEqual(reader.states[2], .pending)
+    }
 }
