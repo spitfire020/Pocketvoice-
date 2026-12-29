@@ -336,6 +336,30 @@ final class OfflineGenerationQueue {
         }
     }
 
+    func nextBackoffDate(now: Date = Date()) -> Date? {
+        guard !isPaused else { return nil }
+        return jobs
+            .compactMap { job -> Date? in
+                guard job.status == .pending, let next = job.nextAttemptAt, next > now else {
+                    return nil
+                }
+                return next
+            }
+            .min()
+    }
+
+    func hasPendingJobWithCachedLanguage(
+        _ isCached: (SpeechLanguage) -> Bool,
+        fallbackLanguage: SpeechLanguage
+    ) -> Bool {
+        guard !isPaused else { return false }
+        return jobs.contains { job in
+            guard job.status == .pending else { return false }
+            let resolved = job.languageRaw.flatMap(SpeechLanguage.init(rawValue:)) ?? fallbackLanguage
+            return isCached(resolved)
+        }
+    }
+
     func markRunning(_ id: UUID) {
         guard let idx = jobs.firstIndex(where: { $0.id == id }) else { return }
         jobs[idx].status = .running

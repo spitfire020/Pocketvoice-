@@ -315,6 +315,7 @@ struct AboutView: View {
         }
         iCloudSyncing = true
         defer { iCloudSyncing = false }
+        appState.libraryStore.flushPendingSave()
         let hasClips = !appState.libraryStore.clips.isEmpty
         let hasCollections = !appState.libraryStore.collections.isEmpty
         let hasVoices = !appState.voiceStore.clonedVoices.isEmpty
@@ -364,9 +365,10 @@ struct AboutView: View {
                         }
                     }
                 }
-                // External book chapters, per-chapter audio, and lazy-OCR source PDFs.
+                // External book chapters, per-chapter audio, lazy-OCR source PDFs, texts, and covers.
                 copied += try ICloudBookSync.backupBooks(from: libraryDir, to: remote)
                 copied += try ICloudBookSync.backupTexts(from: libraryDir, to: remote)
+                copied += try ICloudBookSync.backupCovers(from: libraryDir, to: remote)
                 return .success(copied)
             } catch {
                 return .failure(error)
@@ -405,16 +407,8 @@ struct AboutView: View {
             ]
             do {
                 var restored = 0
-                for item in files {
-                    let src = remote.appendingPathComponent(item.remoteName)
-                    guard fm.fileExists(atPath: src.path), !fm.fileExists(atPath: item.local.path) else {
-                        continue
-                    }
-                    try fm.createDirectory(at: item.local.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    let data = try Data(contentsOf: src)
-                    try data.write(to: item.local, options: .atomic)
-                    restored += 1
-                }
+                // Restore audio, voice files, books, external texts, and covers BEFORE metadata JSONs
+                // so an interrupted restore never leaves clips.json referencing missing sidecars.
                 let folders: [(name: String, dest: URL)] = [
                     ("LibraryAudio", libraryDir),
                     ("VoiceFiles", voicesDir),
@@ -433,6 +427,17 @@ struct AboutView: View {
                 }
                 restored += try ICloudBookSync.restoreBooks(from: remote, to: libraryDir)
                 restored += try ICloudBookSync.restoreTexts(from: remote, to: libraryDir)
+                restored += try ICloudBookSync.restoreCovers(from: remote, to: libraryDir)
+                for item in files {
+                    let src = remote.appendingPathComponent(item.remoteName)
+                    guard fm.fileExists(atPath: src.path), !fm.fileExists(atPath: item.local.path) else {
+                        continue
+                    }
+                    try fm.createDirectory(at: item.local.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    let data = try Data(contentsOf: src)
+                    try data.write(to: item.local, options: .atomic)
+                    restored += 1
+                }
                 return .success(restored)
             } catch {
                 return .failure(error)

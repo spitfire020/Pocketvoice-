@@ -237,13 +237,16 @@ struct NowPlayingWidgetView: View {
         .frame(height: 4)
     }
 
+    @ViewBuilder
     private func quickLink(_ title: String, url: String, icon: String, accent: Color) -> some View {
-        Link(destination: URL(string: url)!) {
-            Label(title, systemImage: icon)
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(inkPrimary)
-                .frame(maxWidth: .infinity, minHeight: 36)
-                .background(cardSurface, in: Capsule())
+        if let dest = URL(string: url) {
+            Link(destination: dest) {
+                Label(title, systemImage: icon)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(inkPrimary)
+                    .frame(maxWidth: .infinity, minHeight: 36)
+                    .background(cardSurface, in: Capsule())
+            }
         }
     }
 }

@@ -257,4 +257,107 @@ final class AuditImprovementsTests: XCTestCase {
             XCTAssertEqual(decoded, kind)
         }
     }
+
+    // MARK: - 8. Audit review fixes regression tests
+
+    @MainActor
+    func testUnreadableExternalTextSidecarIsPreservedAcrossSave() throws {
+        let dir = try makeTempDir(prefix: "MissingSidecar")
+        let longBody = String(repeating: "Preserved sentence text. ", count: 120)
+        let clipID: UUID
+        do {
+            let store = LibraryStore(libraryRoot: dir)
+            let added = try XCTUnwrap(store.addOrFindText(text: longBody, voice: PresetVoices.defaultVoice, sourceTitle: "Long Article"))
+            clipID = added.clip.id
+            store.flushPendingSave()
+        }
+
+        let sidecar = AppDirectories.clipTextURL(for: clipID, under: dir)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sidecar.path))
+
+        // Simulate missing sidecar during load (e.g. partial restore or transient I/O error).
+        try FileManager.default.removeItem(at: sidecar)
+        let degradedStore = LibraryStore(libraryRoot: dir)
+        let degradedClip = try XCTUnwrap(degradedStore.clip(withID: clipID))
+        XCTAssertTrue(degradedClip.hasExternalText)
+        // Trigger a save while the sidecar is unreadable.
+        degradedStore.rename(degradedClip, to: "Renamed Long Article")
+        degradedStore.flushPendingSave()
+
+        let clipsData = try Data(contentsOf: dir.appendingPathComponent("clips.json"))
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let persisted = try decoder.decode([LibraryClip].self, from: clipsData)
+        let persistedClip = try XCTUnwrap(persisted.first { $0.id == clipID })
+        XCTAssertTrue(persistedClip.hasExternalText)
+
+        // Restore the sidecar later and confirm full text recovers intact.
+        try Data(longBody.trimmingCharacters(in: .whitespacesAndNewlines).utf8).write(to: sidecar, options: .atomic)
+        let recoveredStore = LibraryStore(libraryRoot: dir)
+        let recoveredClip = try XCTUnwrap(recoveredStore.clip(withID: clipID))
+        XCTAssertEqual(recoveredClip.title, "Renamed Long Article")
+        XCTAssertEqual(recoveredClip.text, longBody.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    @MainActor
+    func testDeleteDownloadForBookRemovesAudioAndPreservesText() throws {
+        let dir = try makeTempDir(prefix: "BookDeleteDL")
+        let store = LibraryStore(libraryRoot: dir)
+        let (book, _) = try store.addBook(
+            title: "Audio Book",
+            sourceKind: .epub,
+            chapters: [
+                ImportedChapter(title: "Ch 1", text: "Chapter one survives deleteDownload."),
+                ImportedChapter(title: "Ch 2", text: "Chapter two survives deleteDownload.")
+            ],
+            voice: PresetVoices.defaultVoice
+        )
+        let dummyWAV = dir.appendingPathComponent("dummy.wav")
+        try Data(repeating: 0x11, count: 1024).write(to: dummyWAV)
+        _ = try store.saveChapterAudio(wavFileURL: dummyWAV, clipID: book.id, chapterIndex: 0)
+        XCTAssertNotNil(store.savedChapterAudioURL(clipID: book.id, chapterIndex: 0))
+        XCTAssertGreaterThan(store.downloadedBytes, 0)
+
+        store.deleteDownload(book)
+        XCTAssertNil(store.savedChapterAudioURL(clipID: book.id, chapterIndex: 0))
+        XCTAssertEqual(store.downloadedBytes, 0)
+        XCTAssertEqual(try store.chapterText(clipID: book.id, chapterIndex: 0), "Chapter one survives deleteDownload.")
+        XCTAssertEqual(try store.chapterText(clipID: book.id, chapterIndex: 1), "Chapter two survives deleteDownload.")
+    }
+
+    @MainActor
+    func testOfflineQueueBackoffAndCachedLanguageCheck() throws {
+        let dir = try makeTempDir(prefix: "QueueHelpers")
+        let queue = OfflineGenerationQueue(queueURL: dir.appendingPathComponent("generation-queue.json"))
+        let clipID = UUID()
+        queue.enqueue(clipID: clipID, chapterIndex: nil, title: "French Article", voice: PresetVoices.defaultVoice, languageRaw: SpeechLanguage.french.rawValue)
+
+        XCTAssertNil(queue.nextBackoffDate())
+        XCTAssertTrue(queue.hasPendingJobWithCachedLanguage({ $0 == .french }, fallbackLanguage: .english))
+        XCTAssertFalse(queue.hasPendingJobWithCachedLanguage({ $0 == .english }, fallbackLanguage: .english))
+
+        let job = try XCTUnwrap(queue.nextPendingJob())
+        queue.markRunning(job.id)
+        queue.markFailedOrRetry(job.id, error: "Temporary", retryable: true, backoffSeconds: 30)
+        XCTAssertNil(queue.nextPendingJob(respectBackoff: true))
+        let wakeup = try XCTUnwrap(queue.nextBackoffDate())
+        XCTAssertGreaterThan(wakeup.timeIntervalSinceNow, 15)
+    }
+
+    func testICloudCoversBackupAndRestoreRoundTrip() throws {
+        let localLib = try makeTempDir(prefix: "ICloudCoverLocal")
+        let remoteSync = try makeTempDir(prefix: "ICloudCoverRemote")
+        let coversDir = localLib.appendingPathComponent("covers", isDirectory: true)
+        try FileManager.default.createDirectory(at: coversDir, withIntermediateDirectories: true)
+        let coverFile = coversDir.appendingPathComponent("cover-1.jpg")
+        let payload = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x01, 0x02, 0x03])
+        try payload.write(to: coverFile)
+
+        XCTAssertEqual(try ICloudBookSync.backupCovers(from: localLib, to: remoteSync), 1)
+        try FileManager.default.removeItem(at: coversDir)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: coverFile.path))
+
+        XCTAssertEqual(try ICloudBookSync.restoreCovers(from: remoteSync, to: localLib), 1)
+        XCTAssertEqual(try Data(contentsOf: coverFile), payload)
+    }
 }

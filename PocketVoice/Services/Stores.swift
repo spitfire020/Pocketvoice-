@@ -263,6 +263,7 @@ final class LibraryStore {
     @ObservationIgnored private var fileSizes: [UUID: Int64] = [:]
     @ObservationIgnored private var bookAudioBytes: [UUID: Int64] = [:]
     @ObservationIgnored private var loadFailed = false
+    @ObservationIgnored private var unreadableExternalTextIDs: Set<UUID> = []
     @ObservationIgnored private var lastChapterProgressSaveAt: [UUID: Date] = [:]
     @ObservationIgnored private let libraryRoot: URL
     @ObservationIgnored private let saveQueue = DispatchQueue(label: "com.pocketvoice.library-store.save", qos: .utility)
@@ -1167,6 +1168,7 @@ final class LibraryStore {
         clips.removeAll { $0.id == clip.id }
         fileSizes.removeValue(forKey: clip.id)
         bookAudioBytes.removeValue(forKey: clip.id)
+        unreadableExternalTextIDs.remove(clip.id)
         lastChapterProgressSaveAt.removeValue(forKey: clip.id)
         recomputeDownloadedBytes()
         save()
@@ -1175,6 +1177,16 @@ final class LibraryStore {
     /// Deletes only the downloaded audio, keeping the clip (and its text)
     /// in the library so it can be regenerated for offline listening later.
     func deleteDownload(_ clip: LibraryClip) {
+        if clip.isBook {
+            try? FileManager.default.removeItem(
+                at: AppDirectories.bookAudioDirectory(for: clip.id, under: libraryRoot)
+            )
+            GenerationCheckpointStore().removeAll(clipID: clip.id)
+            LiveReaderDiskStore().removeAll(clipID: clip.id)
+            bookAudioBytes.removeValue(forKey: clip.id)
+            recomputeDownloadedBytes()
+            return
+        }
         try? FileManager.default.removeItem(at: url(for: clip))
         GenerationCheckpointStore().removeAll(clipID: clip.id)
         fileSizes.removeValue(forKey: clip.id)
@@ -1598,6 +1610,7 @@ final class LibraryStore {
             }
         }
         if ok {
+            unreadableExternalTextIDs.remove(clipID)
             GenerationCheckpointStore().removeAll(clipID: clipID)
             LiveReaderDiskStore().removeAll(clipID: clipID)
         }
@@ -1715,6 +1728,8 @@ final class LibraryStore {
                 if let textData = try? Data(contentsOf: sidecar),
                    let text = String(data: textData, encoding: .utf8) {
                     clip.text = text
+                } else {
+                    unreadableExternalTextIDs.insert(clip.id)
                 }
             } else if !clip.isBook && !clip.hasExternalText && clip.text.count > Self.externalTextThreshold {
                 if Self.writeVerifiedTextSidecar(clip.text, clipID: clip.id, libraryRoot: root) {
@@ -1745,7 +1760,11 @@ final class LibraryStore {
         }
     }
 
-    private nonisolated static func prepareClipsForPersistence(_ snapshot: [LibraryClip], libraryRoot: URL) -> [LibraryClip] {
+    private nonisolated static func prepareClipsForPersistence(
+        _ snapshot: [LibraryClip],
+        libraryRoot: URL,
+        protectedExternalIDs: Set<UUID> = []
+    ) -> [LibraryClip] {
         var prepared: [LibraryClip] = []
         prepared.reserveCapacity(snapshot.count)
         for var clip in snapshot {
@@ -1764,6 +1783,12 @@ final class LibraryStore {
                     clip.hasExternalText = false
                 }
             } else if clip.hasExternalText {
+                if clip.text.isEmpty && protectedExternalIDs.contains(clip.id) {
+                    // Sidecar failed to load (e.g. partial restore or transient I/O error):
+                    // preserve the pointer and leave any existing sidecar file untouched.
+                    prepared.append(clip)
+                    continue
+                }
                 clip.hasExternalText = false
                 try? FileManager.default.removeItem(at: sidecar)
             }
@@ -1806,9 +1831,10 @@ final class LibraryStore {
         let snapshot = clips
         let dest = metadataURL
         let root = libraryRoot
+        let protectedIDs = unreadableExternalTextIDs
         saveQueue.async {
             do {
-                let dto = Self.prepareClipsForPersistence(snapshot, libraryRoot: root)
+                let dto = Self.prepareClipsForPersistence(snapshot, libraryRoot: root, protectedExternalIDs: protectedIDs)
                 try ResilientJSONStore.save(dto, to: dest)
             } catch {
                 Task { @MainActor [weak self] in
@@ -1833,10 +1859,11 @@ final class LibraryStore {
         let snapshot = clips
         let dest = metadataURL
         let root = libraryRoot
+        let protectedIDs = unreadableExternalTextIDs
         var saveError: Error?
         saveQueue.sync {
             do {
-                let dto = Self.prepareClipsForPersistence(snapshot, libraryRoot: root)
+                let dto = Self.prepareClipsForPersistence(snapshot, libraryRoot: root, protectedExternalIDs: protectedIDs)
                 try ResilientJSONStore.save(dto, to: dest)
             } catch {
                 saveError = error
@@ -2097,6 +2124,7 @@ enum DocumentNavigation {
 enum ICloudBookSync {
     static let remoteBooksFolderName = "LibraryBooks"
     static let remoteTextsFolderName = "LibraryTexts"
+    static let remoteCoversFolderName = "LibraryCovers"
 
     @discardableResult
     nonisolated static func backupBooks(from libraryDir: URL, to remoteSyncDir: URL) throws -> Int {
@@ -2123,6 +2151,20 @@ enum ICloudBookSync {
     nonisolated static func restoreTexts(from remoteSyncDir: URL, to libraryDir: URL) throws -> Int {
         let sourceRoot = remoteSyncDir.appendingPathComponent(remoteTextsFolderName, isDirectory: true)
         let destRoot = libraryDir.appendingPathComponent("texts", isDirectory: true)
+        return try copyTree(from: sourceRoot, to: destRoot)
+    }
+
+    @discardableResult
+    nonisolated static func backupCovers(from libraryDir: URL, to remoteSyncDir: URL) throws -> Int {
+        let sourceRoot = libraryDir.appendingPathComponent("covers", isDirectory: true)
+        let destRoot = remoteSyncDir.appendingPathComponent(remoteCoversFolderName, isDirectory: true)
+        return try copyTree(from: sourceRoot, to: destRoot)
+    }
+
+    @discardableResult
+    nonisolated static func restoreCovers(from remoteSyncDir: URL, to libraryDir: URL) throws -> Int {
+        let sourceRoot = remoteSyncDir.appendingPathComponent(remoteCoversFolderName, isDirectory: true)
+        let destRoot = libraryDir.appendingPathComponent("covers", isDirectory: true)
         return try copyTree(from: sourceRoot, to: destRoot)
     }
 
