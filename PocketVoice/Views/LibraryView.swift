@@ -93,7 +93,7 @@ struct LibraryView: View {
         case .inProgress:
             clips = clips.filter(\.isClipInProgress)
         case .offline:
-            clips = clips.filter(\.isDownloaded)
+            clips = clips.filter { isClipOfflineReady($0) }
         case .finished:
             clips = clips.filter(\.isClipFinished)
         case .favourites: clips = clips.filter(\.isFavourite)
@@ -110,6 +110,57 @@ struct LibraryView: View {
         return clips
     }
 
+    private func isClipOfflineReady(_ clip: LibraryClip) -> Bool {
+        clip.isDownloaded || (clip.isBook && (appState.libraryStore.fileSize(of: clip) ?? 0) > 0)
+    }
+
+    private func missingChapterCount(for clip: LibraryClip) -> Int {
+        if clip.isBook {
+            return clip.chapters?.filter {
+                !$0.needsOCR && appState.libraryStore.savedChapterAudioURL(clipID: clip.id, chapterIndex: $0.index) == nil
+            }.count ?? 0
+        }
+        return clip.isDownloaded ? 0 : 1
+    }
+
+    private var undownloadedLibraryClips: [LibraryClip] {
+        appState.libraryStore.clips.filter { missingChapterCount(for: $0) > 0 }
+    }
+
+    private func enqueueOffline(_ clip: LibraryClip) {
+        errorMessage = nil
+        let result = appState.enqueueClipDownload(clip)
+        if let err = result.error {
+            errorMessage = err
+        } else if result.added > 0 {
+            if clip.isBook {
+                noticeMessage = "Queued \(result.added) chapter\(result.added == 1 ? "" : "s") of “\(clip.displayTitle)” for offline audio."
+            } else {
+                noticeMessage = "Queued “\(clip.displayTitle)” for offline audio."
+            }
+        } else {
+            noticeMessage = "Already queued or downloaded for offline listening."
+        }
+    }
+
+    private func enqueueAllOffline() {
+        errorMessage = nil
+        var totalAdded = 0
+        for clip in undownloadedLibraryClips {
+            let result = appState.enqueueClipDownload(clip)
+            if let err = result.error {
+                errorMessage = err
+                break
+            }
+            totalAdded += result.added
+        }
+        if totalAdded > 0 {
+            noticeMessage = "Queued \(totalAdded) item\(totalAdded == 1 ? "" : "s") for offline audio."
+        } else if errorMessage == nil {
+            noticeMessage = "All items are already queued or ready offline."
+        }
+    }
+
     /// Resumable clips surfaced first so continuing is one tap.
     private var continueClips: [LibraryClip] {
         guard filter == .all, searchText.isEmpty else { return [] }
@@ -117,7 +168,7 @@ struct LibraryView: View {
     }
 
     private var downloadedCount: Int {
-        appState.libraryStore.clips.filter(\.isDownloaded).count
+        appState.libraryStore.clips.filter { isClipOfflineReady($0) }.count
     }
 
     private var libraryMenu: some View {
@@ -190,6 +241,20 @@ struct LibraryView: View {
                     }
                 }
             }
+            Section("Offline generation") {
+                Button {
+                    filter = .offline
+                } label: {
+                    Label("View offline & downloads", systemImage: "arrow.down.circle")
+                }
+                if !undownloadedLibraryClips.isEmpty {
+                    Button {
+                        enqueueAllOffline()
+                    } label: {
+                        Label("Generate all offline (\(undownloadedLibraryClips.count))", systemImage: "arrow.down.circle.fill")
+                    }
+                }
+            }
             Picker("Sort by", selection: $sortOrder) {
                 ForEach(SortOrder.allCases, id: \.self) { option in
                     Text(option.rawValue).tag(option)
@@ -203,14 +268,18 @@ struct LibraryView: View {
                           systemImage: showAllClips ? "books.vertical" : "list.bullet")
                 }
             }
+            Divider()
+            Button {
+                appState.presentSettings = true
+            } label: {
+                Label("Settings…", systemImage: "gearshape")
+            }
         } label: {
             Image(systemName: "slider.horizontal.3")
-                .font(.body.weight(.semibold))
+                .font(.system(size: 19, weight: .medium))
                 .foregroundStyle(selectedCollectionID != nil ? Theme.accentText : Theme.textPrimary)
-                .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
-                .background(selectedCollectionID != nil ? Theme.accentColor.opacity(0.14) : Theme.surfaceColor, in: Circle())
-                .overlay(Circle().strokeBorder(selectedCollectionID != nil ? Theme.accentColor.opacity(0.5) : Theme.hairline, lineWidth: 0.75))
-                .contentShape(Circle())
+                .frame(width: 40, height: Theme.minTouchTarget)
+                .contentShape(Rectangle())
         }
         .accessibilityLabel("Collections, sort, and view options")
     }
@@ -241,7 +310,7 @@ struct LibraryView: View {
                 AppBackground()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
-                        HStack(alignment: .center, spacing: 8) {
+                        HStack(alignment: .center, spacing: 6) {
                             Text("Library")
                                 .font(.system(size: 36, weight: .semibold, design: .serif))
                                 .foregroundStyle(Theme.textPrimary)
@@ -253,17 +322,14 @@ struct LibraryView: View {
                                 }
                             } label: {
                                 Image(systemName: (showSearchField || !searchText.isEmpty) ? "xmark" : "magnifyingglass")
-                                    .font(.body.weight(.semibold))
+                                    .font(.system(size: 19, weight: .medium))
                                     .foregroundStyle(Theme.textPrimary)
-                                    .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
-                                    .background(Theme.surfaceColor, in: Circle())
-                                    .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
-                                    .contentShape(Circle())
+                                    .frame(width: 40, height: Theme.minTouchTarget)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(PressableButtonStyle())
                             .accessibilityLabel(showSearchField ? "Close search" : "Search library")
                             libraryMenu
-                            SettingsGearButton { appState.presentSettings = true }
                         }
 
                         if showSearchField || !searchText.isEmpty {
@@ -358,7 +424,9 @@ struct LibraryView: View {
                             ErrorBanner(message: errorMessage)
                         }
 
-                        if visibleClips.isEmpty {
+                        if filter == .offline && searchText.isEmpty && selectedCollectionID == nil {
+                            offlineStudioSection(accent: accent)
+                        } else if visibleClips.isEmpty {
                             if filter != .all || !searchText.isEmpty || selectedCollectionID != nil {
                                 EmptyStateView(
                                     systemImage: !searchText.isEmpty ? "magnifyingglass" : (filter == .favourites ? "heart" : "books.vertical"),
@@ -562,7 +630,7 @@ struct LibraryView: View {
 
     private var filterChips: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 ForEach(Filter.allCases, id: \.self) { option in
                     let selected = filter == option
                     Button {
@@ -574,15 +642,19 @@ struct LibraryView: View {
                                     .font(.caption.weight(.bold))
                             } else {
                                 Text(option.rawValue)
-                                    .font(.caption.weight(.semibold))
+                                    .font(.subheadline.weight(selected ? .semibold : .regular))
                             }
                         }
-                        .foregroundStyle(selected ? Theme.backgroundColor : Theme.textPrimary)
-                        .padding(.horizontal, 14)
+                        .foregroundStyle(selected ? Theme.backgroundColor : Theme.textSecondary)
+                        .padding(.horizontal, selected ? 16 : 12)
+                        .frame(minHeight: 36)
+                        .background {
+                            if selected {
+                                Capsule().fill(Theme.textPrimary)
+                            }
+                        }
                         .frame(minHeight: Theme.minTouchTarget)
-                        .background(selected ? Theme.textPrimary : Theme.elevatedColor,
-                                    in: Capsule())
-                        .contentShape(Capsule())
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(PressableButtonStyle())
                     .accessibilityLabel(option.rawValue)
@@ -1286,6 +1358,198 @@ struct LibraryView: View {
         }
     }
 
+    @ViewBuilder
+    private func offlineStudioSection(accent: Color) -> some View {
+        let ready = visibleClips
+        let pending = undownloadedLibraryClips
+        if ready.isEmpty && pending.isEmpty {
+            EmptyStateView(
+                systemImage: "arrow.down.circle",
+                title: emptyTitle,
+                message: emptyMessage,
+                actionTitle: "Show all clips"
+            ) {
+                filter = .all
+            }
+            .padding(.vertical, 28)
+        } else {
+            VStack(alignment: .leading, spacing: 18) {
+                if !ready.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("READY OFFLINE · \(ready.count)")
+                            .font(.caption2.weight(.bold)).tracking(1.3)
+                            .foregroundStyle(Theme.textSecondary)
+                        Card(style: .standard, padding: 6) {
+                            VStack(spacing: 0) {
+                                ForEach(Array(ready.enumerated()), id: \.element.id) { index, clip in
+                                    offlineStudioRow(clip: clip, isReady: true, accent: accent)
+                                    if index < ready.count - 1 {
+                                        Divider().overlay(Theme.hairline).padding(.leading, 56)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !pending.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(alignment: .center) {
+                            Text("READY TO GENERATE")
+                                .font(.caption2.weight(.bold)).tracking(1.3)
+                                .foregroundStyle(Theme.textSecondary)
+                            Spacer()
+                            Button {
+                                enqueueAllOffline()
+                            } label: {
+                                Text("Generate all (\(pending.count))")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(Color.white)
+                                    .padding(.horizontal, 12)
+                                    .frame(minHeight: 30)
+                                    .background(Theme.accentColor, in: Capsule())
+                            }
+                            .buttonStyle(PressableButtonStyle())
+                            .accessibilityLabel("Generate offline audio for all \(pending.count) items")
+                        }
+                        Card(style: .standard, padding: 6) {
+                            VStack(spacing: 0) {
+                                ForEach(Array(pending.enumerated()), id: \.element.id) { index, clip in
+                                    offlineStudioRow(clip: clip, isReady: false, accent: accent)
+                                    if index < pending.count - 1 {
+                                        Divider().overlay(Theme.hairline).padding(.leading, 56)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func offlineStudioRow(clip: LibraryClip, isReady: Bool, accent: Color) -> some View {
+        let missing = missingChapterCount(for: clip)
+        let isDownloading = downloadProgress?.clipID == clip.id
+        let isQueued = appState.offlineQueue.hasActiveJob(forClipID: clip.id)
+        let subtitle: String = {
+            if isReady {
+                let bytes = appState.libraryStore.fileSize(of: clip) ?? 0
+                let sizeStr = bytes > 0 ? PocketFormatters.bytes(bytes) : "Saved"
+                return clip.isBook
+                    ? (missing > 0 ? "\(sizeStr) · \(missing) ch left" : "\(sizeStr) · All chapters")
+                    : "\(sizeStr) · Offline"
+            }
+            let chars = clip.isBook
+                ? (clip.chapters?.filter { !$0.needsOCR && appState.libraryStore.savedChapterAudioURL(clipID: clip.id, chapterIndex: $0.index) == nil }.reduce(0) { $0 + max(0, $1.characterCount) } ?? 0)
+                : clip.text.count
+            let estMB = max(1, Int((Double(GenerationStorage.estimatedRequiredBytes(characterCount: chars)) / 1_000_000.0).rounded()))
+            return clip.isBook ? "~\(estMB) MB · \(missing) ch left" : "~\(estMB) MB · \(CoverArt.readingTimeLabel(characterCount: chars))"
+        }()
+        return HStack(spacing: 12) {
+            Button { openClip(clip) } label: {
+                HStack(spacing: 12) {
+                    BookCoverArtwork(
+                        title: clip.displayTitle,
+                        width: 34,
+                        height: clip.isBook ? 44 : 34,
+                        cornerRadius: clip.isBook ? 6 : 9,
+                        image: CoverArt.image(for: clip),
+                        coverStyle: clip.isBook ? .cloth : .monogram
+                    )
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(clip.displayTitle)
+                            .font(.system(.subheadline, design: .serif).weight(.semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                            .lineLimit(1)
+                        Text(isDownloading ? (downloadStatusText(for: clip) ?? "Generating…") : subtitle)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(isDownloading ? Theme.accentText : Theme.textSecondary)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isDownloading || isQueued {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(accent)
+                    .frame(width: 40, height: 34)
+            } else if isReady && missing == 0 {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.body)
+                    .foregroundStyle(Theme.success(for: colorScheme))
+                    .frame(width: 34, height: 34)
+                    .accessibilityLabel("Ready offline")
+            } else {
+                Button {
+                    enqueueOffline(clip)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.down")
+                            .font(.caption2.weight(.bold))
+                        Text("Generate")
+                            .font(.caption2.weight(.bold))
+                    }
+                    .foregroundStyle(Theme.accentText)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 32)
+                    .background(Theme.accentColor.opacity(0.13), in: Capsule())
+                }
+                .buttonStyle(PressableButtonStyle())
+                .accessibilityLabel("Generate offline audio for \(clip.displayTitle)")
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 8)
+    }
+
+    @ViewBuilder
+    private func bookOfflineBadge(for clip: LibraryClip) -> some View {
+        let missing = missingChapterCount(for: clip)
+        if downloadProgress?.clipID == clip.id {
+            Text("\(downloadProgress?.percent ?? 0)%")
+                .font(.caption2.weight(.bold).monospacedDigit())
+                .foregroundStyle(Color.white)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(Theme.accentColor.opacity(0.95), in: Capsule())
+                .padding(6)
+        } else if appState.offlineQueue.hasActiveJob(forClipID: clip.id) {
+            ZStack {
+                Circle().fill(Color.black.opacity(0.42)).frame(width: 22, height: 22)
+                ProgressView().controlSize(.mini).tint(Color.white)
+            }
+            .padding(6)
+        } else if missing > 0 {
+            Button {
+                enqueueOffline(clip)
+            } label: {
+                Image(systemName: "arrow.down")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(Color.white.opacity(0.95))
+                    .frame(width: 22, height: 22)
+                    .background(Color.black.opacity(0.36), in: Circle())
+                    .overlay(Circle().strokeBorder(Color.white.opacity(0.30), lineWidth: 0.6))
+                    .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget, alignment: .topTrailing)
+                    .padding(6)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Generate offline audio for \(clip.displayTitle)")
+        } else if isClipOfflineReady(clip) {
+            Image(systemName: "checkmark")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(Color.white)
+                .frame(width: 22, height: 22)
+                .background(Theme.success(for: colorScheme), in: Circle())
+                .padding(6)
+                .accessibilityLabel("Ready offline")
+        }
+    }
+
     private func editorialBooksGrid(_ books: [LibraryClip]) -> some View {
         let columns = [
             GridItem(.adaptive(minimum: horizontalSizeClass == .regular ? 140 : 104), spacing: 14)
@@ -1300,128 +1564,51 @@ struct LibraryView: View {
                     let shortDur = clip.durationSeconds.flatMap { d in
                         d >= 60 ? "\(Int((d / 60).rounded()))m" : (d > 0 ? "\(Int(d.rounded()))s" : nil)
                     } ?? (clip.isDownloaded ? "Audio" : "Read")
-                    Button { openClip(clip) } label: {
-                        VStack(alignment: .leading, spacing: 6) {
-                            GeometryReader { geo in
-                                ZStack(alignment: .topTrailing) {
+                    ZStack(alignment: .topTrailing) {
+                        Button { openClip(clip) } label: {
+                            VStack(alignment: .leading, spacing: 6) {
+                                GeometryReader { geo in
                                     BookCoverArtwork(
                                         title: clip.displayTitle,
-                                        badge: clip.bookSourceKind?.rawValue.uppercased() ?? "BOOK",
+                                        badge: nil,
                                         width: geo.size.width,
                                         height: 152,
                                         cornerRadius: 8,
                                         progress: frac > 0.01 ? frac : nil,
-                                        image: CoverArt.image(for: clip)
+                                        image: CoverArt.image(for: clip),
+                                        author: clip.author,
+                                        coverStyle: .cloth
                                     )
                                     .shadow(
                                         color: .black.opacity(colorScheme == .dark ? 0.45 : 0.16),
                                         radius: 8, x: 0, y: 6
                                     )
-                                    if downloadProgress?.clipID == clip.id {
-                                        Text("\(downloadProgress?.percent ?? 0)%")
-                                            .font(.caption2.weight(.bold).monospacedDigit())
-                                            .foregroundStyle(Theme.onCover)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 3)
-                                            .background(Color.black.opacity(0.5), in: Capsule())
-                                            .padding(6)
-                                    } else if clip.isDownloaded || (appState.libraryStore.fileSize(of: clip) ?? 0) > 0 {
-                                        Image(systemName: "arrow.down.circle.fill")
-                                            .font(.caption.weight(.bold))
-                                            .foregroundStyle(.white.opacity(0.92), Color.black.opacity(0.45))
-                                            .padding(6)
+                                }
+                                .frame(height: 152)
+                                HStack(spacing: 4) {
+                                    if clip.isFavourite {
+                                        Image(systemName: "heart.fill")
+                                            .font(.caption2.weight(.bold))
+                                            .foregroundStyle(Theme.accentText)
                                     }
+                                    Text(clip.displayTitle)
+                                        .font(.system(.caption, design: .serif).weight(.semibold))
+                                        .foregroundStyle(Theme.textPrimary)
+                                        .lineLimit(2)
                                 }
+                                Text(downloadProgress?.clipID == clip.id
+                                     ? (downloadStatusText(for: clip) ?? "Downloading…")
+                                     : (clip.author.flatMap { $0.isEmpty ? nil : $0 } ?? shortDur))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(Theme.textSecondary)
+                                    .lineLimit(1)
                             }
-                            .frame(height: 152)
-                            HStack(spacing: 4) {
-                                if clip.isFavourite {
-                                    Image(systemName: "heart.fill")
-                                        .font(.caption2.weight(.bold))
-                                        .foregroundStyle(Theme.accentText)
-                                }
-                                Text(clip.displayTitle)
-                                    .font(.system(.caption, design: .serif).weight(.semibold))
-                                    .foregroundStyle(Theme.textPrimary)
-                                    .lineLimit(2)
-                            }
-                            Text(downloadProgress?.clipID == clip.id
-                                 ? (downloadStatusText(for: clip) ?? "Downloading…")
-                                 : (clip.author.flatMap { $0.isEmpty ? nil : $0 } ?? shortDur))
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(Theme.textSecondary)
-                                .lineLimit(1)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(PressableButtonStyle())
-                    .accessibilityLabel("\(clip.displayTitle), \(clipMeta(clip))\(clip.isDownloaded ? "" : ", not downloaded")")
-                    .accessibilityHint("Opens in the reader")
-                    .contextMenu {
-                        clipMenuContent(
-                            clip: clip,
-                            url: appState.libraryStore.url(for: clip),
-                            isBusy: isBusy(clip),
-                            isConverting: appState.libraryStore.convertingIDs.contains(clip.id)
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    private func editorialBooksShelf(_ books: [LibraryClip], showHeader: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if showHeader {
-                HStack {
-                    Text("BOOKS")
-                        .font(.caption2.weight(.bold)).tracking(1.3)
-                        .foregroundStyle(Theme.textSecondary)
-                    Spacer()
-                    if books.count > 3 {
-                        Button("See all") { filter = .books }
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Theme.textSecondary)
-                    }
-                }
-            }
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .bottom, spacing: 14) {
-                    ForEach(books) { clip in
-                        let frac = fraction(of: clip)
-                        Button { openClip(clip) } label: {
-                            ZStack(alignment: .topTrailing) {
-                                BookCoverArtwork(
-                                    title: clip.displayTitle,
-                                    badge: clip.bookSourceKind?.rawValue.uppercased() ?? "BOOK",
-                                    width: 106,
-                                    height: 152,
-                                    cornerRadius: 8,
-                                    progress: frac > 0.01 ? frac : nil,
-                                    image: CoverArt.image(for: clip)
-                                )
-                                .shadow(
-                                    color: .black.opacity(colorScheme == .dark ? 0.50 : 0.20),
-                                    radius: 10, x: 0, y: 8
-                                )
-                                if downloadProgress?.clipID == clip.id {
-                                    Text("\(downloadProgress?.percent ?? 0)%")
-                                        .font(.caption2.weight(.bold).monospacedDigit())
-                                        .foregroundStyle(Theme.onCover)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 3)
-                                        .background(Color.black.opacity(0.5), in: Capsule())
-                                        .padding(6)
-                                } else if clip.isDownloaded || (appState.libraryStore.fileSize(of: clip) ?? 0) > 0 {
-                                    Image(systemName: "arrow.down.circle.fill")
-                                        .font(.caption.weight(.bold))
-                                        .foregroundStyle(.white.opacity(0.92), Color.black.opacity(0.45))
-                                        .padding(6)
-                                }
-                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(PressableButtonStyle())
+                        .accessibilityLabel("\(clip.displayTitle), \(clipMeta(clip))\(isClipOfflineReady(clip) ? ", offline ready" : ", not downloaded")")
+                        .accessibilityHint("Opens in the reader")
                         .contextMenu {
                             clipMenuContent(
                                 clip: clip,
@@ -1430,25 +1617,109 @@ struct LibraryView: View {
                                 isConverting: appState.libraryStore.convertingIDs.contains(clip.id)
                             )
                         }
-                        .accessibilityLabel(clip.displayTitle)
+
+                        bookOfflineBadge(for: clip)
                     }
                 }
-                .padding(.bottom, 10)
             }
-            // Subtle tactile bookshelf ledge beneath the hardcover spines
-            RoundedRectangle(cornerRadius: 3, style: .continuous)
-                .fill(
-                    LinearGradient(
-                        colors: [
-                            Theme.elevatedColor,
-                            colorScheme == .dark ? Color.black.opacity(0.45) : Color.black.opacity(0.08)
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
+        }
+    }
+
+    private func editorialBooksShelf(_ books: [LibraryClip], showHeader: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if showHeader {
+                HStack {
+                    Text("BOOKS")
+                        .font(.caption2.weight(.bold)).tracking(1.3)
+                        .foregroundStyle(Theme.textSecondary)
+                    Spacer()
+                    Button("See all") { filter = .books }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Theme.textSecondary)
+                }
+            }
+            VStack(spacing: 0) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(alignment: .bottom, spacing: 14) {
+                        ForEach(books) { clip in
+                            let frac = fraction(of: clip)
+                            ZStack(alignment: .topTrailing) {
+                                Button { openClip(clip) } label: {
+                                    BookCoverArtwork(
+                                        title: clip.displayTitle,
+                                        badge: nil,
+                                        durationLabel: nil,
+                                        width: 106,
+                                        height: 152,
+                                        cornerRadius: 6,
+                                        progress: frac > 0.01 ? frac : nil,
+                                        image: CoverArt.image(for: clip),
+                                        author: clip.author,
+                                        coverStyle: .cloth
+                                    )
+                                    .shadow(
+                                        color: .black.opacity(colorScheme == .dark ? 0.55 : 0.22),
+                                        radius: 8, x: 0, y: 4
+                                    )
+                                }
+                                .buttonStyle(PressableButtonStyle())
+                                .contextMenu {
+                                    clipMenuContent(
+                                        clip: clip,
+                                        url: appState.libraryStore.url(for: clip),
+                                        isBusy: isBusy(clip),
+                                        isConverting: appState.libraryStore.convertingIDs.contains(clip.id)
+                                    )
+                                }
+                                .accessibilityLabel(clip.displayTitle)
+
+                                bookOfflineBadge(for: clip)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 6)
+                }
+                // Tactile 3D bookshelf top plane + front lip matching Mockup 2
+                VStack(spacing: 0) {
+                    bookshelfTopPlane
+                        .frame(height: 11)
+                    Rectangle()
+                        .fill(
+                            LinearGradient(
+                                colors: colorScheme == .dark
+                                    ? [Color(red: 0.20, green: 0.18, blue: 0.15), Color(red: 0.13, green: 0.11, blue: 0.09)]
+                                    : [Color(red: 0.91, green: 0.89, blue: 0.85), Color(red: 0.84, green: 0.81, blue: 0.76)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                        .frame(height: 7)
+                }
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.36 : 0.10), radius: 7, x: 0, y: 5)
+            }
+        }
+    }
+
+    private var bookshelfTopPlane: some View {
+        GeometryReader { geo in
+            Path { path in
+                let w = geo.size.width
+                let h = geo.size.height
+                path.move(to: CGPoint(x: 8, y: 0))
+                path.addLine(to: CGPoint(x: w - 8, y: 0))
+                path.addLine(to: CGPoint(x: w, y: h))
+                path.addLine(to: CGPoint(x: 0, y: h))
+                path.closeSubpath()
+            }
+            .fill(
+                LinearGradient(
+                    colors: colorScheme == .dark
+                        ? [Color(red: 0.26, green: 0.23, blue: 0.20), Color(red: 0.18, green: 0.16, blue: 0.13)]
+                        : [Color(red: 0.96, green: 0.94, blue: 0.90), Color(red: 0.91, green: 0.88, blue: 0.84)],
+                    startPoint: .top,
+                    endPoint: .bottom
                 )
-                .frame(height: 8)
-                .shadow(color: .black.opacity(colorScheme == .dark ? 0.30 : 0.06), radius: 6, x: 0, y: 4)
+            )
         }
     }
 
@@ -1459,7 +1730,11 @@ struct LibraryView: View {
                     .font(.caption2.weight(.bold)).tracking(1.3)
                     .foregroundStyle(Theme.textSecondary)
                 Spacer()
-                if downloadedVisibleClips.count > 1 {
+                if filter != .articles {
+                    Button("See all") { filter = .articles }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Theme.textSecondary)
+                } else if downloadedVisibleClips.count > 1 {
                     Button("Play all") { playAll(downloadedVisibleClips) }
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(accent)
@@ -1492,7 +1767,7 @@ struct LibraryView: View {
                             }
                     }
                     if index < items.count - 1 {
-                        Divider().overlay(Theme.hairline).padding(.leading, 56)
+                        Divider().overlay(Theme.hairline)
                     }
                 }
             }
@@ -1517,7 +1792,10 @@ struct LibraryView: View {
         let progressText: String? = clip.isCompleted
             ? "Completed"
             : (ringProgress > 0.02 ? "\(Int((ringProgress * 100).rounded()))%" : nil)
-        let meta = [sourceLabel, readOrDur, progressText].compactMap { $0 }.joined(separator: " · ")
+        let offlineTag: String? = clip.isDownloaded ? "Offline" : nil
+        let isDownloadingThis = downloadProgress?.clipID == clip.id
+        let isQueuedThis = appState.offlineQueue.hasActiveJob(forClipID: clip.id)
+        let meta = [sourceLabel, readOrDur, offlineTag, progressText].compactMap { $0 }.joined(separator: " · ")
 
         return HStack(spacing: 8) {
             Button {
@@ -1530,7 +1808,8 @@ struct LibraryView: View {
                         width: 44,
                         height: 44,
                         cornerRadius: 10,
-                        image: CoverArt.image(for: clip)
+                        image: CoverArt.image(for: clip),
+                        coverStyle: .monogram
                     )
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 4) {
@@ -1545,10 +1824,18 @@ struct LibraryView: View {
                                 .foregroundStyle(isPlayingThis ? Theme.accentText : Theme.textPrimary)
                                 .lineLimit(2)
                         }
-                        Text(meta)
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(Theme.textSecondary)
-                            .lineLimit(1)
+                        HStack(spacing: 4) {
+                            if clip.isDownloaded {
+                                Circle()
+                                    .fill(Theme.success(for: colorScheme))
+                                    .frame(width: 5.5, height: 5.5)
+                                    .accessibilityHidden(true)
+                            }
+                            Text(meta)
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(Theme.textSecondary)
+                                .lineLimit(1)
+                        }
                         if let downloadProgress, downloadProgress.clipID == clip.id {
                             ProgressView(value: min(1, max(0, downloadProgress.progress.fraction)), total: 1)
                                 .tint(accent)
@@ -1560,11 +1847,33 @@ struct LibraryView: View {
             }
             .buttonStyle(.plain)
 
+            if !clip.isBook && !clip.isDownloaded {
+                if isDownloadingThis || isQueuedThis {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(accent)
+                        .frame(width: 32, height: Theme.minTouchTarget)
+                        .accessibilityLabel("Generating offline audio for \(clip.displayTitle)")
+                } else {
+                    Button {
+                        enqueueOffline(clip)
+                    } label: {
+                        Image(systemName: "arrow.down.circle")
+                            .font(.system(size: 17, weight: .regular))
+                            .foregroundStyle(Theme.textSecondary.opacity(0.85))
+                            .frame(width: 32, height: Theme.minTouchTarget)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Generate offline audio for \(clip.displayTitle)")
+                }
+            }
+
             Button {
                 if clip.isBook || clip.isDownloaded || clip.durationSeconds == nil {
                     openClip(clip)
                 } else {
-                    Task { await regenerate(clip) }
+                    enqueueOffline(clip)
                 }
             } label: {
                 ZStack {
@@ -1575,7 +1884,7 @@ struct LibraryView: View {
                         Circle()
                             .trim(from: 0, to: CGFloat(min(1, max(0, ringProgress))))
                             .stroke(
-                                clip.isClipFinished ? Theme.success(for: colorScheme) : Theme.accentColor,
+                                clip.isClipFinished ? Theme.textSecondary : Theme.accentColor.opacity(0.85),
                                 style: StrokeStyle(lineWidth: 2, lineCap: .round)
                             )
                             .rotationEffect(.degrees(-90))
@@ -1585,16 +1894,16 @@ struct LibraryView: View {
                         ProgressView().controlSize(.mini).tint(accent)
                     } else if clip.isCompleted {
                         Image(systemName: "checkmark")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(Theme.success(for: colorScheme))
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(Theme.textSecondary)
                     } else {
                         Image(systemName: isPlayingThis ? "pause.fill" : "play.fill")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(isPlayingThis ? Theme.accentText : Theme.textPrimary)
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(isPlayingThis ? Theme.accentText : Theme.textSecondary)
                             .offset(x: isPlayingThis ? 0 : 1)
                     }
                 }
-                .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
+                .frame(width: 40, height: Theme.minTouchTarget)
                 .contentShape(Circle())
             }
             .buttonStyle(PressableButtonStyle())
@@ -1609,15 +1918,14 @@ struct LibraryView: View {
                 )
             } label: {
                 Image(systemName: "ellipsis")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Theme.textSecondary)
-                    .frame(width: 28, height: Theme.minTouchTarget)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.textSecondary.opacity(0.65))
+                    .frame(width: 26, height: Theme.minTouchTarget)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
             .accessibilityLabel("More actions for \(clip.displayTitle)")
         }
-        .padding(.vertical, 8)
+        .padding(.vertical, 10)
     }
 
     private var emptyTitle: String {
@@ -2035,16 +2343,17 @@ struct LibraryView: View {
             }
             .disabled(isBusy)
             Button {
-                Task { await regenerate(clip) }
+                enqueueOffline(clip)
             } label: {
+                let isQueuedOrBusy = regeneratingID == clip.id || downloadProgress?.clipID == clip.id || appState.offlineQueue.hasActiveJob(forClipID: clip.id)
                 Label(
-                    (regeneratingID == clip.id || downloadProgress?.clipID == clip.id)
-                        ? (downloadStatusText(for: clip) ?? "Downloading…")
-                        : "Download audio",
+                    isQueuedOrBusy
+                        ? (downloadStatusText(for: clip) ?? "Queued for offline…")
+                        : "Generate offline audio",
                     systemImage: "arrow.down.circle"
                 )
             }
-            .disabled(isBusy || regeneratingID != nil || downloadProgress != nil)
+            .disabled(isBusy)
         }
         let docID = ReaderBookmarkStore.documentID(for: clip)
         let savedBookmarks = bookmarkStore.bookmarks(for: docID)

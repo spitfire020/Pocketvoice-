@@ -30,7 +30,6 @@ struct VoicesView: View {
                                 .transition(.opacity)
                         } else {
                             cloneHeroBanner
-                            activeNarratorStrip
                             Text("NARRATORS")
                                 .font(.caption2.weight(.bold)).tracking(1.3)
                                 .foregroundStyle(Theme.textSecondary)
@@ -138,8 +137,7 @@ struct VoicesView: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(Theme.textPrimary)
                         .frame(width: 38, height: 38)
-                        .background(Theme.surfaceColor, in: Circle())
-                        .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                        .background(Theme.elevatedColor.opacity(0.75), in: Circle())
                 }
                 .buttonStyle(PressableButtonStyle())
                 .accessibilityLabel(showSearch ? "Close voice search" : "Search voices")
@@ -179,16 +177,20 @@ struct VoicesView: View {
                               systemImage: "slider.horizontal.3")
                     }
                 }
+                Divider()
+                Button {
+                    appState.presentSettings = true
+                } label: {
+                    Label("Settings…", systemImage: "gearshape")
+                }
             } label: {
                 Image(systemName: "ellipsis")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(compareMode ? Theme.accentText : Theme.textPrimary)
-                    .frame(width: 38, height: 38)
-                    .background(compareMode ? Theme.accentColor.opacity(0.14) : Theme.surfaceColor, in: Circle())
-                    .overlay(Circle().strokeBorder(compareMode ? Theme.accentColor.opacity(0.5) : Theme.hairline, lineWidth: 0.75))
+                    .frame(width: 32, height: 38)
+                    .contentShape(Rectangle())
             }
             .accessibilityLabel("Voices options")
-            SettingsGearButton { appState.presentSettings = true }
         }
     }
 
@@ -529,7 +531,12 @@ private struct VoiceStudioSheet: View {
 
     private var identityRow: some View {
         HStack(spacing: 12) {
-            VoiceAvatar(name: nameDraft.isEmpty ? voice.name : nameDraft, size: 52, isCloned: voice.isCloned)
+            AcousticVoiceOrb(
+                name: nameDraft.isEmpty ? voice.name : nameDraft,
+                size: 54,
+                isCloned: voice.isCloned,
+                isActive: appState.isSelected(voice)
+            )
             VStack(alignment: .leading, spacing: 4) {
                 if voice.isCloned {
                     TextField("Voice name", text: $nameDraft)

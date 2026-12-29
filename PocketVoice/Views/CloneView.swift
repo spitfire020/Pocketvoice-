@@ -127,7 +127,11 @@ struct CloneView: View {
                             extractingCard
                         } else if currentStep == 0 {
                             sourceChoiceRow
-                            recordCard
+                            if sourceMode == .upload {
+                                uploadCard
+                            } else {
+                                recordCard
+                            }
                             modelPrivacyHint
                         } else if currentStep == 1 {
                             trimCard
@@ -357,7 +361,6 @@ struct CloneView: View {
                             _ = recorder.stopRecording()
                         }
                         sourceMode = .upload
-                        isImporting = true
                     } else {
                         sourceMode = .record
                     }
@@ -366,6 +369,45 @@ struct CloneView: View {
         )
         .disabled(isCloning || isExtractingImport)
         .accessibilityLabel("Voice sample source")
+    }
+
+    private var uploadCard: some View {
+        Card(style: .standard, padding: 20) {
+            VStack(spacing: 16) {
+                Image(systemName: "waveform.badge.plus")
+                    .font(.system(size: 30, weight: .medium))
+                    .foregroundStyle(Theme.accentText)
+                    .frame(width: 60, height: 60)
+                    .background(Theme.accentColor.opacity(0.12), in: Circle())
+                    .accessibilityHidden(true)
+                VStack(spacing: 4) {
+                    Text("Import audio or video")
+                        .font(.system(.title3, design: .serif).weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                    Text("Pick a clear voice memo, podcast clip, or video. We'll extract the clearest 10 seconds on-device.")
+                        .font(.caption)
+                        .foregroundStyle(Theme.textSecondary)
+                        .multilineTextAlignment(.center)
+                }
+                Text("WAV · MP3 · M4A · MP4 · MOV")
+                    .font(.caption2.weight(.bold).monospaced())
+                    .foregroundStyle(Theme.textSecondary)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Theme.elevatedColor, in: Capsule())
+                PrimaryButton(title: "Choose audio or video file…", systemImage: "folder.fill") {
+                    isImporting = true
+                }
+                .disabled(isCloning || isExtractingImport)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 12)
+        }
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                .strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [6, 5]))
+                .foregroundStyle(Theme.hairline)
+        )
     }
 
     private var modelPrivacyHint: some View {
@@ -442,7 +484,7 @@ struct CloneView: View {
                             .foregroundStyle(Theme.textPrimary)
                     }
                     liveRecordWaveform
-                    Text("The morning train arrived early\nwhile the tea was still warm.")
+                    Text("“\(suggestedScript)”")
                         .font(.system(.title3, design: .serif).italic())
                         .foregroundStyle(Theme.textPrimary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -715,11 +757,11 @@ struct CloneView: View {
 
         return VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 12) {
-                VoiceAvatar(
-                    name: trimmedName,
+                AcousticVoiceOrb(
+                    name: trimmedName.isEmpty ? "Voice" : trimmedName,
                     size: 50,
                     isCloned: true,
-                    isPlaceholder: trimmedName.isEmpty
+                    isActive: !trimmedName.isEmpty
                 )
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Voice name")

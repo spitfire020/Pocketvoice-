@@ -11,60 +11,81 @@ struct AddToLibrarySheet: View {
             ZStack {
                 AppBackground()
                 ScrollView {
-                    VStack(spacing: 10) {
-                        optionRow(
-                            title: "Import File",
-                            subtitle: "EPUB, PDF, DOCX, TXT, subtitles, or images",
-                            icon: "book.closed.fill"
-                        ) {
-                            choose(.file(subtitlesOnly: false))
-                        }
-
-                        optionRow(
-                            title: "Paste from Clipboard",
-                            subtitle: "Save copied text, link, or transcript straight to Library",
-                            icon: "doc.on.clipboard.fill"
-                        ) {
-                            choose(.paste)
-                        }
-
-                        optionRow(
-                            title: "Web URL",
-                            subtitle: "Pull an article from any web link",
-                            icon: "link"
-                        ) {
-                            choose(.url(prefill: nil))
-                        }
-
-                        if DocumentScanView.isAvailable {
-                            optionRow(
-                                title: "Scan Pages",
-                                subtitle: "Capture printed pages with the camera",
-                                icon: "doc.viewfinder.fill"
+                    VStack(spacing: 16) {
+                        HStack(spacing: 12) {
+                            heroOptionTile(
+                                title: "Import Book / File",
+                                subtitle: "EPUB, PDF, DOCX, TXT, SRT",
+                                icon: "book.closed.fill"
                             ) {
-                                choose(.scan)
+                                choose(.file(subtitlesOnly: false))
+                            }
+                            heroOptionTile(
+                                title: "Paste Clipboard",
+                                subtitle: "Link, transcript, or text",
+                                icon: "doc.on.clipboard.fill"
+                            ) {
+                                choose(.paste)
                             }
                         }
 
-                        optionRow(
-                            title: "RSS / Podcast",
-                            subtitle: "Import an episode transcript from a feed or Apple Podcasts",
-                            icon: "antenna.radiowaves.left.and.right"
-                        ) {
-                            choose(.feed(initialURL: nil))
+                        Card(style: .standard, padding: 6) {
+                            VStack(spacing: 0) {
+                                groupedOptionRow(
+                                    title: "Web Article URL",
+                                    subtitle: "Extract clean reading prose from any link",
+                                    icon: "link"
+                                ) {
+                                    choose(.url(prefill: nil))
+                                }
+
+                                if DocumentScanView.isAvailable {
+                                    Divider().overlay(Theme.hairline).padding(.leading, 62)
+                                    groupedOptionRow(
+                                        title: "Scan Printed Pages",
+                                        subtitle: "Offline camera OCR into chapters",
+                                        icon: "doc.viewfinder.fill"
+                                    ) {
+                                        choose(.scan)
+                                    }
+                                }
+
+                                Divider().overlay(Theme.hairline).padding(.leading, 62)
+                                groupedOptionRow(
+                                    title: "Podcast & RSS Feed",
+                                    subtitle: "Import full episode transcripts or show notes",
+                                    icon: "antenna.radiowaves.left.and.right"
+                                ) {
+                                    choose(.feed(initialURL: nil))
+                                }
+
+                                Divider().overlay(Theme.hairline).padding(.leading, 62)
+                                groupedOptionRow(
+                                    title: "Write & Dialogue Studio",
+                                    subtitle: "Compose scripts with two voices & pauses",
+                                    icon: "square.and.pencil"
+                                ) {
+                                    choose(.write)
+                                }
+                            }
                         }
 
-                        optionRow(
-                            title: "Type Text",
-                            subtitle: "Write from scratch or use voice controls & dialogue",
-                            icon: "square.and.pencil"
-                        ) {
-                            choose(.write)
+                        HStack(spacing: 6) {
+                            Image(systemName: "safari")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Theme.accentText)
+                            Text("Tip: Share any article from Safari straight to Pocket Reader.")
+                                .font(.caption)
+                                .foregroundStyle(Theme.textSecondary)
                         }
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 11)
+                        .background(Theme.elevatedColor, in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
                     }
                     .padding(.horizontal, Theme.screenMargin)
-                    .padding(.top, 6)
-                    .padding(.bottom, 20)
+                    .padding(.top, 8)
+                    .padding(.bottom, 22)
                 }
             }
             .navigationTitle("Add to Library")
@@ -87,19 +108,53 @@ struct AddToLibrarySheet: View {
         appState.importCoordinator.request(request)
     }
 
-    private func optionRow(
+    private func heroOptionTile(
         title: String,
         subtitle: String,
         icon: String,
         action: @escaping () -> Void
     ) -> some View {
-        let shape = RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
-        return Button(action: action) {
+        Button(action: action) {
+            Card(style: .standard, padding: 14) {
+                VStack(alignment: .leading, spacing: 12) {
+                    Image(systemName: icon)
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(Theme.accentText)
+                        .frame(width: 42, height: 42)
+                        .background(Theme.accentColor.opacity(0.13), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                        Text(subtitle)
+                            .font(.caption2)
+                            .foregroundStyle(Theme.textSecondary)
+                            .lineLimit(2)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .buttonStyle(PressableButtonStyle())
+        .accessibilityLabel(title)
+        .accessibilityHint(subtitle)
+    }
+
+    private func groupedOptionRow(
+        title: String,
+        subtitle: String,
+        icon: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
             HStack(spacing: 12) {
                 Image(systemName: icon)
                     .font(.body.weight(.semibold))
                     .foregroundStyle(Theme.accentText)
-                    .frame(width: 36, height: 36)
+                    .frame(width: 38, height: 38)
                     .background(Theme.elevatedColor, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .accessibilityHidden(true)
 
@@ -117,17 +172,15 @@ struct AddToLibrarySheet: View {
 
                 Image(systemName: "chevron.right")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(Theme.textSecondary.opacity(0.65))
+                    .foregroundStyle(Theme.textSecondary.opacity(0.6))
                     .accessibilityHidden(true)
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 10)
             .padding(.vertical, 10)
             .frame(minHeight: Theme.minTouchTarget)
-            .background(Theme.surfaceColor, in: shape)
-            .overlay(shape.strokeBorder(Theme.hairline, lineWidth: 0.75))
-            .contentShape(shape)
+            .contentShape(Rectangle())
         }
-        .buttonStyle(PressableButtonStyle())
+        .buttonStyle(.plain)
         .accessibilityLabel(title)
         .accessibilityHint(subtitle)
     }

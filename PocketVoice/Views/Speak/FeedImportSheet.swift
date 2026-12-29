@@ -263,7 +263,7 @@ struct FeedImportSheet: View {
         switch FeedImporter.classify(raw) {
         case .youtube:
             errorMessage = "That's a YouTube link. YouTube doesn't offer transcripts to other apps, "
-                + "so paste the video's transcript text, or import an .srt/.vtt subtitle file from Speak → Import."
+                + "so paste the video's transcript text, or import an .srt/.vtt subtitle file via + → Import File."
             return
         case .spotify:
             errorMessage = "That's a Spotify link. Spotify doesn't publish podcast RSS feeds or transcripts "

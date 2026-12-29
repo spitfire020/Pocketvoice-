@@ -89,12 +89,12 @@ struct AboutView: View {
                             appearanceCard
                         }
 
-                        settingsSection("AUDIO & MODEL") {
-                            storageCard
+                        settingsSection("SPEECH ENGINE & STORAGE") {
+                            speechEngineStorageCard
                         }
 
-                        settingsSection("YOUR READING") {
-                            readingStatsCard
+                        settingsSection("READING & PLAYBACK") {
+                            readingPlaybackCard
                         }
 
                         settingsSection("MORE") {
@@ -481,64 +481,16 @@ struct AboutView: View {
         appState.currentStreakDays
     }
 
-    private var readingStatsCard: some View {
-        let today = Int(appState.listeningMinutes(onDayKey: AppState.dayKey()).rounded())
-        let streak = currentStreakDays
-        let summary = streak > 0
-            ? "\(streak)-day streak · \(today) / \(dailyGoalMinutes) min"
-            : "\(today) / \(dailyGoalMinutes) min today"
-        return Card(style: .standard, padding: 14) {
-            VStack(spacing: 0) {
-                Button {
-                    showStatsSheet = true
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: "flame.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Theme.accentColor)
-                            .frame(width: 30, height: 30)
-                            .background(Theme.accentColor.opacity(colorScheme == .dark ? 0.16 : 0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Listening stats")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(Theme.textPrimary)
-                            Text(summary)
-                                .font(.caption)
-                                .foregroundStyle(Theme.textSecondary)
-                        }
-                        Spacer(minLength: 4)
-                        Image(systemName: "chevron.right")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(Theme.textSecondary)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .padding(.bottom, 12)
-                .accessibilityLabel("Listening stats, \(summary)")
-
-                Divider().overlay(Theme.hairline)
-
-                Toggle(isOn: $autoAdvanceUnread) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("Auto-play next unread")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(Theme.textPrimary)
-                        Text("Continue with the next clip when one finishes")
-                            .font(.caption2)
-                            .foregroundStyle(Theme.textSecondary)
-                    }
-                }
-                .tint(Theme.adaptiveAccent(for: colorScheme))
-                .padding(.top, 12)
-            }
-        }
-    }
-
-    private var storageCard: some View {
-        let accent = Theme.adaptiveAccent(for: colorScheme)
+    private var speechEngineStorageCard: some View {
         let cacheBytes = tempBytes + synthesisCacheBytes
-        let selectedPolish = VoicePolishPreset(rawValue: voicePolishRaw) ?? .natural
+        let modelBytes = Int64(appState.engine.language.approximateMB) * 1_000_000
+        let audioBytes = appState.libraryStore.downloadedBytes
+        let totalBytes = max(1, modelBytes + audioBytes + voicesBytes + cacheBytes)
+        let modelFrac = CGFloat(modelBytes) / CGFloat(totalBytes)
+        let audioFrac = CGFloat(audioBytes) / CGFloat(totalBytes)
+        let clonesFrac = CGFloat(voicesBytes) / CGFloat(totalBytes)
+        let cacheFrac = CGFloat(cacheBytes) / CGFloat(totalBytes)
+
         return Card(style: .standard, padding: 14) {
             VStack(alignment: .leading, spacing: 0) {
                 // Speech model (Full fp16 only)
@@ -566,6 +518,37 @@ struct AboutView: View {
                             .font(.caption2)
                             .foregroundStyle(Theme.danger)
                     }
+
+                    // Color-matched segmented storage bar
+                    VStack(alignment: .leading, spacing: 6) {
+                        GeometryReader { geo in
+                            let w = max(0, geo.size.width - 4.5)
+                            HStack(spacing: 1.5) {
+                                Rectangle().fill(Theme.accentText).frame(width: max(4, w * modelFrac))
+                                if audioBytes > 0 {
+                                    Rectangle().fill(Theme.accentColor).frame(width: max(3, w * audioFrac))
+                                }
+                                if voicesBytes > 0 {
+                                    Rectangle().fill(Theme.textSecondary).frame(width: max(3, w * clonesFrac))
+                                }
+                                if cacheBytes > 0 {
+                                    Rectangle().fill(Theme.hairline).frame(width: max(3, w * cacheFrac))
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .clipShape(Capsule())
+                            .background(Theme.elevatedColor, in: Capsule())
+                        }
+                        .frame(height: 8)
+                        HStack(spacing: 12) {
+                            storageLegendDot(color: Theme.accentText, label: "Model \(appState.engine.language.sizeLabel)")
+                            storageLegendDot(color: Theme.accentColor, label: "Audio \(PocketFormatters.bytes(audioBytes))")
+                            storageLegendDot(color: Theme.textSecondary, label: "Clones \(PocketFormatters.bytes(voicesBytes))")
+                        }
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                    }
+                    .padding(.top, 4)
                 }
                 .padding(.bottom, 12)
 
@@ -669,7 +652,80 @@ struct AboutView: View {
 
                 Divider().overlay(Theme.hairline)
 
-                // Voice tone / expressiveness
+                // Cache clear
+                HStack {
+                    Text("Temporary cache")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(Theme.textPrimary)
+                    Spacer()
+                    Button {
+                        Task { await clearTemporaryFiles() }
+                    } label: {
+                        Text(cacheCleared ? "Cleared" : "Clear · \(PocketFormatters.bytes(cacheBytes))")
+                            .font(.caption.weight(.bold).monospacedDigit())
+                            .foregroundStyle(cacheCleared ? Theme.textSecondary : Theme.accentText)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(cacheCleared && cacheBytes == 0)
+                    .accessibilityLabel("Clear temporary files and cache")
+                }
+                .padding(.top, 11)
+            }
+        }
+    }
+
+    private func storageLegendDot(color: Color, label: String) -> some View {
+        HStack(spacing: 4) {
+            Circle().fill(color).frame(width: 6, height: 6)
+            Text(label)
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(Theme.textSecondary)
+        }
+    }
+
+    private var readingPlaybackCard: some View {
+        let accent = Theme.adaptiveAccent(for: colorScheme)
+        let selectedPolish = VoicePolishPreset(rawValue: voicePolishRaw) ?? .natural
+        let today = Int(appState.listeningMinutes(onDayKey: AppState.dayKey()).rounded())
+        let streak = currentStreakDays
+        let summary = streak > 0
+            ? "\(streak)-day streak · \(today) / \(dailyGoalMinutes) min"
+            : "\(today) / \(dailyGoalMinutes) min today"
+        let _ = prosodyVersion
+        let currentProsody = ReaderProsodySettings.load()
+
+        return Card(style: .standard, padding: 14) {
+            VStack(alignment: .leading, spacing: 0) {
+                Button {
+                    showStatsSheet = true
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "flame.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Theme.accentColor)
+                            .frame(width: 30, height: 30)
+                            .background(Theme.accentColor.opacity(colorScheme == .dark ? 0.16 : 0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Listening stats")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Theme.textPrimary)
+                            Text(summary)
+                                .font(.caption)
+                                .foregroundStyle(Theme.textSecondary)
+                        }
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.bottom, 12)
+                .accessibilityLabel("Listening stats, \(summary)")
+
+                Divider().overlay(Theme.hairline)
+
                 settingsMenuRow(title: "Voice tone", value: appState.engine.expressiveness.title) {
                     ForEach(TTSEngine.Expressiveness.allCases) { exp in
                         Button {
@@ -686,7 +742,6 @@ struct AboutView: View {
                 }
                 Divider().overlay(Theme.hairline)
 
-                // Studio polish
                 settingsMenuRow(title: "Studio polish", value: selectedPolish.title) {
                     ForEach(VoicePolishPreset.allCases) { preset in
                         Button {
@@ -702,29 +757,52 @@ struct AboutView: View {
                 }
                 Divider().overlay(Theme.hairline)
 
-                // Compatibility mode
-                Toggle(isOn: Binding(
-                    get: { appState.engine.useCompatibilityComputeUnits },
-                    set: { enabled in
-                        Task { await appState.engine.setCompatibilityComputeUnits(enabled) }
+                settingsMenuRow(title: "Pacing & pauses", value: currentProsody.preset.title) {
+                    ForEach(ReaderProsodyPreset.selectableCases) { preset in
+                        Button {
+                            ReaderProsodySettings.settings(for: preset).save()
+                            prosodyVersion += 1
+                        } label: {
+                            if currentProsody.preset == preset {
+                                Label(preset.title, systemImage: "checkmark")
+                            } else {
+                                Text(preset.title)
+                            }
+                        }
                     }
-                )) {
+                }
+                Divider().overlay(Theme.hairline)
+
+                Toggle(isOn: $autoAdvanceUnread) {
                     VStack(alignment: .leading, spacing: 1) {
-                        Text("Compatibility mode")
+                        Text("Auto-play next unread")
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(Theme.textPrimary)
-                        Text("Skip Neural Engine if audio stalls")
+                        Text("Continue with the next clip when one finishes")
                             .font(.caption2)
                             .foregroundStyle(Theme.textSecondary)
                     }
                 }
                 .tint(accent)
-                .disabled(appState.engine.modelState == .loading || appState.engine.modelState == .preparing)
                 .padding(.vertical, 10)
 
                 Divider().overlay(Theme.hairline)
 
-                // Keep screen awake during active generation
+                Toggle(isOn: $skipBoilerplate) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Skip URLs & page noise")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(Theme.textPrimary)
+                        Text("Drops bare links, page numbers, and repeated headers")
+                            .font(.caption2)
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                }
+                .tint(accent)
+                .padding(.vertical, 10)
+
+                Divider().overlay(Theme.hairline)
+
                 Toggle(isOn: $keepAwakeDuringGeneration) {
                     VStack(alignment: .leading, spacing: 1) {
                         Text("Keep awake while generating")
@@ -745,60 +823,24 @@ struct AboutView: View {
 
                 Divider().overlay(Theme.hairline)
 
-                // Skip URLs & page noise during reading
-                Toggle(isOn: $skipBoilerplate) {
+                Toggle(isOn: Binding(
+                    get: { appState.engine.useCompatibilityComputeUnits },
+                    set: { enabled in
+                        Task { await appState.engine.setCompatibilityComputeUnits(enabled) }
+                    }
+                )) {
                     VStack(alignment: .leading, spacing: 1) {
-                        Text("Skip URLs & page noise")
+                        Text("Compatibility mode")
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(Theme.textPrimary)
-                        Text("Drops bare links, page numbers, and repeated headers")
+                        Text("Skip Neural Engine if audio stalls")
                             .font(.caption2)
                             .foregroundStyle(Theme.textSecondary)
                     }
                 }
                 .tint(accent)
-                .padding(.vertical, 10)
-
-                Divider().overlay(Theme.hairline)
-
-                // Pacing & pauses preset
-                let _ = prosodyVersion
-                let currentProsody = ReaderProsodySettings.load()
-                settingsMenuRow(title: "Pacing & pauses", value: currentProsody.preset.title) {
-                    ForEach(ReaderProsodyPreset.selectableCases) { preset in
-                        Button {
-                            ReaderProsodySettings.settings(for: preset).save()
-                            prosodyVersion += 1
-                        } label: {
-                            if currentProsody.preset == preset {
-                                Label(preset.title, systemImage: "checkmark")
-                            } else {
-                                Text(preset.title)
-                            }
-                        }
-                    }
-                }
-
-                Divider().overlay(Theme.hairline)
-
-                // Cache clear
-                HStack {
-                    Text("Temporary cache")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(Theme.textPrimary)
-                    Spacer()
-                    Button {
-                        Task { await clearTemporaryFiles() }
-                    } label: {
-                        Text(cacheCleared ? "Cleared" : "Clear · \(PocketFormatters.bytes(cacheBytes))")
-                            .font(.caption.weight(.bold).monospacedDigit())
-                            .foregroundStyle(cacheCleared ? Theme.textSecondary : Theme.accentText)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(cacheCleared && cacheBytes == 0)
-                    .accessibilityLabel("Clear temporary files and cache")
-                }
-                .padding(.top, 11)
+                .disabled(appState.engine.modelState == .loading || appState.engine.modelState == .preparing)
+                .padding(.top, 10)
             }
         }
     }

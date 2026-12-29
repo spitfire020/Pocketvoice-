@@ -1032,6 +1032,13 @@ struct SearchHighlightAttribute: TextAttribute {}
 /// title-case serif typography, subtle spine highlight, optional
 /// eyebrow/duration badge, and zero mid-word uppercase breaking.
 struct BookCoverArtwork: View {
+    enum CoverStyle {
+        case editorial
+        case cloth
+        case classic
+        case monogram
+    }
+
     var title: String
     var badge: String? = nil
     var durationLabel: String? = nil
@@ -1040,10 +1047,70 @@ struct BookCoverArtwork: View {
     var cornerRadius: CGFloat = 10
     var progress: Double? = nil
     var image: UIImage? = nil
+    var author: String? = nil
+    var coverStyle: CoverStyle = .editorial
+
+    private var effectiveStyle: CoverStyle {
+        if coverStyle == .editorial && width < 52 {
+            return .monogram
+        }
+        return coverStyle
+    }
+
+    private static let editorialPalettes: [(bg: Color, a: Color, b: Color, c: Color)] = [
+        // Deep teal + warm ochre + terracotta (The Art of Clear Thinking)
+        (Color(red: 0.14, green: 0.34, blue: 0.38),
+         Color(red: 0.87, green: 0.67, blue: 0.42),
+         Color(red: 0.78, green: 0.38, blue: 0.22),
+         Color(red: 0.10, green: 0.22, blue: 0.26)),
+        // Deep indigo + plum + amber arc (Stolen Focus)
+        (Color(red: 0.20, green: 0.20, blue: 0.38),
+         Color(red: 0.88, green: 0.62, blue: 0.30),
+         Color(red: 0.36, green: 0.26, blue: 0.48),
+         Color(red: 0.14, green: 0.13, blue: 0.27)),
+        // Olive sage + warm sienna (The Creative Act)
+        (Color(red: 0.45, green: 0.46, blue: 0.32),
+         Color(red: 0.76, green: 0.36, blue: 0.20),
+         Color(red: 0.62, green: 0.56, blue: 0.38),
+         Color(red: 0.30, green: 0.32, blue: 0.22)),
+        // Warm terracotta + cream arch + charcoal
+        (Color(red: 0.56, green: 0.24, blue: 0.17),
+         Color(red: 0.91, green: 0.77, blue: 0.54),
+         Color(red: 0.36, green: 0.16, blue: 0.13),
+         Color(red: 0.22, green: 0.19, blue: 0.17)),
+        // Slate navy + muted gold + dusty rose
+        (Color(red: 0.16, green: 0.24, blue: 0.36),
+         Color(red: 0.80, green: 0.64, blue: 0.40),
+         Color(red: 0.52, green: 0.34, blue: 0.36),
+         Color(red: 0.11, green: 0.16, blue: 0.24)),
+    ]
+
+    private static let clothPalettes: [(base: Color, dark: Color)] = [
+        (Color(red: 0.55, green: 0.23, blue: 0.15), Color(red: 0.40, green: 0.15, blue: 0.10)), // rust terracotta
+        (Color(red: 0.42, green: 0.50, blue: 0.42), Color(red: 0.32, green: 0.39, blue: 0.32)), // muted sage
+        (Color(red: 0.13, green: 0.18, blue: 0.25), Color(red: 0.08, green: 0.12, blue: 0.17)), // midnight navy
+        (Color(red: 0.36, green: 0.26, blue: 0.34), Color(red: 0.26, green: 0.18, blue: 0.25)), // plum cloth
+        (Color(red: 0.46, green: 0.36, blue: 0.20), Color(red: 0.34, green: 0.26, blue: 0.14)), // antique ochre
+        (Color(red: 0.44, green: 0.20, blue: 0.22), Color(red: 0.31, green: 0.13, blue: 0.15)), // deep burgundy
+    ]
+
+    private static let monogramPalettes: [(bg: Color, fg: Color, hasBorder: Bool)] = [
+        (Color(red: 0.72, green: 0.38, blue: 0.22), Color(red: 0.99, green: 0.97, blue: 0.94), false), // terracotta
+        (Color(red: 0.11, green: 0.11, blue: 0.11), Color(red: 0.98, green: 0.97, blue: 0.95), false), // ink charcoal
+        (Color(red: 0.94, green: 0.91, blue: 0.85), Color(red: 0.16, green: 0.15, blue: 0.14), true),  // warm cream
+        (Color(red: 0.24, green: 0.29, blue: 0.52), Color(red: 0.98, green: 0.97, blue: 0.95), false), // slate indigo
+        (Color(red: 0.26, green: 0.40, blue: 0.34), Color(red: 0.98, green: 0.97, blue: 0.94), false), // deep sage
+        (Color(red: 0.46, green: 0.22, blue: 0.26), Color(red: 0.98, green: 0.96, blue: 0.93), false), // burgundy
+    ]
+
+    private var titleHash: Int {
+        abs(title.lowercased().utf8.reduce(5381) { (($0 << 5) &+ $0) &+ Int($1) })
+    }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        let isCompact = width < 52
+        let style = effectiveStyle
+        let cleanAuthor = author?.trimmingCharacters(in: .whitespacesAndNewlines)
         ZStack(alignment: .bottomLeading) {
             if let image {
                 Image(uiImage: image)
@@ -1051,116 +1118,298 @@ struct BookCoverArtwork: View {
                     .scaledToFill()
                     .frame(width: width, height: height)
                     .clipped()
-            } else {
-                shape.fill(Theme.coverGradient(seed: title))
-                // Subtle decorative organic accent wash for editorial cloth covers
-                Circle()
-                    .fill(Color.white.opacity(0.08))
-                    .frame(width: width * 0.95, height: width * 0.95)
-                    .offset(x: width * 0.42, y: -height * 0.35)
-                Circle()
-                    .fill(Color.black.opacity(0.10))
-                    .frame(width: width * 0.72, height: width * 0.72)
-                    .offset(x: -width * 0.25, y: height * 0.22)
-            }
-            // Subtle hardcover spine crease & edge highlight on the leading edge
-            HStack(spacing: 0) {
-                LinearGradient(
-                    colors: [
-                        Color.black.opacity(image == nil ? 0.24 : 0.16),
-                        Color.white.opacity(0.10),
-                        Color.black.opacity(0.08),
-                        Color.clear
-                    ],
-                    startPoint: .leading,
-                    endPoint: .trailing
-                )
-                .frame(width: max(5, width * 0.085))
-                Spacer(minLength: 0)
-            }
-            // Delicate top sheen for tactile hardcover feel
-            VStack(spacing: 0) {
-                LinearGradient(
-                    colors: [Color.white.opacity(0.11), Color.clear],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                .frame(height: max(10, height * 0.16))
-                Spacer(minLength: 0)
-            }
-            if image == nil {
-                // Gentle bottom vignette for crisp fallback title contrast
-                LinearGradient(
-                    colors: [Color.clear, Color.black.opacity(0.28)],
-                    startPoint: .center,
-                    endPoint: .bottom
-                )
-                if isCompact {
-                    Text(String(title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2)).uppercased())
-                        .font(.system(size: max(11, width * 0.34), weight: .bold, design: .serif))
-                        .foregroundStyle(Theme.onCover)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 4) {
-                            if let durationLabel {
-                                Text(durationLabel)
-                                    .font(.system(size: 9, weight: .bold).monospacedDigit())
-                                    .foregroundStyle(Theme.onCover)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 2)
-                                    .background(Color.black.opacity(0.30), in: Capsule())
-                            } else if let badge {
-                                Text(badge.uppercased())
-                                    .font(.system(size: 8.5, weight: .bold))
-                                    .tracking(0.9)
-                                    .foregroundStyle(Theme.onCover.opacity(0.84))
-                            }
-                            Spacer(minLength: 0)
-                        }
-                        Spacer(minLength: 2)
-                        Text(title)
-                            .font(.system(size: width >= 140 ? 17 : (width >= 110 ? 14 : (width >= 76 ? 11.5 : 10)),
-                                          weight: .semibold, design: .serif))
+                if style != .monogram {
+                    spineHighlight(isImage: true)
+                }
+                if style != .monogram, let durationLabel {
+                    VStack(alignment: .leading) {
+                        Text(durationLabel)
+                            .font(.system(size: 9, weight: .bold).monospacedDigit())
                             .foregroundStyle(Theme.onCover)
-                            .lineLimit(width >= 76 ? 3 : 2)
-                            .minimumScaleFactor(0.74)
-                            .multilineTextAlignment(.leading)
-                            .lineSpacing(1.2)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.black.opacity(0.55), in: Capsule())
+                        Spacer(minLength: 0)
                     }
-                    .padding(width >= 140 ? 14 : (width >= 76 ? 10 : 7))
+                    .padding(7)
                 }
-            } else if !isCompact, let durationLabel {
-                VStack(alignment: .leading) {
-                    Text(durationLabel)
-                        .font(.system(size: 9, weight: .bold).monospacedDigit())
-                        .foregroundStyle(Theme.onCover)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.black.opacity(0.55), in: Capsule())
-                    Spacer(minLength: 0)
+            } else {
+                switch style {
+                case .monogram:
+                    monogramContent(shape: shape)
+                case .cloth:
+                    clothContent(shape: shape, author: cleanAuthor)
+                case .classic:
+                    classicContent(shape: shape, author: cleanAuthor)
+                case .editorial:
+                    editorialContent(shape: shape, author: cleanAuthor)
                 }
-                .padding(7)
             }
+
             if let progress, progress > 0.01 {
-                VStack {
-                    Spacer(minLength: 0)
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            Rectangle().fill(Color.black.opacity(0.28))
-                            Rectangle()
-                                .fill(Theme.accentColor)
-                                .frame(width: geo.size.width * min(1, max(0, progress)))
+                if style == .cloth {
+                    VStack {
+                        Spacer(minLength: 0)
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(Color.white.opacity(0.24))
+                                Capsule()
+                                    .fill(Color(red: 0.93, green: 0.78, blue: 0.56))
+                                    .frame(width: geo.size.width * min(1, max(0, progress)))
+                            }
                         }
+                        .frame(height: 3.5)
+                        .padding(.horizontal, 10)
+                        .padding(.bottom, 10)
                     }
-                    .frame(height: 3)
+                } else {
+                    VStack {
+                        Spacer(minLength: 0)
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Rectangle().fill(Color.black.opacity(0.28))
+                                Rectangle()
+                                    .fill(Theme.accentColor)
+                                    .frame(width: geo.size.width * min(1, max(0, progress)))
+                            }
+                        }
+                        .frame(height: 3)
+                    }
                 }
             }
         }
         .frame(width: width, height: height)
         .clipShape(shape)
-        .overlay(shape.strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5))
+        .overlay {
+            if style == .monogram && image == nil {
+                let p = Self.monogramPalettes[titleHash % Self.monogramPalettes.count]
+                shape.strokeBorder(p.hasBorder ? Color.black.opacity(0.10) : Color.clear, lineWidth: 0.75)
+            } else {
+                shape.strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5)
+            }
+        }
         .accessibilityHidden(true)
+    }
+
+    private func monogramContent(shape: RoundedRectangle) -> some View {
+        let p = Self.monogramPalettes[titleHash % Self.monogramPalettes.count]
+        let letter = String(title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1)).uppercased()
+        return ZStack {
+            shape.fill(p.bg)
+            Text(letter.isEmpty ? "P" : letter)
+                .font(.system(size: max(16, width * 0.48), weight: .medium, design: .serif))
+                .foregroundStyle(p.fg)
+        }
+    }
+
+    private func clothContent(shape: RoundedRectangle, author: String?) -> some View {
+        let p = Self.clothPalettes[titleHash % Self.clothPalettes.count]
+        let topPad = max(32, height * 0.21)
+        let leadPad = max(14, width * 0.13)
+        let titleSize: CGFloat = width >= 140 ? 20 : (width >= 96 ? 16.5 : 12.5)
+        return ZStack(alignment: .topLeading) {
+            shape.fill(
+                LinearGradient(colors: [p.base, p.dark], startPoint: .topLeading, endPoint: .bottomTrailing)
+            )
+            // Tactile vertical hardcover spine groove inset slightly from leading edge
+            spineGroove
+            VStack(alignment: .leading, spacing: 6) {
+                Text(title)
+                    .font(.system(size: titleSize, weight: .medium, design: .serif))
+                    .foregroundStyle(Theme.onCover)
+                    .lineLimit(3)
+                    .minimumScaleFactor(0.70)
+                    .multilineTextAlignment(.leading)
+                    .lineSpacing(1.5)
+                Spacer(minLength: 4)
+                if let author, !author.isEmpty {
+                    Text(author)
+                        .font(.system(size: max(9.5, width * 0.10), weight: .regular, design: .serif))
+                        .foregroundStyle(Theme.onCover.opacity(0.84))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                }
+            }
+            .padding(.top, topPad)
+            .padding(.leading, leadPad)
+            .padding(.trailing, 10)
+            .padding(.bottom, progress.map { $0 > 0.01 ? 20 : 14 } ?? 14)
+        }
+    }
+
+    private func classicContent(shape: RoundedRectangle, author: String?) -> some View {
+        let gold = Color(red: 0.87, green: 0.76, blue: 0.52)
+        let deepPalettes: [(Color, Color)] = [
+            (Color(red: 0.11, green: 0.25, blue: 0.30), Color(red: 0.07, green: 0.17, blue: 0.21)),
+            (Color(red: 0.17, green: 0.16, blue: 0.28), Color(red: 0.11, green: 0.10, blue: 0.19)),
+            (Color(red: 0.28, green: 0.15, blue: 0.14), Color(red: 0.18, green: 0.09, blue: 0.09)),
+            (Color(red: 0.14, green: 0.24, blue: 0.19), Color(red: 0.09, green: 0.16, blue: 0.13)),
+        ]
+        let p = deepPalettes[titleHash % deepPalettes.count]
+        return ZStack {
+            shape.fill(LinearGradient(colors: [p.0, p.1], startPoint: .topLeading, endPoint: .bottomTrailing))
+            spineHighlight(isImage: false)
+            // Inset thin gold publisher border frame
+            RoundedRectangle(cornerRadius: max(3, cornerRadius - 8), style: .continuous)
+                .strokeBorder(gold.opacity(0.58), lineWidth: 1)
+                .padding(10)
+            VStack(spacing: 0) {
+                Text(title.uppercased())
+                    .font(.system(size: width >= 170 ? 18 : 13, weight: .regular, design: .serif))
+                    .tracking(1.3)
+                    .foregroundStyle(Color(red: 0.94, green: 0.86, blue: 0.67))
+                    .multilineTextAlignment(.center)
+                    .lineLimit(3)
+                    .minimumScaleFactor(0.68)
+                    .padding(.horizontal, 22)
+                    .padding(.top, max(24, height * 0.13))
+
+                Spacer(minLength: 6)
+
+                // Refined geometric publisher emblem
+                Canvas { context, size in
+                    let stroke = GraphicsContext.Shading.color(gold.opacity(0.55))
+                    let cx = size.width / 2
+                    let cy = size.height / 2
+                    let r = min(size.width, size.height) * 0.26
+                    var h1 = Path()
+                    h1.move(to: CGPoint(x: size.width * 0.12, y: cy - 3))
+                    h1.addLine(to: CGPoint(x: size.width * 0.88, y: cy - 3))
+                    h1.move(to: CGPoint(x: size.width * 0.18, y: cy + 5))
+                    h1.addLine(to: CGPoint(x: size.width * 0.82, y: cy + 5))
+                    context.stroke(h1, with: stroke, lineWidth: 0.8)
+                    context.stroke(Path(ellipseIn: CGRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2)),
+                                   with: stroke, lineWidth: 0.9)
+                    context.stroke(Path(ellipseIn: CGRect(x: cx - r * 0.45, y: cy - r * 1.15, width: r * 1.1, height: r * 1.1)),
+                                   with: stroke, lineWidth: 0.85)
+                    var diamond = Path()
+                    diamond.move(to: CGPoint(x: cx - r * 0.7, y: cy + r * 0.7))
+                    diamond.addLine(to: CGPoint(x: cx, y: cy - r * 0.85))
+                    diamond.addLine(to: CGPoint(x: cx + r * 0.7, y: cy + r * 0.7))
+                    diamond.closeSubpath()
+                    context.stroke(diamond, with: stroke, lineWidth: 0.8)
+                }
+                .frame(width: width * 0.66, height: height * 0.24)
+
+                Spacer(minLength: 6)
+
+                if let author, !author.isEmpty {
+                    Text(author.uppercased())
+                        .font(.system(size: max(9, width * 0.056), weight: .regular, design: .serif))
+                        .tracking(1.6)
+                        .foregroundStyle(Color(red: 0.90, green: 0.82, blue: 0.66).opacity(0.85))
+                        .lineLimit(2)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 20)
+                }
+                Spacer(minLength: max(18, height * 0.09))
+            }
+        }
+    }
+
+    private func editorialContent(shape: RoundedRectangle, author: String?) -> some View {
+        let p = Self.editorialPalettes[titleHash % Self.editorialPalettes.count]
+        return ZStack(alignment: .topLeading) {
+            shape.fill(p.bg)
+            // Painterly mid-century geometric color blocks
+            Canvas { context, size in
+                let w = size.width
+                let h = size.height
+                context.fill(
+                    Path(ellipseIn: CGRect(x: w * 0.28, y: -h * 0.16, width: w * 1.05, height: w * 1.05)),
+                    with: .color(p.a.opacity(0.86))
+                )
+                context.fill(
+                    Path(ellipseIn: CGRect(x: -w * 0.36, y: h * 0.48, width: w * 1.02, height: w * 1.02)),
+                    with: .color(p.b.opacity(0.86))
+                )
+                context.fill(
+                    Path(ellipseIn: CGRect(x: w * 0.26, y: h * 0.56, width: w * 0.98, height: w * 0.92)),
+                    with: .color(p.c.opacity(0.82))
+                )
+                context.fill(
+                    Path(ellipseIn: CGRect(x: w * 0.48, y: h * 0.26, width: w * 0.36, height: w * 0.36)),
+                    with: .color(p.a.opacity(0.55))
+                )
+            }
+            // Gentle scrim for crisp serif contrast in upper half
+            LinearGradient(
+                colors: [Color.black.opacity(0.28), Color.black.opacity(0.14), Color.black.opacity(0.32)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            spineHighlight(isImage: false)
+            // Delicate top sheen
+            VStack(spacing: 0) {
+                LinearGradient(colors: [Color.white.opacity(0.12), Color.clear],
+                               startPoint: .top, endPoint: .bottom)
+                    .frame(height: max(10, height * 0.14))
+                Spacer(minLength: 0)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                if let durationLabel {
+                    Text(durationLabel)
+                        .font(.system(size: 8.5, weight: .bold).monospacedDigit())
+                        .foregroundStyle(Theme.onCover)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Color.black.opacity(0.34), in: Capsule())
+                } else if let badge {
+                    Text(badge.uppercased())
+                        .font(.system(size: 8, weight: .bold))
+                        .tracking(0.9)
+                        .foregroundStyle(Theme.onCover.opacity(0.86))
+                }
+                Text(title)
+                    .font(.system(size: width >= 140 ? 17 : (width >= 96 ? 14.5 : 11.5),
+                                  weight: .semibold, design: .serif))
+                    .foregroundStyle(Theme.onCover)
+                    .lineLimit(width >= 84 ? 3 : 2)
+                    .minimumScaleFactor(0.72)
+                    .multilineTextAlignment(.leading)
+                    .lineSpacing(1.2)
+                    .shadow(color: .black.opacity(0.25), radius: 2, x: 0, y: 1)
+                    .padding(.top, badge == nil && durationLabel == nil ? max(8, height * 0.08) : 2)
+                Spacer(minLength: 4)
+                if let author, !author.isEmpty {
+                    Text(author)
+                        .font(.system(size: max(8.5, width * 0.095), weight: .medium, design: .serif))
+                        .foregroundStyle(Theme.onCover.opacity(0.92))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                }
+            }
+            .padding(width >= 140 ? 14 : (width >= 84 ? 11 : 7))
+        }
+    }
+
+    private func spineHighlight(isImage: Bool) -> some View {
+        HStack(spacing: 0) {
+            LinearGradient(
+                colors: [
+                    Color.black.opacity(isImage ? 0.16 : 0.24),
+                    Color.white.opacity(0.14),
+                    Color.black.opacity(0.10),
+                    Color.clear
+                ],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+            .frame(width: max(5, width * 0.085))
+            Spacer(minLength: 0)
+        }
+    }
+
+    private var spineGroove: some View {
+        HStack(spacing: 0) {
+            Color.black.opacity(0.16).frame(width: 2)
+            Color.white.opacity(0.14).frame(width: 1.5)
+            Color.black.opacity(0.10).frame(width: 1)
+            Color.clear.frame(width: 4)
+            Color.black.opacity(0.14).frame(width: 1)
+            Color.white.opacity(0.10).frame(width: 1)
+            Spacer(minLength: 0)
+        }
     }
 
     static func sourceBadge(sourceURL: String?, isDownloaded: Bool) -> String {
@@ -1175,8 +1424,9 @@ struct BookCoverArtwork: View {
     }
 }
 
-/// Multi-layered organic acoustic gradient orb replacing flat monogram circles
-/// in the Voices Casting Studio.
+/// Multi-layered organic acoustic orb for the Voices Casting Studio:
+/// active narrator shows a luminous golden layered petal/star aura,
+/// inactive narrators show a smooth painterly warm gradient sphere.
 struct AcousticVoiceOrb: View {
     var name: String
     var size: CGFloat = 48
@@ -1184,13 +1434,12 @@ struct AcousticVoiceOrb: View {
     var isActive = false
 
     private static let palettes: [(Color, Color, Color)] = [
-        (Color(red: 0.96, green: 0.72, blue: 0.34), Color(red: 0.85, green: 0.45, blue: 0.14), Color(red: 0.56, green: 0.25, blue: 0.10)),
-        (Color(red: 0.84, green: 0.52, blue: 0.40), Color(red: 0.62, green: 0.29, blue: 0.22), Color(red: 0.35, green: 0.15, blue: 0.12)),
-        (Color(red: 0.52, green: 0.68, blue: 0.62), Color(red: 0.24, green: 0.42, blue: 0.40), Color(red: 0.14, green: 0.25, blue: 0.27)),
-        (Color(red: 0.76, green: 0.60, blue: 0.34), Color(red: 0.50, green: 0.36, blue: 0.14), Color(red: 0.28, green: 0.19, blue: 0.08)),
-        (Color(red: 0.58, green: 0.60, blue: 0.78), Color(red: 0.33, green: 0.36, blue: 0.56), Color(red: 0.18, green: 0.20, blue: 0.34)),
-        (Color(red: 0.88, green: 0.62, blue: 0.48), Color(red: 0.68, green: 0.36, blue: 0.26), Color(red: 0.40, green: 0.20, blue: 0.16)),
-        (Color(red: 0.62, green: 0.68, blue: 0.46), Color(red: 0.36, green: 0.44, blue: 0.24), Color(red: 0.20, green: 0.25, blue: 0.14)),
+        (Color(red: 0.98, green: 0.80, blue: 0.44), Color(red: 0.91, green: 0.58, blue: 0.24), Color(red: 0.72, green: 0.37, blue: 0.14)), // golden amber
+        (Color(red: 0.86, green: 0.60, blue: 0.46), Color(red: 0.64, green: 0.34, blue: 0.24), Color(red: 0.38, green: 0.18, blue: 0.14)), // terracotta sienna
+        (Color(red: 0.96, green: 0.72, blue: 0.48), Color(red: 0.86, green: 0.52, blue: 0.32), Color(red: 0.62, green: 0.30, blue: 0.18)), // warm peach
+        (Color(red: 0.84, green: 0.66, blue: 0.36), Color(red: 0.58, green: 0.42, blue: 0.18), Color(red: 0.34, green: 0.22, blue: 0.10)), // antique bronze
+        (Color(red: 0.58, green: 0.70, blue: 0.64), Color(red: 0.30, green: 0.46, blue: 0.42), Color(red: 0.18, green: 0.28, blue: 0.28)), // sage teal
+        (Color(red: 0.66, green: 0.64, blue: 0.80), Color(red: 0.40, green: 0.40, blue: 0.58), Color(red: 0.24, green: 0.24, blue: 0.38)), // dusty indigo
     ]
 
     private var palette: (Color, Color, Color) {
@@ -1202,40 +1451,61 @@ struct AcousticVoiceOrb: View {
         let (light, mid, deep) = palette
         ZStack {
             if isActive {
+                // Soft golden outer halo + dual layered rounded-square acoustic petals (Alba mockup)
                 Circle()
-                    .fill(Theme.accentColor.opacity(0.24))
-                    .frame(width: size * 1.24, height: size * 1.24)
-                    .blur(radius: size * 0.14)
-            }
-            Circle()
-                .fill(
-                    RadialGradient(
+                    .fill(Color(red: 0.96, green: 0.68, blue: 0.24).opacity(0.28))
+                    .frame(width: size * 1.32, height: size * 1.32)
+                    .blur(radius: size * 0.16)
+                RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
+                    .fill(LinearGradient(colors: [light.opacity(0.82), mid.opacity(0.75)],
+                                         startPoint: .topLeading, endPoint: .bottomTrailing))
+                    .frame(width: size * 0.86, height: size * 0.86)
+                RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
+                    .fill(LinearGradient(colors: [Color(red: 1.0, green: 0.88, blue: 0.56).opacity(0.85), mid.opacity(0.72)],
+                                         startPoint: .top, endPoint: .bottom))
+                    .frame(width: size * 0.86, height: size * 0.86)
+                    .rotationEffect(.degrees(45))
+                Circle()
+                    .fill(RadialGradient(
+                        colors: [Color(red: 1.0, green: 0.95, blue: 0.72), Color(red: 0.95, green: 0.68, blue: 0.24), deep.opacity(0.55)],
+                        center: UnitPoint(x: 0.40, y: 0.36),
+                        startRadius: 1,
+                        endRadius: size * 0.40
+                    ))
+                    .frame(width: size * 0.62, height: size * 0.62)
+                    .shadow(color: Color(red: 0.96, green: 0.64, blue: 0.18).opacity(0.42), radius: 8, x: 0, y: 3)
+            } else {
+                // Smooth painterly sphere with offset translucent inner wave crescent
+                Circle()
+                    .fill(RadialGradient(
                         colors: [light, mid, deep],
-                        center: UnitPoint(x: 0.32, y: 0.28),
+                        center: UnitPoint(x: 0.30, y: 0.26),
                         startRadius: size * 0.04,
-                        endRadius: size * 0.68
-                    )
-                )
-                .frame(width: size, height: size)
-                .overlay {
-                    // Internal acoustic petal/ring layer for organic depth
-                    Circle()
-                        .fill(
-                            RadialGradient(
-                                colors: [Color.white.opacity(0.42), Color.clear],
-                                center: UnitPoint(x: 0.28, y: 0.24),
-                                startRadius: 1,
-                                endRadius: size * 0.40
-                            )
-                        )
-                    Circle()
-                        .strokeBorder(Color.white.opacity(0.26), lineWidth: 0.75)
-                }
-                .shadow(color: mid.opacity(isActive ? 0.38 : 0.20), radius: isActive ? 10 : 6, x: 0, y: 4)
+                        endRadius: size * 0.72
+                    ))
+                    .frame(width: size, height: size)
+                    .overlay {
+                        Circle()
+                            .fill(LinearGradient(
+                                colors: [Color.white.opacity(0.36), Color.clear],
+                                startPoint: .topLeading,
+                                endPoint: .center
+                            ))
+                            .scaleEffect(0.78)
+                            .offset(x: -size * 0.08, y: -size * 0.08)
+                        Circle()
+                            .fill(deep.opacity(0.35))
+                            .frame(width: size * 0.72, height: size * 0.72)
+                            .offset(x: size * 0.22, y: size * 0.22)
+                            .blur(radius: size * 0.08)
+                    }
+                    .clipShape(Circle())
+                    .shadow(color: mid.opacity(0.22), radius: 6, x: 0, y: 3)
+            }
             if isCloned {
                 Image(systemName: "person.wave.2.fill")
                     .font(.system(size: max(8, size * 0.22), weight: .bold))
-                    .foregroundStyle(Theme.onAccent)
+                    .foregroundStyle(Color.white)
                     .padding(size > 38 ? 4 : 3)
                     .background(Theme.accentColor, in: Circle())
                     .overlay(Circle().strokeBorder(Theme.backgroundColor, lineWidth: 1.5))
@@ -1482,16 +1752,25 @@ extension View {
 
 /// Shared 44pt settings gear used on Home, Library, Voices, and Speak.
 struct SettingsGearButton: View {
+    var isBare: Bool = false
     var action: () -> Void
 
     var body: some View {
         Button(action: action) {
             Image(systemName: "gearshape")
-                .font(.body.weight(.semibold))
+                .font(.system(size: isBare ? 20 : 17, weight: isBare ? .regular : .semibold))
                 .foregroundStyle(Theme.textPrimary)
                 .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
-                .background(Theme.surfaceColor, in: Circle())
-                .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                .background {
+                    if !isBare {
+                        Circle().fill(Theme.surfaceColor)
+                    }
+                }
+                .overlay {
+                    if !isBare {
+                        Circle().strokeBorder(Theme.hairline, lineWidth: 0.75)
+                    }
+                }
                 .contentShape(Circle())
         }
         .buttonStyle(PressableButtonStyle())
@@ -1499,8 +1778,8 @@ struct SettingsGearButton: View {
     }
 }
 
-/// Horizontal editorial shelf: borderless tall 2:3 hardcover covers with
-/// soft ground shadows, crisp serif titles, and a slim progress hairline.
+/// Horizontal editorial shelf: borderless tall hardcover covers with
+/// soft ground shadows, crisp titles, and a uniform 4pt progress hairline.
 struct ContinueCoverShelf: View {
     @Environment(\.colorScheme) private var colorScheme
     var title: String = "ON YOUR SHELF"
@@ -1522,16 +1801,15 @@ struct ContinueCoverShelf: View {
                             VStack(alignment: .leading, spacing: 8) {
                                 BookCoverArtwork(
                                     title: clip.displayTitle,
-                                    badge: BookCoverArtwork.sourceBadge(
-                                        sourceURL: clip.sourceURL,
-                                        isDownloaded: clip.isDownloaded
-                                    ),
-                                    durationLabel: durationLabel(for: clip),
-                                    width: 112,
-                                    height: 158,
-                                    cornerRadius: 10,
+                                    badge: nil,
+                                    durationLabel: nil,
+                                    width: 108,
+                                    height: 152,
+                                    cornerRadius: 8,
                                     progress: nil,
-                                    image: CoverArt.image(for: clip)
+                                    image: CoverArt.image(for: clip),
+                                    author: clip.author,
+                                    coverStyle: .editorial
                                 )
                                 .shadow(
                                     color: .black.opacity(colorScheme == .dark ? 0.45 : 0.16),
@@ -1548,22 +1826,17 @@ struct ContinueCoverShelf: View {
                                             .padding(6)
                                     }
                                 }
-                                VStack(alignment: .leading, spacing: 4) {
+                                VStack(alignment: .leading, spacing: 5) {
                                     Text(clip.displayTitle)
-                                        .font(.system(.caption, design: .serif).weight(.semibold))
+                                        .font(.caption.weight(.medium))
                                         .foregroundStyle(Theme.textPrimary)
                                         .lineLimit(1)
-                                        .frame(width: 112, alignment: .leading)
-                                    if let frac, frac > 0.01 {
-                                        PaperProgressBar(fraction: frac, height: 2.5)
-                                            .frame(width: 112)
-                                    } else {
-                                        Text(subtitle(for: clip))
-                                            .font(.caption2)
-                                            .foregroundStyle(Theme.textSecondary)
-                                            .lineLimit(1)
-                                            .frame(width: 112, alignment: .leading)
-                                    }
+                                        .frame(width: 108, alignment: .leading)
+                                    PaperProgressBar(
+                                        fraction: (frac ?? 0) > 0.01 ? max(0.06, frac ?? 0) : 0,
+                                        height: 4
+                                    )
+                                    .frame(width: 108)
                                 }
                             }
                         }
@@ -1571,7 +1844,7 @@ struct ContinueCoverShelf: View {
                         .accessibilityLabel("Continue \(clip.displayTitle)")
                     }
                 }
-                .padding(.bottom, 8)
+                .padding(.bottom, 4)
             }
         }
     }
@@ -1607,20 +1880,30 @@ struct ContinueCoverShelf: View {
     }
 }
 
-/// 44pt circular chrome used on reader, Home, and sheets.
+/// 44pt circular (or bare) chrome button used on reader, Home, and sheets.
 struct PaperChromeButton: View {
     var systemImage: String
     var label: String
+    var isBare: Bool = false
+    var tint: Color = Theme.textPrimary
     var action: () -> Void
 
     var body: some View {
         Button(action: action) {
             Image(systemName: systemImage)
-                .font(.body.weight(.semibold))
-                .foregroundStyle(Theme.textPrimary)
+                .font(.system(size: isBare ? 20 : 17, weight: isBare ? .medium : .semibold))
+                .foregroundStyle(tint)
                 .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
-                .background(Theme.surfaceColor, in: Circle())
-                .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                .background {
+                    if !isBare {
+                        Circle().fill(Theme.surfaceColor)
+                    }
+                }
+                .overlay {
+                    if !isBare {
+                        Circle().strokeBorder(Theme.hairline, lineWidth: 0.75)
+                    }
+                }
                 .contentShape(Circle())
         }
         .buttonStyle(PressableButtonStyle())

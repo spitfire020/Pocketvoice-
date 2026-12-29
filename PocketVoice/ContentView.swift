@@ -188,6 +188,15 @@ struct ContentView: View {
                     }
                     Section("More") {
                         Label("Clone a Voice", systemImage: "person.wave.2.fill").tag(AppTab.clone)
+                        Button {
+                            appState.pendingLibraryFilter = "Offline"
+                            appState.selectedTab = .library
+                        } label: {
+                            let activeCount = appState.offlineQueue.pendingCount + (appState.offlineQueue.runningJob != nil ? 1 : 0)
+                            Label(activeCount > 0 ? "Offline Queue (\(activeCount))" : "Offline Studio",
+                                  systemImage: "arrow.down.circle.fill")
+                                .foregroundStyle(activeCount > 0 ? Theme.accentText : Theme.textPrimary)
+                        }
                         Label("Listening Stats", systemImage: "chart.bar.fill").tag(AppTab.stats)
                         Label("Settings", systemImage: "gearshape.fill").tag(AppTab.about)
                     }
@@ -241,11 +250,24 @@ struct ContentView: View {
                             appState.importCoordinator.request(.addPicker)
                         } label: {
                             Image(systemName: "plus")
-                                .font(.title2.weight(.semibold))
-                                .foregroundStyle(Theme.onAccent)
-                                .frame(width: 58, height: 58)
-                                .background(Theme.accentColor, in: Circle())
-                                .shadow(color: Theme.accentColor.opacity(0.36), radius: 14, x: 0, y: 6)
+                                .font(.system(size: 24, weight: .medium))
+                                .foregroundStyle(Color.white)
+                                .frame(width: 60, height: 60)
+                                .background(
+                                    LinearGradient(
+                                        colors: [
+                                            Color(red: 0.90, green: 0.52, blue: 0.14),
+                                            Color(red: 0.80, green: 0.39, blue: 0.08)
+                                        ],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    ),
+                                    in: Circle()
+                                )
+                                .overlay(
+                                    Circle().strokeBorder(Color.white.opacity(0.32), lineWidth: 1.0)
+                                )
+                                .shadow(color: Color(red: 0.82, green: 0.42, blue: 0.08).opacity(0.38), radius: 14, x: 0, y: 6)
                                 .contentShape(Circle())
                         }
                         .buttonStyle(PressableButtonStyle())
@@ -377,30 +399,44 @@ struct NowPlayingBar: View {
         return nil
     }
 
+    private var speedLabel: String {
+        switch source {
+        case .reader: return PocketFormatters.speed(appState.liveReader.playbackRate)
+        case .clip: return PocketFormatters.speed(appState.player.playbackRate)
+        case .live: return PocketFormatters.speed(appState.liveStream.playbackRate)
+        }
+    }
+
     var body: some View {
         HStack(spacing: 10) {
             Button(action: onOpen) {
                 HStack(spacing: 10) {
                     BookCoverArtwork(
                         title: title,
-                        width: 42,
-                        height: 42,
-                        cornerRadius: 8,
-                        image: nowPlayingCover
+                        width: 34,
+                        height: 34,
+                        cornerRadius: 17,
+                        image: nowPlayingCover,
+                        coverStyle: .editorial
                     )
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(title)
-                            .font(.system(.subheadline, design: .serif).weight(.semibold))
-                            .foregroundStyle(Theme.textPrimary)
-                            .lineLimit(1)
-                        Text(subtitle)
-                            .font(.caption)
-                            .foregroundStyle(Theme.textSecondary)
-                            .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 5) {
+                            Text(title)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Theme.textPrimary)
+                                .lineLimit(1)
+                            Text("· \(speedLabel)")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(Theme.textSecondary)
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+                        if let progress {
+                            PaperProgressBar(fraction: max(0.02, progress), height: 2.5)
+                        }
                     }
                     Spacer(minLength: 4)
-                    EmptyView()
                 }
                 .contentShape(Rectangle())
             }
@@ -410,11 +446,9 @@ struct NowPlayingBar: View {
 
             Button { toggle() } label: {
                 Image(systemName: isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(Theme.backgroundColor)
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(Theme.textPrimary)
                     .offset(x: isPlaying ? 0 : 1)
-                    .frame(width: 36, height: 36)
-                    .background(Theme.textPrimary, in: Circle())
                     .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
                     .contentShape(Circle())
             }
@@ -422,17 +456,11 @@ struct NowPlayingBar: View {
             .accessibilityLabel(isPlaying ? "Pause playback" : "Resume playback")
         }
         .padding(.leading, 10)
-        .padding(.trailing, 8)
-        .padding(.vertical, 8)
-        .frame(minHeight: 58)
-        .floatingGlass(cornerRadius: 24)
-        .overlay(alignment: .bottom) {
-            if let progress {
-                PaperProgressBar(fraction: progress, height: 2.5)
-                    .padding(.horizontal, 18)
-                    .padding(.bottom, 2)
-            }
-        }
+        .padding(.trailing, 4)
+        .padding(.vertical, 6)
+        .frame(minHeight: 50)
+        .floatingGlass(isCapsule: true)
+        .padding(.horizontal, 10)
         .gesture(
             DragGesture(minimumDistance: 16)
                 .onEnded { value in
@@ -508,6 +536,10 @@ struct FloatingTabBar: View {
         }
     }
 
+    private var activeTabTint: Color {
+        colorScheme == .dark ? Theme.accentColor : Color(red: 0.80, green: 0.44, blue: 0.08)
+    }
+
     var body: some View {
         HStack(spacing: 2) {
             ForEach(items) { item in
@@ -516,26 +548,20 @@ struct FloatingTabBar: View {
                     appState.selectedTab = item.tab
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 } label: {
-                    VStack(spacing: 2.5) {
+                    VStack(spacing: 3) {
                         Image(systemName: tabIcon(item.icon, selected: selected))
-                            .font(.system(size: 18, weight: selected ? .semibold : .regular))
+                            .font(.system(size: 19, weight: selected ? .semibold : .regular))
                         Text(item.title)
-                            .font(.system(size: 10, weight: selected ? .semibold : .medium))
+                            .font(.system(size: 10.5, weight: selected ? .semibold : .medium))
                             .lineLimit(1)
                             .minimumScaleFactor(0.8)
                         Circle()
-                            .fill(selected ? Theme.accentColor : Color.clear)
+                            .fill(selected ? activeTabTint : Color.clear)
                             .frame(width: 4, height: 4)
                     }
-                    .foregroundStyle(selected ? Theme.textPrimary : Theme.textSecondary.opacity(0.82))
+                    .foregroundStyle(selected ? activeTabTint : Theme.textSecondary)
                     .frame(maxWidth: .infinity)
-                    .frame(minHeight: 50)
-                    .background(
-                        selected
-                            ? (colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.055))
-                            : Color.clear,
-                        in: Capsule()
-                    )
+                    .frame(minHeight: 52)
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
@@ -543,9 +569,9 @@ struct FloatingTabBar: View {
                 .accessibilityAddTraits(selected ? [.isSelected] : [])
             }
         }
-        .padding(.horizontal, 6)
+        .padding(.horizontal, 10)
         .padding(.vertical, 4)
-        .frame(height: 58)
+        .frame(height: 62)
         .floatingGlass(isCapsule: true)
     }
 }
@@ -625,6 +651,9 @@ struct HomeView: View {
                         if showActiveModelStatus {
                             ModelStatusView()
                         }
+                        if appState.offlineQueue.hasActiveOrPausedJobs || appState.offlineQueue.failedCount > 0 || appState.libraryStore.downloadProgress != nil {
+                            homeOfflineQueueCard
+                        }
                         if hasContinueSource {
                             continueListeningHero
                         } else if appState.libraryStore.clips.isEmpty {
@@ -667,30 +696,127 @@ struct HomeView: View {
 
     private static let eyebrowDateFormatter: DateFormatter = {
         let df = DateFormatter()
-        df.dateFormat = "EEEE, d MMMM"
+        df.dateFormat = "EEEE, d MMM"
         return df
     }()
+
+    // MARK: - Active Offline Queue Pill
+
+    private var homeOfflineQueueCard: some View {
+        let queue = appState.offlineQueue
+        let active = appState.libraryStore.downloadProgress
+        let percent = active?.percent ?? 0
+        let fraction = active.map { min(1, max(0, $0.progress.fraction)) } ?? 0
+        let titleText: String = {
+            if let running = queue.runningJob {
+                return "Offline · \(running.title)"
+            }
+            if let active, let clip = appState.libraryStore.clip(withID: active.clipID) {
+                return "Offline · \(clip.displayTitle)"
+            }
+            if queue.isPaused {
+                return "Offline queue paused"
+            }
+            if queue.failedCount > 0 {
+                return "\(queue.failedCount) offline job\(queue.failedCount == 1 ? "" : "s") need attention"
+            }
+            return "Offline queue"
+        }()
+        let subtitleText: String = {
+            if let active, let eta = active.progress.etaSeconds {
+                return "\(percent)% · \(PocketFormatters.eta(eta)) · Private"
+            }
+            return queue.statusSummary
+        }()
+        return HStack(spacing: 12) {
+            Button {
+                appState.pendingLibraryFilter = "Offline"
+                appState.selectedTab = .library
+            } label: {
+                HStack(spacing: 12) {
+                    ZStack {
+                        Circle()
+                            .stroke(Theme.accentColor.opacity(0.22), lineWidth: 2.5)
+                            .frame(width: 34, height: 34)
+                        if active != nil {
+                            Circle()
+                                .trim(from: 0, to: CGFloat(fraction))
+                                .stroke(Theme.accentColor, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                                .rotationEffect(.degrees(-90))
+                                .frame(width: 34, height: 34)
+                            Text("\(percent)%")
+                                .font(.system(size: 9, weight: .bold).monospacedDigit())
+                                .foregroundStyle(Theme.accentText)
+                        } else {
+                            Image(systemName: queue.isPaused ? "pause.fill" : (queue.failedCount > 0 ? "exclamationmark" : "arrow.down"))
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(queue.failedCount > 0 ? Theme.danger : Theme.accentText)
+                        }
+                    }
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(titleText)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                            .lineLimit(1)
+                        Text(subtitleText)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(Theme.textSecondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(titleText), \(subtitleText). Opens Offline Studio.")
+
+            if queue.hasActiveOrPausedJobs {
+                Button(queue.isPaused ? "Resume" : "Pause") {
+                    if queue.isPaused {
+                        appState.resumeOfflineQueue()
+                    } else {
+                        appState.pauseOfflineQueue()
+                    }
+                }
+                .font(.caption.weight(.bold))
+                .foregroundStyle(Theme.accentText)
+                .padding(.horizontal, 11)
+                .frame(minHeight: 30)
+                .background(Theme.accentColor.opacity(0.14), in: Capsule())
+                .buttonStyle(PressableButtonStyle())
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(Theme.surfaceColor, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Theme.accentColor.opacity(0.32), lineWidth: 0.9)
+        )
+    }
 
     // MARK: - Header
 
     private var homeHeader: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .center, spacing: 8) {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 6) {
+                Spacer(minLength: 4)
+                narratorPill
+                SettingsGearButton(isBare: true) { appState.presentSettings = true }
+            }
+            VStack(alignment: .leading, spacing: 2) {
                 Text(Self.eyebrowDateFormatter.string(from: Date()).uppercased())
-                    .font(.caption2.weight(.bold)).tracking(1.3)
+                    .font(.caption2.weight(.bold)).tracking(1.4)
                     .foregroundStyle(Theme.accentText)
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
-                Spacer(minLength: 4)
-                narratorPill
-                SettingsGearButton { appState.presentSettings = true }
+                Text(greeting)
+                    .font(.system(size: 36, weight: .semibold, design: .serif))
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-            Text(greeting)
-                .font(.system(size: 36, weight: .semibold, design: .serif))
-                .foregroundStyle(Theme.textPrimary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -705,9 +831,9 @@ struct HomeView: View {
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1)
             }
-            .padding(.horizontal, 11)
+            .padding(.horizontal, 12)
             .frame(minHeight: 34)
-            .background(Theme.surfaceColor, in: Capsule())
+            .background(Theme.surfaceColor.opacity(0.90), in: Capsule())
             .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
             .contentShape(Capsule())
         }
@@ -738,7 +864,7 @@ struct HomeView: View {
                         Text("Add your first book or article")
                             .font(.subheadline.weight(.semibold))
                     }
-                    .foregroundStyle(Theme.onAccent)
+                    .foregroundStyle(Color.white)
                     .padding(.horizontal, 18)
                     .frame(minHeight: 44)
                     .background(Theme.accentColor, in: Capsule())
@@ -755,24 +881,38 @@ struct HomeView: View {
         if appState.hasLiveReaderSession {
             let reader = appState.liveReader
             let title = appState.liveReaderTitle.isEmpty ? "Current Reading" : appState.liveReaderTitle
-            let subtitle = "Sentence \(reader.currentIndex + 1) of \(max(1, reader.sentences.count)) · \(appState.selectedVoice.name)"
+            let remaining = max(0, reader.totalDuration - reader.elapsedDuration)
+            let leftText = remaining >= 60 ? "\(Int((remaining / 60).rounded())) MIN LEFT" : "\(Int(remaining.rounded()))S LEFT"
+            let activeClip = appState.liveReaderClipID.flatMap { appState.libraryStore.clip(withID: $0) }
+            let eyebrow: String = {
+                if let ch = activeClip?.currentChapterIndex, activeClip?.isBook == true {
+                    return "CHAPTER \(ch + 1) · \(leftText)"
+                }
+                return "SENTENCE \(reader.currentIndex + 1) OF \(max(1, reader.sentences.count)) · \(leftText)"
+            }()
+            let byline = activeClip?.author.flatMap { $0.isEmpty ? nil : "by \($0)" } ?? "Narrated by \(appState.selectedVoice.name)"
             heroCard(
-                eyebrow: reader.isPlaying ? "NOW READING" : "CONTINUE READING",
-                badge: "READ",
+                eyebrow: eyebrow,
+                author: activeClip?.author,
                 title: title,
-                subtitle: subtitle,
+                subtitle: byline,
                 progress: reader.playedFraction,
                 isPlaying: reader.isPlaying
             ) {
                 appState.presentLiveReader = true
             }
         } else if let last = appState.lastDocumentSummary {
+            let clip = appState.libraryStore.clips.first { $0.displayTitle == last.title }
+            let byline = clip?.author.flatMap { $0.isEmpty ? nil : "by \($0)" } ?? "Narrated by \(appState.selectedVoice.name)"
+            let eyebrow = (clip?.isBook == true && clip?.currentChapterIndex != nil)
+                ? "CHAPTER \((clip?.currentChapterIndex ?? 0) + 1) · SENTENCE \(last.sentence + 1)"
+                : "SENTENCE \(last.sentence + 1)"
             heroCard(
-                eyebrow: "CONTINUE READING",
-                badge: "BOOK",
+                eyebrow: eyebrow,
+                author: clip?.author,
                 title: last.title,
-                subtitle: "Sentence \(last.sentence + 1) · \(appState.selectedVoice.name)",
-                progress: nil,
+                subtitle: byline,
+                progress: clip?.isBook == true ? clip?.bookProgressFraction : nil,
                 isPlaying: false
             ) {
                 _ = appState.resumeLastDocumentIfNeeded(autoplay: true)
@@ -781,11 +921,23 @@ struct HomeView: View {
             let progress: Double? = clip.isBook
                 ? clip.bookProgressFraction
                 : clip.durationSeconds.flatMap { d in d > 0 ? min(1, max(0, clip.lastPosition / d)) : nil }
+            let eyebrow: String = {
+                if clip.isBook, let ch = clip.currentChapterIndex {
+                    return "CHAPTER \(ch + 1)"
+                }
+                if let d = clip.durationSeconds, d > 0 {
+                    let rem = max(0, d - clip.lastPosition)
+                    let minLeft = max(1, Int((rem / 60).rounded()))
+                    return "\(minLeft) MIN LEFT"
+                }
+                return clip.isClipInProgress ? "IN PROGRESS" : "READY TO LISTEN"
+            }()
+            let byline = clip.author.flatMap { $0.isEmpty ? nil : "by \($0)" } ?? "Narrated by \(clip.voiceName)"
             heroCard(
-                eyebrow: (clip.isBook ? clip.isBookInProgress : clip.isClipInProgress) ? "CONTINUE READING" : "READY TO LISTEN",
-                badge: BookCoverArtwork.sourceBadge(sourceURL: clip.sourceURL, isDownloaded: clip.isDownloaded),
+                eyebrow: eyebrow,
+                author: clip.author,
                 title: clip.displayTitle,
-                subtitle: continueClipSubtitle(clip),
+                subtitle: byline,
                 progress: progress,
                 isPlaying: appState.player.playingKey == clip.id.uuidString && appState.player.isPlaying
             ) {
@@ -796,14 +948,14 @@ struct HomeView: View {
 
     private func heroCard(
         eyebrow: String,
-        badge: String,
+        author: String?,
         title: String,
         subtitle: String,
         progress: Double?,
         isPlaying: Bool,
         action: @escaping () -> Void
     ) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             Text("Continue Reading")
                 .font(.system(.title3, design: .serif).weight(.semibold))
                 .foregroundStyle(Theme.textPrimary)
@@ -812,21 +964,25 @@ struct HomeView: View {
                     HStack(alignment: .center, spacing: 16) {
                         BookCoverArtwork(
                             title: title,
-                            badge: badge,
-                            width: 84,
-                            height: 118,
-                            cornerRadius: 10,
+                            badge: nil,
+                            durationLabel: nil,
+                            width: 96,
+                            height: 136,
+                            cornerRadius: 8,
                             progress: nil,
-                            image: continueHeroCover
+                            image: continueHeroCover,
+                            author: author,
+                            coverStyle: .editorial
                         )
-                        .shadow(color: .black.opacity(0.18), radius: 10, x: 0, y: 6)
+                        .shadow(color: .black.opacity(0.20), radius: 12, x: 0, y: 7)
 
                         VStack(alignment: .leading, spacing: 6) {
                             Text(eyebrow)
-                                .font(.system(size: 10, weight: .bold)).tracking(1.1)
+                                .font(.system(size: 10.5, weight: .bold)).tracking(1.1)
                                 .foregroundStyle(Theme.accentText)
+                                .lineLimit(1)
                             Text(title)
-                                .font(.system(.title3, design: .serif).weight(.semibold))
+                                .font(.system(size: 21, weight: .semibold, design: .serif))
                                 .foregroundStyle(Theme.textPrimary)
                                 .lineLimit(2)
                                 .multilineTextAlignment(.leading)
@@ -834,22 +990,30 @@ struct HomeView: View {
                                 .font(.caption)
                                 .foregroundStyle(Theme.textSecondary)
                                 .lineLimit(1)
-                            if let progress, progress > 0.01 {
-                                PaperProgressBar(fraction: progress, height: 3)
-                                    .padding(.top, 2)
-                            }
+                            PaperProgressBar(fraction: (progress ?? 0) > 0.01 ? max(0.04, progress ?? 0) : 0, height: 5)
+                                .padding(.top, 3)
                             HStack {
                                 Image(systemName: isPlaying ? "pause.fill" : "play.fill")
-                                    .font(.subheadline.weight(.bold))
-                                    .foregroundStyle(Theme.onAccent)
-                                    .offset(x: isPlaying ? 0 : 1)
-                                    .frame(width: 42, height: 42)
-                                    .background(Theme.accentColor, in: Circle())
-                                    .shadow(color: Theme.accentColor.opacity(0.32), radius: 8, x: 0, y: 4)
+                                    .font(.system(size: 15, weight: .bold))
+                                    .foregroundStyle(Color.white)
+                                    .offset(x: isPlaying ? 0 : 1.5)
+                                    .frame(width: 44, height: 44)
+                                    .background(
+                                        LinearGradient(
+                                            colors: [
+                                                Color(red: 0.90, green: 0.52, blue: 0.14),
+                                                Color(red: 0.82, green: 0.41, blue: 0.09)
+                                            ],
+                                            startPoint: .topLeading,
+                                            endPoint: .bottomTrailing
+                                        ),
+                                        in: Circle()
+                                    )
+                                    .shadow(color: Color(red: 0.82, green: 0.42, blue: 0.08).opacity(0.32), radius: 8, x: 0, y: 4)
                                     .accessibilityHidden(true)
                                 Spacer(minLength: 0)
                             }
-                            .padding(.top, 2)
+                            .padding(.top, 4)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
@@ -903,74 +1067,72 @@ struct HomeView: View {
         let total = readerItems.count + appState.player.queue.count
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("UP NEXT · \(total)")
+                Text("UP NEXT")
                     .font(.caption2.weight(.bold)).tracking(1.3)
                     .foregroundStyle(Theme.textSecondary)
                 Spacer()
-                Button("Clear") {
-                    appState.readerQueue = []
-                    appState.player.clearQueue()
+                if total > 0 {
+                    Button("Clear") {
+                        appState.readerQueue = []
+                        appState.player.clearQueue()
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.textSecondary)
                 }
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(Theme.accentText)
             }
             ForEach(Array(displayedReader.enumerated()), id: \.element.id) { idx, clip in
-                HStack(spacing: 12) {
-                    Text(String(format: "%02d", idx + 1))
-                        .font(.caption.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(Theme.textSecondary.opacity(0.75))
-                        .frame(width: 22, alignment: .leading)
-                    Button {
-                        appState.readerQueue.removeAll { $0 == clip.id }
-                        appState.openLibraryClip(clip)
-                    } label: {
-                        HStack(spacing: 8) {
+                Button {
+                    appState.readerQueue.removeAll { $0 == clip.id }
+                    appState.openLibraryClip(clip)
+                } label: {
+                    HStack(spacing: 12) {
+                        Text(String(format: "%02d", idx + 1))
+                            .font(.subheadline.weight(.medium).monospacedDigit())
+                            .foregroundStyle(Theme.textSecondary.opacity(0.75))
+                            .frame(width: 24, alignment: .leading)
+                        HStack(spacing: 6) {
                             Text(clip.displayTitle)
-                                .font(.system(.subheadline, design: .serif).weight(.medium))
+                                .font(.subheadline.weight(.medium))
                                 .foregroundStyle(Theme.textPrimary)
                                 .lineLimit(1)
-                            Text("· \(clip.voiceName)")
+                            Text("· \(clip.durationSeconds.map { PocketFormatters.time($0) } ?? CoverArt.readingTimeLabel(characterCount: clip.text.count))")
                                 .font(.caption)
                                 .foregroundStyle(Theme.textSecondary)
                                 .lineLimit(1)
-                            Spacer(minLength: 4)
-                            Image(systemName: "play.fill")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(Theme.textSecondary)
                         }
-                        .contentShape(Rectangle())
+                        Spacer(minLength: 4)
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(Theme.textSecondary)
                     }
-                    .buttonStyle(.plain)
-
-                    Button {
+                    .padding(.vertical, 12)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .contextMenu {
+                    Button(role: .destructive) {
                         appState.readerQueue.removeAll { $0 == clip.id }
                     } label: {
-                        Image(systemName: "xmark")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(Theme.textSecondary.opacity(0.7))
-                            .frame(width: 28, height: 28)
+                        Label("Remove from Up Next", systemImage: "xmark.circle")
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Remove \(clip.displayTitle) from Up Next")
                 }
-                .padding(.vertical, 9)
                 .overlay(alignment: .bottom) {
                     Divider().overlay(Theme.hairline)
                 }
             }
             ForEach(Array(displayedPlayer.enumerated()), id: \.element.id) { idx, item in
-                HStack(spacing: 12) {
-                    Text(String(format: "%02d", displayedReader.count + idx + 1))
-                        .font(.caption.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(Theme.textSecondary.opacity(0.75))
-                        .frame(width: 22, alignment: .leading)
-                    Button {
-                        appState.player.jumpToQueueItem(item)
-                        appState.openNowPlayingInReader()
-                    } label: {
-                        HStack(spacing: 8) {
+                Button {
+                    appState.player.jumpToQueueItem(item)
+                    appState.openNowPlayingInReader()
+                } label: {
+                    HStack(spacing: 12) {
+                        Text(String(format: "%02d", displayedReader.count + idx + 1))
+                            .font(.subheadline.weight(.medium).monospacedDigit())
+                            .foregroundStyle(Theme.textSecondary.opacity(0.75))
+                            .frame(width: 24, alignment: .leading)
+                        HStack(spacing: 6) {
                             Text(item.title)
-                                .font(.system(.subheadline, design: .serif).weight(.medium))
+                                .font(.subheadline.weight(.medium))
                                 .foregroundStyle(Theme.textPrimary)
                                 .lineLimit(1)
                             if let sub = item.subtitle {
@@ -979,27 +1141,23 @@ struct HomeView: View {
                                     .foregroundStyle(Theme.textSecondary)
                                     .lineLimit(1)
                             }
-                            Spacer(minLength: 4)
-                            Image(systemName: "play.fill")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(Theme.textSecondary)
                         }
-                        .contentShape(Rectangle())
+                        Spacer(minLength: 4)
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(Theme.textSecondary)
                     }
-                    .buttonStyle(.plain)
-
-                    Button {
+                    .padding(.vertical, 12)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .contextMenu {
+                    Button(role: .destructive) {
                         appState.player.removeFromQueue(item)
                     } label: {
-                        Image(systemName: "xmark")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(Theme.textSecondary.opacity(0.7))
-                            .frame(width: 28, height: 28)
+                        Label("Remove from Up Next", systemImage: "xmark.circle")
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Remove \(item.title) from Up Next")
                 }
-                .padding(.vertical, 9)
                 .overlay(alignment: .bottom) {
                     Divider().overlay(Theme.hairline)
                 }
@@ -1463,6 +1621,7 @@ struct OnboardingView: View {
     @State private var sampleTask: Task<Void, Never>?
     @State private var showSampleDownloadConfirm = false
     @State private var notificationsAsked = false
+    @State private var showAllOnboardingVoices = false
 
     private enum SampleState { case idle, preparing, failed }
 
@@ -1644,47 +1803,67 @@ struct OnboardingView: View {
 
     private var narratorGrid: some View {
         let columns = [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
-        return LazyVGrid(columns: columns, spacing: 10) {
-            ForEach(PresetVoices.all) { voice in
-                let selected = appState.isSelected(voice)
-                let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-                Button {
-                    appState.select(voice)
-                    previewOnboardingVoice(voice)
-                } label: {
-                    HStack(spacing: 8) {
-                        VoiceAvatar(name: voice.name, size: 32, isCloned: false)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(voice.name)
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(Theme.textPrimary)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.85)
-                            Text(selected ? "Selected · \(PresetVoices.shortTone(for: voice))" : PresetVoices.shortTone(for: voice))
-                                .font(.caption2)
-                                .foregroundStyle(selected ? Theme.accentText : Theme.textSecondary)
-                                .lineLimit(1)
+        let featured = showAllOnboardingVoices ? PresetVoices.all : Array(PresetVoices.all.prefix(4))
+        return VStack(alignment: .leading, spacing: 10) {
+            LazyVGrid(columns: columns, spacing: 10) {
+                ForEach(featured) { voice in
+                    let selected = appState.isSelected(voice)
+                    let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    Button {
+                        appState.select(voice)
+                        previewOnboardingVoice(voice)
+                    } label: {
+                        HStack(spacing: 8) {
+                            AcousticVoiceOrb(name: voice.name, size: 34, isCloned: false, isActive: selected)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(voice.name)
+                                    .font(.system(.subheadline, design: .serif).weight(.semibold))
+                                    .foregroundStyle(Theme.textPrimary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                                Text(selected ? "Selected · \(PresetVoices.shortTone(for: voice))" : PresetVoices.shortTone(for: voice))
+                                    .font(.caption2)
+                                    .foregroundStyle(selected ? Theme.accentText : Theme.textSecondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 2)
+                            Image(systemName: selected ? "checkmark.circle.fill" : "play.circle")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(selected ? Theme.accentColor : Theme.textSecondary)
+                                .accessibilityHidden(true)
                         }
-                        Spacer(minLength: 2)
-                        Image(systemName: selected ? "checkmark.circle.fill" : "play.circle")
-                            .font(.body.weight(.semibold))
-                            .foregroundStyle(selected ? Theme.accentColor : Theme.textSecondary)
-                            .accessibilityHidden(true)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 10)
-                    .frame(minHeight: 54)
-                    .background(selected ? Theme.accentColor.opacity(0.08) : Theme.surfaceColor, in: shape)
-                    .overlay(
-                        shape.strokeBorder(
-                            selected ? Theme.accentColor : Theme.hairline,
-                            lineWidth: selected ? 1.5 : 0.75
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 10)
+                        .frame(minHeight: 58)
+                        .background(selected ? Theme.accentColor.opacity(0.08) : Theme.surfaceColor, in: shape)
+                        .overlay(
+                            shape.strokeBorder(
+                                selected ? Theme.accentColor : Theme.hairline,
+                                lineWidth: selected ? 1.5 : 0.75
+                            )
                         )
-                    )
-                    .contentShape(shape)
+                        .contentShape(shape)
+                    }
+                    .buttonStyle(PressableButtonStyle())
+                    .accessibilityLabel("\(voice.name), \(voice.toneDescription)\(selected ? ", selected" : "")")
                 }
-                .buttonStyle(PressableButtonStyle())
-                .accessibilityLabel("\(voice.name), \(voice.toneDescription)\(selected ? ", selected" : "")")
+            }
+            if PresetVoices.all.count > 4 {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showAllOnboardingVoices.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(showAllOnboardingVoices ? "Show fewer voices" : "Show all \(PresetVoices.all.count) voices")
+                        Image(systemName: showAllOnboardingVoices ? "chevron.up" : "chevron.down")
+                            .font(.caption2.weight(.bold))
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.accentText)
+                    .frame(maxWidth: .infinity, minHeight: 32)
+                }
+                .buttonStyle(.plain)
             }
         }
     }
@@ -1900,8 +2079,7 @@ struct OnboardingView: View {
             do {
                 let voice = appState.selectedVoice
                 let data = try await appState.engine.synthesize(
-                    text: "Welcome to Pocket Reader. Share any article or book, and I'll read it aloud — "
-                        + "privately on this phone.",
+                    text: "The mind that comes to rest grows still, like a quiet shore.",
                     voice: voice)
                 try Task.checkCancellation()
                 let url = FileManager.default.temporaryDirectory

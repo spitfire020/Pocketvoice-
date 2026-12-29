@@ -679,10 +679,11 @@ struct SpeakView: View {
                 }
             } label: {
                 HStack(spacing: 8) {
-                    VoiceAvatar(
+                    AcousticVoiceOrb(
                         name: appState.selectedVoice.name,
                         size: 30,
-                        isCloned: appState.selectedVoice.isCloned
+                        isCloned: appState.selectedVoice.isCloned,
+                        isActive: true
                     )
                     VStack(alignment: .leading, spacing: 0) {
                         Text(appState.selectedVoice.name)

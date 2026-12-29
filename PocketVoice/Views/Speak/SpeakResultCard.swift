@@ -32,7 +32,7 @@ struct SpeakResultCard: View {
         Card(style: .hero) {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 12) {
-                    VoiceAvatar(name: generatedVoiceName, size: 40, isCloned: generatedVoiceIsCloned)
+                    AcousticVoiceOrb(name: generatedVoiceName, size: 40, isCloned: generatedVoiceIsCloned, isActive: isSpeakPreviewPlaying)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(generatedSourceTitle ?? "Generated with \(generatedVoiceName)")
                             .font(.system(.headline, design: .serif).weight(.bold))

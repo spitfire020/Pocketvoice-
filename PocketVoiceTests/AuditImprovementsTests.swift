@@ -360,4 +360,56 @@ final class AuditImprovementsTests: XCTestCase {
         XCTAssertEqual(try ICloudBookSync.restoreCovers(from: remoteSync, to: localLib), 1)
         XCTAssertEqual(try Data(contentsOf: coverFile), payload)
     }
+
+    @MainActor
+    func testOfflineQueueHasActiveJobAndClipChapterHelpers() throws {
+        let dir = try makeTempDir(prefix: "OfflineActiveJob")
+        let queue = OfflineGenerationQueue(queueURL: dir.appendingPathComponent("generation-queue.json"))
+        let clipID = UUID()
+        let otherClipID = UUID()
+
+        XCTAssertFalse(queue.hasActiveJob(forClipID: clipID))
+        XCTAssertFalse(queue.hasActiveJob(forClipID: clipID, chapterIndex: 0))
+
+        XCTAssertTrue(queue.enqueue(clipID: clipID, chapterIndex: 1, title: "Ch 2", voice: PresetVoices.defaultVoice))
+        XCTAssertTrue(queue.hasActiveJob(forClipID: clipID))
+        XCTAssertTrue(queue.hasActiveJob(forClipID: clipID, chapterIndex: 1))
+        XCTAssertFalse(queue.hasActiveJob(forClipID: clipID, chapterIndex: 0))
+        XCTAssertFalse(queue.hasActiveJob(forClipID: otherClipID))
+
+        let job = try XCTUnwrap(queue.nextPendingJob())
+        queue.markRunning(job.id)
+        XCTAssertTrue(queue.hasActiveJob(forClipID: clipID, chapterIndex: 1))
+
+        queue.markPaused(job.id, reason: "Thermal pause", preserveAttempt: true)
+        XCTAssertTrue(queue.hasActiveJob(forClipID: clipID, chapterIndex: 1))
+
+        queue.markCompleted(job.id)
+        XCTAssertFalse(queue.hasActiveJob(forClipID: clipID))
+
+        let appState = AppState()
+        let emptyClip = LibraryClip(
+            id: UUID(),
+            text: "   ",
+            voiceName: "Alba",
+            filename: "empty.wav",
+            createdAt: Date(),
+            isDownloaded: false
+        )
+        let emptyRes = appState.enqueueClipDownload(emptyClip)
+        XCTAssertEqual(emptyRes.added, 0)
+        XCTAssertNotNil(emptyRes.error)
+
+        let downloadedClip = LibraryClip(
+            id: UUID(),
+            text: "Already generated audio clip.",
+            voiceName: "Alba",
+            filename: "done.wav",
+            createdAt: Date(),
+            isDownloaded: true
+        )
+        let doneRes = appState.enqueueClipDownload(downloadedClip)
+        XCTAssertEqual(doneRes.added, 0)
+        XCTAssertNil(doneRes.error)
+    }
 }
