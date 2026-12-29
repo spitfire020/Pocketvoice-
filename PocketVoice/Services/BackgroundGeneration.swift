@@ -27,8 +27,8 @@ final class BackgroundGeneration {
 
     /// Acquires a background task keepalive without prompting for notification
     /// permission (used by `LiveReaderPlayer` while synthesizing lookahead sentences).
-    func beginKeepalive(title: String) {
-        begin(title: title, requestNotifications: false)
+    func beginKeepalive(title: String, onExpiration: (@MainActor @Sendable () -> Void)? = nil) {
+        begin(title: title, requestNotifications: false, onExpiration: onExpiration)
     }
 
     /// Releases the active background task keepalive without posting a notification.
@@ -36,7 +36,7 @@ final class BackgroundGeneration {
         endBackgroundTask()
     }
 
-    func begin(title: String, requestNotifications: Bool = true) {
+    func begin(title: String, requestNotifications: Bool = true, onExpiration: (@MainActor @Sendable () -> Void)? = nil) {
         self.title = title
         if requestNotifications {
             requestNotificationPermissionIfNeeded()
@@ -47,6 +47,7 @@ final class BackgroundGeneration {
             let expiredID = box.take()
             if expiredID != .invalid {
                 let finishExpired: @MainActor () -> Void = {
+                    onExpiration?()
                     UIApplication.shared.endBackgroundTask(expiredID)
                     if self?.activeTaskBox === box {
                         self?.activeTaskBox = nil
@@ -96,6 +97,93 @@ final class BackgroundGeneration {
         let id = box.take()
         if id != .invalid {
             UIApplication.shared.endBackgroundTask(id)
+        }
+    }
+}
+
+// MARK: - Thermal, Low-Power & Watchdog Policy
+
+enum GenerationThermalPolicy {
+    static let minWatchdogSeconds: Double = 45
+    static let maxWatchdogSeconds: Double = 180
+    static let stalledStreamSeconds: Double = 30
+
+    /// Cooldown delay inserted between synthesized paragraphs to reduce thermal throttling.
+    static func cooldownSeconds(
+        for thermalState: ProcessInfo.ThermalState,
+        lowPowerMode: Bool
+    ) -> Double {
+        switch thermalState {
+        case .nominal:
+            return lowPowerMode ? 0.15 : 0.0
+        case .fair:
+            return lowPowerMode ? 0.5 : 0.25
+        case .serious:
+            return lowPowerMode ? 3.0 : 2.0
+        case .critical:
+            return 0.0
+        @unknown default:
+            return 0.5
+        }
+    }
+
+    /// Returns true when the device is critically hot and generation should checkpoint and pause.
+    static func shouldPause(for thermalState: ProcessInfo.ThermalState) -> Bool {
+        thermalState == .critical
+    }
+
+    /// Computes a bounded per-paragraph watchdog timeout from estimated spoken duration.
+    static func watchdogTimeoutSeconds(estimatedAudioSeconds: Double) -> Double {
+        let safeEstimate = estimatedAudioSeconds.isFinite ? max(1.0, estimatedAudioSeconds) : 5.0
+        return min(maxWatchdogSeconds, max(minWatchdogSeconds, safeEstimate * 8.0))
+    }
+}
+
+// MARK: - Ref-counted Keep-Awake Guard
+
+@MainActor
+final class GenerationGuard {
+    static let shared = GenerationGuard()
+    static let keepAwakeDefaultsKey = "keepAwakeDuringGeneration"
+
+    private var activeReasons: Set<String> = []
+    /// Optional seam for unit tests to observe idle-timer updates without mutating UIApplication.
+    var applyIdleTimerDisabled: (Bool) -> Void = { disabled in
+        UIApplication.shared.isIdleTimerDisabled = disabled
+    }
+
+    private(set) var isKeepAwakeActive = false
+
+    init() {}
+
+    static func isKeepAwakeEnabled(defaults: UserDefaults = .standard) -> Bool {
+        if defaults.object(forKey: keepAwakeDefaultsKey) == nil { return true }
+        return defaults.bool(forKey: keepAwakeDefaultsKey)
+    }
+
+    func acquireKeepAwake(reason: String, defaults: UserDefaults = .standard) {
+        guard Self.isKeepAwakeEnabled(defaults: defaults) else { return }
+        activeReasons.insert(reason)
+        syncIdleTimer()
+    }
+
+    func releaseKeepAwake(reason: String) {
+        activeReasons.remove(reason)
+        syncIdleTimer()
+    }
+
+    func releaseAllKeepAwake() {
+        activeReasons.removeAll()
+        syncIdleTimer()
+    }
+
+    var activeReasonCount: Int { activeReasons.count }
+
+    private func syncIdleTimer() {
+        let shouldDisable = !activeReasons.isEmpty
+        if isKeepAwakeActive != shouldDisable {
+            isKeepAwakeActive = shouldDisable
+            applyIdleTimerDisabled(shouldDisable)
         }
     }
 }

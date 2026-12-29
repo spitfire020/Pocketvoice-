@@ -868,9 +868,28 @@ final class TTSEngine {
             }
         }
 
+        GenerationGuard.shared.acquireKeepAwake(reason: "tts-long")
+        defer { GenerationGuard.shared.releaseKeepAwake(reason: "tts-long") }
+
         var mixedVoice = manifest.mixedVoice
         for index in resumeIndex..<paragraphs.count {
             try Task.checkCancellation()
+            let thermalState = ProcessInfo.processInfo.thermalState
+            if GenerationThermalPolicy.shouldPause(for: thermalState) {
+                throw EngineError.thermalPaused(
+                    "Your device is very warm. Progress is saved through paragraph \(index) of \(paragraphs.count) — let it cool down and tap Retry to resume."
+                )
+            }
+            if index > resumeIndex {
+                let cooldown = GenerationThermalPolicy.cooldownSeconds(
+                    for: thermalState,
+                    lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled
+                )
+                if cooldown > 0 {
+                    try await Task.sleep(nanoseconds: UInt64(cooldown * 1_000_000_000))
+                    try Task.checkCancellation()
+                }
+            }
             let paragraphVoice = voiceProvider?() ?? voice
             if GenerationStorage.voiceKey(for: paragraphVoice) != GenerationStorage.voiceKey(for: initialVoice) {
                 mixedVoice = true
@@ -879,12 +898,33 @@ final class TTSEngine {
                 try appendSamples(silenceSamples)
             }
             let start = sampleCount
-            let paragraphSamples = try await synthesizeParagraphSamples(
-                text: paragraphs[index],
-                voice: paragraphVoice,
-                manager: manager,
-                temperature: temperature
-            )
+            let estimatedParagraphAudio = max(1.0, Double(paragraphs[index].count) / baseCPS)
+            let paragraphSamples: [Float]
+            do {
+                paragraphSamples = try await synthesizeParagraphSamples(
+                    text: paragraphs[index],
+                    voice: paragraphVoice,
+                    manager: manager,
+                    temperature: temperature,
+                    estimatedAudioSeconds: estimatedParagraphAudio
+                )
+            } catch EngineError.timedOut {
+                try Task.checkCancellation()
+                if GenerationThermalPolicy.shouldPause(for: ProcessInfo.processInfo.thermalState) {
+                    throw EngineError.thermalPaused(
+                        "Your device is very warm. Progress is saved through paragraph \(index) of \(paragraphs.count) — let it cool down and tap Retry to resume."
+                    )
+                }
+                try await Task.sleep(nanoseconds: 500_000_000)
+                try Task.checkCancellation()
+                paragraphSamples = try await synthesizeParagraphSamples(
+                    text: paragraphs[index],
+                    voice: paragraphVoice,
+                    manager: manager,
+                    temperature: temperature,
+                    estimatedAudioSeconds: estimatedParagraphAudio
+                )
+            }
             try Task.checkCancellation()
             guard !paragraphSamples.isEmpty else { throw EngineError.emptyAudio }
             let paragraphPeak = GenerationAudioIO.peak(of: paragraphSamples)
@@ -987,7 +1027,8 @@ final class TTSEngine {
         text: String,
         voice: VoiceProfile,
         manager: PocketTtsManager,
-        temperature: Float
+        temperature: Float,
+        estimatedAudioSeconds: Double
     ) async throws -> [Float] {
         let stream: AsyncThrowingStream<PocketTtsSynthesizer.AudioFrame, Error>
         switch voice.kind {
@@ -1012,43 +1053,77 @@ final class TTSEngine {
             )
         }
 
+        let firstFrameLimit = GenerationThermalPolicy.watchdogTimeoutSeconds(estimatedAudioSeconds: estimatedAudioSeconds)
+        let stallLimit = GenerationThermalPolicy.stalledStreamSeconds
         let watchdogBox = StallClock()
-        let watchdogTask = Task {
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                guard !Task.isCancelled else { return }
-                let (idle, sawFrame) = watchdogBox.snapshot()
-                let limit: Double = sawFrame ? 30.0 : 45.0
-                if idle >= limit {
-                    watchdogBox.markTripped()
-                    return
-                }
-            }
-        }
-        defer { watchdogTask.cancel() }
+        let cancelBox = WatchdogCancelBox()
 
-        var samples: [Float] = []
-        do {
-            for try await frame in stream {
-                try Task.checkCancellation()
-                if watchdogBox.wasTripped {
-                    throw EngineError.generationFailed("Generation stopped responding. Retry or enable Compatibility mode in Settings.")
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<[Float], Error>) in
+                MainActor.assumeIsolated {
+                    let state = ParagraphWatchdogState(cancelBox: cancelBox, continuation: continuation)
+
+                    cancelBox.set {
+                        Task { @MainActor in
+                            state.resolve(.failure(CancellationError()))
+                        }
+                    }
+
+                    if Task.isCancelled {
+                        state.resolve(.failure(CancellationError()))
+                        return
+                    }
+
+                    let consumerTask = Task { @MainActor in
+                        var samples: [Float] = []
+                        do {
+                            for try await frame in stream {
+                                try Task.checkCancellation()
+                                if watchdogBox.wasTripped {
+                                    state.resolve(.failure(EngineError.timedOut(
+                                        "Generation stopped responding. Progress is saved — retry or enable Compatibility mode in Settings."
+                                    )))
+                                    return
+                                }
+                                watchdogBox.recordFrame()
+                                samples.append(contentsOf: frame.samples)
+                            }
+                            state.resolve(.success(samples))
+                        } catch is CancellationError {
+                            state.resolve(.failure(CancellationError()))
+                        } catch {
+                            if watchdogBox.wasTripped {
+                                state.resolve(.failure(EngineError.timedOut(
+                                    "Generation stopped responding. Progress is saved — retry or enable Compatibility mode in Settings."
+                                )))
+                            } else {
+                                state.resolve(.failure(error))
+                            }
+                        }
+                    }
+
+                    let watchdogTask = Task { @MainActor in
+                        while !Task.isCancelled {
+                            try? await Task.sleep(nanoseconds: 1_000_000_000)
+                            guard !Task.isCancelled else { return }
+                            let (idle, sawFrame) = watchdogBox.snapshot()
+                            let limit = sawFrame ? stallLimit : firstFrameLimit
+                            if idle >= limit {
+                                watchdogBox.markTripped()
+                                state.resolve(.failure(EngineError.timedOut(
+                                    "Generation stopped responding after \(Int(limit))s. Progress is saved — retry or enable Compatibility mode in Settings."
+                                )))
+                                return
+                            }
+                        }
+                    }
+
+                    state.start(consumer: consumerTask, watchdog: watchdogTask)
                 }
-                watchdogBox.recordFrame()
-                samples.append(contentsOf: frame.samples)
             }
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            if watchdogBox.wasTripped {
-                throw EngineError.generationFailed("Generation stopped responding. Retry or enable Compatibility mode in Settings.")
-            }
-            throw error
+        } onCancel: {
+            cancelBox.cancel()
         }
-        if watchdogBox.wasTripped {
-            throw EngineError.generationFailed("Generation stopped responding. Retry or enable Compatibility mode in Settings.")
-        }
-        return samples
     }
 
     nonisolated private static func emitFrames(_ samples: [Float], onFrame: (([Float]) -> Void)?) {
@@ -1225,6 +1300,8 @@ final class TTSEngine {
         case insufficientStorage(String)
         case networkUnavailable
         case generationFailed(String)
+        case timedOut(String)
+        case thermalPaused(String)
         case cloneFailed(String)
         case importFailed(String)
 
@@ -1242,6 +1319,10 @@ final class TTSEngine {
                 return "No internet connection. Check Wi-Fi and try again."
             case .generationFailed(let message):
                 return "Speech generation failed: \(message)"
+            case .timedOut(let message):
+                return message
+            case .thermalPaused(let message):
+                return message
             case .cloneFailed(let message):
                 return "Voice cloning failed: \(message)"
             case .importFailed(let message):
@@ -1268,6 +1349,10 @@ extension TTSEngine.EngineError {
             return "Re-import the voice, then retry."
         case .generationFailed:
             return "Retry, or enable Compatibility mode in Settings if it keeps failing."
+        case .timedOut:
+            return "Your completed paragraphs are saved. Retry to resume, or enable Compatibility mode in Settings."
+        case .thermalPaused:
+            return "Let your device cool down, then retry to resume from the last saved paragraph."
         case .cloneFailed:
             return "Check the sample (clear speech, 5–10 seconds) and retry."
         case .importFailed:
@@ -1355,5 +1440,69 @@ final class StallClock: @unchecked Sendable {
         let value = tripped
         lock.unlock()
         return value
+    }
+}
+
+private final class WatchdogCancelBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handler: (@Sendable () -> Void)?
+    private var didCancel = false
+
+    func set(_ handler: @escaping @Sendable () -> Void) {
+        lock.lock()
+        let shouldFire = didCancel
+        self.handler = shouldFire ? nil : handler
+        lock.unlock()
+        if shouldFire { handler() }
+    }
+
+    func clear() {
+        lock.lock()
+        handler = nil
+        lock.unlock()
+    }
+
+    func cancel() {
+        lock.lock()
+        didCancel = true
+        let pending = handler
+        handler = nil
+        lock.unlock()
+        pending?()
+    }
+}
+
+@MainActor
+private final class ParagraphWatchdogState {
+    private var resolved = false
+    private var consumerTask: Task<Void, Never>?
+    private var watchdogTask: Task<Void, Never>?
+    private let cancelBox: WatchdogCancelBox
+    private let continuation: CheckedContinuation<[Float], Error>
+
+    init(cancelBox: WatchdogCancelBox, continuation: CheckedContinuation<[Float], Error>) {
+        self.cancelBox = cancelBox
+        self.continuation = continuation
+    }
+
+    func start(consumer: Task<Void, Never>, watchdog: Task<Void, Never>) {
+        if resolved {
+            consumer.cancel()
+            watchdog.cancel()
+            return
+        }
+        consumerTask = consumer
+        watchdogTask = watchdog
+    }
+
+    func resolve(_ result: Result<[Float], Error>) {
+        guard !resolved else { return }
+        resolved = true
+        cancelBox.clear()
+        consumerTask?.cancel()
+        watchdogTask?.cancel()
+        consumerTask = nil
+        watchdogTask = nil
+        continuation.resume(with: result)
     }
 }

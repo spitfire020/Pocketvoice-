@@ -725,4 +725,53 @@ final class SprintBReaderTests: XCTestCase {
         let roundTripped = try decoder.decode(LibraryClip.self, from: encoder.encode(clip))
         XCTAssertEqual(roundTripped.preferredLanguageRaw, "es")
     }
+
+    func testGenerationThermalPolicyCooldownPauseAndWatchdog() {
+        XCTAssertEqual(GenerationThermalPolicy.cooldownSeconds(for: .nominal, lowPowerMode: false), 0.0, accuracy: 0.001)
+        XCTAssertEqual(GenerationThermalPolicy.cooldownSeconds(for: .nominal, lowPowerMode: true), 0.15, accuracy: 0.001)
+        XCTAssertEqual(GenerationThermalPolicy.cooldownSeconds(for: .fair, lowPowerMode: false), 0.25, accuracy: 0.001)
+        XCTAssertEqual(GenerationThermalPolicy.cooldownSeconds(for: .fair, lowPowerMode: true), 0.5, accuracy: 0.001)
+        XCTAssertEqual(GenerationThermalPolicy.cooldownSeconds(for: .serious, lowPowerMode: false), 2.0, accuracy: 0.001)
+        XCTAssertEqual(GenerationThermalPolicy.cooldownSeconds(for: .serious, lowPowerMode: true), 3.0, accuracy: 0.001)
+        XCTAssertFalse(GenerationThermalPolicy.shouldPause(for: .nominal))
+        XCTAssertFalse(GenerationThermalPolicy.shouldPause(for: .fair))
+        XCTAssertFalse(GenerationThermalPolicy.shouldPause(for: .serious))
+        XCTAssertTrue(GenerationThermalPolicy.shouldPause(for: .critical))
+
+        XCTAssertEqual(GenerationThermalPolicy.watchdogTimeoutSeconds(estimatedAudioSeconds: 1.0), 45.0, accuracy: 0.001)
+        XCTAssertEqual(GenerationThermalPolicy.watchdogTimeoutSeconds(estimatedAudioSeconds: 10.0), 80.0, accuracy: 0.001)
+        XCTAssertEqual(GenerationThermalPolicy.watchdogTimeoutSeconds(estimatedAudioSeconds: 60.0), 180.0, accuracy: 0.001)
+        XCTAssertEqual(GenerationThermalPolicy.watchdogTimeoutSeconds(estimatedAudioSeconds: .nan), 45.0, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testGenerationGuardKeepAwakeRefCount() {
+        let suiteName = "GenerationGuardTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let guardObj = GenerationGuard()
+        var states: [Bool] = []
+        guardObj.applyIdleTimerDisabled = { states.append($0) }
+
+        guardObj.acquireKeepAwake(reason: "batch", defaults: defaults)
+        guardObj.acquireKeepAwake(reason: "batch", defaults: defaults)
+        XCTAssertEqual(guardObj.activeReasonCount, 1)
+        XCTAssertTrue(guardObj.isKeepAwakeActive)
+
+        guardObj.acquireKeepAwake(reason: "chapter", defaults: defaults)
+        XCTAssertEqual(guardObj.activeReasonCount, 2)
+
+        guardObj.releaseKeepAwake(reason: "batch")
+        XCTAssertTrue(guardObj.isKeepAwakeActive)
+
+        guardObj.releaseKeepAwake(reason: "chapter")
+        XCTAssertFalse(guardObj.isKeepAwakeActive)
+        XCTAssertEqual(states, [true, false])
+
+        guardObj.acquireKeepAwake(reason: "temp", defaults: defaults)
+        guardObj.releaseAllKeepAwake()
+        XCTAssertFalse(guardObj.isKeepAwakeActive)
+        XCTAssertEqual(guardObj.activeReasonCount, 0)
+    }
 }

@@ -251,6 +251,7 @@ final class LiveReaderPlayer {
     @ObservationIgnored private var generatingIndex: Int?
     @ObservationIgnored private var priorityIndex: Int?
     @ObservationIgnored private var sessionToken = 0
+    @ObservationIgnored private var isGenerationPausedForBackground = false
 
     @ObservationIgnored private let sampleRate: Double = 24_000
     @ObservationIgnored private var audioEngine: AVAudioEngine?
@@ -917,6 +918,34 @@ final class LiveReaderPlayer {
         return false
     }
 
+    /// Pauses lookahead synthesis when entering background while not actively playing
+    /// so iOS does not kill the process for GPU use after expiration.
+    func pauseGenerationIfNotPlaying() {
+        guard !isOfflinePlayback, !isPlaying, generationTask != nil else { return }
+        pauseGenerationForBackground()
+    }
+
+    /// Cancels in-flight lookahead synthesis and marks it to resume on foreground.
+    func pauseGenerationForBackground() {
+        guard !isOfflinePlayback, generationTask != nil else { return }
+        isGenerationPausedForBackground = true
+        generationID += 1
+        generationTask?.cancel()
+        generationTask = nil
+        if let idx = generatingIndex, states.indices.contains(idx), case .generating = states[idx] {
+            states[idx] = .pending
+        }
+        generatingIndex = nil
+        BackgroundGeneration.shared.endKeepalive()
+    }
+
+    /// Resumes lookahead synthesis that was paused for backgrounding or expiration.
+    func resumeGenerationIfNeeded() {
+        guard isGenerationPausedForBackground else { return }
+        isGenerationPausedForBackground = false
+        kickGeneration()
+    }
+
     private func kickGeneration() {
         guard !isOfflinePlayback, generationTask == nil, settings != nil, engine != nil else { return }
         let token = sessionToken
@@ -928,7 +957,9 @@ final class LiveReaderPlayer {
     }
 
     private func generationLoop(token: Int, id: Int) async {
-        BackgroundGeneration.shared.beginKeepalive(title: title)
+        BackgroundGeneration.shared.beginKeepalive(title: title) { [weak self] in
+            self?.pauseGenerationForBackground()
+        }
         defer {
             if generationID == id {
                 generationTask = nil

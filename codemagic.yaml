@@ -117,3 +117,41 @@ workflows:
           ls -lh "$(pwd)/../voice-previews.zip"
     artifacts:
       - voice-previews.zip
+
+  unit-tests:
+    name: PocketVoice Unit Tests (Simulator)
+    instance_type: mac_mini_m2
+    max_build_duration: 25
+    environment:
+      xcode: latest
+    scripts:
+      - name: Run PocketVoiceTests on iPhone Simulator
+        script: |
+          set -euo pipefail
+          xcodebuild -version
+          SIM_ID=$(xcrun simctl list devices available 'iPhone' -j | python3 -c "
+          import json, sys
+          data = json.load(sys.stdin)
+          candidates = []
+          for rt, devs in data.get('devices', {}).items():
+              if 'iOS' not in rt: continue
+              for d in devs:
+                  if d.get('isAvailable') and 'iPhone' in d.get('name', ''):
+                      candidates.append((rt, d['name'], d['udid']))
+          candidates.sort(key=lambda x: (x[0], 'Pro' not in x[1], x[1]), reverse=True)
+          print(candidates[0][2] if candidates else '')
+          ")
+          echo "Selected Simulator UDID: $SIM_ID"
+          test -n "$SIM_ID"
+          xcodebuild \
+            -project PocketVoice.xcodeproj \
+            -scheme PocketVoice \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$SIM_ID" \
+            -derivedDataPath build-tests \
+            -resultBundlePath build-tests/TestResults.xcresult \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
+            test
+    artifacts:
+      - build-tests/TestResults.xcresult
+      - /tmp/xcodebuild_logs/*.log
