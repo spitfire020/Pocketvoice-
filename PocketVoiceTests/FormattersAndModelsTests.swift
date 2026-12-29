@@ -820,4 +820,122 @@ final class SprintBReaderTests: XCTestCase {
         XCTAssertFalse(GenerationQueuePolicy.shouldScheduleBackgroundTask(pendingCount: 2, isModelCached: false))
         XCTAssertTrue(GenerationQueuePolicy.shouldScheduleBackgroundTask(pendingCount: 2, isModelCached: true))
     }
+
+    @MainActor
+    func testResilientJSONStoreRecoversCorruptPrimaryFromBackup() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ResilientStoreTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let url = dir.appendingPathComponent("clips.json")
+        let clip = LibraryClip(
+            id: UUID(),
+            text: "Hello backup",
+            voiceName: "Alba",
+            voicePresetID: "alba",
+            filename: "sample.m4a",
+            createdAt: Date(timeIntervalSince1970: 1_700_000_000),
+            isDownloaded: false
+        )
+        // First save writes primary; second save creates rolling .bak from first valid primary.
+        try ResilientJSONStore.save([clip], to: url)
+        try ResilientJSONStore.save([clip], to: url)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: ResilientJSONStore.backupURL(for: url).path))
+
+        // Corrupt primary JSON.
+        try Data("{corrupt-json".utf8).write(to: url, options: .atomic)
+
+        let store = LibraryStore(libraryRoot: dir)
+        XCTAssertEqual(store.clips.count, 1)
+        XCTAssertEqual(store.clips.first?.text, "Hello backup")
+        XCTAssertNotNil(store.recoveryNotice)
+        let files = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+        XCTAssertTrue(files.contains(where: { $0.contains(".corrupt-") }))
+    }
+
+    @MainActor
+    func testVoiceStoreRecoversCorruptPrimaryFromBackup() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VoiceRecoveryTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let url = dir.appendingPathComponent("voices.json")
+        let voice = VoiceProfile(
+            id: UUID(),
+            name: "Clone Test",
+            kind: .cloned,
+            referenceFilename: "clone.wav",
+            voiceDataFilename: "clone.bin",
+            createdAt: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+        try ResilientJSONStore.save([voice], to: url, prettyPrinted: true)
+        try ResilientJSONStore.save([voice], to: url, prettyPrinted: true)
+        try Data("not valid json".utf8).write(to: url, options: .atomic)
+
+        let store = VoiceStore(voicesDirectory: dir)
+        XCTAssertEqual(store.clonedVoices.count, 1)
+        XCTAssertEqual(store.clonedVoices.first?.name, "Clone Test")
+        XCTAssertNotNil(store.recoveryNotice)
+    }
+
+    @MainActor
+    func testExternalClipTextMigrationHydrationAndCleanup() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ExternalTextTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let longText = String(repeating: "Long article sentence for sidecar storage. ", count: 80) // > 2000 chars
+        XCTAssertGreaterThan(longText.count, LibraryStore.externalTextThreshold)
+        let clipID = UUID()
+        let legacyJSON = """
+        [{
+          "id": "\(clipID.uuidString)",
+          "text": "\(longText)",
+          "voiceName": "Alba",
+          "voicePresetID": "alba",
+          "filename": "\(clipID.uuidString).m4a",
+          "createdAt": "2025-01-01T00:00:00Z",
+          "isDownloaded": false
+        }]
+        """
+        let clipsURL = dir.appendingPathComponent("clips.json")
+        try Data(legacyJSON.utf8).write(to: clipsURL, options: .atomic)
+
+        // Legacy decode migrates long text to sidecar and omits inline text in clips.json.
+        let store1 = LibraryStore(libraryRoot: dir)
+        XCTAssertEqual(store1.clips.count, 1)
+        XCTAssertEqual(store1.clips[0].text, longText)
+        let sidecar = AppDirectories.clipTextURL(for: clipID, under: dir)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sidecar.path))
+        XCTAssertEqual(try String(contentsOf: sidecar, encoding: .utf8), longText)
+
+        let rawOnDisk = try Data(contentsOf: clipsURL)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let persistedDTOs = try decoder.decode([LibraryClip].self, from: rawOnDisk)
+        XCTAssertTrue(persistedDTOs[0].hasExternalText)
+        XCTAssertEqual(persistedDTOs[0].text, "")
+
+        // Reload hydrates full text transparently.
+        let store2 = LibraryStore(libraryRoot: dir)
+        XCTAssertEqual(store2.clips.first?.text, longText)
+
+        // Delete removes sidecar cleanly.
+        let clipToDelete = try XCTUnwrap(store2.clips.first)
+        store2.delete(clipToDelete)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sidecar.path))
+    }
+
+    func testEstimatedRequiredBytesBounds() {
+        XCTAssertEqual(GenerationStorage.estimatedRequiredBytes(characterCount: -100), 150_000_000)
+        XCTAssertEqual(GenerationStorage.estimatedRequiredBytes(characterCount: 0), 150_000_000)
+        XCTAssertEqual(GenerationStorage.estimatedRequiredBytes(characterCount: 10_000), 182_000_000)
+        XCTAssertEqual(
+            GenerationStorage.estimatedRequiredBytes(characterCount: 1_000_000_000),
+            150_000_000 + 50_000_000 * 3_200
+        )
+    }
 }

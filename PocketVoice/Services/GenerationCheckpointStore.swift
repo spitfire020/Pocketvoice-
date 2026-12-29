@@ -94,6 +94,15 @@ enum GenerationStorage {
         }
         return "speak-\(textHash(text).prefix(24))"
     }
+
+    /// Estimates transient disk space needed for synthesis (~3.2 KB/char peak
+    /// covering raw float buffer, checkpoint, and M4A staging) plus 150 MB headroom.
+    static func estimatedRequiredBytes(characterCount: Int) -> Int64 {
+        let clampedChars = Int64(min(max(0, characterCount), 50_000_000))
+        let safetyHeadroom: Int64 = 150_000_000
+        let transientBytes = clampedChars * 3_200
+        return safetyHeadroom + transientBytes
+    }
 }
 
 /// Crash-safe on-disk paragraph checkpoints. All methods are safe to call

@@ -21,19 +21,26 @@ final class VoiceStore {
     /// persisted in UserDefaults so presets (rebuilt each launch) keep theirs.
     private(set) var favouriteVoiceKeys: Set<String> = []
     var errorMessage: String?
+    var recoveryNotice: String?
 
     private static let favouritesDefaultsKey = "favouriteVoiceKeys"
 
+    @ObservationIgnored private let voicesDirectory: URL
     private var metadataURL: URL {
-        AppDirectories.voices.appendingPathComponent("voices.json")
+        voicesDirectory.appendingPathComponent("voices.json")
     }
     private var tuningsURL: URL {
-        AppDirectories.voices.appendingPathComponent("voice_tunings.json")
+        voicesDirectory.appendingPathComponent("voice_tunings.json")
     }
     @ObservationIgnored private var loadFailed = false
 
-    init() {
-        AppDirectories.ensureCreated()
+    init(voicesDirectory: URL = AppDirectories.voices) {
+        self.voicesDirectory = voicesDirectory
+        if voicesDirectory == AppDirectories.voices {
+            AppDirectories.ensureCreated()
+        } else {
+            try? FileManager.default.createDirectory(at: voicesDirectory, withIntermediateDirectories: true)
+        }
         favouriteVoiceKeys = Set(
             UserDefaults.standard.stringArray(forKey: Self.favouritesDefaultsKey) ?? []
         )
@@ -155,16 +162,23 @@ final class VoiceStore {
     }
 
     private func load() {
-        guard FileManager.default.fileExists(atPath: metadataURL.path) else { return }
-        do {
-            let data = try Data(contentsOf: metadataURL)
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .iso8601
-            clonedVoices = try decoder.decode([VoiceProfile].self, from: data)
+        let result: ResilientJSONStore.LoadResult<[VoiceProfile]> = ResilientJSONStore.load(
+            from: metadataURL,
+            label: "saved voices"
+        )
+        switch result {
+        case .missing:
             loadFailed = false
-        } catch {
+        case .loaded(let voices):
+            clonedVoices = voices
+            loadFailed = false
+        case .recovered(let voices, let notice):
+            clonedVoices = voices
+            loadFailed = false
+            recoveryNotice = notice
+        case .failed(let message):
             loadFailed = true
-            errorMessage = "Saved voices could not be loaded: \(error.localizedDescription)"
+            errorMessage = message
         }
     }
 
@@ -192,11 +206,7 @@ final class VoiceStore {
             loadFailed = false
         }
         do {
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            let data = try encoder.encode(clonedVoices)
-            try data.write(to: metadataURL, options: .atomic)
+            try ResilientJSONStore.save(clonedVoices, to: metadataURL, prettyPrinted: true)
             return true
         } catch {
             errorMessage = "Voices could not be saved: \(error.localizedDescription)"
@@ -217,6 +227,9 @@ final class LibraryStore {
     /// percentage, chunk progress, and ETA.
     private(set) var downloadProgress: LibraryDownloadProgress?
     var errorMessage: String?
+    var recoveryNotice: String?
+
+    nonisolated static let externalTextThreshold = 2_000
 
     @ObservationIgnored private var fileSizes: [UUID: Int64] = [:]
     @ObservationIgnored private var loadFailed = false
@@ -241,6 +254,10 @@ final class LibraryStore {
             try? FileManager.default.createDirectory(at: libraryRoot, withIntermediateDirectories: true)
             try? FileManager.default.createDirectory(
                 at: libraryRoot.appendingPathComponent("books", isDirectory: true),
+                withIntermediateDirectories: true
+            )
+            try? FileManager.default.createDirectory(
+                at: libraryRoot.appendingPathComponent("texts", isDirectory: true),
                 withIntermediateDirectories: true
             )
         }
@@ -386,23 +403,25 @@ final class LibraryStore {
     }
 
     private func loadCollections() {
-        guard FileManager.default.fileExists(atPath: collectionsURL.path) else { return }
-        if let data = try? Data(contentsOf: collectionsURL) {
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .iso8601
-            if let decoded = try? decoder.decode([LibraryCollection].self, from: data) {
-                collections = decoded
-            }
+        let result: ResilientJSONStore.LoadResult<[LibraryCollection]> = ResilientJSONStore.load(
+            from: collectionsURL,
+            label: "collections"
+        )
+        switch result {
+        case .missing:
+            break
+        case .loaded(let decoded):
+            collections = decoded
+        case .recovered(let decoded, let notice):
+            collections = decoded
+            recoveryNotice = recoveryNotice ?? notice
+        case .failed(let message):
+            errorMessage = errorMessage ?? message
         }
     }
 
     private func saveCollections() {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? encoder.encode(collections) {
-            try? data.write(to: collectionsURL, options: .atomic)
-        }
+        try? ResilientJSONStore.save(collections, to: collectionsURL, prettyPrinted: true)
     }
 
     func url(for clip: LibraryClip) -> URL {
@@ -1106,6 +1125,7 @@ final class LibraryStore {
     /// Deletes the clip and its audio file entirely.
     func delete(_ clip: LibraryClip) {
         try? FileManager.default.removeItem(at: url(for: clip))
+        try? FileManager.default.removeItem(at: AppDirectories.clipTextURL(for: clip.id, under: libraryRoot))
         try? FileManager.default.removeItem(at: AppDirectories.bookDirectory(for: clip.id, under: libraryRoot))
         GenerationCheckpointStore().removeAll(clipID: clip.id)
         LiveReaderDiskStore().removeAll(clipID: clip.id)
@@ -1596,19 +1616,93 @@ final class LibraryStore {
     }
 
     private func load() {
-        guard FileManager.default.fileExists(atPath: metadataURL.path) else { return }
-        do {
-            let data = try Data(contentsOf: metadataURL)
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .iso8601
-            clips = try decoder.decode([LibraryClip].self, from: data)
-                .sorted { $0.createdAt > $1.createdAt }
+        let result: ResilientJSONStore.LoadResult<[LibraryClip]> = ResilientJSONStore.load(
+            from: metadataURL,
+            label: "your library"
+        )
+        let decoded: [LibraryClip]
+        switch result {
+        case .missing:
             loadFailed = false
-            refreshFileSizes()
-        } catch {
+            return
+        case .loaded(let items):
+            decoded = items
+            loadFailed = false
+        case .recovered(let items, let notice):
+            decoded = items
+            loadFailed = false
+            recoveryNotice = notice
+        case .failed(let message):
             loadFailed = true
-            errorMessage = "Your library could not be loaded: \(error.localizedDescription)"
+            errorMessage = message
+            return
         }
+
+        var hydrated: [LibraryClip] = []
+        hydrated.reserveCapacity(decoded.count)
+        var didMigrate = false
+        let root = libraryRoot
+        for var clip in decoded {
+            if !clip.isBook && clip.hasExternalText {
+                let sidecar = AppDirectories.clipTextURL(for: clip.id, under: root)
+                if let textData = try? Data(contentsOf: sidecar),
+                   let text = String(data: textData, encoding: .utf8) {
+                    clip.text = text
+                }
+            } else if !clip.isBook && !clip.hasExternalText && clip.text.count > Self.externalTextThreshold {
+                if Self.writeVerifiedTextSidecar(clip.text, clipID: clip.id, libraryRoot: root) {
+                    clip.hasExternalText = true
+                    didMigrate = true
+                }
+            }
+            hydrated.append(clip)
+        }
+        clips = hydrated.sorted { $0.createdAt > $1.createdAt }
+        refreshFileSizes()
+        if didMigrate {
+            save()
+        }
+    }
+
+    private nonisolated static func writeVerifiedTextSidecar(_ text: String, clipID: UUID, libraryRoot: URL) -> Bool {
+        let sidecar = AppDirectories.clipTextURL(for: clipID, under: libraryRoot)
+        let dir = sidecar.deletingLastPathComponent()
+        let utf8 = Data(text.utf8)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try utf8.write(to: sidecar, options: .atomic)
+            let readBack = try Data(contentsOf: sidecar)
+            return readBack == utf8
+        } catch {
+            return false
+        }
+    }
+
+    private nonisolated static func prepareClipsForPersistence(_ snapshot: [LibraryClip], libraryRoot: URL) -> [LibraryClip] {
+        var prepared: [LibraryClip] = []
+        prepared.reserveCapacity(snapshot.count)
+        for var clip in snapshot {
+            guard !clip.isBook else {
+                prepared.append(clip)
+                continue
+            }
+            let sidecar = AppDirectories.clipTextURL(for: clip.id, under: libraryRoot)
+            if clip.text.count > externalTextThreshold {
+                let utf8 = Data(clip.text.utf8)
+                let alreadySynced = (try? Data(contentsOf: sidecar)) == utf8
+                if alreadySynced || writeVerifiedTextSidecar(clip.text, clipID: clip.id, libraryRoot: libraryRoot) {
+                    clip.hasExternalText = true
+                    clip.text = ""
+                } else {
+                    clip.hasExternalText = false
+                }
+            } else if clip.hasExternalText {
+                clip.hasExternalText = false
+                try? FileManager.default.removeItem(at: sidecar)
+            }
+            prepared.append(clip)
+        }
+        return prepared
     }
 
     /// Schedules a debounced background write of `clips.json` off the main actor.
@@ -1644,12 +1738,11 @@ final class LibraryStore {
         }
         let snapshot = clips
         let dest = metadataURL
+        let root = libraryRoot
         saveQueue.async {
             do {
-                let encoder = JSONEncoder()
-                encoder.dateEncodingStrategy = .iso8601
-                let data = try encoder.encode(snapshot)
-                try data.write(to: dest, options: .atomic)
+                let dto = Self.prepareClipsForPersistence(snapshot, libraryRoot: root)
+                try ResilientJSONStore.save(dto, to: dest)
             } catch {
                 Task { @MainActor [weak self] in
                     self?.errorMessage = "Your library could not be saved: \(error.localizedDescription)"
@@ -1672,13 +1765,12 @@ final class LibraryStore {
         }
         let snapshot = clips
         let dest = metadataURL
+        let root = libraryRoot
         var saveError: Error?
         saveQueue.sync {
             do {
-                let encoder = JSONEncoder()
-                encoder.dateEncodingStrategy = .iso8601
-                let data = try encoder.encode(snapshot)
-                try data.write(to: dest, options: .atomic)
+                let dto = Self.prepareClipsForPersistence(snapshot, libraryRoot: root)
+                try ResilientJSONStore.save(dto, to: dest)
             } catch {
                 saveError = error
             }
@@ -1688,6 +1780,73 @@ final class LibraryStore {
             return false
         }
         return true
+    }
+}
+
+enum ResilientJSONStore {
+    enum LoadResult<T> {
+        case missing
+        case loaded(T)
+        case recovered(T, notice: String)
+        case failed(String)
+    }
+
+    nonisolated static func backupURL(for url: URL) -> URL {
+        URL(fileURLWithPath: url.path + ".bak")
+    }
+
+    nonisolated static func load<T: Decodable>(from url: URL, label: String) -> LoadResult<T> {
+        let fm = FileManager.default
+        let bakURL = backupURL(for: url)
+        let primaryExists = fm.fileExists(atPath: url.path)
+        let backupExists = fm.fileExists(atPath: bakURL.path)
+        guard primaryExists || backupExists else { return .missing }
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        var primaryError: Error?
+        if primaryExists {
+            do {
+                let data = try Data(contentsOf: url)
+                return .loaded(try decoder.decode(T.self, from: data))
+            } catch {
+                primaryError = error
+                _ = backupCorruptFile(at: url)
+            }
+        }
+
+        if backupExists {
+            do {
+                let bakData = try Data(contentsOf: bakURL)
+                let decoded = try decoder.decode(T.self, from: bakData)
+                try? bakData.write(to: url, options: .atomic)
+                return .recovered(decoded, notice: "Recovered \(label) from backup.")
+            } catch {
+                let detail = primaryError?.localizedDescription ?? error.localizedDescription
+                return .failed("\(label.capitalized) could not be loaded: \(detail)")
+            }
+        }
+
+        return .failed("\(label.capitalized) could not be loaded: \(primaryError?.localizedDescription ?? "Unknown error")")
+    }
+
+    nonisolated static func save<T: Encodable>(_ value: T, to url: URL, prettyPrinted: Bool = false) throws {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        if prettyPrinted {
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        }
+        let data = try encoder.encode(value)
+        let fm = FileManager.default
+        try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if fm.fileExists(atPath: url.path),
+           let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+           size > 0 {
+            let bakURL = backupURL(for: url)
+            try? fm.removeItem(at: bakURL)
+            try? fm.copyItem(at: url, to: bakURL)
+        }
+        try data.write(to: url, options: .atomic)
     }
 }
 
@@ -1842,6 +2001,7 @@ enum DocumentNavigation {
 /// Recursive backup and restore for external book folders (`Documents/Library/books/`).
 enum ICloudBookSync {
     static let remoteBooksFolderName = "LibraryBooks"
+    static let remoteTextsFolderName = "LibraryTexts"
 
     @discardableResult
     nonisolated static func backupBooks(from libraryDir: URL, to remoteSyncDir: URL) throws -> Int {
@@ -1854,6 +2014,20 @@ enum ICloudBookSync {
     nonisolated static func restoreBooks(from remoteSyncDir: URL, to libraryDir: URL) throws -> Int {
         let sourceRoot = remoteSyncDir.appendingPathComponent(remoteBooksFolderName, isDirectory: true)
         let destRoot = libraryDir.appendingPathComponent("books", isDirectory: true)
+        return try copyTree(from: sourceRoot, to: destRoot)
+    }
+
+    @discardableResult
+    nonisolated static func backupTexts(from libraryDir: URL, to remoteSyncDir: URL) throws -> Int {
+        let sourceRoot = libraryDir.appendingPathComponent("texts", isDirectory: true)
+        let destRoot = remoteSyncDir.appendingPathComponent(remoteTextsFolderName, isDirectory: true)
+        return try copyTree(from: sourceRoot, to: destRoot)
+    }
+
+    @discardableResult
+    nonisolated static func restoreTexts(from remoteSyncDir: URL, to libraryDir: URL) throws -> Int {
+        let sourceRoot = remoteSyncDir.appendingPathComponent(remoteTextsFolderName, isDirectory: true)
+        let destRoot = libraryDir.appendingPathComponent("texts", isDirectory: true)
         return try copyTree(from: sourceRoot, to: destRoot)
     }
 
