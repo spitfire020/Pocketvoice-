@@ -194,6 +194,16 @@ struct LibraryView: View {
                                 appState.offlineQueue.lastRecoveryNotice = nil
                             }
                         }
+                        if let libRecovery = appState.libraryStore.recoveryNotice {
+                            noticeBanner(libRecovery, accent: accent) {
+                                appState.libraryStore.recoveryNotice = nil
+                            }
+                        }
+                        if let voiceRecovery = appState.voiceStore.recoveryNotice {
+                            noticeBanner(voiceRecovery, accent: accent) {
+                                appState.voiceStore.recoveryNotice = nil
+                            }
+                        }
                         if hasSavedDraft {
                             draftContinueBanner(accent: accent)
                         }

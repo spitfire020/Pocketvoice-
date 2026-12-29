@@ -334,6 +334,8 @@ struct LibraryClip: Identifiable, Codable, Equatable, Sendable {
     var hasCustomVoice: Bool = false
     /// Optional per-clip/per-book speech language override (`SpeechLanguage.rawValue`).
     var preferredLanguageRaw: String? = nil
+    /// True when long non-book clip text is persisted externally under `Documents/Library/texts/<id>.txt`.
+    var hasExternalText: Bool = false
 
     var isBook: Bool { chapters?.isEmpty == false }
 
@@ -366,7 +368,8 @@ struct LibraryClip: Identifiable, Codable, Equatable, Sendable {
         author: String? = nil,
         coverFilename: String? = nil,
         hasCustomVoice: Bool = false,
-        preferredLanguageRaw: String? = nil
+        preferredLanguageRaw: String? = nil,
+        hasExternalText: Bool = false
     ) {
         self.id = id
         self.text = text
@@ -393,6 +396,7 @@ struct LibraryClip: Identifiable, Codable, Equatable, Sendable {
         self.coverFilename = coverFilename
         self.hasCustomVoice = hasCustomVoice
         self.preferredLanguageRaw = preferredLanguageRaw
+        self.hasExternalText = hasExternalText
     }
 
     init(from decoder: Decoder) throws {
@@ -423,6 +427,7 @@ struct LibraryClip: Identifiable, Codable, Equatable, Sendable {
         coverFilename = try container.decodeIfPresent(String.self, forKey: .coverFilename)
         hasCustomVoice = try container.decodeIfPresent(Bool.self, forKey: .hasCustomVoice) ?? false
         preferredLanguageRaw = try container.decodeIfPresent(String.self, forKey: .preferredLanguageRaw)
+        hasExternalText = try container.decodeIfPresent(Bool.self, forKey: .hasExternalText) ?? false
     }
 
     var displayTitle: String {
@@ -486,6 +491,13 @@ enum AppDirectories {
     static var library: URL { documents.appendingPathComponent("Library", isDirectory: true) }
     static var books: URL { library.appendingPathComponent("books", isDirectory: true) }
     static var covers: URL { library.appendingPathComponent("covers", isDirectory: true) }
+    static var texts: URL { library.appendingPathComponent("texts", isDirectory: true) }
+
+    static func clipTextURL(for clipID: UUID, under libraryRoot: URL = library) -> URL {
+        libraryRoot
+            .appendingPathComponent("texts", isDirectory: true)
+            .appendingPathComponent("\(clipID.uuidString).txt")
+    }
 
     static func bookDirectory(for clipID: UUID, under libraryRoot: URL = library) -> URL {
         libraryRoot
@@ -522,7 +534,7 @@ enum AppDirectories {
         let attributes: [FileAttributeKey: Any] = [
             .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication
         ]
-        for url in [voices, library, books, covers] {
+        for url in [voices, library, books, covers, texts] {
             try? FileManager.default.createDirectory(
                 at: url,
                 withIntermediateDirectories: true,

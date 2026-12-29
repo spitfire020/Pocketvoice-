@@ -1139,16 +1139,19 @@ final class AppState {
         guard let chapters = clip.chapters, !chapters.isEmpty else {
             return (0, "This item does not have book chapters.")
         }
-        if let freeBytes = TTSEngine.freeStorageBytes(),
-           freeBytes < GenerationQueuePolicy.minFreeBytesForEnqueue {
-            return (0, "Not enough free storage to queue offline audio (\(freeBytes / 1_000_000) MB free). Free up space and try again.")
-        }
-        let missing = chapters
+        let missingChapters = chapters
             .filter { !$0.needsOCR && libraryStore.savedChapterAudioURL(clipID: clip.id, chapterIndex: $0.index) == nil }
-            .map { (index: $0.index, title: $0.title) }
-        guard !missing.isEmpty else {
+        guard !missingChapters.isEmpty else {
             return (0, nil)
         }
+        let missingChars = missingChapters.reduce(0) { $0 + max(0, $1.characterCount) }
+        if let freeBytes = TTSEngine.freeStorageBytes() {
+            let requiredBytes = GenerationStorage.estimatedRequiredBytes(characterCount: missingChars)
+            if freeBytes < requiredBytes {
+                return (0, "Not enough free storage to queue these chapters (needs about \(requiredBytes / 1_000_000) MB free including headroom; \(freeBytes / 1_000_000) MB available).")
+            }
+        }
+        let missing = missingChapters.map { (index: $0.index, title: $0.title) }
         let resolved = resolveVoice(for: clip)
         let added = offlineQueue.enqueueBookChapters(
             clipID: clip.id,

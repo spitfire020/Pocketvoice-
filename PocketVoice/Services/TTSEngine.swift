@@ -776,6 +776,15 @@ final class TTSEngine {
             }
         }
 
+        if let freeBytes = Self.freeStorageBytes() {
+            let requiredBytes = GenerationStorage.estimatedRequiredBytes(characterCount: trimmed.count)
+            if freeBytes < requiredBytes {
+                throw EngineError.insufficientStorage(
+                    "Not enough free storage to generate this audio (needs about \(requiredBytes / 1_000_000) MB free including safety headroom; \(freeBytes / 1_000_000) MB available). Free up space and try again."
+                )
+            }
+        }
+
         activeOperations += 1
         idleUnloadTask?.cancel()
         defer {
