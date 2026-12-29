@@ -932,7 +932,7 @@ final class LiveReaderPlayer {
         generationID += 1
         generationTask?.cancel()
         generationTask = nil
-        if let idx = generatingIndex, states.indices.contains(idx), case .generating = states[idx] {
+        if let idx = generatingIndex, case .generating = states[idx] {
             states[idx] = .pending
         }
         generatingIndex = nil
