@@ -117,3 +117,74 @@ workflows:
           ls -lh "$(pwd)/../voice-previews.zip"
     artifacts:
       - voice-previews.zip
+
+  unit-tests:
+    name: PocketVoice Unit Tests (Simulator)
+    instance_type: mac_mini_m2
+    max_build_duration: 20
+    environment:
+      xcode: latest
+    cache:
+      cache_paths:
+        - build-tests/SourcePackages
+    scripts:
+      - name: Resolve Swift packages
+        script: |
+          set -euo pipefail
+          xcodebuild -version
+          mkdir -p build-tests
+          for attempt in 1 2; do
+            echo "SPM resolve attempt $attempt"
+            if xcodebuild -resolvePackageDependencies \
+              -project PocketVoice.xcodeproj \
+              -scheme PocketVoice \
+              -derivedDataPath build-tests \
+              -clonedSourcePackagesDirPath build-tests/SourcePackages; then
+              exit 0
+            fi
+            echo "Attempt $attempt failed; retrying in 5s..."
+            sleep 5
+          done
+          exit 1
+      - name: Run PocketVoiceTests on iPhone Simulator
+        script: |
+          set -euo pipefail
+          SIM_INFO=$(xcrun simctl list devices available 'iPhone' -j | python3 -c "
+          import json, sys
+          data = json.load(sys.stdin)
+          candidates = []
+          for rt, devs in data.get('devices', {}).items():
+              if 'iOS' not in rt: continue
+              for d in devs:
+                  name = d.get('name', '')
+                  if d.get('isAvailable') and 'iPhone' in name:
+                      standard = ('Duo' not in name and 'Fold' not in name and 'SE' not in name)
+                      candidates.append((standard, rt, 'Pro' not in name, name, d['udid']))
+          candidates.sort(reverse=True)
+          if candidates:
+              c = candidates[0]
+              print(f'{c[4]}|{c[3]}|{c[1]}')
+          ")
+          SIM_ID="${SIM_INFO%%|*}"
+          echo "Selected Simulator: $SIM_INFO"
+          test -n "$SIM_ID"
+          xcrun simctl boot "$SIM_ID" || true
+          xcrun simctl bootstatus "$SIM_ID" -b
+          xcodebuild \
+            -project PocketVoice.xcodeproj \
+            -scheme PocketVoice \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$SIM_ID" \
+            -derivedDataPath build-tests \
+            -clonedSourcePackagesDirPath build-tests/SourcePackages \
+            -disableAutomaticPackageResolution \
+            -resultBundlePath build-tests/TestResults.xcresult \
+            -parallel-testing-enabled NO \
+            -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 60 \
+            -maximum-test-execution-time-allowance 120 \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
+            test
+    artifacts:
+      - build-tests/TestResults.xcresult
+      - /tmp/xcodebuild_logs/*.log

@@ -1239,12 +1239,15 @@ struct PocketVoiceApp: App {
                     .onChange(of: scenePhase) { _, phase in
                         if phase == .active {
                             appState.player.setUIUpdatesPaused(false)
+                            appState.liveReader.resumeGenerationIfNeeded()
                             appState.consumeSharedInbox()
                             appState.consumeClipboardShare()
                         } else if phase == .background {
                             appState.player.setUIUpdatesPaused(true)
                             appState.player.persistCurrentPosition()
                             appState.libraryStore.flushPendingSave()
+                            appState.liveReader.pauseGenerationIfNotPlaying()
+                            GenerationGuard.shared.releaseAllKeepAwake()
                         } else if phase == .inactive {
                             appState.player.persistCurrentPosition()
                             appState.libraryStore.flushPendingSave()
