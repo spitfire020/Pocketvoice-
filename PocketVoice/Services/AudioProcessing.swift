@@ -397,7 +397,21 @@ enum AudioProcessing {
         final class TransferState: @unchecked Sendable {
             private let lock = NSLock()
             private var didResume = false
+            private var cancelled = false
             private var continuation: CheckedContinuation<Void, Error>?
+
+            var isCancelled: Bool {
+                lock.lock()
+                let value = cancelled
+                lock.unlock()
+                return value
+            }
+
+            func cancel() {
+                lock.lock()
+                cancelled = true
+                lock.unlock()
+            }
 
             func attach(_ continuation: CheckedContinuation<Void, Error>) {
                 lock.lock()
@@ -430,16 +444,19 @@ enum AudioProcessing {
             try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                     transferState.attach(continuation)
-                    if Task.isCancelled {
-                        audioInput.markAsFinished()
-                        reader.cancelReading()
-                        writer.cancelWriting()
-                        transferState.finish(.failure(CancellationError()))
+                    if Task.isCancelled || transferState.isCancelled {
+                        transferState.cancel()
+                        transferQueue.async {
+                            audioInput.markAsFinished()
+                            reader.cancelReading()
+                            writer.cancelWriting()
+                            transferState.finish(.failure(CancellationError()))
+                        }
                         return
                     }
                     audioInput.requestMediaDataWhenReady(on: transferQueue) {
                         while audioInput.isReadyForMoreMediaData {
-                            if Task.isCancelled {
+                            if transferState.isCancelled {
                                 audioInput.markAsFinished()
                                 reader.cancelReading()
                                 writer.cancelWriting()
@@ -473,10 +490,13 @@ enum AudioProcessing {
                     }
                 }
             } onCancel: {
-                audioInput.markAsFinished()
-                reader.cancelReading()
-                writer.cancelWriting()
-                transferState.finish(.failure(CancellationError()))
+                transferState.cancel()
+                transferQueue.async {
+                    audioInput.markAsFinished()
+                    reader.cancelReading()
+                    writer.cancelWriting()
+                    transferState.finish(.failure(CancellationError()))
+                }
             }
             try Task.checkCancellation()
             await writer.finishWriting()

@@ -30,7 +30,11 @@ final class AppState {
     let importCoordinator = ImportCoordinator()
     let offlineQueue = OfflineGenerationQueue()
     @ObservationIgnored private var queueTask: Task<Void, Never>?
+    @ObservationIgnored private var queueBackoffTask: Task<Void, Never>?
+    @ObservationIgnored private var queueTaskID = 0
+    @ObservationIgnored private var queueRunID = 0
     @ObservationIgnored private var queuePausedForBackground = false
+    @ObservationIgnored private var pendingOpenTask: Task<Void, Never>?
     var isProcessingOfflineQueue = false
 
     var selectedTab: AppTab = .home {
@@ -103,6 +107,8 @@ final class AppState {
     }
 
     func openLibraryBook(_ clip: LibraryClip, chapter: Int? = nil, sentence: Int? = nil, autoplay: Bool = true) {
+        pendingOpenTask?.cancel()
+        pendingOpenTask = nil
         guard let chapters = clip.chapters, !chapters.isEmpty else {
             openLibraryClip(clip, sentence: sentence)
             return
@@ -112,47 +118,58 @@ final class AppState {
         let loadedText = (try? libraryStore.chapterText(clipID: clip.id, chapterIndex: targetIndex)) ?? ""
         let resolved = resolveVoice(for: clip)
         let resolvedRate = resolveRate(for: clip)
+        let second = PresetVoices.all.first { $0.presetID != resolved.voice.presetID }
+            ?? PresetVoices.defaultVoice
+        let performOpen = { @MainActor [weak self] in
+            guard let self else { return }
+            self.openLiveReader(
+                text: loadedText,
+                title: clip.displayTitle,
+                settings: LiveReaderSettings(
+                    voice: resolved.voice,
+                    secondVoice: second,
+                    controls: VoiceControls(speed: Double(resolvedRate), pitchSemitones: 0),
+                    expressiveness: self.engine.expressiveness,
+                    dialogue: false
+                ),
+                clipID: clip.id,
+                chapterIndex: targetIndex,
+                resumeSentence: max(0, sentence ?? chapterMeta.lastSentence),
+                resumePaused: !autoplay,
+                onSave: { [weak self] fileURL in
+                    Task { @MainActor [weak self] in
+                        defer { try? FileManager.default.removeItem(at: fileURL) }
+                        guard let self else { return }
+                        let activeIndex = self.liveReaderChapterIndex ?? targetIndex
+                        do {
+                            _ = try await self.libraryStore.saveChapterAudioAsM4AAsync(
+                                wavFileURL: fileURL,
+                                clipID: clip.id,
+                                chapterIndex: activeIndex,
+                                disclosureVoiceName: resolved.voice.isCloned ? resolved.voice.name : nil
+                            )
+                            self.importCoordinator.notice = "Saved offline audio for Chapter \(activeIndex + 1)."
+                        } catch {
+                            self.importCoordinator.errorMessage = "Couldn't save chapter audio: \(error.localizedDescription)"
+                        }
+                    }
+                }
+            )
+        }
         if let rawLang = clip.preferredLanguageRaw,
            let targetLang = SpeechLanguage(rawValue: rawLang),
            targetLang != engine.language,
            engine.isLanguageCached(targetLang) {
-            Task { await engine.setLanguage(targetLang, autoPrepare: false) }
-        }
-        let second = PresetVoices.all.first { $0.presetID != resolved.voice.presetID }
-            ?? PresetVoices.defaultVoice
-        openLiveReader(
-            text: loadedText,
-            title: clip.displayTitle,
-            settings: LiveReaderSettings(
-                voice: resolved.voice,
-                secondVoice: second,
-                controls: VoiceControls(speed: Double(resolvedRate), pitchSemitones: 0),
-                expressiveness: engine.expressiveness,
-                dialogue: false
-            ),
-            clipID: clip.id,
-            chapterIndex: targetIndex,
-            resumeSentence: max(0, sentence ?? chapterMeta.lastSentence),
-            resumePaused: !autoplay,
-            onSave: { [weak self] fileURL in
-                Task { @MainActor [weak self] in
-                    defer { try? FileManager.default.removeItem(at: fileURL) }
-                    guard let self else { return }
-                    let activeIndex = self.liveReaderChapterIndex ?? targetIndex
-                    do {
-                        _ = try await self.libraryStore.saveChapterAudioAsM4AAsync(
-                            wavFileURL: fileURL,
-                            clipID: clip.id,
-                            chapterIndex: activeIndex,
-                            disclosureVoiceName: resolved.voice.isCloned ? resolved.voice.name : nil
-                        )
-                        self.importCoordinator.notice = "Saved offline audio for Chapter \(activeIndex + 1)."
-                    } catch {
-                        self.importCoordinator.errorMessage = "Couldn't save chapter audio: \(error.localizedDescription)"
-                    }
-                }
+            pendingOpenTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.engine.setLanguage(targetLang, autoPrepare: false)
+                guard !Task.isCancelled else { return }
+                self.pendingOpenTask = nil
+                performOpen()
             }
-        )
+            return
+        }
+        performOpen()
     }
 
     // MARK: - Book-first open (resume last document on launch)
@@ -422,14 +439,10 @@ final class AppState {
             openLibraryBook(clip, sentence: sentence)
             return
         }
+        pendingOpenTask?.cancel()
+        pendingOpenTask = nil
         let resolved = resolveVoice(for: clip)
         let resolvedRate = resolveRate(for: clip)
-        if let rawLang = clip.preferredLanguageRaw,
-           let targetLang = SpeechLanguage(rawValue: rawLang),
-           targetLang != engine.language,
-           engine.isLanguageCached(targetLang) {
-            Task { await engine.setLanguage(targetLang, autoPrepare: false) }
-        }
         let second = PresetVoices.all.first { $0.presetID != resolved.voice.presetID }
             ?? PresetVoices.defaultVoice
         let resumeSentence: Int = {
@@ -442,36 +455,53 @@ final class AppState {
                 paragraphTimings: clip.paragraphTimings
             )
         }()
-        openLiveReader(
-            text: clip.text,
-            title: clip.displayTitle,
-            settings: LiveReaderSettings(
-                voice: resolved.voice,
-                secondVoice: second,
-                controls: VoiceControls(speed: Double(resolvedRate), pitchSemitones: 0),
-                expressiveness: engine.expressiveness,
-                dialogue: false
-            ),
-            clipID: clip.id,
-            resumeSentence: resumeSentence,
-            resumePaused: false,
-            onSave: { [weak self] fileURL in
-                Task { @MainActor [weak self] in
-                    defer { try? FileManager.default.removeItem(at: fileURL) }
-                    guard let self else { return }
-                    do {
-                        try await self.libraryStore.attachAudioAsync(
-                            to: clip.id,
-                            wavFileURL: fileURL,
-                            voice: resolved.voice
-                        )
-                        self.importCoordinator.notice = "Saved offline audio for “\(clip.displayTitle)”."
-                    } catch {
-                        self.importCoordinator.errorMessage = "Couldn't save audio: \(error.localizedDescription)"
+        let performOpen = { @MainActor [weak self] in
+            guard let self else { return }
+            self.openLiveReader(
+                text: clip.text,
+                title: clip.displayTitle,
+                settings: LiveReaderSettings(
+                    voice: resolved.voice,
+                    secondVoice: second,
+                    controls: VoiceControls(speed: Double(resolvedRate), pitchSemitones: 0),
+                    expressiveness: self.engine.expressiveness,
+                    dialogue: false
+                ),
+                clipID: clip.id,
+                resumeSentence: resumeSentence,
+                resumePaused: false,
+                onSave: { [weak self] fileURL in
+                    Task { @MainActor [weak self] in
+                        defer { try? FileManager.default.removeItem(at: fileURL) }
+                        guard let self else { return }
+                        do {
+                            try await self.libraryStore.attachAudioAsync(
+                                to: clip.id,
+                                wavFileURL: fileURL,
+                                voice: resolved.voice
+                            )
+                            self.importCoordinator.notice = "Saved offline audio for “\(clip.displayTitle)”."
+                        } catch {
+                            self.importCoordinator.errorMessage = "Couldn't save audio: \(error.localizedDescription)"
+                        }
                     }
                 }
+            )
+        }
+        if let rawLang = clip.preferredLanguageRaw,
+           let targetLang = SpeechLanguage(rawValue: rawLang),
+           targetLang != engine.language,
+           engine.isLanguageCached(targetLang) {
+            pendingOpenTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.engine.setLanguage(targetLang, autoPrepare: false)
+                guard !Task.isCancelled else { return }
+                self.pendingOpenTask = nil
+                performOpen()
             }
-        )
+            return
+        }
+        performOpen()
     }
 
     /// Opens the first clip in the reader and queues the rest.
@@ -1173,18 +1203,16 @@ final class AppState {
     }
 
     func pauseOfflineQueue(forBackground: Bool = false) {
+        queueBackoffTask?.cancel()
+        queueBackoffTask = nil
         if forBackground {
             guard queueTask != nil else { return }
             queuePausedForBackground = true
             queueTask?.cancel()
-            queueTask = nil
-            isProcessingOfflineQueue = false
             return
         }
         queuePausedForBackground = false
         queueTask?.cancel()
-        queueTask = nil
-        isProcessingOfflineQueue = false
         offlineQueue.pauseAll()
         scheduleBackgroundGenerationIfNeeded()
     }
@@ -1208,19 +1236,52 @@ final class AppState {
     }
 
     func startOfflineQueueIfNeeded() {
-        guard !offlineQueue.isPaused, queueTask == nil, offlineQueue.nextPendingJob() != nil else { return }
+        guard !offlineQueue.isPaused, offlineQueue.nextPendingJob() != nil else { return }
+        if queueTask != nil && !queueTask!.isCancelled {
+            return
+        }
+        queueBackoffTask?.cancel()
+        queueBackoffTask = nil
+        let previousTask = queueTask
+        queueTaskID += 1
+        let myTaskID = queueTaskID
         queueTask = Task { @MainActor [weak self] in
+            if let previousTask {
+                await previousTask.value
+            }
             guard let self else { return }
+            guard !Task.isCancelled, !self.offlineQueue.isPaused else {
+                if self.queueTaskID == myTaskID {
+                    self.queueTask = nil
+                }
+                return
+            }
             await self.drainOfflineQueue(notifyOnCompletion: true)
-            self.queueTask = nil
+            if self.queueTaskID == myTaskID {
+                self.queueTask = nil
+            }
             self.scheduleBackgroundGenerationIfNeeded()
+            if !self.offlineQueue.isPaused, let wakeup = self.offlineQueue.nextBackoffDate() {
+                let delay = max(0.5, wakeup.timeIntervalSinceNow)
+                self.queueBackoffTask?.cancel()
+                self.queueBackoffTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                    guard !Task.isCancelled, let self else { return }
+                    self.queueBackoffTask = nil
+                    self.startOfflineQueueIfNeeded()
+                }
+            }
         }
     }
 
     func scheduleBackgroundGenerationIfNeeded() {
+        let hasCachedJob = offlineQueue.hasPendingJobWithCachedLanguage(
+            { engine.isLanguageCached($0) },
+            fallbackLanguage: engine.language
+        )
         let shouldSchedule = GenerationQueuePolicy.shouldScheduleBackgroundTask(
             pendingCount: offlineQueue.pendingCount,
-            isModelCached: engine.isLanguageCached(engine.language)
+            isModelCached: hasCachedJob
         )
         let scheduler = BGTaskScheduler.shared
         guard shouldSchedule else {
@@ -1240,7 +1301,11 @@ final class AppState {
                 task.setTaskCompleted(success: false)
                 return
             }
-            guard self.engine.isLanguageCached(self.engine.language),
+            let hasCachedJob = self.offlineQueue.hasPendingJobWithCachedLanguage(
+                { self.engine.isLanguageCached($0) },
+                fallbackLanguage: self.engine.language
+            )
+            guard hasCachedJob,
                   self.offlineQueue.nextPendingJob() != nil else {
                 task.setTaskCompleted(success: true)
                 return
@@ -1271,8 +1336,14 @@ final class AppState {
     @discardableResult
     private func drainOfflineQueue(notifyOnCompletion: Bool) async -> Bool {
         guard !isProcessingOfflineQueue else { return false }
+        queueRunID += 1
+        let myRunID = queueRunID
         isProcessingOfflineQueue = true
-        defer { isProcessingOfflineQueue = false }
+        defer {
+            if queueRunID == myRunID {
+                isProcessingOfflineQueue = false
+            }
+        }
         var completedAny = false
 
         while !Task.isCancelled, let job = offlineQueue.nextPendingJob(respectBackoff: true) {
