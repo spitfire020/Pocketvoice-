@@ -27,6 +27,8 @@ struct VoicePickerGrid: View {
     var showsTitle = true
     /// Optional binding so VoicesView can place the A/B toggle in its top bar.
     var externalCompareMode: Binding<Bool>? = nil
+    /// Optional toggle so VoicesView can collapse the search bar until tapped.
+    var externalSearchVisible: Bool = true
 
     @AppStorage("voicePickerLayout") private var layoutRaw = Layout.grid.rawValue
     @State private var searchText = ""
@@ -124,38 +126,33 @@ struct VoicePickerGrid: View {
                     .foregroundStyle(Theme.textPrimary)
                     .accessibilityAddTraits(.isHeader)
             }
-            compactToolbarRow
+            if externalSearchVisible || !searchText.isEmpty || externalCompareMode == nil {
+                compactToolbarRow
+            }
             toneFilterBar
-            if compareMode || externalCompareMode == nil {
+            if compareMode {
                 HStack(spacing: 8) {
-                    Text(compareMode
-                         ? "Tap two voices to compare A and B."
-                         : "Tap to preview. Tap again to select.")
+                    Text("Tap two voices to compare A and B.")
                         .font(.caption)
                         .foregroundStyle(Theme.secondaryText(for: colorScheme))
                     Spacer(minLength: 0)
                     if externalCompareMode == nil {
                         Button {
-                            setCompareMode(!compareMode)
+                            setCompareMode(false)
                         } label: {
-                            Label(compareMode ? "Done" : "A/B",
-                                  systemImage: "arrow.left.arrow.right")
+                            Label("Done", systemImage: "arrow.left.arrow.right")
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(compareMode ? Theme.accentText : Theme.textPrimary)
+                                .foregroundStyle(Theme.accentText)
                                 .padding(.horizontal, 10)
                                 .frame(minHeight: 32)
                                 .background(Theme.elevatedColor, in: Capsule())
-                                .overlay(Capsule().strokeBorder(
-                                    compareMode ? Theme.accentColor.opacity(0.5) : Theme.hairline,
-                                    lineWidth: 0.75))
+                                .overlay(Capsule().strokeBorder(Theme.accentColor.opacity(0.5), lineWidth: 0.75))
                                 .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel(compareMode ? "Exit voice compare" : "Compare two voices")
+                        .accessibilityLabel("Exit voice compare")
                     }
                 }
-            }
-            if compareMode {
                 compareBar
             }
 
@@ -180,15 +177,16 @@ struct VoicePickerGrid: View {
             } else if layout == .grid {
                 LazyVGrid(
                     columns: [
-                        GridItem(.flexible(), spacing: 10),
-                        GridItem(.flexible(), spacing: 10),
-                        GridItem(.flexible(), spacing: 10),
+                        GridItem(.flexible(), spacing: 12),
+                        GridItem(.flexible(), spacing: 12),
                     ],
-                    spacing: 10
+                    spacing: 12
                 ) {
-                    addCustomTile
                     ForEach(filteredVoices) { voice in
                         gridTile(voice)
+                    }
+                    if externalCompareMode == nil {
+                        addCustomTile
                     }
                 }
             } else {
@@ -473,86 +471,110 @@ struct VoicePickerGrid: View {
 
     private func gridTile(_ voice: VoiceProfile) -> some View {
         let state = tileState(for: voice)
+        let isSelected = state == .selected
         let key = previewKey(for: voice)
         let isLoading = synthesizingKey == key
         let isPlaying = appState.player.playingKey == key && appState.player.isPlaying
-        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
-        return VStack(spacing: 7) {
+        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+        return VStack(alignment: .leading, spacing: 10) {
             Button { handleSelect(voice) } label: {
-                VStack(spacing: 6) {
-                    VoiceAvatar(name: voice.name, size: 52, isCloned: voice.isCloned)
-                    VStack(spacing: 1) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .top) {
+                        AcousticVoiceOrb(
+                            name: voice.name,
+                            size: 46,
+                            isCloned: voice.isCloned,
+                            isActive: isSelected || isPlaying
+                        )
+                        Spacer(minLength: 4)
+                        if isSelected {
+                            HStack(spacing: 3) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.system(size: 10, weight: .bold))
+                                Text("Active")
+                                    .font(.system(size: 10, weight: .bold))
+                            }
+                            .foregroundStyle(Theme.accentText)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Theme.accentColor.opacity(colorScheme == .dark ? 0.22 : 0.16), in: Capsule())
+                        } else if appState.voiceStore.isFavourite(voice) {
+                            Image(systemName: "heart.fill")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(Theme.accentText)
+                                .padding(4)
+                        }
+                        compareBadge(for: voice)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
                         Text(voice.name)
-                            .font(.caption.weight(.bold))
+                            .font(.system(.headline, design: .serif).weight(.semibold))
                             .foregroundStyle(Theme.textPrimary)
                             .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                        Text(voice.isCloned ? "Cloned" : (state == .selected ? "Active · \(PresetVoices.shortTone(for: voice))" : PresetVoices.shortTone(for: voice)))
+                            .minimumScaleFactor(0.82)
+                        Text(voice.isCloned ? "Cloned · Personal" : PresetVoices.shortTone(for: voice))
                             .font(.caption2)
-                            .foregroundStyle(state == .selected ? Theme.accentText : Theme.textSecondary)
+                            .foregroundStyle(Theme.textSecondary)
                             .lineLimit(1)
-                            .minimumScaleFactor(0.8)
+                            .minimumScaleFactor(0.82)
                     }
                 }
-                .frame(maxWidth: .infinity)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(accessibilityLabel(for: voice, state: state))
             .accessibilityHint(tileHint(for: voice, state: state))
-            .accessibilityAddTraits(state == .selected ? [.isSelected] : [])
+            .accessibilityAddTraits(isSelected ? [.isSelected] : [])
 
-            Button {
-                handlePreview(voice)
-            } label: {
-                HStack(spacing: 4) {
-                    if isLoading {
-                        ProgressView().controlSize(.mini).tint(Theme.accentText)
-                    } else if isPlaying {
-                        Image(systemName: "stop.fill").font(.system(size: 8, weight: .bold))
-                    } else if state != .selected {
-                        Image(systemName: "play.fill").font(.system(size: 8, weight: .bold))
-                    }
-                    Text(isLoading ? "Wait…" : (isPlaying ? "Stop" : (state == .selected ? "Active" : "Play")))
-                        .font(.caption2.weight(.bold))
-                        .lineLimit(1)
-                }
-                .foregroundStyle((isPlaying || state == .selected) ? Theme.accentText : Theme.textPrimary)
-                .padding(.horizontal, 10)
-                .frame(minHeight: 24)
-                .background(
-                    (isPlaying || state == .selected)
-                        ? Theme.accentColor.opacity(colorScheme == .dark ? 0.16 : 0.12)
-                        : Theme.elevatedColor,
-                    in: Capsule()
+            HStack(alignment: .center, spacing: 6) {
+                MiniVoiceWaveform(
+                    seed: voice.name,
+                    isActive: isSelected,
+                    isPlaying: isPlaying,
+                    accent: Theme.accentColor
                 )
+                Spacer(minLength: 4)
+                Button {
+                    handlePreview(voice)
+                } label: {
+                    ZStack {
+                        Circle()
+                            .fill((isPlaying || isLoading)
+                                  ? Theme.textPrimary
+                                  : Theme.elevatedColor)
+                            .frame(width: 34, height: 34)
+                        if isLoading {
+                            ProgressView().controlSize(.mini).tint(Theme.backgroundColor)
+                        } else {
+                            Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(isPlaying ? Theme.backgroundColor : Theme.textPrimary)
+                                .offset(x: isPlaying ? 0 : 1)
+                        }
+                    }
+                    .frame(width: 36, height: 36)
+                    .contentShape(Circle())
+                }
+                .buttonStyle(PressableButtonStyle())
+                .accessibilityLabel((isLoading || isPlaying) ? "Stop previewing \(voice.name)" : "Preview \(voice.name)")
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel((isLoading || isPlaying) ? "Stop previewing \(voice.name)" : "Preview \(voice.name)")
         }
-        .padding(.vertical, 12)
-        .padding(.horizontal, 6)
-        .frame(maxWidth: .infinity, minHeight: 146)
+        .padding(14)
+        .frame(maxWidth: .infinity, minHeight: 158, alignment: .topLeading)
         .background(Theme.surfaceColor, in: shape)
         .overlay(
             shape.strokeBorder(
-                state == .selected ? Theme.accentColor : Theme.hairline,
-                lineWidth: state == .selected ? 1.5 : 0.75
+                isSelected ? Theme.accentColor.opacity(0.85) : Theme.hairline,
+                lineWidth: isSelected ? 1.5 : 0.75
             )
         )
-        .overlay(alignment: .topLeading) {
-            if appState.voiceStore.isFavourite(voice) {
-                Image(systemName: "heart.fill")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(Theme.accentText)
-                    .padding(8)
-                    .accessibilityHidden(true)
-            }
-        }
-        .overlay(alignment: .topTrailing) {
-            compareBadge(for: voice)
-                .padding(6)
-        }
+        .shadow(
+            color: isSelected
+                ? Theme.accentColor.opacity(colorScheme == .dark ? 0.18 : 0.14)
+                : .black.opacity(colorScheme == .dark ? 0.22 : 0.04),
+            radius: isSelected ? 12 : 6, x: 0, y: 4
+        )
         .contextMenu { contextMenuItems(for: voice) }
     }
 

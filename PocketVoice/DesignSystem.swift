@@ -1053,21 +1053,45 @@ struct BookCoverArtwork: View {
                     .clipped()
             } else {
                 shape.fill(Theme.coverGradient(seed: title))
+                // Subtle decorative organic accent wash for editorial cloth covers
+                Circle()
+                    .fill(Color.white.opacity(0.08))
+                    .frame(width: width * 0.95, height: width * 0.95)
+                    .offset(x: width * 0.42, y: -height * 0.35)
+                Circle()
+                    .fill(Color.black.opacity(0.10))
+                    .frame(width: width * 0.72, height: width * 0.72)
+                    .offset(x: -width * 0.25, y: height * 0.22)
             }
-            // Subtle book spine sheen on the left edge
+            // Subtle hardcover spine crease & edge highlight on the leading edge
             HStack(spacing: 0) {
                 LinearGradient(
-                    colors: [Color.black.opacity(image == nil ? 0.22 : 0.14), Color.white.opacity(0.06), Color.clear],
+                    colors: [
+                        Color.black.opacity(image == nil ? 0.24 : 0.16),
+                        Color.white.opacity(0.10),
+                        Color.black.opacity(0.08),
+                        Color.clear
+                    ],
                     startPoint: .leading,
                     endPoint: .trailing
                 )
-                .frame(width: max(4, width * 0.09))
+                .frame(width: max(5, width * 0.085))
+                Spacer(minLength: 0)
+            }
+            // Delicate top sheen for tactile hardcover feel
+            VStack(spacing: 0) {
+                LinearGradient(
+                    colors: [Color.white.opacity(0.11), Color.clear],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: max(10, height * 0.16))
                 Spacer(minLength: 0)
             }
             if image == nil {
                 // Gentle bottom vignette for crisp fallback title contrast
                 LinearGradient(
-                    colors: [Color.clear, Color.black.opacity(0.26)],
+                    colors: [Color.clear, Color.black.opacity(0.28)],
                     startPoint: .center,
                     endPoint: .bottom
                 )
@@ -1085,26 +1109,26 @@ struct BookCoverArtwork: View {
                                     .foregroundStyle(Theme.onCover)
                                     .padding(.horizontal, 5)
                                     .padding(.vertical, 2)
-                                    .background(Color.black.opacity(0.28), in: Capsule())
+                                    .background(Color.black.opacity(0.30), in: Capsule())
                             } else if let badge {
                                 Text(badge.uppercased())
                                     .font(.system(size: 8.5, weight: .bold))
-                                    .tracking(0.8)
+                                    .tracking(0.9)
                                     .foregroundStyle(Theme.onCover.opacity(0.84))
                             }
                             Spacer(minLength: 0)
                         }
                         Spacer(minLength: 2)
                         Text(title)
-                            .font(.system(size: width >= 110 ? 13 : (width >= 76 ? 11 : 10),
+                            .font(.system(size: width >= 140 ? 17 : (width >= 110 ? 14 : (width >= 76 ? 11.5 : 10)),
                                           weight: .semibold, design: .serif))
                             .foregroundStyle(Theme.onCover)
                             .lineLimit(width >= 76 ? 3 : 2)
-                            .minimumScaleFactor(0.75)
+                            .minimumScaleFactor(0.74)
                             .multilineTextAlignment(.leading)
-                            .lineSpacing(1)
+                            .lineSpacing(1.2)
                     }
-                    .padding(width >= 76 ? 9 : 7)
+                    .padding(width >= 140 ? 14 : (width >= 76 ? 10 : 7))
                 }
             } else if !isCompact, let durationLabel {
                 VStack(alignment: .leading) {
@@ -1123,7 +1147,7 @@ struct BookCoverArtwork: View {
                     Spacer(minLength: 0)
                     GeometryReader { geo in
                         ZStack(alignment: .leading) {
-                            Rectangle().fill(Color.black.opacity(0.25))
+                            Rectangle().fill(Color.black.opacity(0.28))
                             Rectangle()
                                 .fill(Theme.accentColor)
                                 .frame(width: geo.size.width * min(1, max(0, progress)))
@@ -1135,7 +1159,7 @@ struct BookCoverArtwork: View {
         }
         .frame(width: width, height: height)
         .clipShape(shape)
-        .overlay(shape.strokeBorder(Theme.hairline, lineWidth: 0.75))
+        .overlay(shape.strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5))
         .accessibilityHidden(true)
     }
 
@@ -1148,6 +1172,130 @@ struct BookCoverArtwork: View {
         if url.hasSuffix(".epub") { return "EPUB" }
         if url.hasPrefix("http") { return "WEB" }
         return isDownloaded ? "AUDIO" : "BOOK"
+    }
+}
+
+/// Multi-layered organic acoustic gradient orb replacing flat monogram circles
+/// in the Voices Casting Studio.
+struct AcousticVoiceOrb: View {
+    var name: String
+    var size: CGFloat = 48
+    var isCloned = false
+    var isActive = false
+
+    private static let palettes: [(Color, Color, Color)] = [
+        (Color(red: 0.96, green: 0.72, blue: 0.34), Color(red: 0.85, green: 0.45, blue: 0.14), Color(red: 0.56, green: 0.25, blue: 0.10)),
+        (Color(red: 0.84, green: 0.52, blue: 0.40), Color(red: 0.62, green: 0.29, blue: 0.22), Color(red: 0.35, green: 0.15, blue: 0.12)),
+        (Color(red: 0.52, green: 0.68, blue: 0.62), Color(red: 0.24, green: 0.42, blue: 0.40), Color(red: 0.14, green: 0.25, blue: 0.27)),
+        (Color(red: 0.76, green: 0.60, blue: 0.34), Color(red: 0.50, green: 0.36, blue: 0.14), Color(red: 0.28, green: 0.19, blue: 0.08)),
+        (Color(red: 0.58, green: 0.60, blue: 0.78), Color(red: 0.33, green: 0.36, blue: 0.56), Color(red: 0.18, green: 0.20, blue: 0.34)),
+        (Color(red: 0.88, green: 0.62, blue: 0.48), Color(red: 0.68, green: 0.36, blue: 0.26), Color(red: 0.40, green: 0.20, blue: 0.16)),
+        (Color(red: 0.62, green: 0.68, blue: 0.46), Color(red: 0.36, green: 0.44, blue: 0.24), Color(red: 0.20, green: 0.25, blue: 0.14)),
+    ]
+
+    private var palette: (Color, Color, Color) {
+        let hash = name.lowercased().utf8.reduce(5381) { (($0 << 5) &+ $0) &+ Int($1) }
+        return Self.palettes[abs(hash) % Self.palettes.count]
+    }
+
+    var body: some View {
+        let (light, mid, deep) = palette
+        ZStack {
+            if isActive {
+                Circle()
+                    .fill(Theme.accentColor.opacity(0.24))
+                    .frame(width: size * 1.24, height: size * 1.24)
+                    .blur(radius: size * 0.14)
+            }
+            Circle()
+                .fill(
+                    RadialGradient(
+                        colors: [light, mid, deep],
+                        center: UnitPoint(x: 0.32, y: 0.28),
+                        startRadius: size * 0.04,
+                        endRadius: size * 0.68
+                    )
+                )
+                .frame(width: size, height: size)
+                .overlay {
+                    // Internal acoustic petal/ring layer for organic depth
+                    Circle()
+                        .fill(
+                            RadialGradient(
+                                colors: [Color.white.opacity(0.42), Color.clear],
+                                center: UnitPoint(x: 0.28, y: 0.24),
+                                startRadius: 1,
+                                endRadius: size * 0.40
+                            )
+                        )
+                    Circle()
+                        .strokeBorder(Color.white.opacity(0.26), lineWidth: 0.75)
+                }
+                .shadow(color: mid.opacity(isActive ? 0.38 : 0.20), radius: isActive ? 10 : 6, x: 0, y: 4)
+            if isCloned {
+                Image(systemName: "person.wave.2.fill")
+                    .font(.system(size: max(8, size * 0.22), weight: .bold))
+                    .foregroundStyle(Theme.onAccent)
+                    .padding(size > 38 ? 4 : 3)
+                    .background(Theme.accentColor, in: Circle())
+                    .overlay(Circle().strokeBorder(Theme.backgroundColor, lineWidth: 1.5))
+                    .frame(width: size, height: size, alignment: .bottomTrailing)
+                    .offset(x: 2, y: 2)
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Compact 11-bar acoustic signature waveform for narrator casting cards.
+struct MiniVoiceWaveform: View {
+    var seed: String
+    var isActive = false
+    var isPlaying = false
+    var accent: Color = Theme.accentColor
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var pulse = false
+
+    private var heights: [CGFloat] {
+        let base = abs(seed.lowercased().utf8.reduce(17) { ($0 &* 31) &+ Int($1) })
+        return (0..<11).map { idx in
+            let wave = sin(Double(idx) * 0.65 + Double(base % 11) * 0.45)
+            let bell = sin(Double(idx + 1) / 12.0 * .pi)
+            return CGFloat(max(0.18, min(1.0, (0.35 + 0.55 * abs(wave)) * (0.45 + 0.65 * bell))))
+        }
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 2.5) {
+            ForEach(Array(heights.enumerated()), id: \.offset) { idx, h in
+                let animatedScale: CGFloat = (isPlaying && !reduceMotion)
+                    ? (pulse ? (idx.isMultiple(of: 2) ? 0.52 : 1.0) : (idx.isMultiple(of: 2) ? 1.0 : 0.48))
+                    : 1.0
+                Capsule()
+                    .fill(isActive || isPlaying ? accent : Theme.textSecondary.opacity(0.32))
+                    .frame(width: 2.5, height: max(4, 22 * h * animatedScale))
+            }
+        }
+        .frame(height: 24)
+        .onChange(of: isPlaying) { _, playing in
+            if playing && !reduceMotion {
+                withAnimation(.easeInOut(duration: 0.45).repeatForever(autoreverses: true)) {
+                    pulse = true
+                }
+            } else {
+                withAnimation(.easeOut(duration: 0.18)) { pulse = false }
+            }
+        }
+        .onAppear {
+            if isPlaying && !reduceMotion {
+                withAnimation(.easeInOut(duration: 0.45).repeatForever(autoreverses: true)) {
+                    pulse = true
+                }
+            }
+        }
+        .accessibilityHidden(true)
     }
 }
 
@@ -1247,7 +1395,67 @@ struct PaperSegmentedPicker<Value: Hashable>: View {
     }
 }
 
+private struct FloatingGlassModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    var cornerRadius: CGFloat
+    var isCapsule: Bool
+
+    func body(content: Content) -> some View {
+        let shadowOpacity = colorScheme == .dark ? 0.42 : 0.12
+        let borderTop = colorScheme == .dark ? Color.white.opacity(0.16) : Color.white.opacity(0.85)
+        let borderBottom = colorScheme == .dark ? Color.white.opacity(0.06) : Color.black.opacity(0.08)
+        let tint = colorScheme == .dark
+            ? PaperPalette.cardDark.color.opacity(0.72)
+            : PaperPalette.canvasLight.color.opacity(0.78)
+        if isCapsule {
+            content
+                .background {
+                    if reduceTransparency {
+                        Capsule().fill(Theme.surfaceColor)
+                    } else {
+                        Capsule()
+                            .fill(.ultraThinMaterial)
+                            .overlay(Capsule().fill(tint))
+                    }
+                }
+                .overlay(
+                    Capsule().strokeBorder(
+                        LinearGradient(colors: [borderTop, borderBottom], startPoint: .top, endPoint: .bottom),
+                        lineWidth: 0.85
+                    )
+                )
+                .shadow(color: .black.opacity(shadowOpacity), radius: 18, x: 0, y: 10)
+        } else {
+            let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            content
+                .background {
+                    if reduceTransparency {
+                        shape.fill(Theme.surfaceColor)
+                    } else {
+                        shape
+                            .fill(.ultraThinMaterial)
+                            .overlay(shape.fill(tint))
+                    }
+                }
+                .overlay(
+                    shape.strokeBorder(
+                        LinearGradient(colors: [borderTop, borderBottom], startPoint: .top, endPoint: .bottom),
+                        lineWidth: 0.85
+                    )
+                )
+                .shadow(color: .black.opacity(shadowOpacity), radius: 18, x: 0, y: 10)
+        }
+    }
+}
+
 extension View {
+    /// Warm translucent glass container used for the floating tab bar,
+    /// mini-player, and reader transport capsule. Honors Reduce Transparency.
+    func floatingGlass(cornerRadius: CGFloat = 24, isCapsule: Bool = false) -> some View {
+        modifier(FloatingGlassModifier(cornerRadius: cornerRadius, isCapsule: isCapsule))
+    }
+
     /// One Paper text-field recipe: surface fill, hairline, 14pt radius
     /// (capsule for search fields).
     func paperField(capsule: Bool = false) -> some View {
@@ -1291,24 +1499,27 @@ struct SettingsGearButton: View {
     }
 }
 
-/// Horizontal Continue shelf: real covers, titles under the art, remaining
-/// time, and download percent when a checkpoint is in flight.
+/// Horizontal editorial shelf: borderless tall 2:3 hardcover covers with
+/// soft ground shadows, crisp serif titles, and a slim progress hairline.
 struct ContinueCoverShelf: View {
+    @Environment(\.colorScheme) private var colorScheme
+    var title: String = "ON YOUR SHELF"
     var clips: [LibraryClip]
     var downloadClipID: UUID? = nil
     var downloadPercent: Int? = nil
     var onOpen: (LibraryClip) -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("CONTINUE")
-                .font(.caption2.weight(.bold)).tracking(1.1)
+        VStack(alignment: .leading, spacing: 12) {
+            Text(title)
+                .font(.caption2.weight(.bold)).tracking(1.3)
                 .foregroundStyle(Theme.textSecondary)
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .top, spacing: 12) {
+                HStack(alignment: .top, spacing: 14) {
                     ForEach(clips.prefix(12)) { clip in
+                        let frac = progress(for: clip)
                         Button { onOpen(clip) } label: {
-                            VStack(alignment: .leading, spacing: 6) {
+                            VStack(alignment: .leading, spacing: 8) {
                                 BookCoverArtwork(
                                     title: clip.displayTitle,
                                     badge: BookCoverArtwork.sourceBadge(
@@ -1316,11 +1527,15 @@ struct ContinueCoverShelf: View {
                                         isDownloaded: clip.isDownloaded
                                     ),
                                     durationLabel: durationLabel(for: clip),
-                                    width: 108,
-                                    height: 144,
-                                    cornerRadius: 12,
-                                    progress: progress(for: clip),
+                                    width: 112,
+                                    height: 158,
+                                    cornerRadius: 10,
+                                    progress: nil,
                                     image: CoverArt.image(for: clip)
+                                )
+                                .shadow(
+                                    color: .black.opacity(colorScheme == .dark ? 0.45 : 0.16),
+                                    radius: 10, x: 0, y: 8
                                 )
                                 .overlay(alignment: .topTrailing) {
                                     if downloadClipID == clip.id, let downloadPercent {
@@ -1329,33 +1544,34 @@ struct ContinueCoverShelf: View {
                                             .foregroundStyle(Theme.onCover)
                                             .padding(.horizontal, 6)
                                             .padding(.vertical, 3)
-                                            .background(Color.black.opacity(0.42), in: Capsule())
+                                            .background(Color.black.opacity(0.45), in: Capsule())
                                             .padding(6)
                                     }
                                 }
-                                Text(clip.displayTitle)
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(Theme.textPrimary)
-                                    .lineLimit(2)
-                                    .frame(width: 108, alignment: .leading)
-                                if let author = clip.author, !author.isEmpty {
-                                    Text(author)
-                                        .font(.caption2)
-                                        .foregroundStyle(Theme.textSecondary)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(clip.displayTitle)
+                                        .font(.system(.caption, design: .serif).weight(.semibold))
+                                        .foregroundStyle(Theme.textPrimary)
                                         .lineLimit(1)
-                                        .frame(width: 108, alignment: .leading)
+                                        .frame(width: 112, alignment: .leading)
+                                    if let frac, frac > 0.01 {
+                                        PaperProgressBar(fraction: frac, height: 2.5)
+                                            .frame(width: 112)
+                                    } else {
+                                        Text(subtitle(for: clip))
+                                            .font(.caption2)
+                                            .foregroundStyle(Theme.textSecondary)
+                                            .lineLimit(1)
+                                            .frame(width: 112, alignment: .leading)
+                                    }
                                 }
-                                Text(subtitle(for: clip))
-                                    .font(.caption2)
-                                    .foregroundStyle(Theme.textSecondary)
-                                    .lineLimit(1)
-                                    .frame(width: 108, alignment: .leading)
                             }
                         }
                         .buttonStyle(PressableButtonStyle())
                         .accessibilityLabel("Continue \(clip.displayTitle)")
                     }
                 }
+                .padding(.bottom, 8)
             }
         }
     }
