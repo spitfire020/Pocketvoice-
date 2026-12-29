@@ -129,7 +129,9 @@ struct VoicePickerGrid: View {
             if externalSearchVisible || !searchText.isEmpty || externalCompareMode == nil {
                 compactToolbarRow
             }
-            toneFilterBar
+            if externalSearchVisible || !searchText.isEmpty || toneFilter != .all || externalCompareMode == nil {
+                toneFilterBar
+            }
             if compareMode {
                 HStack(spacing: 8) {
                     Text("Tap two voices to compare A and B.")
@@ -482,22 +484,28 @@ struct VoicePickerGrid: View {
                     HStack(alignment: .top) {
                         AcousticVoiceOrb(
                             name: voice.name,
-                            size: 46,
+                            size: isSelected ? 50 : 48,
                             isCloned: voice.isCloned,
                             isActive: isSelected || isPlaying
                         )
                         Spacer(minLength: 4)
                         if isSelected {
-                            HStack(spacing: 3) {
+                            HStack(spacing: 4) {
                                 Image(systemName: "checkmark.circle.fill")
-                                    .font(.system(size: 10, weight: .bold))
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundStyle(Color(red: 0.78, green: 0.50, blue: 0.16))
                                 Text("Active")
-                                    .font(.system(size: 10, weight: .bold))
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(colorScheme == .dark ? Theme.accentText : Color(red: 0.52, green: 0.34, blue: 0.12))
                             }
-                            .foregroundStyle(Theme.accentText)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Theme.accentColor.opacity(colorScheme == .dark ? 0.22 : 0.16), in: Capsule())
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(
+                                colorScheme == .dark
+                                    ? Theme.accentColor.opacity(0.20)
+                                    : Color(red: 0.96, green: 0.91, blue: 0.80),
+                                in: Capsule()
+                            )
                         } else if appState.voiceStore.isFavourite(voice) {
                             Image(systemName: "heart.fill")
                                 .font(.caption2.weight(.bold))
@@ -506,14 +514,14 @@ struct VoicePickerGrid: View {
                         }
                         compareBadge(for: voice)
                     }
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: 3) {
                         Text(voice.name)
-                            .font(.system(.headline, design: .serif).weight(.semibold))
+                            .font(.system(size: 20, weight: .semibold, design: .serif))
                             .foregroundStyle(Theme.textPrimary)
                             .lineLimit(1)
-                            .minimumScaleFactor(0.82)
+                            .minimumScaleFactor(0.80)
                         Text(voice.isCloned ? "Cloned · Personal" : PresetVoices.shortTone(for: voice))
-                            .font(.caption2)
+                            .font(.system(size: 12, weight: .regular))
                             .foregroundStyle(Theme.textSecondary)
                             .lineLimit(1)
                             .minimumScaleFactor(0.82)
@@ -540,20 +548,20 @@ struct VoicePickerGrid: View {
                 } label: {
                     ZStack {
                         Circle()
-                            .fill((isPlaying || isLoading)
+                            .fill((isSelected || isPlaying || isLoading)
                                   ? Theme.textPrimary
                                   : Theme.elevatedColor)
-                            .frame(width: 34, height: 34)
+                            .frame(width: 36, height: 36)
                         if isLoading {
                             ProgressView().controlSize(.mini).tint(Theme.backgroundColor)
                         } else {
                             Image(systemName: isPlaying ? "pause.fill" : "play.fill")
-                                .font(.system(size: 11, weight: .bold))
-                                .foregroundStyle(isPlaying ? Theme.backgroundColor : Theme.textPrimary)
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundStyle((isSelected || isPlaying) ? Theme.backgroundColor : Theme.textPrimary)
                                 .offset(x: isPlaying ? 0 : 1)
                         }
                     }
-                    .frame(width: 36, height: 36)
+                    .frame(width: 38, height: 38)
                     .contentShape(Circle())
                 }
                 .buttonStyle(PressableButtonStyle())
@@ -561,19 +569,19 @@ struct VoicePickerGrid: View {
             }
         }
         .padding(14)
-        .frame(maxWidth: .infinity, minHeight: 158, alignment: .topLeading)
+        .frame(maxWidth: .infinity, minHeight: 168, alignment: .topLeading)
         .background(Theme.surfaceColor, in: shape)
         .overlay(
             shape.strokeBorder(
-                isSelected ? Theme.accentColor.opacity(0.85) : Theme.hairline,
-                lineWidth: isSelected ? 1.5 : 0.75
+                isSelected ? Theme.accentColor.opacity(0.68) : Theme.hairline.opacity(0.75),
+                lineWidth: isSelected ? 1.5 : 0.65
             )
         )
         .shadow(
             color: isSelected
-                ? Theme.accentColor.opacity(colorScheme == .dark ? 0.18 : 0.14)
+                ? Theme.accentColor.opacity(colorScheme == .dark ? 0.20 : 0.16)
                 : .black.opacity(colorScheme == .dark ? 0.22 : 0.04),
-            radius: isSelected ? 12 : 6, x: 0, y: 4
+            radius: isSelected ? 14 : 8, x: 0, y: 5
         )
         .contextMenu { contextMenuItems(for: voice) }
     }
