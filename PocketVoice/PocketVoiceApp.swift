@@ -1181,15 +1181,20 @@ final class AppState {
     // MARK: - Offline Generation Queue & BGProcessingTask
 
     @discardableResult
-    func enqueueBookDownload(_ clip: LibraryClip) -> (added: Int, error: String?) {
+    func enqueueBookDownload(
+        _ clip: LibraryClip,
+        includeFrontMatter: Bool? = nil
+    ) -> (added: Int, error: String?) {
         guard let chapters = clip.chapters, !chapters.isEmpty else {
             return (0, "This item does not have book chapters.")
         }
-        let missingChapters = chapters
+        let allMissing = chapters
             .filter { !$0.needsOCR && libraryStore.savedChapterAudioURL(clipID: clip.id, chapterIndex: $0.index) == nil }
-        guard !missingChapters.isEmpty else {
+        guard !allMissing.isEmpty else {
             return (0, nil)
         }
+        let skipFM = includeFrontMatter.map { !$0 } ?? OfflineGenerationQueue.isSkipFrontMatterEnabled()
+        let missingChapters = FrontMatterDetector.partition(chapters: allMissing, skipFrontMatter: skipFM).queueable
         if let freeBytes = TTSEngine.freeStorageBytes() {
             let requiredBytes = GenerationStorage.estimatedBatchQueueRequiredBytes(
                 itemCharacterCounts: missingChapters.map { max(0, $0.characterCount) }
@@ -1212,6 +1217,49 @@ final class AppState {
             startOfflineQueueIfNeeded()
         }
         return (added, nil)
+    }
+
+    func frontMatterChapters(for clip: LibraryClip) -> [BookChapter] {
+        guard let chapters = clip.chapters else { return [] }
+        return chapters.filter {
+            !$0.needsOCR
+                && libraryStore.savedChapterAudioURL(clipID: clip.id, chapterIndex: $0.index) == nil
+                && FrontMatterDetector.isFrontMatter(title: $0.title, characterCount: $0.characterCount)
+        }
+    }
+
+    func setOfflineQueueSkipFrontMatter(_ skip: Bool) {
+        UserDefaults.standard.set(skip, forKey: OfflineGenerationQueue.skipFrontMatterDefaultsKey)
+        let activeBookIDs = Set(
+            offlineQueue.jobs
+                .filter { $0.status == .pending || $0.status == .running || $0.status == .paused }
+                .compactMap { job in job.chapterIndex != nil ? job.clipID : nil }
+        )
+        for clipID in activeBookIDs {
+            guard let clip = libraryStore.clip(withID: clipID), clip.isBook else { continue }
+            let fmChapters = frontMatterChapters(for: clip)
+            guard !fmChapters.isEmpty else { continue }
+            if skip {
+                let fmIndices = Set(fmChapters.map(\.index))
+                offlineQueue.removePendingJobs { job in
+                    job.clipID == clipID && (job.chapterIndex.map(fmIndices.contains) ?? false)
+                }
+            } else {
+                let resolved = resolveVoice(for: clip)
+                let toAdd = fmChapters.map { (index: $0.index, title: $0.title) }
+                let added = offlineQueue.enqueueBookChapters(
+                    clipID: clipID,
+                    bookTitle: clip.displayTitle,
+                    chapters: toAdd,
+                    voice: resolved.voice,
+                    languageRaw: clip.preferredLanguageRaw ?? engine.language.rawValue
+                )
+                if added > 0 {
+                    scheduleBackgroundGenerationIfNeeded()
+                    startOfflineQueueIfNeeded()
+                }
+            }
+        }
     }
 
     @discardableResult

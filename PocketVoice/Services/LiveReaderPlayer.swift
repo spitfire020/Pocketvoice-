@@ -282,6 +282,7 @@ final class LiveReaderPlayer {
     @ObservationIgnored private var offlineTimer: Timer?
     @ObservationIgnored private var offlineParagraphTimings: [ParagraphTiming]?
     @ObservationIgnored private var offlineSentenceStarts: [Double] = []
+    @ObservationIgnored private var pausedAt: Date?
 
     var activeCacheDirectoryURL: URL? {
         sentences.isEmpty ? nil : cacheDirectory
@@ -479,6 +480,7 @@ final class LiveReaderPlayer {
     }
 
     func stop(deactivateSession: Bool = true) {
+        pausedAt = nil
         flushListeningClock(keepRunning: false)
         let hadActiveSession = !sentences.isEmpty || audioEngine != nil || offlinePlayer != nil
         sessionToken += 1
@@ -549,6 +551,7 @@ final class LiveReaderPlayer {
     func pause() {
         gapTask?.cancel()
         gapTask = nil
+        pausedAt = Date()
         if isOfflinePlayback {
             syncOfflinePosition()
             flushListeningClock(keepRunning: false)
@@ -575,14 +578,28 @@ final class LiveReaderPlayer {
     }
 
     func resume() {
+        let pausedDuration = pausedAt.map { Date().timeIntervalSince($0) } ?? 0
+        pausedAt = nil
         wantsPlayback = true
         if isOfflinePlayback {
+            let currentPos = offlinePlayer?.currentTime ?? 0
+            let rewind = SmartRewindPolicy.rewindSeconds(pausedDuration: pausedDuration, currentPosition: currentPos)
+            if rewind > 0 {
+                seekOffline(toTime: max(0, currentPos - rewind), autoplay: true)
+                return
+            }
             guard activateOfflineSession() else { return }
             offlinePlayer?.play()
             isPlaying = true
             listeningAnchorDate = Date()
             startOfflineTimer()
             updateNowPlaying()
+            return
+        }
+        let rewind = SmartRewindPolicy.rewindSeconds(pausedDuration: pausedDuration, currentPosition: elapsedDuration)
+        if rewind > 0, totalDuration > 0 {
+            let target = max(0, elapsedDuration - rewind)
+            seek(toSentence: sentenceIndex(forFraction: target / totalDuration), autoplay: true)
             return
         }
         if scheduledIndex == currentIndex, let playerNode {

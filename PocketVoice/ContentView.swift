@@ -2212,14 +2212,14 @@ struct OnboardingView: View {
                 case .loading:
                     HStack(spacing: 12) {
                         ProgressView()
-                        Text("Loading on-device model…")
+                        Text("Getting voice ready…")
                             .font(.headline).foregroundStyle(Theme.textPrimary)
                         Spacer()
                         Button("Cancel", role: .destructive) { appState.engine.cancelPrepare() }
                             .font(.caption.weight(.semibold))
                             .frame(minHeight: Theme.minTouchTarget)
                     }
-                    Text("Compiling CoreML models can take up to a minute on first launch.")
+                    Text("Preparing your voice can take up to a minute on first launch.")
                         .font(.caption).foregroundStyle(Theme.textSecondary)
                 case .failed(let message):
                     Label("Download failed", systemImage: "exclamationmark.triangle.fill")

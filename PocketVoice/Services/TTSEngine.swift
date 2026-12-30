@@ -394,7 +394,7 @@ final class TTSEngine {
                 try Task.checkCancellation()
                 guard generation == self.switchGeneration else { throw CancellationError() }
                 self.downloadProgress = nil
-                self.downloadPhaseText = "Loading CoreML models…"
+                self.downloadPhaseText = "Getting voice ready…"
                 self.modelState = .loading
                 try await manager.initialize()
                 try Task.checkCancellation()

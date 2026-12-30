@@ -492,6 +492,30 @@ final class OfflineGenerationQueue {
         if jobs.count != before { save() }
     }
 
+    func removeJob(id: UUID) {
+        let before = jobs.count
+        jobs.removeAll { $0.id == id }
+        if jobs.count != before { save() }
+    }
+
+    @discardableResult
+    func removePendingJobs(where predicate: (GenerationQueueJob) -> Bool) -> Int {
+        let before = jobs.count
+        jobs.removeAll { job in
+            (job.status == .pending || job.status == .paused) && predicate(job)
+        }
+        let removed = before - jobs.count
+        if removed > 0 { save() }
+        return removed
+    }
+
+    static let skipFrontMatterDefaultsKey = "offlineQueueSkipFrontMatter"
+
+    static func isSkipFrontMatterEnabled(defaults: UserDefaults = .standard) -> Bool {
+        if defaults.object(forKey: skipFrontMatterDefaultsKey) == nil { return true }
+        return defaults.bool(forKey: skipFrontMatterDefaultsKey)
+    }
+
     var statusSummary: String {
         var parts: [String] = []
         if runningJob != nil { parts.append("1 generating") }

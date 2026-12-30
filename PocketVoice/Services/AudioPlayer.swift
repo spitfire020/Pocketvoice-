@@ -149,6 +149,7 @@ final class AudioPlayer: NSObject {
     @ObservationIgnored private var wasPlayingBeforeInterruption = false
     @ObservationIgnored private var sessionObservers: [NSObjectProtocol] = []
     @ObservationIgnored private var remoteTargets: [(MPRemoteCommand, Any)] = []
+    @ObservationIgnored private var pausedAt: Date?
 
     override init() {
         super.init()
@@ -511,6 +512,13 @@ final class AudioPlayer: NSObject {
 
     func resume() {
         guard !isPlaying else { return }
+        let pausedDuration = pausedAt.map { Date().timeIntervalSince($0) } ?? 0
+        pausedAt = nil
+        let rewind = SmartRewindPolicy.rewindSeconds(pausedDuration: pausedDuration, currentPosition: currentPlaybackTime)
+        if rewind > 0 {
+            let target = max(0, currentPlaybackTime - rewind)
+            seek(to: target)
+        }
         if engine != nil, let node = engineNode {
             onWillStartPlayback?()
             do {
@@ -555,6 +563,7 @@ final class AudioPlayer: NSObject {
 
     func pause() {
         flushListeningClock(keepRunning: false)
+        pausedAt = Date()
         if engine != nil {
             engineOffset = currentPlaybackTime; engineStartedAt = nil; engineNode?.pause()
             currentTime = engineOffset
@@ -567,6 +576,7 @@ final class AudioPlayer: NSObject {
     }
 
     func stop(persistPosition: Bool = true) {
+        pausedAt = nil
         let stoppedKey = playingKey
         flushListeningClock(keepRunning: false)
         if persistPosition {
