@@ -29,6 +29,8 @@ struct VoicePickerGrid: View {
     var externalCompareMode: Binding<Bool>? = nil
     /// Optional toggle so VoicesView can collapse the search bar until tapped.
     var externalSearchVisible: Bool = true
+    /// When true (Voices tab), tapping a narrator card selects immediately on first tap.
+    var selectOnFirstTap: Bool = false
 
     @AppStorage("voicePickerLayout") private var layoutRaw = Layout.grid.rawValue
     @State private var searchText = ""
@@ -314,7 +316,7 @@ struct VoicePickerGrid: View {
                     }
                 }
                 Divider()
-                Text("Language: English only")
+                Text("Language: \(appState.engine.language.displayName)")
             } label: {
                 Image(systemName: favouritesOnly ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
                     .font(.subheadline.weight(.semibold))
@@ -325,7 +327,7 @@ struct VoicePickerGrid: View {
                     .contentShape(Circle())
             }
             .accessibilityLabel("Filter voices")
-            .accessibilityValue(favouritesOnly ? "Favourites only" : "All English voices")
+            .accessibilityValue(favouritesOnly ? "Favourites only" : "All \(appState.engine.language.displayName) voices")
 
             HStack(spacing: 2) {
                 layoutButton(.carousel, systemImage: "circle.circle", label: "Orb carousel layout")
@@ -474,6 +476,7 @@ struct VoicePickerGrid: View {
     private func gridTile(_ voice: VoiceProfile) -> some View {
         let state = tileState(for: voice)
         let isSelected = state == .selected
+        let isPreviewArmed = !selectOnFirstTap && state == .previewing
         let key = previewKey(for: voice)
         let isLoading = synthesizingKey == key
         let isPlaying = appState.player.playingKey == key && appState.player.isPlaying
@@ -486,10 +489,17 @@ struct VoicePickerGrid: View {
                             name: voice.name,
                             size: isSelected ? 50 : 48,
                             isCloned: voice.isCloned,
-                            isActive: isSelected || isPlaying
+                            isActive: isSelected || isPlaying || isPreviewArmed
                         )
                         Spacer(minLength: 4)
-                        if isSelected {
+                        if isPreviewArmed {
+                            Text("Use")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(Theme.onAccent)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Theme.accentColor, in: Capsule())
+                        } else if isSelected {
                             HStack(spacing: 4) {
                                 Image(systemName: "checkmark.circle.fill")
                                     .font(.system(size: 11, weight: .bold))
@@ -520,9 +530,11 @@ struct VoicePickerGrid: View {
                             .foregroundStyle(Theme.textPrimary)
                             .lineLimit(1)
                             .minimumScaleFactor(0.80)
-                        Text(voice.isCloned ? "Cloned · Personal" : PresetVoices.shortTone(for: voice))
-                            .font(.system(size: 12, weight: .regular))
-                            .foregroundStyle(Theme.textSecondary)
+                        Text(isPreviewArmed
+                             ? (isLoading ? "Preparing…" : "Tap again to use")
+                             : (voice.isCloned ? "Cloned · Personal" : PresetVoices.shortTone(for: voice)))
+                            .font(.system(size: 12, weight: isPreviewArmed ? .semibold : .regular))
+                            .foregroundStyle(isPreviewArmed ? Theme.accentText : Theme.textSecondary)
                             .lineLimit(1)
                             .minimumScaleFactor(0.82)
                     }
@@ -538,7 +550,7 @@ struct VoicePickerGrid: View {
             HStack(alignment: .center, spacing: 6) {
                 MiniVoiceWaveform(
                     seed: voice.name,
-                    isActive: isSelected,
+                    isActive: isSelected || isPreviewArmed,
                     isPlaying: isPlaying,
                     accent: Theme.accentColor
                 )
@@ -573,15 +585,15 @@ struct VoicePickerGrid: View {
         .background(Theme.surfaceColor, in: shape)
         .overlay(
             shape.strokeBorder(
-                isSelected ? Theme.accentColor.opacity(0.68) : Theme.hairline.opacity(0.75),
-                lineWidth: isSelected ? 1.5 : 0.65
+                (isSelected || isPreviewArmed) ? Theme.accentColor.opacity(isPreviewArmed ? 0.90 : 0.68) : Theme.hairline.opacity(0.75),
+                lineWidth: (isSelected || isPreviewArmed) ? 1.5 : 0.65
             )
         )
         .shadow(
-            color: isSelected
+            color: (isSelected || isPreviewArmed)
                 ? Theme.accentColor.opacity(colorScheme == .dark ? 0.20 : 0.16)
                 : .black.opacity(colorScheme == .dark ? 0.22 : 0.04),
-            radius: isSelected ? 14 : 8, x: 0, y: 5
+            radius: (isSelected || isPreviewArmed) ? 14 : 8, x: 0, y: 5
         )
         .contextMenu { contextMenuItems(for: voice) }
     }
@@ -826,6 +838,13 @@ struct VoicePickerGrid: View {
                 compareA = compareB
                 compareB = voice
             }
+            return
+        }
+        if selectOnFirstTap {
+            stopPreview()
+            onSelect(voice)
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            AccessibilityAnnouncer.announce("\(voice.name) selected")
             return
         }
         let key = previewKey(for: voice)

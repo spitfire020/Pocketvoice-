@@ -34,14 +34,9 @@ struct ContentView: View {
                 isKeyboardVisible = false
             }
             .onChange(of: appState.selectedTab) { _, tab in
-                if tab == .about && horizontalSizeClass != .regular {
-                    appState.selectedTab = lastNonSettingsTab
-                    appState.openSettings()
-                } else {
-                    visitedTabs.insert(tab)
-                    if tab != .about {
-                        lastNonSettingsTab = tab
-                    }
+                visitedTabs.insert(tab)
+                if tab != .about {
+                    lastNonSettingsTab = tab
                 }
             }
             .onChange(of: appState.pendingLibraryFilter) { _, filter in
@@ -58,11 +53,9 @@ struct ContentView: View {
                 if appState.pendingLibraryFilter != nil {
                     visitedTabs.insert(.library)
                 }
-                if appState.selectedTab == .about && horizontalSizeClass != .regular {
-                    appState.selectedTab = lastNonSettingsTab
-                    appState.openSettings()
-                } else {
-                    visitedTabs.insert(appState.selectedTab)
+                visitedTabs.insert(appState.selectedTab)
+                if appState.selectedTab != .about {
+                    lastNonSettingsTab = appState.selectedTab
                 }
                 // Book-first: reopen the last document, paused in place.
                 if hasSeenOnboarding {
@@ -185,7 +178,7 @@ struct ContentView: View {
             if visitedTabs.contains(.stats) || appState.selectedTab == .stats {
                 StatsView().tabPage(appState.selectedTab == .stats)
             }
-            if horizontalSizeClass == .regular && (visitedTabs.contains(.about) || appState.selectedTab == .about) {
+            if visitedTabs.contains(.about) || appState.selectedTab == .about {
                 AboutView().tabPage(appState.selectedTab == .about)
             }
         }
@@ -468,6 +461,20 @@ struct NowPlayingBar: View {
             .accessibilityLabel("Now playing: \(title), \(subtitle)")
             .accessibilityHint(source == .reader ? "Reopens the reader" : "Opens full player")
 
+            if source == .reader || source == .clip {
+                Button {
+                    appState.skipActivePlayback(by: -15)
+                } label: {
+                    Image(systemName: "gobackward.15")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(Theme.textSecondary)
+                        .frame(width: 38, height: Theme.minTouchTarget)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(PressableButtonStyle())
+                .accessibilityLabel("Back 15 seconds")
+            }
+
             Button { toggle() } label: {
                 Image(systemName: isPlaying ? "pause.fill" : "play.fill")
                     .font(.system(size: 16, weight: .bold))
@@ -493,11 +500,11 @@ struct NowPlayingBar: View {
         )
         .accessibilityHint("Opens the reader. Drag up to expand.")
         .contextMenu {
-            if source == .clip {
-                Button { appState.player.skip(by: -15) } label: {
+            if source == .reader || source == .clip {
+                Button { appState.skipActivePlayback(by: -15) } label: {
                     Label("Back 15 seconds", systemImage: "gobackward.15")
                 }
-                Button { appState.player.skip(by: 15) } label: {
+                Button { appState.skipActivePlayback(by: 15) } label: {
                     Label("Forward 15 seconds", systemImage: "goforward.15")
                 }
             }
@@ -575,12 +582,8 @@ struct FloatingTabBar: View {
             ForEach(items) { item in
                 let selected = isSelected(item.tab)
                 Button {
-                    if item.tab == .about {
-                        appState.openSettings()
-                    } else {
-                        appState.presentSettings = false
-                        appState.selectedTab = item.tab
-                    }
+                    appState.presentSettings = false
+                    appState.selectedTab = item.tab
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 } label: {
                     VStack(spacing: 3) {
@@ -617,6 +620,7 @@ struct HomeView: View {
     @Environment(AppState.self) private var appState
     @AppStorage("dailyListeningGoalMinutes") private var dailyGoalMinutes = 30
     @AppStorage("homeSafariTipDismissed") private var safariTipDismissed = false
+    @ScaledMetric(relativeTo: .largeTitle) private var greetingTitleSize: CGFloat = 36
 
     private var greeting: String {
         let hour = Calendar.current.component(.hour, from: Date())
@@ -642,6 +646,9 @@ struct HomeView: View {
     private var continueHeroCover: UIImage? {
         if let clipID = appState.liveReaderClipID,
            let clip = appState.libraryStore.clip(withID: clipID) {
+            return CoverArt.image(for: clip)
+        }
+        if let clip = appState.lastDocumentClip {
             return CoverArt.image(for: clip)
         }
         if let clip = continueClip {
@@ -837,7 +844,7 @@ struct HomeView: View {
             HStack(alignment: .center, spacing: 6) {
                 Spacer(minLength: 4)
                 narratorPill
-                SettingsGearButton(isActive: appState.presentSettings) { appState.openSettings() }
+                AppearanceToggleButton()
             }
             VStack(alignment: .leading, spacing: 2) {
                 Text(Self.eyebrowDateFormatter.string(from: Date()).uppercased())
@@ -846,11 +853,12 @@ struct HomeView: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
                 Text(greeting)
-                    .font(.system(size: 36, weight: .semibold, design: .serif))
+                    .font(.system(size: greetingTitleSize, weight: .semibold, design: .serif))
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityAddTraits(.isHeader)
             }
         }
     }
@@ -932,12 +940,15 @@ struct HomeView: View {
                 title: title,
                 subtitle: byline,
                 progress: reader.playedFraction,
-                isPlaying: reader.isPlaying
+                isPlaying: reader.isPlaying,
+                onTogglePlayback: {
+                    appState.liveReader.togglePlayPause()
+                }
             ) {
                 appState.presentLiveReader = true
             }
         } else if let last = appState.lastDocumentSummary {
-            let clip = appState.libraryStore.clips.first { $0.displayTitle == last.title }
+            let clip = appState.lastDocumentClip ?? appState.libraryStore.clips.first { $0.displayTitle == last.title }
             let byline = clip?.author.flatMap { $0.isEmpty ? nil : "by \($0)" } ?? "Narrated by \(appState.selectedVoice.name)"
             let eyebrow = (clip?.isBook == true && clip?.currentChapterIndex != nil)
                 ? "CHAPTER \((clip?.currentChapterIndex ?? 0) + 1) · SENTENCE \(last.sentence + 1)"
@@ -945,7 +956,7 @@ struct HomeView: View {
             heroCard(
                 eyebrow: eyebrow,
                 author: clip?.author,
-                title: last.title,
+                title: clip?.displayTitle ?? last.title,
                 subtitle: byline,
                 progress: clip?.isBook == true ? clip?.bookProgressFraction : nil,
                 isPlaying: false
@@ -968,13 +979,21 @@ struct HomeView: View {
                 return clip.isClipInProgress ? "IN PROGRESS" : "READY TO LISTEN"
             }()
             let byline = clip.author.flatMap { $0.isEmpty ? nil : "by \($0)" } ?? "Narrated by \(clip.voiceName)"
+            let isPlayingClip = appState.player.playingKey == clip.id.uuidString && appState.player.isPlaying
             heroCard(
                 eyebrow: eyebrow,
                 author: clip.author,
                 title: clip.displayTitle,
                 subtitle: byline,
                 progress: progress,
-                isPlaying: appState.player.playingKey == clip.id.uuidString && appState.player.isPlaying
+                isPlaying: isPlayingClip,
+                onTogglePlayback: appState.player.playingKey == clip.id.uuidString ? {
+                    if appState.player.isPlaying {
+                        appState.player.pause()
+                    } else {
+                        appState.player.resume()
+                    }
+                } : nil
             ) {
                 openClip(clip)
             }
@@ -988,15 +1007,16 @@ struct HomeView: View {
         subtitle: String,
         progress: Double?,
         isPlaying: Bool,
+        onTogglePlayback: (() -> Void)? = nil,
         action: @escaping () -> Void
     ) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Continue Reading")
                 .font(.system(.title3, design: .serif).weight(.semibold))
                 .foregroundStyle(Theme.textPrimary)
-            Button(action: action) {
-                Card(style: .hero, padding: 16) {
-                    HStack(alignment: .center, spacing: 16) {
+            Card(style: .hero, padding: 16) {
+                HStack(alignment: .center, spacing: 16) {
+                    Button(action: action) {
                         BookCoverArtwork(
                             title: title,
                             badge: nil,
@@ -1010,24 +1030,37 @@ struct HomeView: View {
                             coverStyle: .editorial
                         )
                         .shadow(color: .black.opacity(0.20), radius: 12, x: 0, y: 7)
+                    }
+                    .buttonStyle(PressableButtonStyle())
+                    .accessibilityLabel("Open \(title)")
 
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(eyebrow)
-                                .font(.system(size: 10.5, weight: .bold)).tracking(1.1)
-                                .foregroundStyle(Theme.accentText)
-                                .lineLimit(1)
-                            Text(title)
-                                .font(.system(size: 21, weight: .semibold, design: .serif))
-                                .foregroundStyle(Theme.textPrimary)
-                                .lineLimit(2)
-                                .multilineTextAlignment(.leading)
-                            Text(subtitle)
-                                .font(.caption)
-                                .foregroundStyle(Theme.textSecondary)
-                                .lineLimit(1)
-                            PaperProgressBar(fraction: (progress ?? 0) > 0.01 ? max(0.04, progress ?? 0) : 0, height: 5)
-                                .padding(.top, 3)
-                            HStack {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Button(action: action) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(eyebrow)
+                                    .font(.system(size: 10.5, weight: .bold)).tracking(1.1)
+                                    .foregroundStyle(Theme.accentText)
+                                    .lineLimit(1)
+                                Text(title)
+                                    .font(.system(size: 21, weight: .semibold, design: .serif))
+                                    .foregroundStyle(Theme.textPrimary)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+                                Text(subtitle)
+                                    .font(.caption)
+                                    .foregroundStyle(Theme.textSecondary)
+                                    .lineLimit(1)
+                                PaperProgressBar(fraction: (progress ?? 0) > 0.01 ? max(0.04, progress ?? 0) : 0, height: 5)
+                                    .padding(.top, 3)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("\(eyebrow.capitalized): \(title), \(subtitle)")
+
+                        HStack {
+                            Button(action: onTogglePlayback ?? action) {
                                 Image(systemName: isPlaying ? "pause.fill" : "play.fill")
                                     .font(.system(size: 15, weight: .bold))
                                     .foregroundStyle(Color.white)
@@ -1045,17 +1078,17 @@ struct HomeView: View {
                                         in: Circle()
                                     )
                                     .shadow(color: Color(red: 0.82, green: 0.42, blue: 0.08).opacity(0.32), radius: 8, x: 0, y: 4)
-                                    .accessibilityHidden(true)
-                                Spacer(minLength: 0)
+                                    .contentShape(Circle())
                             }
-                            .padding(.top, 4)
+                            .buttonStyle(PressableButtonStyle())
+                            .accessibilityLabel(isPlaying ? "Pause \(title)" : "Play \(title)")
+                            Spacer(minLength: 0)
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, 4)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-            .buttonStyle(PressableButtonStyle())
-            .accessibilityLabel("\(eyebrow.capitalized): \(title), \(subtitle)")
         }
     }
 
@@ -1080,7 +1113,7 @@ struct HomeView: View {
                 Image(systemName: "xmark")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Theme.textSecondary)
-                    .frame(width: 30, height: 30)
+                    .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
@@ -1239,6 +1272,8 @@ struct HomeView: View {
                     .foregroundStyle(Theme.textSecondary)
                     .frame(width: 28, height: 28)
                     .background(Theme.elevatedColor, in: Circle())
+                    .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Dismiss copied link suggestion")
@@ -1258,11 +1293,21 @@ struct HomeView: View {
         Button {
             appState.selectedTab = .stats
         } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "flame.fill")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Theme.accentText)
-                    .accessibilityHidden(true)
+            HStack(spacing: 10) {
+                ZStack {
+                    Circle()
+                        .stroke(Theme.elevatedColor, lineWidth: 3)
+                    Circle()
+                        .trim(from: 0, to: goalFraction)
+                        .stroke(Theme.accentColor, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                    Image(systemName: "flame.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Theme.accentText)
+                }
+                .frame(width: 26, height: 26)
+                .accessibilityHidden(true)
+
                 if streakDays > 0 || todayMinutes >= 1 {
                     Text("\(streakDays)-day streak · \(Int(todayMinutes.rounded())) / \(dailyGoalMinutes) min")
                         .font(.caption.weight(.semibold).monospacedDigit())
@@ -1279,10 +1324,15 @@ struct HomeView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Theme.accentText)
             }
-            .padding(.horizontal, 4)
-            .padding(.vertical, 8)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
             .frame(minHeight: Theme.minTouchTarget)
-            .contentShape(Rectangle())
+            .background(Theme.surfaceColor, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(Theme.hairline, lineWidth: 0.75)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Listening stats: \(streakDays) day streak, \(Int(todayMinutes.rounded())) of \(dailyGoalMinutes) minutes today")
@@ -1563,7 +1613,7 @@ struct StatsView: View {
                         Image(systemName: "minus")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(Theme.textPrimary)
-                            .frame(width: 28, height: 28)
+                            .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
@@ -1581,15 +1631,15 @@ struct StatsView: View {
                         Image(systemName: "plus")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(Theme.textPrimary)
-                            .frame(width: 28, height: 28)
+                            .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
                     .disabled(dailyGoalMinutes >= 120)
                     .accessibilityLabel("Increase daily goal by 5 minutes")
                 }
-                .padding(.horizontal, 6)
-                .frame(minHeight: 36)
+                .padding(.horizontal, 4)
+                .frame(minHeight: Theme.minTouchTarget)
                 .background(Theme.surfaceColor, in: Capsule())
                 .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
             }
@@ -1657,6 +1707,8 @@ struct OnboardingView: View {
     @State private var showSampleDownloadConfirm = false
     @State private var notificationsAsked = false
     @State private var showAllOnboardingVoices = false
+    @ScaledMetric(relativeTo: .largeTitle) private var titleSizeLarge: CGFloat = 36
+    @ScaledMetric(relativeTo: .largeTitle) private var titleSize: CGFloat = 34
 
     private enum SampleState { case idle, preparing, failed }
 
@@ -1726,9 +1778,12 @@ struct OnboardingView: View {
             }
             Spacer()
             if page == 2 {
-                Text("STEP 3 OF 3")
-                    .font(.caption2.weight(.bold)).tracking(1.1)
-                    .foregroundStyle(Theme.textSecondary)
+                HStack(spacing: 8) {
+                    OnboardingAppearanceButtons()
+                    Text("STEP 3 OF 3")
+                        .font(.caption2.weight(.bold)).tracking(1.1)
+                        .foregroundStyle(Theme.textSecondary)
+                }
             } else {
                 OnboardingAppearanceButtons()
                 Button("Skip") {
@@ -1752,7 +1807,7 @@ struct OnboardingView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 Text("Turn anything\ninto calm,\nnatural audio")
-                    .font(.system(size: 36, weight: .semibold, design: .serif))
+                    .font(.system(size: titleSizeLarge, weight: .semibold, design: .serif))
                     .foregroundStyle(Theme.textPrimary)
                     .lineSpacing(2)
                     .padding(.top, 16)
@@ -1784,7 +1839,7 @@ struct OnboardingView: View {
                 Spacer(minLength: 10)
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Add reading from anywhere")
-                        .font(.system(size: 34, weight: .semibold, design: .serif))
+                        .font(.system(size: titleSize, weight: .semibold, design: .serif))
                         .foregroundStyle(Theme.textPrimary)
                     Text("Bring long articles and books straight to your shelf in one tap.")
                         .font(.subheadline)
@@ -1820,7 +1875,7 @@ struct OnboardingView: View {
             VStack(alignment: .leading, spacing: 16) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Pick your narrator")
-                        .font(.system(size: 34, weight: .semibold, design: .serif))
+                        .font(.system(size: titleSize, weight: .semibold, design: .serif))
                         .foregroundStyle(Theme.textPrimary)
                     Text("You can switch voices or clone your own anytime.")
                         .font(.subheadline)
@@ -1981,6 +2036,18 @@ struct OnboardingView: View {
             appState.player.pause()
             return
         }
+        if let bundledURL = PresetVoices.bundledPreviewURL(for: voice) {
+            sampleTask?.cancel()
+            sampleTask = nil
+            sampleState = .idle
+            appState.player.play(
+                url: bundledURL,
+                key: key,
+                title: "\(voice.name) preview",
+                subtitle: voice.name
+            )
+            return
+        }
         guard appState.engine.isReady else { return }
         sampleTask?.cancel()
         sampleTask = Task { @MainActor in
@@ -2003,13 +2070,16 @@ struct OnboardingView: View {
 
     private var sampleCard: some View {
         let quoteHeights: [CGFloat] = [8, 16, 22, 12, 26, 18, 10, 22, 28, 16, 10, 20, 14, 8, 16, 12, 6, 10]
+        let sampleQuote = appState.engine.isReady
+            ? "“The mind that comes to rest\ngrows still, like a quiet shore.”"
+            : "“\(PresetVoices.previewSentence)”"
         return Card(style: .hero, padding: 18) {
             VStack(spacing: 14) {
                 Text("SAMPLE · \(appState.selectedVoice.name.uppercased())")
                     .font(.caption2.weight(.bold)).tracking(1.4)
                     .foregroundStyle(Theme.accentText)
 
-                Text("“The mind that comes to rest\ngrows still, like a quiet shore.”")
+                Text(sampleQuote)
                     .font(.system(.title3, design: .serif).italic())
                     .foregroundStyle(Theme.textPrimary)
                     .multilineTextAlignment(.center)
@@ -2095,6 +2165,18 @@ struct OnboardingView: View {
             return
         }
         if !appState.engine.isReady {
+            if let bundledURL = PresetVoices.bundledPreviewURL(for: appState.selectedVoice) {
+                sampleTask?.cancel()
+                sampleTask = nil
+                sampleState = .idle
+                appState.player.play(
+                    url: bundledURL,
+                    key: "onboarding-sample",
+                    title: "Pocket Reader sample",
+                    subtitle: appState.selectedVoice.name
+                )
+                return
+            }
             showSampleDownloadConfirm = true
             return
         }

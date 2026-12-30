@@ -1534,4 +1534,140 @@ final class AuditImprovementsTests: XCTestCase {
         _ = queue.enqueue(clipID: UUID(), chapterIndex: nil, title: "Fail Write", voice: PresetVoices.defaultVoice)
         XCTAssertTrue(queue.lastRecoveryNotice?.contains("Could not save offline queue") == true)
     }
+
+    // MARK: - 19. UI/UX polish invariants
+
+    @MainActor
+    func testLastDocumentClipResolvesByUUIDAfterRename() throws {
+        let appState = AppState()
+        let prevID = UserDefaults.standard.object(forKey: AppState.lastDocClipIDKey)
+        let prevTitle = UserDefaults.standard.object(forKey: AppState.lastDocTitleKey)
+        let clip = try XCTUnwrap(
+            appState.libraryStore.addOrFindText(
+                text: "Testing UUID-based resolution for the Continue hero card.",
+                voice: PresetVoices.defaultVoice,
+                sourceTitle: "Original Title"
+            )?.clip
+        )
+        defer {
+            appState.deleteClip(clip)
+            if let prevID {
+                UserDefaults.standard.set(prevID, forKey: AppState.lastDocClipIDKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: AppState.lastDocClipIDKey)
+            }
+            if let prevTitle {
+                UserDefaults.standard.set(prevTitle, forKey: AppState.lastDocTitleKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: AppState.lastDocTitleKey)
+            }
+        }
+
+        UserDefaults.standard.set(clip.id.uuidString, forKey: AppState.lastDocClipIDKey)
+        UserDefaults.standard.set("Original Title", forKey: AppState.lastDocTitleKey)
+        XCTAssertEqual(appState.lastDocumentClip?.id, clip.id)
+
+        // Rename the clip; lookup must still resolve by UUID and reflect the updated title.
+        appState.libraryStore.rename(clip, to: "Renamed Essay")
+        XCTAssertEqual(appState.lastDocumentClip?.id, clip.id)
+        XCTAssertEqual(appState.lastDocumentClip?.displayTitle, "Renamed Essay")
+
+        // After deletion, lookup must cleanly return nil instead of dangling.
+        appState.deleteClip(clip)
+        XCTAssertNil(appState.lastDocumentClip)
+    }
+
+    @MainActor
+    func testBundledVoicePreviewsResolveAndSkipActivePlaybackSafeWhenIdle() {
+        let appState = AppState()
+        for voice in PresetVoices.all {
+            let url = PresetVoices.bundledPreviewURL(for: voice)
+            XCTAssertNotNil(url, "Missing bundled preview for preset voice \(voice.name)")
+            if let url {
+                XCTAssertTrue(
+                    FileManager.default.fileExists(atPath: url.path),
+                    "Bundled preview file missing on disk for \(voice.name): \(url.path)"
+                )
+            }
+        }
+
+        let clone = VoiceProfile(
+            id: UUID(),
+            name: "Clone Sample",
+            kind: .cloned,
+            presetID: nil,
+            referenceFilename: "ref.wav",
+            voiceDataFilename: "voice.bin",
+            createdAt: Date()
+        )
+        XCTAssertNil(PresetVoices.bundledPreviewURL(for: clone))
+
+        // Idle skip must be a safe no-op without throwing or mutating playingKey.
+        appState.player.stop(persistPosition: false)
+        appState.skipActivePlayback(by: -15)
+        appState.skipActivePlayback(by: 15)
+        XCTAssertNil(appState.player.playingKey)
+        XCTAssertFalse(appState.player.isPlaying)
+    }
+
+    @MainActor
+    func testQueueLibraryClipStartsWhenIdleAndSkipsActiveOrBusy() throws {
+        let appState = AppState()
+        let clipA = try XCTUnwrap(
+            appState.libraryStore.addOrFindText(
+                text: "First clip body for queue regression test.",
+                voice: PresetVoices.defaultVoice,
+                sourceTitle: "Queue A"
+            )?.clip
+        )
+        let clipB = try XCTUnwrap(
+            appState.libraryStore.addOrFindText(
+                text: "Second clip body for queue regression test.",
+                voice: PresetVoices.defaultVoice,
+                sourceTitle: "Queue B"
+            )?.clip
+        )
+        let settings = LiveReaderSettings(
+            voice: PresetVoices.defaultVoice,
+            secondVoice: PresetVoices.all[1],
+            controls: VoiceControls(),
+            expressiveness: .natural,
+            dialogue: false
+        )
+        defer {
+            appState.liveReader.stop()
+            appState.player.stop(persistPosition: false)
+            appState.readerQueue = []
+            appState.libraryStore.endDownload(clipID: clipA.id)
+            appState.deleteClip(clipA)
+            appState.deleteClip(clipB)
+        }
+
+        // Idle Play-next starts immediately instead of dead-ending in readerQueue.
+        appState.liveReader.stop()
+        appState.player.stop(persistPosition: false)
+        appState.readerQueue = []
+        let idleOutcome = appState.queueLibraryClip(clipA, placement: .next)
+        XCTAssertEqual(idleOutcome, .started)
+        XCTAssertEqual(appState.liveReaderClipID, clipA.id)
+        XCTAssertFalse(appState.readerQueue.contains(clipA.id))
+
+        // While clipA is active in LiveReader, queuing clipA must not re-queue it.
+        appState.liveReader.configureOfflineSessionForTesting(text: clipA.text, settings: settings)
+        XCTAssertEqual(appState.queueLibraryClip(clipA, placement: .next), .alreadyPlaying)
+        XCTAssertEqual(appState.queueLibraryClip(clipA, placement: .end), .alreadyPlaying)
+
+        // While clipA is active, clipB queues cleanly at front/end without duplicate.
+        XCTAssertEqual(appState.queueLibraryClip(clipB, placement: .end), .addedToEnd)
+        XCTAssertEqual(appState.queueLibraryClip(clipB, placement: .end), .alreadyQueued)
+        XCTAssertEqual(appState.queueLibraryClip(clipB, placement: .next), .queuedNext)
+        XCTAssertEqual(appState.readerQueue, [clipB.id])
+
+        // playLibraryQueue must skip a clip that is currently downloading.
+        appState.readerQueue = []
+        appState.libraryStore.beginDownload(clipID: clipA.id, isResuming: false)
+        appState.playLibraryQueue([clipA, clipB])
+        XCTAssertEqual(appState.liveReaderClipID, clipB.id)
+        XCTAssertFalse(appState.readerQueue.contains(clipA.id))
+    }
 }

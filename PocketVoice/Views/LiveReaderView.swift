@@ -1631,14 +1631,6 @@ struct LiveReaderView: View {
                     }
 
                     Menu {
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.22)) {
-                                isAudioDisplayMode.toggle()
-                            }
-                        } label: {
-                            Label(isAudioDisplayMode ? "Show page" : "Audio view",
-                                  systemImage: isAudioDisplayMode ? "book.pages" : "waveform")
-                        }
                         if let clip = bookClip {
                             if isBookMode {
                                 let missing = appState.libraryStore.missingOfflineChapters(for: clip).count
@@ -1657,17 +1649,6 @@ struct LiveReaderView: View {
                                 } label: {
                                     Label("Generate offline audio", systemImage: "arrow.down.circle")
                                 }
-                            }
-                        }
-                        if isAudioDisplayMode {
-                            Button {
-                                haptic()
-                                if reader.sentences.indices.contains(reader.currentIndex) {
-                                    toggleBookmark(reader.sentences[reader.currentIndex])
-                                }
-                            } label: {
-                                Label(isBookmarked ? "Remove bookmark" : "Bookmark sentence",
-                                      systemImage: isBookmarked ? "bookmark.slash" : "bookmark")
                             }
                         }
                         Button {
@@ -1703,8 +1684,10 @@ struct LiveReaderView: View {
                             Label("Listening mode: \(listeningMode.title)",
                                   systemImage: listeningMode == .sleep ? "moon.zzz" : "sun.max")
                         }
-                        Button { activeSheet = .appearance } label: {
-                            Label("Appearance", systemImage: "textformat.size")
+                        if isAudioDisplayMode {
+                            Button { activeSheet = .appearance } label: {
+                                Label("Appearance", systemImage: "textformat.size")
+                            }
                         }
                         Button { activeSheet = .settings } label: {
                             Label("Voice & settings", systemImage: "slider.horizontal.3")
@@ -1941,7 +1924,7 @@ struct LiveReaderView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, max(26, pageMargin))
                 .padding(.vertical, 12)
-                .padding(.bottom, compactDock ? 128 : 176)
+                .padding(.bottom, compactDock ? 128 : 216)
             }
             .simultaneousGesture(
                 DragGesture(minimumDistance: 14).onChanged { _ in
@@ -2053,10 +2036,19 @@ struct LiveReaderView: View {
             }
         }
         .padding(.top, sentences.first?.blockKind == .heading ? 14 : 0)
+        .overlay(alignment: .topTrailing) {
+            if sentences.contains(where: { bookmarkedIndices.contains($0.id) }) {
+                Image(systemName: "bookmark.fill")
+                    .font(.caption2)
+                    .foregroundStyle(Theme.accentColor)
+                    .offset(x: 14, y: 3)
+                    .accessibilityHidden(true)
+            }
+        }
         .modifier(OptionalRotorEntryModifier(id: chapterID, namespace: rotorNamespace))
         .modifier(OptionalRotorEntryModifier(id: bookmarkID, namespace: rotorNamespace))
         .contextMenu {
-            if let target = sentences.first {
+            if let target = sentences.first(where: { $0.id == reader.currentIndex }) ?? sentences.first {
                 if target.id != reader.currentIndex {
                     Button {
                         haptic()
@@ -2082,6 +2074,17 @@ struct LiveReaderView: View {
                     activeSheet = .highlightNote
                 } label: {
                     Label("Highlight with note", systemImage: "highlighter")
+                }
+                Divider()
+                Button {
+                    #if canImport(UIKit)
+                    UIPasteboard.general.string = sentences.map(\.text).joined(separator: " ")
+                    #endif
+                } label: {
+                    Label("Copy paragraph", systemImage: "doc.on.doc")
+                }
+                ShareLink(item: "\u{201C}\(target.text)\u{201D}\n— \(title), via Pocket Reader") {
+                    Label("Share quote", systemImage: "square.and.arrow.up")
                 }
             }
         }
@@ -2175,9 +2178,6 @@ struct LiveReaderView: View {
             piece[full].link = URL(string: "pocketvoice-sentence://\(sentence.id)")
             piece[full].foregroundColor =
                 sentenceForeground(isCurrent: isCurrent, isPlayed: isPlayed)
-            if bookmarkedIndices.contains(sentence.id) {
-                piece[full].underlineStyle = .single
-            }
             var text = Text(piece)
             if isCurrent && appearance.highlightMode != .off {
                 text = text.customAttribute(SentenceHighlightAttribute())
@@ -2413,16 +2413,10 @@ struct LiveReaderView: View {
         let shape = RoundedRectangle(cornerRadius: compactDock ? 999 : 24, style: .continuous)
         return VStack(spacing: 0) {
             if !compactDock {
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Rectangle().fill(Theme.elevatedColor.opacity(0.65))
-                        Rectangle()
-                            .fill(Theme.accentColor)
-                            .frame(width: max(0, geo.size.width * played))
-                    }
-                }
-                .frame(height: 2.5)
-                .allowsHitTesting(false)
+                scrubber
+                    .padding(.horizontal, 14)
+                    .padding(.top, 10)
+                    .padding(.bottom, 2)
             }
 
             HStack(spacing: 0) {
@@ -2887,12 +2881,12 @@ struct LiveReaderView: View {
                     Text("\(reader.generatedCount)/\(reader.sentences.count) generated").lineLimit(1).truncationMode(.tail)
                 }
                 Spacer(minLength: 0)
-                Text("−\(PocketFormatters.time(max(0, reader.totalDuration - reader.elapsedDuration)))")
+                Text("−\(PocketFormatters.time(max(0, reader.totalDuration - reader.elapsedDuration) / max(0.5, Double(reader.playbackRate))))")
                     .lineLimit(1).fixedSize()
             }
             .padding(.horizontal, 2)
             .font(.caption2.monospacedDigit())
-            .foregroundStyle(Theme.secondaryText(for: colorScheme))
+            .foregroundStyle(isSepia ? sepiaText.opacity(0.72) : Theme.textSecondary)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Progress")

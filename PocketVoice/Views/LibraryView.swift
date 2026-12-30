@@ -257,13 +257,13 @@ struct LibraryView: View {
                     }
                 }
             }
-            if !downloadedVisibleClips.isEmpty {
+            if !playableVisibleClips.isEmpty {
                 Section("Queue") {
-                    Button { playAll(downloadedVisibleClips) } label: {
-                        Label("Play all (\(downloadedVisibleClips.count))", systemImage: "play.circle")
+                    Button { playAll(playableVisibleClips) } label: {
+                        Label("Play all (\(playableVisibleClips.count))", systemImage: "play.circle")
                     }
-                    Button { queueAll(downloadedVisibleClips) } label: {
-                        Label("Queue all (\(downloadedVisibleClips.count))", systemImage: "text.badge.plus")
+                    Button { queueAll(playableVisibleClips) } label: {
+                        Label("Add all to Up Next (\(playableVisibleClips.count))", systemImage: "text.badge.plus")
                     }
                 }
             }
@@ -294,22 +294,17 @@ struct LibraryView: View {
                           systemImage: showAllClips ? "books.vertical" : "list.bullet")
                 }
             }
-            Divider()
-            Button {
-                appState.openSettings()
-            } label: {
-                Label("Settings…", systemImage: "gearshape")
-            }
         } label: {
             Image(systemName: "slider.horizontal.3")
                 .font(.system(size: 19, weight: .medium))
                 .foregroundStyle(selectedCollectionID != nil ? Theme.accentText : Theme.textPrimary)
-                .frame(width: 40, height: Theme.minTouchTarget)
+                .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
                 .contentShape(Rectangle())
         }
         .accessibilityLabel("Collections, sort, and view options")
     }
 
+    @ScaledMetric(relativeTo: .largeTitle) private var headerTitleSize: CGFloat = 36
     @State private var showAllClips = false
     @State private var hasSavedDraft = false
 
@@ -338,8 +333,9 @@ struct LibraryView: View {
                     VStack(alignment: .leading, spacing: 18) {
                         HStack(alignment: .center, spacing: 6) {
                             Text("Library")
-                                .font(.system(size: 36, weight: .semibold, design: .serif))
+                                .font(.system(size: headerTitleSize, weight: .semibold, design: .serif))
                                 .foregroundStyle(Theme.textPrimary)
+                                .accessibilityAddTraits(.isHeader)
                             Spacer(minLength: 4)
                             Button {
                                 withAnimation(.easeInOut(duration: 0.2)) {
@@ -350,15 +346,12 @@ struct LibraryView: View {
                                 Image(systemName: (showSearchField || !searchText.isEmpty) ? "xmark" : "magnifyingglass")
                                     .font(.system(size: 19, weight: .medium))
                                     .foregroundStyle(Theme.textPrimary)
-                                    .frame(width: 40, height: Theme.minTouchTarget)
+                                    .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(PressableButtonStyle())
                             .accessibilityLabel(showSearchField ? "Close search" : "Search library")
                             libraryMenu
-                            SettingsGearButton(isActive: appState.presentSettings) {
-                                appState.openSettings()
-                            }
                         }
 
                         if showSearchField || !searchText.isEmpty {
@@ -366,42 +359,10 @@ struct LibraryView: View {
                                 .transition(.opacity.combined(with: .move(edge: .top)))
                         }
 
-                        HStack(spacing: 8) {
-                            filterChips
-                            if let activeCollection = selectedCollection {
-                                Button {
-                                    selectedCollectionID = nil
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Image(systemName: activeCollection.icon)
-                                            .font(.caption2.weight(.semibold))
-                                        Text(activeCollection.name)
-                                            .font(.caption.weight(.semibold))
-                                            .lineLimit(1)
-                                        Image(systemName: "xmark")
-                                            .font(.system(size: 9, weight: .bold))
-                                    }
-                                    .foregroundStyle(Theme.accentText)
-                                    .padding(.horizontal, 10)
-                                    .frame(minHeight: 34)
-                                    .background(Theme.accentColor.opacity(0.14), in: Capsule())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("Clear collection filter \(activeCollection.name)")
-                                .contextMenu {
-                                    Button {
-                                        beginEditCollection(activeCollection)
-                                    } label: {
-                                        Label("Edit collection", systemImage: "pencil")
-                                    }
-                                    Button(role: .destructive) {
-                                        selectedCollectionID = nil
-                                        appState.libraryStore.deleteCollection(activeCollection)
-                                    } label: {
-                                        Label("Delete collection", systemImage: "trash")
-                                    }
-                                }
-                            }
+                        filterChips
+
+                        if !appState.libraryStore.collections.isEmpty {
+                            collectionsShelf
                         }
 
                         if appState.importCoordinator.isWorking {
@@ -698,8 +659,12 @@ struct LibraryView: View {
                     } label: {
                         Group {
                             if option == .favourites {
-                                Image(systemName: "heart.fill")
-                                    .font(.caption.weight(.bold))
+                                HStack(spacing: 4) {
+                                    Image(systemName: "heart.fill")
+                                        .font(.caption2.weight(.bold))
+                                    Text(option.rawValue)
+                                        .font(.subheadline.weight(selected ? .semibold : .regular))
+                                }
                             } else {
                                 Text(option.rawValue)
                                     .font(.subheadline.weight(selected ? .semibold : .regular))
@@ -721,19 +686,8 @@ struct LibraryView: View {
                     .accessibilityAddTraits(selected ? [.isSelected] : [])
                 }
             }
-            .padding(.trailing, 24)
+            .padding(.trailing, 8)
         }
-        .mask(
-            LinearGradient(
-                stops: [
-                    .init(color: .black, location: 0),
-                    .init(color: .black, location: 0.82),
-                    .init(color: .clear, location: 1),
-                ],
-                startPoint: .leading,
-                endPoint: .trailing
-            )
-        )
         .sensoryFeedback(.selection, trigger: filter)
     }
 
@@ -1432,7 +1386,8 @@ struct LibraryView: View {
                                                     Image(systemName: "xmark.circle.fill")
                                                         .font(.body)
                                                         .foregroundStyle(Theme.textSecondary.opacity(0.7))
-                                                        .frame(width: 32, height: 32)
+                                                        .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
+                                                        .contentShape(Circle())
                                                 }
                                                 .buttonStyle(.plain)
                                                 .accessibilityLabel("Remove \(job.title) from queue")
@@ -1540,6 +1495,7 @@ struct LibraryView: View {
     }
 
     private func openClip(_ clip: LibraryClip) {
+        guard !isBusy(clip) else { return }
         appState.openLibraryClip(clip)
     }
 
@@ -2110,8 +2066,8 @@ struct LibraryView: View {
                     Button("See all") { filter = .articles }
                         .font(.caption.weight(.medium))
                         .foregroundStyle(Theme.textSecondary)
-                } else if downloadedVisibleClips.count > 1 {
-                    Button("Play all") { playAll(downloadedVisibleClips) }
+                } else if playableVisibleClips.count > 1 {
+                    Button("Play all") { playAll(playableVisibleClips) }
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(accent)
                 }
@@ -2120,10 +2076,7 @@ struct LibraryView: View {
                 ForEach(Array(items.enumerated()), id: \.element.id) { index, clip in
                     SwipeableClipRow(
                         onPlayNext: {
-                            if clip.isDownloaded {
-                                enqueuePlayNext(clip)
-                                noticeMessage = "Queued next: \(clip.displayTitle)"
-                            }
+                            queueClipNext(clip)
                         },
                         onToggleFavourite: {
                             appState.libraryStore.toggleFavourite(clip)
@@ -2154,7 +2107,7 @@ struct LibraryView: View {
         let isPlayingThis = (appState.liveReaderClipID == clip.id && appState.liveReader.isPlaying)
             || (appState.player.playingKey == clip.id.uuidString && appState.player.isPlaying)
         let isConverting = appState.libraryStore.convertingIDs.contains(clip.id)
-        let isBusy = isConverting || regeneratingID == clip.id
+        let busy = isBusy(clip)
         let ringProgress = clip.isCompleted ? 1.0 : fraction(of: clip)
         let sourceLabel: String = {
             if let sourceURL = clip.sourceURL, let host = URL(string: sourceURL)?.host {
@@ -2175,7 +2128,7 @@ struct LibraryView: View {
 
         return HStack(spacing: 8) {
             Button {
-                guard !isConverting else { return }
+                guard !busy else { return }
                 openClip(clip)
             } label: {
                 HStack(spacing: 12) {
@@ -2222,6 +2175,7 @@ struct LibraryView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .disabled(busy)
 
             if !clip.isBook && !clip.isDownloaded {
                 if isDownloadingThis || isQueuedThis {
@@ -2246,10 +2200,15 @@ struct LibraryView: View {
             }
 
             Button {
-                if clip.isBook || clip.isDownloaded || clip.durationSeconds == nil {
-                    openClip(clip)
+                guard !busy else { return }
+                if isPlayingThis {
+                    if appState.liveReaderClipID == clip.id && appState.liveReader.isPlaying {
+                        appState.liveReader.togglePlayPause()
+                    } else if appState.player.playingKey == clip.id.uuidString && appState.player.isPlaying {
+                        appState.player.pause()
+                    }
                 } else {
-                    enqueueOffline(clip)
+                    openClip(clip)
                 }
             } label: {
                 ZStack {
@@ -2266,7 +2225,7 @@ struct LibraryView: View {
                             .rotationEffect(.degrees(-90))
                             .frame(width: 34, height: 34)
                     }
-                    if isBusy {
+                    if busy {
                         ProgressView().controlSize(.mini).tint(accent)
                     } else if clip.isCompleted {
                         Image(systemName: "checkmark")
@@ -2283,13 +2242,14 @@ struct LibraryView: View {
                 .contentShape(Circle())
             }
             .buttonStyle(PressableButtonStyle())
+            .disabled(busy)
             .accessibilityLabel(isPlayingThis ? "Pause \(clip.displayTitle)" : "Play \(clip.displayTitle)")
 
             Menu {
                 clipMenuContent(
                     clip: clip,
                     url: appState.libraryStore.url(for: clip),
-                    isBusy: isBusy,
+                    isBusy: busy,
                     isConverting: isConverting
                 )
             } label: {
@@ -2340,6 +2300,13 @@ struct LibraryView: View {
         visibleClips.filter(\.isDownloaded)
     }
 
+    private var playableVisibleClips: [LibraryClip] {
+        visibleClips.filter { clip in
+            !isBusy(clip)
+                && (clip.isBook || !clip.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+    }
+
     private func queueItem(for clip: LibraryClip) -> AudioPlayer.QueueItem {
         AudioPlayer.QueueItem(
             url: appState.libraryStore.url(for: clip),
@@ -2352,16 +2319,51 @@ struct LibraryView: View {
         )
     }
 
-    private func enqueuePlayNext(_ clip: LibraryClip) {
-        if !appState.player.playNext(queueItem(for: clip)) {
-            errorMessage = appState.player.errorMessage
+    private func applyQueueOutcome(_ outcome: AppState.LibraryQueueOutcome, for clip: LibraryClip) {
+        switch outcome {
+        case .started:
+            noticeMessage = "Playing \(clip.displayTitle)"
+        case .queuedNext:
+            noticeMessage = "Queued next: \(clip.displayTitle)"
+        case .addedToEnd:
+            noticeMessage = "Added to Up Next: \(clip.displayTitle)"
+        case .alreadyPlaying:
+            noticeMessage = "Already playing: \(clip.displayTitle)"
+        case .alreadyQueued:
+            noticeMessage = "Already in Up Next: \(clip.displayTitle)"
+        case .failed(let message):
+            errorMessage = message
         }
+    }
+
+    private func queueClipNext(_ clip: LibraryClip) {
+        guard !isBusy(clip) else {
+            noticeMessage = "Wait until \(clip.displayTitle) finishes processing."
+            return
+        }
+        let outcome = appState.queueLibraryClip(clip, placement: .next)
+        applyQueueOutcome(outcome, for: clip)
+    }
+
+    private func appendClipToQueue(_ clip: LibraryClip) {
+        guard !isBusy(clip) else {
+            noticeMessage = "Wait until \(clip.displayTitle) finishes processing."
+            return
+        }
+        let outcome = appState.queueLibraryClip(clip, placement: .end)
+        applyQueueOutcome(outcome, for: clip)
+    }
+
+    private func enqueuePlayNext(_ clip: LibraryClip) {
+        queueClipNext(clip)
     }
 
     private func playAll(_ clips: [LibraryClip]) {
         errorMessage = nil
-        // Play-all opens the first clip in the live reader and queues the rest.
-        let playable = clips.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        // Play-all opens the first non-busy clip in the live reader and queues the rest.
+        let playable = clips.filter {
+            !isBusy($0) && ($0.isBook || !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
         guard let first = playable.first else {
             noticeMessage = nil
             errorMessage = "None of these clips could be opened."
@@ -2374,26 +2376,47 @@ struct LibraryView: View {
     }
 
     private func queueAll(_ clips: [LibraryClip]) {
-        let clips = clips.filter { !$0.isBook }
-        guard !clips.isEmpty else { return }
-        let existingKeys = Set(appState.player.queue.map(\.key) + (appState.player.playingKey.map { [$0] } ?? []))
-        var added = 0
-        var skipped = 0
-        for clip in clips where !existingKeys.contains(clip.id.uuidString) {
-            if appState.player.enqueue(queueItem(for: clip)) {
-                added += 1
-            } else {
-                skipped += 1
+        let targets = clips.filter {
+            !isBusy($0) && ($0.isBook || !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        guard !targets.isEmpty else { return }
+        if !appState.hasLiveReaderSession && appState.player.playingKey == nil {
+            playAll(targets)
+            return
+        }
+        if appState.player.playingKey != nil && !appState.hasLiveReaderSession {
+            let offlineTargets = targets.filter { !$0.isBook && $0.isDownloaded }
+            if offlineTargets.count == targets.count {
+                let existingKeys = Set(appState.player.queue.map(\.key) + (appState.player.playingKey.map { [$0] } ?? []))
+                var added = 0
+                var skipped = 0
+                for clip in offlineTargets where !existingKeys.contains(clip.id.uuidString) {
+                    if appState.player.enqueue(queueItem(for: clip)) {
+                        added += 1
+                    } else {
+                        skipped += 1
+                    }
+                }
+                if added == 0 && skipped == 0 {
+                    noticeMessage = "All visible clips are already queued."
+                } else if added == 0 {
+                    noticeMessage = "Skipped \(skipped) unreadable \(skipped == 1 ? "clip" : "clips")."
+                } else {
+                    noticeMessage = added == 1 ? "Added 1 clip to Up Next." : "Added \(added) clips to Up Next."
+                }
+                return
             }
         }
-        if added == 0 && skipped == 0 {
-            noticeMessage = "All visible clips are already queued."
-        } else if added == 0 {
-            noticeMessage = "Skipped \(skipped) unreadable \(skipped == 1 ? "clip" : "clips")."
+        let existing = Set(appState.readerQueue)
+        var added = 0
+        for clip in targets where !existing.contains(clip.id) && clip.id != appState.liveReaderClipID {
+            appState.readerQueue.append(clip.id)
+            added += 1
+        }
+        if added == 0 {
+            noticeMessage = "All visible items are already in Up Next."
         } else {
-            noticeMessage = added == 1
-                ? "Added 1 clip to the queue."
-                : "Added \(added) clips to the queue."
+            noticeMessage = added == 1 ? "Added 1 item to Up Next." : "Added \(added) items to Up Next."
         }
     }
 
@@ -2404,8 +2427,7 @@ struct LibraryView: View {
         let isPlayingThis = (appState.liveReaderClipID == clip.id && appState.liveReader.isPlaying)
             || (appState.player.playingKey == clip.id.uuidString && appState.player.isPlaying)
         let isConverting = appState.libraryStore.convertingIDs.contains(clip.id)
-        let isRegenerating = regeneratingID == clip.id
-        let isBusy = isConverting || isRegenerating
+        let busy = isBusy(clip)
         let isM4A = clip.filename.lowercased().hasSuffix(".m4a")
         let ringProgress = clip.isCompleted ? 1.0 : fraction(of: clip)
 
@@ -2443,10 +2465,15 @@ struct LibraryView: View {
 
         return HStack(spacing: 12) {
             Button {
-                if clip.isBook || clip.isDownloaded || clip.durationSeconds == nil {
-                    openClip(clip)
+                guard !busy else { return }
+                if isPlayingThis {
+                    if appState.liveReaderClipID == clip.id && appState.liveReader.isPlaying {
+                        appState.liveReader.togglePlayPause()
+                    } else if appState.player.playingKey == clip.id.uuidString && appState.player.isPlaying {
+                        appState.player.pause()
+                    }
                 } else {
-                    enqueueOffline(clip)
+                    openClip(clip)
                 }
             } label: {
                 ZStack {
@@ -2467,7 +2494,7 @@ struct LibraryView: View {
                         .fill(isPlayingThis ? Theme.accentColor : ((clip.isDownloaded || clip.isBook) ? Theme.elevatedColor : Theme.surfaceColor))
                         .frame(width: 38, height: 38)
                         .overlay(Circle().strokeBorder(isPlayingThis ? Color.clear : Theme.hairline, lineWidth: 0.75))
-                    if isBusy {
+                    if busy {
                         if let downloadProgress, downloadProgress.clipID == clip.id {
                             Text("\(downloadProgress.percent)%")
                                 .font(.system(size: 9, weight: .bold).monospacedDigit())
@@ -2479,29 +2506,21 @@ struct LibraryView: View {
                         Image(systemName: "book.fill")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(Theme.accentText)
-                    } else if clip.isDownloaded {
+                    } else {
                         Image(systemName: isPlayingThis ? "pause.fill" : "play.fill")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(isPlayingThis ? Theme.onAccent : Theme.textPrimary)
                             .offset(x: isPlayingThis ? 0 : 1)
-                    } else {
-                        Image(systemName: "arrow.down")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(Theme.textSecondary)
                     }
                 }
                 .frame(width: 44, height: 44)
             }
             .buttonStyle(PressableButtonStyle())
-            .disabled(isConverting || (!clip.isBook && !clip.isDownloaded && (regeneratingID != nil || downloadProgress != nil)))
-            .accessibilityLabel(
-                clip.isBook || clip.isDownloaded || clip.durationSeconds == nil
-                    ? "Read \(clip.displayTitle)"
-                    : "Download \(clip.displayTitle)"
-            )
+            .disabled(busy)
+            .accessibilityLabel(isPlayingThis ? "Pause \(clip.displayTitle)" : "Play \(clip.displayTitle)")
 
             Button {
-                guard !isConverting else { return }
+                guard !busy else { return }
                 openClip(clip)
             } label: {
                 VStack(alignment: .leading, spacing: 2) {
@@ -2522,6 +2541,7 @@ struct LibraryView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .disabled(busy)
             .accessibilityLabel(clip.isDownloaded
                 ? "\(clip.displayTitle), \(clipMeta(clip))"
                 : "\(clip.displayTitle), \(clip.durationSeconds == nil ? "ready to read" : "not downloaded")")
@@ -2535,7 +2555,7 @@ struct LibraryView: View {
             }
 
             Menu {
-                clipMenuContent(clip: clip, url: url, isBusy: isBusy, isConverting: isConverting)
+                clipMenuContent(clip: clip, url: url, isBusy: busy, isConverting: isConverting)
             } label: {
                 Image(systemName: "ellipsis")
                     .font(.subheadline.weight(.semibold))
@@ -2557,31 +2577,21 @@ struct LibraryView: View {
         } label: {
             Label(clip.isFavourite ? "Unfavourite" : "Favourite", systemImage: clip.isFavourite ? "heart.slash" : "heart")
         }
-        if clip.isDownloaded {
+        if clip.isBook || !clip.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             Button {
-                enqueuePlayNext(clip)
+                queueClipNext(clip)
             } label: {
                 Label("Play next", systemImage: "text.line.first.and.arrowtriangle.forward")
             }
             .disabled(isBusy)
             Button {
-                if appState.player.enqueue(.init(
-                    url: url,
-                    key: clip.id.uuidString,
-                    title: clip.displayTitle,
-                    subtitle: clip.voiceName,
-                    text: clip.text,
-                    preferredRate: clip.preferredRate,
-                    paragraphTimings: clip.paragraphTimings
-                )) {
-                    // queued
-                } else {
-                    errorMessage = appState.player.errorMessage
-                }
+                appendClipToQueue(clip)
             } label: {
-                Label("Add to queue", systemImage: "list.bullet")
+                Label("Add to Up Next", systemImage: "list.bullet")
             }
             .disabled(isBusy)
+        }
+        if clip.isDownloaded {
             ShareLink(item: url) {
                 Label("Share audio", systemImage: "square.and.arrow.up")
             }

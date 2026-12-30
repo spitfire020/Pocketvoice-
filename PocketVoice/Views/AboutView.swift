@@ -40,6 +40,7 @@ struct AboutView: View {
     @State private var iCloudChecked = false
     @State private var prosodyVersion = 0
     @State private var showLanguagePacks = false
+    @ScaledMetric(relativeTo: .largeTitle) private var headerTitleSize: CGFloat = 34
 
     private static let autoCopyKey = "autoCopySharedText"
 
@@ -49,19 +50,6 @@ struct AboutView: View {
                 AppBackground()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
-                        if !isSheet && horizontalSizeClass != .regular {
-                            Button {
-                                appState.selectedTab = .home
-                            } label: {
-                                Label("Home", systemImage: "chevron.left")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(Theme.accentText)
-                                    .frame(minHeight: Theme.minTouchTarget)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Back to Home")
-                        }
                         HStack(alignment: .bottom, spacing: 12) {
                             let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
                             VStack(alignment: .leading, spacing: 2) {
@@ -69,8 +57,9 @@ struct AboutView: View {
                                     .font(.caption2.weight(.bold)).tracking(1.4)
                                     .foregroundStyle(Theme.accentText)
                                 Text("Settings")
-                                    .font(.system(size: 34, weight: .semibold, design: .serif))
+                                    .font(.system(size: headerTitleSize, weight: .semibold, design: .serif))
                                     .foregroundStyle(Theme.textPrimary)
+                                    .accessibilityAddTraits(.isHeader)
                             }
                             Spacer()
                             if isSheet {
@@ -105,7 +94,7 @@ struct AboutView: View {
                     }
                     .padding(.horizontal, Theme.screenMargin)
                     .padding(.top, isSheet ? 16 : 8)
-                    .padding(.bottom, 28)
+                    .padding(.bottom, isSheet ? 28 : 140)
                 }
                 .scrollDismissesKeyboard(.interactively)
             }

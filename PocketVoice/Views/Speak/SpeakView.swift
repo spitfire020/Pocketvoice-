@@ -412,7 +412,7 @@ struct SpeakView: View {
             .safeAreaInset(edge: .bottom) {
                 stickyGenerateBar
             }
-            .navigationTitle(isEditingExistingClip ? "Edit Text" : "Type Text")
+            .navigationTitle(isEditingExistingClip ? "Edit Text" : (dialogueMode ? "Write & Dialogue" : "Write"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar(presentation == .tab ? .hidden : .visible, for: .navigationBar)
             .scrollDismissesKeyboard(.interactively)
@@ -423,7 +423,7 @@ struct SpeakView: View {
                             .foregroundStyle(Theme.textSecondary)
                     }
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("Save") { saveComposerTextAndDismiss() }
+                        Button((!isEditingExistingClip && usesVoiceControls) ? "Save Text" : "Save") { saveComposerTextAndDismiss() }
                             .fontWeight(.semibold)
                             .foregroundStyle(Theme.accentText)
                             .disabled(trimmedText.isEmpty || text.count > maxComposerCharacters)
