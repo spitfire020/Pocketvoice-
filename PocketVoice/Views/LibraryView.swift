@@ -76,6 +76,8 @@ struct LibraryView: View {
         let note: String?
     }
     @State private var noticeMessage: String?
+    @State private var showOfflineQueueSheet = false
+    @AppStorage(OfflineGenerationQueue.skipFrontMatterDefaultsKey) private var skipFrontMatter = true
 
     private var visibleClips: [LibraryClip] {
         var clips = appState.libraryStore.clips
@@ -129,16 +131,11 @@ struct LibraryView: View {
 
     private func enqueueOffline(_ clip: LibraryClip) {
         errorMessage = nil
+        noticeMessage = nil
         let result = appState.enqueueClipDownload(clip)
         if let err = result.error {
             errorMessage = err
-        } else if result.added > 0 {
-            if clip.isBook {
-                noticeMessage = "Queued \(result.added) chapter\(result.added == 1 ? "" : "s") of “\(clip.displayTitle)” for offline audio."
-            } else {
-                noticeMessage = "Queued “\(clip.displayTitle)” for offline audio."
-            }
-        } else {
+        } else if result.added == 0 {
             noticeMessage = "Already queued or downloaded for offline listening."
         }
     }
@@ -400,12 +397,10 @@ struct LibraryView: View {
                         if appState.importCoordinator.isWorking {
                             importProgressBanner(accent: accent)
                         }
-                        if let downloadProgress,
-                           let clip = appState.libraryStore.clip(withID: downloadProgress.clipID) {
-                            libraryDownloadBanner(clip: clip, progress: downloadProgress, accent: accent)
-                        }
-                        if appState.offlineQueue.hasActiveOrPausedJobs || appState.offlineQueue.failedCount > 0 {
-                            offlineQueueBanner(accent: accent)
+                        if downloadProgress != nil
+                            || appState.offlineQueue.hasActiveOrPausedJobs
+                            || appState.offlineQueue.failedCount > 0 {
+                            unifiedOfflineQueueCard(accent: accent)
                         }
                         if let recovery = appState.offlineQueue.lastRecoveryNotice {
                             noticeBanner(recovery, accent: accent) {
@@ -540,6 +535,13 @@ struct LibraryView: View {
             }
             .navigationTitle("Library")
             .toolbar(.hidden, for: .navigationBar)
+            .sheet(isPresented: $showOfflineQueueSheet) {
+                offlineQueueSheet(accent: accent)
+                    .presentationBackground(Theme.backgroundColor)
+                    .presentationCornerRadius(28)
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+            }
             .alert("Rename clip", isPresented: Binding(
                 get: { clipToRename != nil },
                 set: { if !$0 { clipToRename = nil } }
@@ -689,13 +691,13 @@ struct LibraryView: View {
                     .accessibilityAddTraits(selected ? [.isSelected] : [])
                 }
             }
-            .padding(.trailing, 20)
+            .padding(.trailing, 24)
         }
         .mask(
             LinearGradient(
                 stops: [
                     .init(color: .black, location: 0),
-                    .init(color: .black, location: 0.88),
+                    .init(color: .black, location: 0.82),
                     .init(color: .clear, location: 1),
                 ],
                 startPoint: .leading,
@@ -1072,62 +1074,91 @@ struct LibraryView: View {
             .strokeBorder(Theme.hairline, lineWidth: 0.75))
     }
 
-    private func libraryDownloadBanner(clip: LibraryClip, progress: LibraryDownloadProgress, accent: Color) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 10) {
-                Text(progress.isResuming ? "Resuming download" : "Downloading audio")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Theme.textPrimary)
-                Spacer()
-                Text("\(progress.percent)%")
-                    .font(.subheadline.weight(.bold).monospacedDigit())
-                    .foregroundStyle(Theme.accentText)
-            }
-            Text(clip.displayTitle)
-                .font(.caption)
-                .foregroundStyle(Theme.textSecondary)
-                .lineLimit(1)
-            ProgressView(value: min(1, max(0, progress.progress.fraction)), total: 1)
-                .tint(accent)
-            HStack {
-                if let chunk = progress.chunkLabel {
-                    Text(chunk)
-                }
-                Spacer()
-                if progress.progress.fraction >= 0.96 {
-                    Text("Finishing up…")
-                } else if let eta = progress.progress.etaSeconds {
-                    Text(PocketFormatters.eta(eta))
-                } else {
-                    Text("Estimating time…")
-                }
-            }
-            .font(.caption)
-            .foregroundStyle(Theme.textSecondary)
-        }
-        .padding(12)
-        .background(Theme.surfaceColor,
-                    in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
-            .strokeBorder(Theme.hairline, lineWidth: 0.75))
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("Downloading \(clip.displayTitle), \(progress.percent) percent")
-    }
-
-    private func offlineQueueBanner(accent: Color) -> some View {
+    private func unifiedOfflineQueueCard(accent: Color) -> some View {
         let queue = appState.offlineQueue
-        return VStack(alignment: .leading, spacing: 8) {
+        let activeProgress = downloadProgress
+        let activeJob = queue.runningJob ?? queue.jobs.first(where: { $0.status == .pending }) ?? queue.jobs.first(where: { $0.status == .paused })
+        let activeClip: LibraryClip? = {
+            if let pid = activeProgress?.clipID, let c = appState.libraryStore.clip(withID: pid) { return c }
+            if let jid = activeJob?.clipID, let c = appState.libraryStore.clip(withID: jid) { return c }
+            return nil
+        }()
+        let bookStats: (saved: Int, total: Int, fraction: Double)? = {
+            guard let clip = activeClip, clip.isBook, let chapters = clip.chapters, !chapters.isEmpty else { return nil }
+            let skipFM = OfflineGenerationQueue.isSkipFrontMatterEnabled()
+            let relevant = FrontMatterDetector.partition(chapters: chapters.filter { !$0.needsOCR }, skipFrontMatter: skipFM).queueable
+            let total = max(1, relevant.count)
+            let saved = relevant.filter { appState.libraryStore.savedChapterAudioURL(clipID: clip.id, chapterIndex: $0.index) != nil }.count
+            return (saved, total, Double(saved) / Double(total))
+        }()
+        let ringFraction: Double = {
+            if let bookStats { return bookStats.fraction }
+            if let activeProgress { return min(1, max(0, activeProgress.progress.fraction)) }
+            return 0
+        }()
+        let titleText: String = {
+            if let clip = activeClip { return clip.displayTitle }
+            if queue.isPaused { return "Offline queue paused" }
+            if queue.failedCount > 0 && !queue.hasActiveOrPausedJobs { return "Offline queue" }
+            return "Offline queue"
+        }()
+        let subtitleText: String = {
+            if let bookStats {
+                return "\(bookStats.saved) of \(bookStats.total) chapters saved"
+            }
+            if queue.isPaused { return "Paused · \(queue.statusSummary)" }
+            if !queue.statusSummary.isEmpty { return queue.statusSummary }
+            return activeProgress?.isResuming == true ? "Resuming download" : "Preparing offline audio"
+        }()
+        let activeChapterTitle: String? = {
+            if let job = activeJob {
+                if let prefix = activeClip?.displayTitle, job.title.hasPrefix("\(prefix) — ") {
+                    let stripped = String(job.title.dropFirst(prefix.count + 3))
+                    if let chIdx = job.chapterIndex {
+                        return "Ch \(chIdx + 1) · \(stripped)"
+                    }
+                    return stripped
+                }
+                return job.title
+            }
+            return nil
+        }()
+        let etaText: String = {
+            if let activeProgress {
+                if activeProgress.progress.fraction >= 0.96 { return "Finishing up…" }
+                if let eta = activeProgress.progress.etaSeconds { return PocketFormatters.eta(eta) }
+                return "Estimating time…"
+            }
+            if queue.isPaused { return "Paused" }
+            return "Waiting…"
+        }()
+
+        return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
-                Image(systemName: queue.isPaused ? "pause.circle.fill" : (queue.runningJob != nil ? "arrow.down.circle.fill" : "clock.arrow.circlepath"))
-                    .foregroundStyle(accent)
-                    .accessibilityHidden(true)
+                ZStack {
+                    Circle()
+                        .stroke(Theme.elevatedColor, lineWidth: 3)
+                        .frame(width: 36, height: 36)
+                    Circle()
+                        .trim(from: 0, to: CGFloat(max(0.03, min(1, ringFraction))))
+                        .stroke(accent, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                        .frame(width: 36, height: 36)
+                    Image(systemName: queue.isPaused ? "pause.fill" : (queue.failedCount > 0 && !queue.hasActiveOrPausedJobs ? "exclamationmark" : "arrow.down"))
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(queue.failedCount > 0 && !queue.hasActiveOrPausedJobs ? Theme.danger : Theme.accentText)
+                }
+                .accessibilityHidden(true)
+
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(queue.isPaused ? "Offline queue paused" : "Offline queue")
+                    Text(titleText)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(Theme.textPrimary)
-                    Text(queue.statusSummary)
-                        .font(.caption)
+                        .lineLimit(1)
+                    Text(subtitleText)
+                        .font(.caption.monospacedDigit())
                         .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1)
                 }
                 Spacer(minLength: 4)
                 if queue.hasActiveOrPausedJobs {
@@ -1140,12 +1171,11 @@ struct LibraryView: View {
                     }
                     .font(.caption.weight(.bold))
                     .foregroundStyle(Theme.accentText)
-                    .padding(.horizontal, 10)
-                    .frame(minHeight: 30)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 32)
                     .background(accent.opacity(0.14), in: Capsule())
                     .buttonStyle(PressableButtonStyle())
-                }
-                if queue.failedCount > 0 {
+                } else if queue.failedCount > 0 {
                     Button("Clear failed") {
                         appState.clearFailedOfflineJobs()
                     }
@@ -1154,23 +1184,246 @@ struct LibraryView: View {
                     .buttonStyle(.plain)
                 }
             }
-            if let running = queue.runningJob {
-                Text(running.title)
-                    .font(.caption)
-                    .foregroundStyle(Theme.textSecondary)
-                    .lineLimit(1)
-            } else if let failed = queue.jobs.first(where: { $0.status == .failed }), let err = failed.lastError {
-                Text("\(failed.title): \(err)")
-                    .font(.caption2)
-                    .foregroundStyle(Theme.danger)
-                    .lineLimit(2)
+
+            if activeProgress != nil || activeChapterTitle != nil || queue.failedCount > 0 {
+                Divider().overlay(Theme.hairline)
+                if let failed = queue.jobs.first(where: { $0.status == .failed }),
+                   activeProgress == nil,
+                   !queue.hasActiveOrPausedJobs,
+                   let err = failed.lastError {
+                    Text("\(failed.title): \(err)")
+                        .font(.caption)
+                        .foregroundStyle(Theme.danger)
+                        .lineLimit(2)
+                } else {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Text(activeChapterTitle ?? activeClip?.displayTitle ?? "Preparing chapter…")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(Theme.textPrimary)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            if let activeProgress {
+                                Text("\(activeProgress.percent)%")
+                                    .font(.caption.weight(.bold).monospacedDigit())
+                                    .foregroundStyle(Theme.accentText)
+                            }
+                        }
+                        if let activeProgress {
+                            ProgressView(value: min(1, max(0, activeProgress.progress.fraction)), total: 1)
+                                .tint(accent)
+                        }
+                        HStack {
+                            Text(etaText)
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(Theme.textSecondary)
+                            Spacer()
+                            HStack(spacing: 3) {
+                                Text("Queue")
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 9, weight: .bold))
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.accentText)
+                        }
+                    }
+                }
             }
         }
-        .padding(12)
+        .padding(14)
         .background(Theme.surfaceColor,
                     in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
             .strokeBorder(Theme.hairline, lineWidth: 0.75))
+        .contentShape(Rectangle())
+        .onTapGesture {
+            showOfflineQueueSheet = true
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("\(titleText), \(subtitleText)")
+        .accessibilityHint("Opens offline queue details")
+    }
+
+    private func offlineQueueSheet(accent: Color) -> some View {
+        let queue = appState.offlineQueue
+        let activeBook: LibraryClip? = {
+            if let pid = downloadProgress?.clipID, let c = appState.libraryStore.clip(withID: pid), c.isBook { return c }
+            if let jid = queue.jobs.first(where: { $0.chapterIndex != nil && ($0.status == .running || $0.status == .pending || $0.status == .paused) })?.clipID,
+               let c = appState.libraryStore.clip(withID: jid), c.isBook {
+                return c
+            }
+            return nil
+        }()
+        let fmCount = activeBook.map { appState.frontMatterChapters(for: $0).count } ?? 0
+        let visibleJobs = queue.jobs.filter { $0.status != .completed }
+        let completedJobs = queue.completedCount
+
+        return NavigationStack {
+            ZStack {
+                AppBackground()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        if let book = activeBook, let chapters = book.chapters, !chapters.isEmpty {
+                            let saved = chapters.filter { appState.libraryStore.savedChapterAudioURL(clipID: book.id, chapterIndex: $0.index) != nil }.count
+                            Card(style: .standard, padding: 14) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(book.displayTitle)
+                                        .font(.system(.headline, design: .serif))
+                                        .foregroundStyle(Theme.textPrimary)
+                                    Text("\(saved) of \(chapters.count) total chapters saved · \(queue.statusSummary)")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(Theme.textSecondary)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+
+                        Card(style: .standard, padding: 14) {
+                            Toggle(isOn: Binding(
+                                get: { skipFrontMatter },
+                                set: { newValue in
+                                    skipFrontMatter = newValue
+                                    appState.setOfflineQueueSkipFrontMatter(newValue)
+                                }
+                            )) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(fmCount > 0 ? "Skip front matter (\(fmCount))" : "Skip front matter")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(Theme.textPrimary)
+                                    Text("Skips Copyright, Dedication, Contents, and similar pages")
+                                        .font(.caption)
+                                        .foregroundStyle(Theme.textSecondary)
+                                }
+                            }
+                            .tint(accent)
+                        }
+
+                        HStack(spacing: 10) {
+                            if queue.hasActiveOrPausedJobs {
+                                Button {
+                                    if queue.isPaused {
+                                        appState.resumeOfflineQueue()
+                                    } else {
+                                        appState.pauseOfflineQueue()
+                                    }
+                                } label: {
+                                    Label(queue.isPaused ? "Resume all" : "Pause all",
+                                          systemImage: queue.isPaused ? "play.fill" : "pause.fill")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(Theme.onAccent)
+                                        .frame(maxWidth: .infinity, minHeight: 42)
+                                        .background(accent, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            if queue.failedCount > 0 {
+                                Button {
+                                    appState.clearFailedOfflineJobs()
+                                } label: {
+                                    Text("Clear failed (\(queue.failedCount))")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(Theme.danger)
+                                        .frame(maxWidth: .infinity, minHeight: 42)
+                                        .background(Theme.surfaceColor, in: Capsule())
+                                        .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+
+                        if visibleJobs.isEmpty {
+                            Card(style: .standard, padding: 16) {
+                                Text(completedJobs > 0 ? "All queued audio is finished (\(completedJobs) completed)." : "No chapters or clips are queued right now.")
+                                    .font(.subheadline)
+                                    .foregroundStyle(Theme.textSecondary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        } else {
+                            Card(style: .standard, padding: 0) {
+                                VStack(spacing: 0) {
+                                    ForEach(Array(visibleJobs.prefix(40).enumerated()), id: \.element.id) { idx, job in
+                                        if idx > 0 { Divider().overlay(Theme.hairline) }
+                                        HStack(spacing: 10) {
+                                            Circle()
+                                                .fill(job.status == .running ? accent : (job.status == .failed ? Theme.danger : Theme.textSecondary.opacity(0.35)))
+                                                .frame(width: 8, height: 8)
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(job.title)
+                                                    .font(.subheadline)
+                                                    .foregroundStyle(Theme.textPrimary)
+                                                    .lineLimit(1)
+                                                Text(jobStatusLabel(job))
+                                                    .font(.caption2.monospacedDigit())
+                                                    .foregroundStyle(job.status == .failed ? Theme.danger : Theme.textSecondary)
+                                                    .lineLimit(1)
+                                            }
+                                            Spacer(minLength: 4)
+                                            if job.status != .running {
+                                                Button {
+                                                    queue.removeJob(id: job.id)
+                                                } label: {
+                                                    Image(systemName: "xmark.circle.fill")
+                                                        .font(.body)
+                                                        .foregroundStyle(Theme.textSecondary.opacity(0.7))
+                                                        .frame(width: 32, height: 32)
+                                                }
+                                                .buttonStyle(.plain)
+                                                .accessibilityLabel("Remove \(job.title) from queue")
+                                            }
+                                        }
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 10)
+                                    }
+                                    if visibleJobs.count > 40 {
+                                        Divider().overlay(Theme.hairline)
+                                        Text("And \(visibleJobs.count - 40) more pending in queue")
+                                            .font(.caption)
+                                            .foregroundStyle(Theme.textSecondary)
+                                            .frame(maxWidth: .infinity, alignment: .center)
+                                            .padding(.vertical, 10)
+                                    }
+                                }
+                            }
+                        }
+
+                        if completedJobs > 0 {
+                            Button("Clear \(completedJobs) completed history items") {
+                                queue.clearCompleted()
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.textSecondary)
+                            .frame(maxWidth: .infinity, minHeight: 36)
+                        }
+                    }
+                    .padding(Theme.screenMargin)
+                }
+            }
+            .navigationTitle("Offline Queue")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { showOfflineQueueSheet = false }
+                }
+            }
+        }
+    }
+
+    private func jobStatusLabel(_ job: GenerationQueueJob) -> String {
+        switch job.status {
+        case .running:
+            if let dp = downloadProgress, dp.clipID == job.clipID {
+                return "Generating · \(dp.percent)%"
+            }
+            return "Generating…"
+        case .pending:
+            return "Queued"
+        case .paused:
+            return job.lastError ?? "Paused"
+        case .failed:
+            return job.lastError ?? "Failed"
+        case .completed:
+            return "Saved"
+        }
     }
 
     private func draftContinueBanner(accent: Color) -> some View {
@@ -1260,9 +1513,6 @@ struct LibraryView: View {
             parts.append("Resuming")
         }
         parts.append("\(downloadProgress.percent)%")
-        if let chunk = downloadProgress.chunkLabel {
-            parts.append(chunk)
-        }
         if downloadProgress.progress.fraction >= 0.96 {
             parts.append("Finishing up…")
         } else if let eta = downloadProgress.progress.etaSeconds {
@@ -1544,20 +1794,10 @@ struct LibraryView: View {
     @ViewBuilder
     private func bookOfflineBadge(for clip: LibraryClip) -> some View {
         let missing = missingChapterCount(for: clip)
-        if downloadProgress?.clipID == clip.id {
-            Text("\(downloadProgress?.percent ?? 0)%")
-                .font(.caption2.weight(.bold).monospacedDigit())
-                .foregroundStyle(Color.white)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 3)
-                .background(Theme.accentColor.opacity(0.95), in: Capsule())
-                .padding(6)
-        } else if appState.offlineQueue.hasActiveJob(forClipID: clip.id) {
-            ZStack {
-                Circle().fill(Color.black.opacity(0.42)).frame(width: 22, height: 22)
-                ProgressView().controlSize(.mini).tint(Color.white)
-            }
-            .padding(6)
+        if downloadProgress?.clipID == clip.id || appState.offlineQueue.hasActiveJob(forClipID: clip.id) {
+            // Active chapter progress lives in the unified queue card and below the cover
+            // so the book cover's author typography stays unobstructed.
+            EmptyView()
         } else if missing > 0 {
             Button {
                 enqueueOffline(clip)
@@ -1583,6 +1823,18 @@ struct LibraryView: View {
                 .padding(6)
                 .accessibilityLabel("Ready offline")
         }
+    }
+
+    private func bookChapterProgressLabel(for clip: LibraryClip) -> String? {
+        guard clip.isBook, let chapters = clip.chapters, !chapters.isEmpty else { return nil }
+        let skipFM = OfflineGenerationQueue.isSkipFrontMatterEnabled()
+        let relevant = FrontMatterDetector.partition(chapters: chapters.filter { !$0.needsOCR }, skipFrontMatter: skipFM).queueable
+        guard !relevant.isEmpty else { return nil }
+        let saved = relevant.filter { appState.libraryStore.savedChapterAudioURL(clipID: clip.id, chapterIndex: $0.index) != nil }.count
+        guard saved > 0 || downloadProgress?.clipID == clip.id || appState.offlineQueue.hasActiveJob(forClipID: clip.id) else {
+            return nil
+        }
+        return "\(saved)/\(relevant.count) ch"
     }
 
     private func editorialBooksGrid(_ books: [LibraryClip]) -> some View {
@@ -1631,11 +1883,17 @@ struct LibraryView: View {
                                         .foregroundStyle(Theme.textPrimary)
                                         .lineLimit(2)
                                 }
-                                Text(downloadProgress?.clipID == clip.id
-                                     ? (downloadStatusText(for: clip) ?? "Downloading…")
-                                     : (clip.author.flatMap { $0.isEmpty ? nil : $0 } ?? shortDur))
+                                Text(bookChapterProgressLabel(for: clip)
+                                     ?? (downloadProgress?.clipID == clip.id
+                                         ? (downloadStatusText(for: clip) ?? "Downloading…")
+                                         : (clip.author.flatMap { $0.isEmpty ? nil : $0 } ?? shortDur)))
                                     .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(Theme.textSecondary)
+                                    .foregroundStyle(
+                                        bookChapterProgressLabel(for: clip) != nil
+                                            && (downloadProgress?.clipID == clip.id || appState.offlineQueue.hasActiveJob(forClipID: clip.id))
+                                            ? Theme.accentText
+                                            : Theme.textSecondary
+                                    )
                                     .lineLimit(1)
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1678,37 +1936,45 @@ struct LibraryView: View {
                     HStack(alignment: .bottom, spacing: 14) {
                         ForEach(books) { clip in
                             let frac = fraction(of: clip)
-                            ZStack(alignment: .topTrailing) {
-                                Button { openClip(clip) } label: {
-                                    BookCoverArtwork(
-                                        title: clip.displayTitle,
-                                        badge: nil,
-                                        durationLabel: nil,
-                                        width: 106,
-                                        height: 152,
-                                        cornerRadius: 6,
-                                        progress: frac > 0.01 ? frac : nil,
-                                        image: CoverArt.image(for: clip),
-                                        author: clip.author,
-                                        coverStyle: .cloth
-                                    )
-                                    .shadow(
-                                        color: .black.opacity(colorScheme == .dark ? 0.55 : 0.22),
-                                        radius: 8, x: 0, y: 4
-                                    )
-                                }
-                                .buttonStyle(PressableButtonStyle())
-                                .contextMenu {
-                                    clipMenuContent(
-                                        clip: clip,
-                                        url: appState.libraryStore.url(for: clip),
-                                        isBusy: isBusy(clip),
-                                        isConverting: appState.libraryStore.convertingIDs.contains(clip.id)
-                                    )
-                                }
-                                .accessibilityLabel(clip.displayTitle)
+                            VStack(spacing: 4) {
+                                ZStack(alignment: .topTrailing) {
+                                    Button { openClip(clip) } label: {
+                                        BookCoverArtwork(
+                                            title: clip.displayTitle,
+                                            badge: nil,
+                                            durationLabel: nil,
+                                            width: 106,
+                                            height: 152,
+                                            cornerRadius: 6,
+                                            progress: frac > 0.01 ? frac : nil,
+                                            image: CoverArt.image(for: clip),
+                                            author: clip.author,
+                                            coverStyle: .cloth
+                                        )
+                                        .shadow(
+                                            color: .black.opacity(colorScheme == .dark ? 0.55 : 0.22),
+                                            radius: 8, x: 0, y: 4
+                                        )
+                                    }
+                                    .buttonStyle(PressableButtonStyle())
+                                    .contextMenu {
+                                        clipMenuContent(
+                                            clip: clip,
+                                            url: appState.libraryStore.url(for: clip),
+                                            isBusy: isBusy(clip),
+                                            isConverting: appState.libraryStore.convertingIDs.contains(clip.id)
+                                        )
+                                    }
+                                    .accessibilityLabel(clip.displayTitle)
 
-                                bookOfflineBadge(for: clip)
+                                    bookOfflineBadge(for: clip)
+                                }
+                                if let chLabel = bookChapterProgressLabel(for: clip) {
+                                    Text(chLabel)
+                                        .font(.caption2.weight(.semibold).monospacedDigit())
+                                        .foregroundStyle(Theme.accentText)
+                                        .lineLimit(1)
+                                }
                             }
                         }
                     }
@@ -2283,10 +2549,9 @@ struct LibraryView: View {
                     if let err = result.error {
                         errorMessage = err
                     } else if result.added > 0 {
-                        let lpm = ProcessInfo.processInfo.isLowPowerModeEnabled
-                            ? " Low Power Mode is on, so generation may run slower."
-                            : " Plug in while sleeping to continue in the background."
-                        noticeMessage = "Queued \(result.added) chapter\(result.added == 1 ? "" : "s") for offline audio.\(lpm)"
+                        if ProcessInfo.processInfo.isLowPowerModeEnabled {
+                            noticeMessage = "Low Power Mode is on, so offline generation may run slower."
+                        }
                     } else {
                         noticeMessage = "Those chapters are already queued."
                     }

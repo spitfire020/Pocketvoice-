@@ -538,4 +538,81 @@ final class AuditImprovementsTests: XCTestCase {
         XCTAssertEqual(reader.states[1], .pending)
         XCTAssertEqual(reader.states[2], .pending)
     }
+
+    // MARK: - 13. Front-matter detection, smart rewind & queue removal
+
+    func testFrontMatterDetectorAndPartitionFallback() {
+        XCTAssertTrue(FrontMatterDetector.isFrontMatter(title: "Copyright", characterCount: 300))
+        XCTAssertTrue(FrontMatterDetector.isFrontMatter(title: "Table of Contents", characterCount: 800))
+        XCTAssertTrue(FrontMatterDetector.isFrontMatter(title: "Dedication:", characterCount: 120))
+        XCTAssertTrue(FrontMatterDetector.isFrontMatter(title: "Also by J.M. Clarke", characterCount: 400))
+
+        // Protected headings and long chapters are never skipped.
+        XCTAssertFalse(FrontMatterDetector.isFrontMatter(title: "Chapter 1: Copyright", characterCount: 500))
+        XCTAssertFalse(FrontMatterDetector.isFrontMatter(title: "Prologue", characterCount: 900))
+        XCTAssertFalse(FrontMatterDetector.isFrontMatter(title: "Copyright", characterCount: 8_500))
+
+        let mixed = [
+            BookChapter(index: 0, title: "Copyright", characterCount: 300),
+            BookChapter(index: 1, title: "Dedication", characterCount: 90),
+            BookChapter(index: 2, title: "Chapter 1: The Summoning", characterCount: 12_000),
+        ]
+        let partitioned = FrontMatterDetector.partition(chapters: mixed, skipFrontMatter: true)
+        XCTAssertEqual(partitioned.queueable.map(\.index), [2])
+        XCTAssertEqual(partitioned.skipped.map(\.index), [0, 1])
+
+        // All front-matter fallback ensures explicit Download never silently queues 0 items.
+        let allFM = [
+            BookChapter(index: 0, title: "Copyright", characterCount: 200),
+            BookChapter(index: 1, title: "Contents", characterCount: 150),
+        ]
+        let fallback = FrontMatterDetector.partition(chapters: allFM, skipFrontMatter: true)
+        XCTAssertEqual(fallback.queueable.count, 2)
+        XCTAssertTrue(fallback.skipped.isEmpty)
+    }
+
+    func testSmartRewindPolicy() {
+        XCTAssertEqual(SmartRewindPolicy.rewindSeconds(pausedDuration: 30, currentPosition: 60), 0)
+        XCTAssertEqual(SmartRewindPolicy.rewindSeconds(pausedDuration: 119.9, currentPosition: 60), 0)
+        XCTAssertEqual(SmartRewindPolicy.rewindSeconds(pausedDuration: 120, currentPosition: 60), 4)
+        XCTAssertEqual(SmartRewindPolicy.rewindSeconds(pausedDuration: 600, currentPosition: 0.8), 0)
+        XCTAssertEqual(SmartRewindPolicy.rewindSeconds(pausedDuration: 600, currentPosition: 2.5), 2.5)
+    }
+
+    @MainActor
+    func testOfflineQueueRemoveJobAndPendingFilter() throws {
+        let dir = try makeTempDir(prefix: "QueueRemove")
+        let queue = OfflineGenerationQueue(queueURL: dir.appendingPathComponent("generation-queue.json"))
+        let clipID = UUID()
+        let voice = PresetVoices.defaultVoice
+
+        queue.enqueueBookChapters(
+            clipID: clipID,
+            bookTitle: "Novel",
+            chapters: [
+                (index: 0, title: "Copyright"),
+                (index: 1, title: "Chapter 1"),
+                (index: 2, title: "Dedication"),
+            ],
+            voice: voice
+        )
+        XCTAssertEqual(queue.jobs.count, 3)
+
+        // Running job must not be removed by removePendingJobs.
+        let firstID = queue.jobs[0].id
+        queue.markRunning(firstID)
+        let removed = queue.removePendingJobs { $0.chapterIndex == 0 || $0.chapterIndex == 2 }
+        XCTAssertEqual(removed, 1) // Only chapterIndex 2 (pending) removed; 0 is running.
+        XCTAssertEqual(queue.jobs.map(\.chapterIndex), [0, 1])
+
+        // Explicit removeJob removes the remaining pending chapter cleanly.
+        let ch1ID = try XCTUnwrap(queue.jobs.first(where: { $0.chapterIndex == 1 })?.id)
+        queue.removeJob(id: ch1ID)
+        XCTAssertEqual(queue.jobs.map(\.chapterIndex), [0])
+
+        let suite = try XCTUnwrap(UserDefaults(suiteName: "QueueSkipFMTest-\(UUID().uuidString)"))
+        XCTAssertTrue(OfflineGenerationQueue.isSkipFrontMatterEnabled(defaults: suite))
+        suite.set(false, forKey: OfflineGenerationQueue.skipFrontMatterDefaultsKey)
+        XCTAssertFalse(OfflineGenerationQueue.isSkipFrontMatterEnabled(defaults: suite))
+    }
 }

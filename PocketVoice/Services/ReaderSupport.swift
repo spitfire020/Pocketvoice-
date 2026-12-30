@@ -1001,3 +1001,128 @@ enum ReaderMarkdownExporter {
         }
     }
 }
+
+// MARK: - Front Matter Detection
+
+enum FrontMatterDetector {
+    /// Max character length for a chapter to be considered skippable front matter.
+    /// Prevents accidentally skipping real story chapters with unusual titles.
+    static let maxCharacterCount = 4_000
+
+    private static let exactTitles: Set<String> = [
+        "cover",
+        "cover page",
+        "title",
+        "title page",
+        "half title",
+        "half-title",
+        "copyright",
+        "copyright page",
+        "copyright notice",
+        "dedication",
+        "contents",
+        "table of contents",
+        "toc",
+        "acknowledgments",
+        "acknowledgements",
+        "epigraph",
+        "front matter",
+        "colophon",
+        "isbn",
+        "publication info",
+        "publication information",
+        "credits",
+        "also by",
+        "about the author",
+        "about the publisher",
+        "publisher",
+        "praise",
+        "endorsements",
+        "books by the author",
+    ]
+
+    private static let protectedPrefixes: [String] = [
+        "chapter",
+        "ch ",
+        "ch.",
+        "prologue",
+        "epilogue",
+        "part ",
+        "book ",
+        "act ",
+    ]
+
+    private static let skippablePrefixes: [String] = [
+        "copyright ",
+        "table of contents",
+        "also by ",
+        "books by ",
+        "praise for ",
+        "acknowledgments ",
+        "acknowledgements ",
+    ]
+
+    /// Returns true when a chapter title matches common book front matter and
+    /// its text length stays within `maxCharacterCount`.
+    static func isFrontMatter(title: String, characterCount: Int = 0) -> Bool {
+        if characterCount > maxCharacterCount { return false }
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let normalized = trimmed
+            .lowercased()
+            .replacingOccurrences(of: #"[:"'’“”()\[\]{}.,—–\-]+"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespaces)
+        guard !normalized.isEmpty else { return false }
+        if protectedPrefixes.contains(where: { normalized.hasPrefix($0) }) {
+            return false
+        }
+        if exactTitles.contains(normalized) {
+            return true
+        }
+        return skippablePrefixes.contains(where: { normalized.hasPrefix($0) })
+    }
+
+    /// Splits chapters into `(queueable, skippedFrontMatter)`. If every chapter
+    /// would be skipped, falls back to queueing all chapters so an explicit
+    /// Download action never silently does nothing.
+    static func partition(
+        chapters: [BookChapter],
+        skipFrontMatter: Bool
+    ) -> (queueable: [BookChapter], skipped: [BookChapter]) {
+        guard skipFrontMatter else { return (chapters, []) }
+        var queueable: [BookChapter] = []
+        var skipped: [BookChapter] = []
+        for chapter in chapters {
+            if isFrontMatter(title: chapter.title, characterCount: chapter.characterCount) {
+                skipped.append(chapter)
+            } else {
+                queueable.append(chapter)
+            }
+        }
+        if queueable.isEmpty {
+            return (chapters, [])
+        }
+        return (queueable, skipped)
+    }
+}
+
+// MARK: - Smart Rewind Policy
+
+enum SmartRewindPolicy {
+    static let pauseThresholdSeconds: TimeInterval = 120
+    static let defaultRewindSeconds: TimeInterval = 4
+
+    /// Returns how many seconds to step back when resuming after a pause.
+    /// Zero if the pause was shorter than `pauseThresholdSeconds` or at the start.
+    static func rewindSeconds(
+        pausedDuration: TimeInterval,
+        currentPosition: TimeInterval,
+        threshold: TimeInterval = pauseThresholdSeconds,
+        amount: TimeInterval = defaultRewindSeconds
+    ) -> TimeInterval {
+        guard pausedDuration >= threshold, currentPosition > 1.0 else { return 0 }
+        return min(amount, currentPosition)
+    }
+}
+

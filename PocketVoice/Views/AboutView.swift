@@ -1269,7 +1269,7 @@ struct AboutView: View {
                 ? "Downloading \(appState.engine.precision.shortTitle)…"
                 : appState.engine.downloadPhaseText
         case .loading:
-            return "Loading CoreML models…"
+            return "Getting voice ready…"
         case .failed:
             return "Download failed — tap Retry"
         }

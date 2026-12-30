@@ -20,6 +20,8 @@ struct PlayerView: View {
     @State private var showQueueAndSleepSheet = false
     @State private var bookmarkNotice: String?
     @State private var bookmarkNoticeTask: Task<Void, Never>?
+    @State private var lastAddedBookmark: (clipID: UUID, bookmarkID: UUID)?
+    @State private var routeMonitor = AudioRouteMonitor()
     @State private var isSavingForBookmark = false
     @State private var showBookmarks = false
     @State private var showChapters = false
@@ -152,16 +154,32 @@ struct PlayerView: View {
                         utilityDock(accent: accent)
 
                         if let bookmarkNotice {
-                            Label(bookmarkNotice, systemImage: "checkmark.circle.fill")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(Theme.success(for: colorScheme))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                                .background(
-                                    Theme.success(for: colorScheme).opacity(colorScheme == .dark ? 0.16 : 0.10),
-                                    in: Capsule()
-                                )
-                                .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                            HStack(spacing: 10) {
+                                Label(bookmarkNotice, systemImage: "checkmark.circle.fill")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Theme.success(for: colorScheme))
+                                if let added = lastAddedBookmark,
+                                   let clip = appState.libraryStore.clip(withID: added.clipID) {
+                                    Button("Undo") {
+                                        appState.libraryStore.removeBookmark(clip, bookmarkID: added.bookmarkID)
+                                        bookmarkNoticeTask?.cancel()
+                                        lastAddedBookmark = nil
+                                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                                            self.bookmarkNotice = nil
+                                        }
+                                    }
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(Theme.accentText)
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(
+                                Theme.success(for: colorScheme).opacity(colorScheme == .dark ? 0.16 : 0.10),
+                                in: Capsule()
+                            )
+                            .transition(.opacity.combined(with: .scale(scale: 0.94)))
                         }
 
                         if !appState.player.queue.isEmpty {
@@ -276,17 +294,25 @@ struct PlayerView: View {
 
     private func addQuickBookmark(_ clip: LibraryClip, position: Double? = nil) {
         let pos = position ?? appState.player.currentTime
+        let existingIDs = Set((appState.libraryStore.clip(withID: clip.id)?.bookmarks ?? []).map(\.id))
         appState.libraryStore.addBookmark(clip, position: pos, label: "Bookmark")
+        let updatedBookmarks = appState.libraryStore.clip(withID: clip.id)?.bookmarks ?? []
+        if let created = updatedBookmarks.first(where: { !existingIDs.contains($0.id) }) {
+            lastAddedBookmark = (clipID: clip.id, bookmarkID: created.id)
+        } else {
+            lastAddedBookmark = nil
+        }
         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
-            bookmarkNotice = "Saved bookmark at \(PocketFormatters.time(pos))"
+            bookmarkNotice = "Saved at \(PocketFormatters.time(pos))"
         }
         bookmarkNoticeTask?.cancel()
         bookmarkNoticeTask = Task {
-            try? await Task.sleep(nanoseconds: 2_800_000_000)
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
             guard !Task.isCancelled else { return }
             await MainActor.run {
                 withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
                     bookmarkNotice = nil
+                    lastAddedBookmark = nil
                 }
             }
         }
@@ -383,6 +409,31 @@ struct PlayerView: View {
                     StatusPill(title: sleepLabel, systemImage: "moon.zzz.fill")
                 }
             }
+            if let clip = currentClip, !clip.voiceName.isEmpty {
+                Menu {
+                    Button {
+                        appState.switchPlayerToLiveReader()
+                    } label: {
+                        Label("Switch voice in Live Reader", systemImage: "person.wave.2")
+                    }
+                    Text("Saved M4A clips keep their recorded voice. Open Live Reader to switch voices instantly.")
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "waveform")
+                            .font(.caption2)
+                        Text("\(clip.voiceName) · Saved")
+                            .font(.caption2.weight(.medium))
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8, weight: .bold))
+                    }
+                    .foregroundStyle(Theme.textSecondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(Theme.elevatedColor, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.6))
+                }
+                .accessibilityLabel("Recorded with \(clip.voiceName). Tap for voice switching options")
+            }
         }
     }
 
@@ -391,7 +442,9 @@ struct PlayerView: View {
     private func scrubber(accent: Color) -> some View {
         let total = max(appState.player.duration.isFinite ? appState.player.duration : 0, 0)
         let shownTime = min(max(scrubPosition ?? appState.player.currentTime, 0), max(total, 0))
-        let remaining = max(0, total - shownTime)
+        let rawRemaining = max(0, total - shownTime)
+        let rate = max(0.5, Double(appState.player.playbackRate))
+        let scaledRemaining = rawRemaining / rate
         let fraction = total > 0 ? min(1, max(0, shownTime / total)) : 0
         return VStack(spacing: 6) {
             PlayerWaveformScrubberView(
@@ -414,7 +467,7 @@ struct PlayerView: View {
             )
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Playback position")
-            .accessibilityValue("\(PocketFormatters.time(shownTime)) of \(PocketFormatters.time(total)), \(PocketFormatters.time(remaining)) remaining")
+            .accessibilityValue("\(PocketFormatters.time(shownTime)) of \(PocketFormatters.time(total)), \(PocketFormatters.time(scaledRemaining)) remaining")
             .accessibilityAdjustableAction { direction in
                 switch direction {
                 case .increment: appState.player.skip(by: 15)
@@ -428,12 +481,15 @@ struct PlayerView: View {
                 Button {
                     showRemainingTime.toggle()
                 } label: {
-                    Text(showRemainingTime ? "-\(PocketFormatters.time(remaining))" : PocketFormatters.time(total))
+                    let remText = abs(rate - 1.0) > 0.01
+                        ? "−\(PocketFormatters.time(scaledRemaining)) at \(PocketFormatters.speed(appState.player.playbackRate))"
+                        : "−\(PocketFormatters.time(scaledRemaining))"
+                    Text(showRemainingTime ? remText : PocketFormatters.time(total))
                         .frame(minWidth: Theme.minTouchTarget, minHeight: 34, alignment: .trailing)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(showRemainingTime ? "Time remaining \(PocketFormatters.time(remaining))" : "Total duration \(PocketFormatters.time(total))")
+                .accessibilityLabel(showRemainingTime ? "Time remaining \(PocketFormatters.time(scaledRemaining))" : "Total duration \(PocketFormatters.time(total))")
                 .accessibilityHint("Tap to toggle between remaining and total time")
             }
             .font(.caption.monospacedDigit())
@@ -509,14 +565,16 @@ struct PlayerView: View {
         .foregroundStyle(Theme.textPrimary)
     }
 
-    // MARK: - Equal-Weight 4-Item Utility Dock
+    // MARK: - Equal-Weight 5-Item Utility Dock
 
     private func utilityDock(accent: Color) -> some View {
         let speedActive = abs(appState.player.playbackRate - 1.0) > 0.01
-        let sleepActive = appState.player.isSleepTimerActive || !appState.player.queue.isEmpty
+        let sleepActive = appState.player.isSleepTimerActive
+        let queueActive = !appState.player.queue.isEmpty
+        let airPlayActive = routeMonitor.isExternalOutputActive
         let tileShape = RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
 
-        return HStack(spacing: 8) {
+        return HStack(spacing: 6) {
             Menu {
                 Section("Quick presets") {
                     ForEach(quickSpeeds, id: \.self) { speed in
@@ -543,15 +601,29 @@ struct PlayerView: View {
                 showQueueAndSleepSheet = true
             } label: {
                 dockTileLabel(
-                    title: appState.player.isSleepTimerActive ? sleepLabel : "Queue",
-                    systemImage: appState.player.isSleepTimerActive ? "moon.zzz.fill" : "list.bullet",
+                    title: queueActive ? "Queue (\(appState.player.queue.count))" : "Queue",
+                    systemImage: "list.bullet",
+                    isActive: queueActive,
+                    accent: accent,
+                    shape: tileShape
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(queueActive ? "Up Next queue, \(appState.player.queue.count) items" : "Up Next queue")
+
+            Button {
+                showQueueAndSleepSheet = true
+            } label: {
+                dockTileLabel(
+                    title: sleepActive ? sleepLabel : "Sleep",
+                    systemImage: sleepActive ? "moon.zzz.fill" : "moon.zzz",
                     isActive: sleepActive,
                     accent: accent,
                     shape: tileShape
                 )
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Up Next queue and sleep timer")
+            .accessibilityLabel(sleepActive ? "Sleep timer, \(sleepLabel)" : "Sleep timer")
 
             let canSaveAndMark = currentClip == nil && appState.player.playingKey == "speak-preview" && appState.onSaveActiveSpeak != nil
             Button {
@@ -581,7 +653,7 @@ struct PlayerView: View {
                     .overlay(tileShape.strokeBorder(Theme.hairlineBorder(for: .standard, scheme: colorScheme), lineWidth: 0.7))
                 } else {
                     dockTileLabel(
-                        title: canSaveAndMark ? "Save & Mark" : "Bookmark",
+                        title: canSaveAndMark ? "Save" : "Mark",
                         systemImage: currentClip != nil && !(currentClip?.bookmarks.isEmpty ?? true) ? "bookmark.fill" : "bookmark",
                         isActive: false,
                         accent: accent,
@@ -599,20 +671,30 @@ struct PlayerView: View {
             )
 
             VStack(spacing: 3) {
-                AirPlayButton(accentColor: UIColor(Theme.accentText))
+                AirPlayButton(accentColor: UIColor(airPlayActive ? accent : Theme.textSecondary))
                     .frame(width: Theme.minTouchTarget, height: 28)
                 Text("AirPlay")
                     .font(.caption2.weight(.semibold))
                     .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-                    .foregroundStyle(Theme.textPrimary)
+                    .minimumScaleFactor(0.82)
+                    .foregroundStyle(airPlayActive ? accent : Theme.textPrimary)
                     .accessibilityHidden(true)
             }
             .frame(maxWidth: .infinity, minHeight: 54)
-            .background(Theme.surfaceColor, in: tileShape)
-            .overlay(tileShape.strokeBorder(Theme.hairline, lineWidth: 0.75))
+            .background(
+                airPlayActive
+                    ? accent.opacity(colorScheme == .dark ? 0.20 : 0.12)
+                    : Theme.surfaceColor,
+                in: tileShape
+            )
+            .overlay(
+                tileShape.strokeBorder(
+                    airPlayActive ? AnyShapeStyle(accent.opacity(0.35)) : AnyShapeStyle(Theme.hairline),
+                    lineWidth: 0.75
+                )
+            )
             .accessibilityElement(children: .contain)
-            .accessibilityLabel("AirPlay audio output")
+            .accessibilityLabel(airPlayActive ? "AirPlay audio output, connected" : "AirPlay audio output")
         }
     }
 
@@ -1026,5 +1108,45 @@ struct AirPlayButton: UIViewRepresentable {
     func updateUIView(_ uiView: AVRoutePickerView, context: Context) {
         uiView.tintColor = accentColor
         uiView.activeTintColor = accentColor
+    }
+}
+
+/// Tracks whether audio is currently routed to an external output (AirPlay,
+/// Bluetooth, headphones, CarPlay, USB, etc.) so AirPlay controls can tint active.
+@Observable
+@MainActor
+final class AudioRouteMonitor {
+    private(set) var isExternalOutputActive = false
+    private(set) var routeName: String?
+    @ObservationIgnored private var observer: NSObjectProtocol?
+
+    init() {
+        refresh()
+        observer = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.refresh()
+            }
+        }
+    }
+
+    deinit {
+        if let observer {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    func refresh() {
+        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+        if let external = outputs.first(where: { $0.portType != .builtInSpeaker && $0.portType != .builtInReceiver }) {
+            isExternalOutputActive = true
+            routeName = external.portName
+        } else {
+            isExternalOutputActive = false
+            routeName = nil
+        }
     }
 }

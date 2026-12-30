@@ -1,3 +1,4 @@
+import AVFoundation
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
@@ -61,7 +62,7 @@ struct LiveReaderView: View {
         ListeningMode(rawValue: listeningModeRaw) ?? .focus
     }
     private enum ActiveSheet: Identifiable {
-        case settings, appearance, shareSentence, contents, highlightNote
+        case settings, quickVoice, appearance, shareSentence, contents, highlightNote
         var id: Self { self }
     }
     private enum SettingsSheetTab: String, CaseIterable, Identifiable {
@@ -70,6 +71,8 @@ struct LiveReaderView: View {
         case dictionary = "Dictionary"
         var id: String { rawValue }
     }
+    @AppStorage("readerCompactDock") private var compactDock = false
+    @AppStorage("playerShowsRemaining") private var showRemainingTime = true
     @State private var settings: LiveReaderSettings
     @State private var activeSheet: ActiveSheet?
     @State private var settingsTab: SettingsSheetTab = .narrator
@@ -79,6 +82,14 @@ struct LiveReaderView: View {
     @State private var followPlayback = true
     @State private var scrubPreviewIndex: Int?
     @GestureState private var isScrubbing = false
+    @State private var routeMonitor = AudioRouteMonitor()
+    @State private var bookmarkUndoToast: (message: String, sentenceIndex: Int, snippet: String, chapterIndex: Int?, wasAdded: Bool)?
+    @State private var bookmarkUndoTask: Task<Void, Never>?
+    @State private var snapBackTarget: (sentenceIndex: Int, elapsedSeconds: Double)?
+    @State private var snapBackTask: Task<Void, Never>?
+    @State private var quickVoiceRememberForBook = true
+    @State private var quickVoicePreviewPlayer: AVAudioPlayer?
+    @State private var previewingVoiceID: UUID?
     @State private var saved = false
     @State private var isSavingAudio = false
     @State private var cachedParagraphs: [(index: Int, sentences: [LiveReaderPlayer.Sentence])] = []
@@ -232,6 +243,11 @@ struct LiveReaderView: View {
             lazyOCRTask = nil
             chapterGapTask?.cancel()
             chapterGapTask = nil
+            bookmarkUndoTask?.cancel()
+            bookmarkUndoTask = nil
+            snapBackTask?.cancel()
+            snapBackTask = nil
+            stopQuickVoicePreview()
         }
         .onChange(of: searchQuery) { _, _ in recomputeSearchMatches() }
         .onChange(of: reader.currentIndex) { _, index in
@@ -291,6 +307,7 @@ struct LiveReaderView: View {
             // Swipe-dismiss included: never leave a voice preview
             // playing over the resumed reader. No-op when Done /
             // onSelect already ended the preview.
+            stopQuickVoicePreview()
             endVoicePreview(resumeReader: true)
         }) { sheet in
             sheetContent(for: sheet)
@@ -306,6 +323,12 @@ struct LiveReaderView: View {
                 .presentationBackground(Theme.backgroundColor)
                 .presentationCornerRadius(28)
                 .presentationDetents([.large, .medium])
+                .presentationDragIndicator(.visible)
+        case .quickVoice:
+            quickVoiceSheet
+                .presentationBackground(Theme.backgroundColor)
+                .presentationCornerRadius(28)
+                .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         case .appearance:
             appearanceSheet
@@ -480,77 +503,77 @@ struct LiveReaderView: View {
             ? reader.sentences[currentIdx].text
             : ""
         let generatedUpTo = reader.generatedCount
-        let remaining = max(0, reader.totalDuration - reader.elapsedDuration)
-        let remainingLabel = remaining >= 60 ? "\(Int((remaining / 60).rounded()))m left" : "\(Int(remaining.rounded()))s left"
-        let audioSubtitle = isBookMode
-            ? "Chapter \(currentChapterIndex + 1) · \(settings.voice.name) · \(remainingLabel)"
-            : "\(settings.voice.name) · \(remainingLabel)"
+        let rate = max(0.5, Double(reader.playbackRate))
+        let rawRemaining = max(0, reader.totalDuration - reader.elapsedDuration)
+        let scaledRemaining = rawRemaining / rate
+        let isOffline = matchingSavedChapterAudioURL != nil || reader.isOfflinePlayback
+        let chapterLabel: String = {
+            if isBookMode {
+                let chTitle = currentBookChapter?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return chTitle.isEmpty
+                    ? "Ch \(currentChapterIndex + 1) of \(max(1, bookChapters.count))"
+                    : "Ch \(currentChapterIndex + 1) of \(max(1, bookChapters.count)) · \(chTitle)"
+            }
+            return "Sentence \(currentIdx + 1) of \(count)"
+        }()
 
         return VStack(spacing: 0) {
-            Spacer(minLength: 10)
+            Spacer(minLength: 8)
             BookCoverArtwork(
                 title: title,
                 badge: nil,
                 durationLabel: nil,
-                width: 196,
-                height: 268,
-                cornerRadius: 10,
+                width: 174,
+                height: 238,
+                cornerRadius: 12,
                 progress: nil,
                 image: bookClip.flatMap { CoverArt.image(for: $0) },
                 author: bookClip?.author,
                 coverStyle: .classic
             )
-            .shadow(color: .black.opacity(effectiveColorScheme == .dark ? 0.62 : 0.24),
-                    radius: 30, x: 0, y: 18)
+            .shadow(color: .black.opacity(effectiveColorScheme == .dark ? 0.60 : 0.22),
+                    radius: 26, x: 0, y: 16)
 
-            Spacer(minLength: 18)
+            Spacer(minLength: 14)
 
-            VStack(spacing: 6) {
+            VStack(spacing: 8) {
                 Text(title)
-                    .font(.system(size: 24, weight: .semibold, design: .serif))
+                    .font(.system(size: 22, weight: .semibold, design: .serif))
                     .foregroundStyle(isSepia ? sepiaText : Theme.textPrimary)
                     .multilineTextAlignment(.center)
                     .lineLimit(2)
-                HStack(spacing: 8) {
-                    if isBookMode && bookChapters.count > 1 {
-                        Button {
-                            haptic()
-                            if currentChapterIndex > 0 {
-                                loadAndStartBookChapter(currentChapterIndex - 1, autoplay: reader.isPlaying)
-                            }
-                        } label: {
-                            Image(systemName: "chevron.left")
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(currentChapterIndex > 0 ? Theme.textSecondary : Theme.textSecondary.opacity(0.3))
-                                .frame(width: 24, height: 24)
-                                .contentShape(Circle())
+
+                Button {
+                    haptic()
+                    contentsTab = .contents
+                    activeSheet = .contents
+                } label: {
+                    HStack(spacing: 6) {
+                        if isOffline {
+                            Circle()
+                                .fill(Theme.success(for: effectiveColorScheme))
+                                .frame(width: 6, height: 6)
                         }
-                        .buttonStyle(.plain)
-                        .disabled(currentChapterIndex <= 0 || isRunningLazyOCR)
-                        .accessibilityLabel("Previous chapter")
-                    }
-                    Text(audioSubtitle)
-                        .font(.subheadline)
-                        .foregroundStyle(Theme.textSecondary)
-                        .lineLimit(1)
-                    if isBookMode && bookChapters.count > 1 {
-                        Button {
-                            haptic()
-                            if currentChapterIndex + 1 < bookChapters.count {
-                                loadAndStartBookChapter(currentChapterIndex + 1, autoplay: reader.isPlaying)
-                            }
-                        } label: {
-                            Image(systemName: "chevron.right")
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(currentChapterIndex + 1 < bookChapters.count ? Theme.textSecondary : Theme.textSecondary.opacity(0.3))
-                                .frame(width: 24, height: 24)
-                                .contentShape(Circle())
+                        Text(chapterLabel)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(Theme.textSecondary)
+                            .lineLimit(1)
+                        if isOffline {
+                            Text("· Offline")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Theme.success(for: effectiveColorScheme))
                         }
-                        .buttonStyle(.plain)
-                        .disabled(currentChapterIndex + 1 >= bookChapters.count || isRunningLazyOCR)
-                        .accessibilityLabel("Next chapter")
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(Theme.accentText)
                     }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Theme.surfaceColor.opacity(0.92), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(chapterLabel)\(isOffline ? ", offline audio" : ""). Opens contents")
             }
             .padding(.horizontal, 24)
 
@@ -560,54 +583,106 @@ struct LiveReaderView: View {
                         isAudioDisplayMode = false
                     }
                 } label: {
-                    Text("“\(currentSentence)”")
-                        .font(.system(.callout, design: .serif))
-                        .foregroundStyle((isSepia ? sepiaText : Theme.textPrimary).opacity(0.92))
-                        .multilineTextAlignment(.center)
-                        .lineLimit(3)
-                        .padding(.horizontal, 28)
-                        .padding(.top, 18)
+                    VStack(spacing: 4) {
+                        Text("“\(currentSentence)”")
+                            .font(.system(.subheadline, design: .serif))
+                            .foregroundStyle((isSepia ? sepiaText : Theme.textPrimary).opacity(0.94))
+                            .multilineTextAlignment(.center)
+                            .lineLimit(2)
+                        Text("Tap for full page ›")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Theme.accentText)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(Theme.surfaceColor.opacity(0.86),
+                                in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(Theme.hairline, lineWidth: 0.65))
                 }
                 .buttonStyle(.plain)
+                .padding(.horizontal, 22)
+                .padding(.top, 12)
                 .accessibilityHint("Switches to Page mode")
             }
 
-            Spacer(minLength: 14)
+            Spacer(minLength: 10)
 
-            VStack(spacing: 8) {
+            VStack(spacing: 6) {
                 if scrubPreviewIndex != nil {
                     scrubberPreview
-                        .padding(.bottom, 4)
+                        .padding(.bottom, 2)
                 }
-                liveSentenceWaveform(count: count, currentIndex: currentIdx, generatedCount: generatedUpTo)
-                    .frame(height: 52)
-                audioScrubberTrack(count: count, currentIndex: currentIdx)
-                    .frame(height: 12)
+                unifiedWaveformScrubber(count: count, currentIndex: currentIdx, generatedCount: generatedUpTo)
+                    .frame(height: 50)
                 HStack {
                     Text(PocketFormatters.time(reader.elapsedDuration))
+                        .foregroundStyle(Theme.textSecondary)
                     Spacer()
-                    Text("−\(PocketFormatters.time(remaining))")
+                    Button {
+                        showRemainingTime.toggle()
+                    } label: {
+                        let remText = abs(rate - 1.0) > 0.01
+                            ? "−\(PocketFormatters.time(scaledRemaining)) at \(PocketFormatters.speed(reader.playbackRate))"
+                            : "−\(PocketFormatters.time(scaledRemaining)) left"
+                        Text(showRemainingTime ? remText : PocketFormatters.time(reader.totalDuration / rate))
+                            .foregroundStyle(showRemainingTime ? Theme.accentText : Theme.textSecondary)
+                            .frame(minWidth: Theme.minTouchTarget, minHeight: 28, alignment: .trailing)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(showRemainingTime ? "Remaining time \(PocketFormatters.time(scaledRemaining))" : "Total duration \(PocketFormatters.time(reader.totalDuration / rate))")
+                    .accessibilityHint("Tap to toggle between remaining and total time")
                 }
                 .font(.caption.monospacedDigit())
-                .foregroundStyle(Theme.textSecondary)
             }
-            .padding(.horizontal, 24)
+            .padding(.horizontal, 22)
+            .padding(.bottom, 10)
 
-            HStack(spacing: 28) {
+            audioBottomDeck
+                .padding(.horizontal, 14)
+                .padding(.bottom, 8)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var audioBottomDeck: some View {
+        let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
+        let hasPrevChapter = isBookMode && currentChapterIndex > 0 && !isRunningLazyOCR
+        let hasNextChapter = isBookMode && currentChapterIndex + 1 < bookChapters.count && !isRunningLazyOCR
+
+        return VStack(spacing: 0) {
+            // Row 1: Clean 5-button thumb transport (no duplicate "15s" labels)
+            HStack(spacing: 0) {
+                Button {
+                    haptic()
+                    if hasPrevChapter {
+                        loadAndStartBookChapter(currentChapterIndex - 1, autoplay: reader.isPlaying)
+                    } else {
+                        reader.previous()
+                    }
+                } label: {
+                    Image(systemName: "backward.end.fill")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(isSepia ? sepiaText : Theme.textPrimary)
+                        .frame(maxWidth: .infinity, minHeight: 48)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isBookMode ? "Previous chapter" : "Previous sentence")
+
                 Button {
                     haptic()
                     reader.skip(bySeconds: -15)
                 } label: {
-                    HStack(spacing: 6) {
-                        Text("15s")
-                            .font(.subheadline.weight(.medium).monospacedDigit())
-                            .foregroundStyle(Theme.textSecondary)
-                        Image(systemName: "gobackward.15")
-                            .font(.system(size: 26, weight: .regular))
-                    }
-                    .frame(minWidth: 68, minHeight: 52)
-                    .contentShape(Rectangle())
+                    Image(systemName: "gobackward.15")
+                        .font(.system(size: 24, weight: .regular))
+                        .foregroundStyle(isSepia ? sepiaText : Theme.textPrimary)
+                        .frame(maxWidth: .infinity, minHeight: 48)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
                 .accessibilityLabel("Back 15 seconds")
 
                 Button {
@@ -626,17 +701,18 @@ struct LiveReaderView: View {
                                     endPoint: .bottom
                                 )
                             )
-                            .frame(width: 74, height: 74)
-                            .shadow(color: Color(red: 0.96, green: 0.65, blue: 0.14).opacity(0.45), radius: 22, x: 0, y: 6)
+                            .frame(width: 58, height: 58)
+                            .shadow(color: Color(red: 0.96, green: 0.65, blue: 0.14).opacity(0.40), radius: 14, x: 0, y: 5)
                         if reader.isBuffering {
                             ProgressView().tint(Color(red: 0.14, green: 0.10, blue: 0.06))
                         } else {
                             Image(systemName: reader.isPlaying ? "pause.fill" : "play.fill")
-                                .font(.title.weight(.bold))
+                                .font(.title3.weight(.bold))
                                 .foregroundStyle(Color(red: 0.14, green: 0.10, blue: 0.06))
-                                .offset(x: reader.isPlaying ? 0 : 2)
+                                .offset(x: reader.isPlaying ? 0 : 1.5)
                         }
                     }
+                    .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(PressableButtonStyle())
                 .accessibilityLabel(reader.isPlaying ? "Pause" : "Play")
@@ -645,25 +721,38 @@ struct LiveReaderView: View {
                     haptic()
                     reader.skip(bySeconds: 15)
                 } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "goforward.15")
-                            .font(.system(size: 26, weight: .regular))
-                        Text("15s")
-                            .font(.subheadline.weight(.medium).monospacedDigit())
-                            .foregroundStyle(Theme.textSecondary)
-                    }
-                    .frame(minWidth: 68, minHeight: 52)
-                    .contentShape(Rectangle())
+                    Image(systemName: "goforward.15")
+                        .font(.system(size: 24, weight: .regular))
+                        .foregroundStyle(isSepia ? sepiaText : Theme.textPrimary)
+                        .frame(maxWidth: .infinity, minHeight: 48)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
                 .accessibilityLabel("Forward 15 seconds")
-            }
-            .foregroundStyle(isSepia ? sepiaText : Theme.textPrimary)
-            .padding(.top, 18)
 
-            Spacer(minLength: 14)
+                Button {
+                    haptic()
+                    if hasNextChapter {
+                        loadAndStartBookChapter(currentChapterIndex + 1, autoplay: reader.isPlaying)
+                    } else {
+                        reader.next()
+                    }
+                } label: {
+                    Image(systemName: "forward.end.fill")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(isSepia ? sepiaText : Theme.textPrimary)
+                        .frame(maxWidth: .infinity, minHeight: 48)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isBookMode ? "Next chapter" : "Next sentence")
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 10)
 
             Divider().overlay(Theme.hairline)
 
+            // Row 2: Unified Utility Row (Speed · Voice · Sleep · Mark · AirPlay)
             HStack(spacing: 0) {
                 Menu {
                     ForEach(rates, id: \.self) { rate in
@@ -685,80 +774,130 @@ struct LiveReaderView: View {
                         icon: nil,
                         title: PocketFormatters.speed(reader.playbackRate),
                         subtitle: "Speed",
-                        tint: Theme.textPrimary
+                        tint: abs(reader.playbackRate - 1.0) > 0.01 ? Theme.accentText : Theme.textPrimary
                     )
                 }
 
-                dockVerticalDivider
-
-                Button { haptic(); activeSheet = .settings } label: {
-                    audioDockItem(icon: "person.wave.2", title: settings.voice.name, subtitle: nil)
-                }
-                .buttonStyle(.plain)
-
-                dockVerticalDivider
-
-                Menu {
-                    Button("Off") {
-                        reader.cancelSleepTimer()
-                    }
-                    ForEach([5, 10, 15, 30, 45, 60], id: \.self) { minutes in
-                        Button("\(minutes) minutes") {
-                            reader.setSleepTimer(minutes: minutes)
-                        }
-                    }
-                    Button("End of chapter") {
-                        let target = ReaderContents.nextChapterStart(
-                            after: reader.currentIndex, chapters: chapters)
-                            ?? reader.sentences.count
-                        reader.setSleepTimer(stopAtSentence: target)
-                    }
-                } label: {
-                    audioDockItem(
-                        icon: reader.isSleepTimerActive ? "moon.fill" : "moon",
-                        title: reader.isSleepTimerActive ? sleepLabel(now: Date()) : "Sleep",
-                        subtitle: nil,
-                        tint: reader.isSleepTimerActive ? Theme.accentText : Theme.textSecondary
-                    )
-                }
-                .accessibilityLabel("Sleep timer")
-
-                dockVerticalDivider
-
-                Button {
-                    contentsTab = .contents
-                    activeSheet = .contents
-                } label: {
-                    audioDockItem(icon: "list.bullet", title: "Up Next", subtitle: nil)
-                }
-                .buttonStyle(.plain)
+                sharedUtilityItems
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 12)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 6)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Theme.surfaceColor.opacity(0.96), in: shape)
+        .overlay(shape.strokeBorder(Theme.hairline, lineWidth: 0.75))
+        .shadow(color: .black.opacity(effectiveColorScheme == .dark ? 0.36 : 0.12), radius: 18, x: 0, y: 8)
     }
 
-    private var dockVerticalDivider: some View {
-        Rectangle()
-            .fill(Theme.hairline)
-            .frame(width: 0.75, height: 26)
+    /// Shared bottom utility buttons (`Voice · Sleep · Mark · AirPlay`) used in
+    /// identical order in both Page Mode and Audio Mode for muscle memory.
+    @ViewBuilder
+    private var sharedUtilityItems: some View {
+        let isBookmarked = bookmarkedIndices.contains(reader.currentIndex)
+        let airPlayActive = routeMonitor.isExternalOutputActive
+
+        Button {
+            haptic()
+            quickVoiceRememberForBook = (bookClipID != nil)
+            activeSheet = .quickVoice
+        } label: {
+            audioDockItem(
+                icon: "person.wave.2",
+                title: settings.voice.name,
+                subtitle: nil,
+                tint: Theme.textPrimary
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Voice: \(settings.voice.name). Opens quick voice picker")
+
+        Menu {
+            Button("Off") {
+                reader.cancelSleepTimer()
+            }
+            ForEach([5, 10, 15, 30, 45, 60], id: \.self) { minutes in
+                Button("\(minutes) minutes") {
+                    reader.setSleepTimer(minutes: minutes)
+                }
+            }
+            Button("End of chapter") {
+                let target = ReaderContents.nextChapterStart(
+                    after: reader.currentIndex, chapters: chapters)
+                    ?? reader.sentences.count
+                reader.setSleepTimer(stopAtSentence: target)
+            }
+        } label: {
+            audioDockItem(
+                icon: reader.isSleepTimerActive ? "moon.fill" : "moon",
+                title: reader.isSleepTimerActive ? sleepLabel(now: Date()) : "Sleep",
+                subtitle: nil,
+                tint: reader.isSleepTimerActive ? Theme.accentText : Theme.textSecondary
+            )
+        }
+        .accessibilityLabel("Sleep timer")
+
+        audioDockItem(
+            icon: isBookmarked ? "bookmark.fill" : "bookmark",
+            title: "Mark",
+            subtitle: nil,
+            tint: isBookmarked ? Theme.accentText : Theme.textSecondary
+        )
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if reader.sentences.indices.contains(reader.currentIndex) {
+                toggleBookmark(reader.sentences[reader.currentIndex])
+            }
+        }
+        .onLongPressGesture(minimumDuration: 0.45) {
+            haptic()
+            if reader.sentences.indices.contains(reader.currentIndex) {
+                noteSentenceIndex = reader.currentIndex
+                noteDraft = highlightStore.highlight(
+                    documentID: documentID,
+                    sentenceIndex: reader.currentIndex,
+                    chapterIndex: isBookMode ? currentChapterIndex : nil
+                )?.note ?? ""
+                activeSheet = .highlightNote
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityLabel(isBookmarked ? "Remove bookmark" : "Bookmark sentence")
+        .accessibilityHint("Long press to add a note")
+        .accessibilityAction {
+            if reader.sentences.indices.contains(reader.currentIndex) {
+                toggleBookmark(reader.sentences[reader.currentIndex])
+            }
+        }
+
+        VStack(spacing: 3) {
+            AirPlayButton(accentColor: UIColor(airPlayActive ? Theme.accentColor : Theme.textSecondary))
+                .frame(width: 44, height: 21)
+            Text("AirPlay")
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(airPlayActive ? Theme.accentText : Theme.textSecondary)
+                .lineLimit(1)
+                .accessibilityHidden(true)
+        }
+        .frame(maxWidth: .infinity, minHeight: 44)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(airPlayActive ? "AirPlay, connected" : "AirPlay")
     }
 
     private func audioDockItem(icon: String?, title: String, subtitle: String?, tint: Color = Theme.textSecondary) -> some View {
-        VStack(spacing: 4) {
+        VStack(spacing: 3) {
             if let icon {
                 Image(systemName: icon)
-                    .font(.system(size: 16, weight: .regular))
-                    .frame(height: 19)
+                    .font(.system(size: 15, weight: .regular))
+                    .frame(height: 21)
                 Text(title)
                     .font(.caption2.weight(.medium))
                     .lineLimit(1)
+                    .minimumScaleFactor(0.8)
             } else {
                 Text(title)
                     .font(.subheadline.weight(.bold).monospacedDigit())
-                    .foregroundStyle(Theme.textPrimary)
-                    .frame(height: 19)
+                    .foregroundStyle(tint)
+                    .frame(height: 21)
                 Text(subtitle ?? "")
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(Theme.textSecondary)
@@ -770,68 +909,68 @@ struct LiveReaderView: View {
         .contentShape(Rectangle())
     }
 
-    private func audioScrubberTrack(count: Int, currentIndex: Int) -> some View {
-        let displayIndex = scrubPreviewIndex ?? currentIndex
-        let playedFrac = Double(displayIndex + 1) / Double(max(1, count))
-        let markIndices = Set(chapters.map(\.sentenceIndex)).union(bookmarkedIndices)
-        return GeometryReader { geo in
-            let width = max(1, geo.size.width)
-            let clamped = CGFloat(min(1, max(0, playedFrac)))
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(Theme.textSecondary.opacity(0.26))
-                    .frame(height: 2)
-                Capsule()
-                    .fill(Theme.textSecondary.opacity(0.75))
-                    .frame(width: max(2, width * clamped), height: 2)
-                ForEach(Array(markIndices), id: \.self) { idx in
-                    let frac = CGFloat(min(0.98, max(0.02, Double(idx) / Double(max(1, count - 1)))))
-                    Circle()
-                        .fill(bookmarkedIndices.contains(idx) ? Theme.accentColor : Theme.textSecondary.opacity(0.55))
-                        .frame(width: 4, height: 4)
-                        .offset(x: width * frac - 2)
-                }
-                Circle()
-                    .fill(Theme.textPrimary.opacity(0.92))
-                    .frame(width: 8, height: 8)
-                    .offset(x: max(0, min(width - 8, width * clamped - 4)))
-            }
-            .frame(maxHeight: .infinity)
-        }
-        .allowsHitTesting(false)
-    }
-
-    private func liveSentenceWaveform(count: Int, currentIndex: Int, generatedCount: Int) -> some View {
+    private func unifiedWaveformScrubber(count: Int, currentIndex: Int, generatedCount: Int) -> some View {
         let barCount = 44
         let displayIndex = scrubPreviewIndex ?? currentIndex
         let playedFrac = Double(displayIndex + 1) / Double(max(1, count))
         let generatedFrac = Double(generatedCount) / Double(max(1, count))
+        let chapterMarks = Set(chapters.map(\.sentenceIndex))
+        let bmMarks = bookmarkedIndices
+
         return GeometryReader { geo in
             let width = max(1, geo.size.width)
-            HStack(alignment: .center, spacing: 2.5) {
-                ForEach(0..<barCount, id: \.self) { idx in
-                    let barFrac = (Double(idx) + 0.5) / Double(barCount)
-                    let sampled = reader.waveformAmplitudes
-                    let amp: Double = {
-                        if sampled.indices.contains(idx) { return Double(sampled[idx]) }
-                        let sIdx = min(count - 1, Int(barFrac * Double(count)))
-                        if reader.sentences.indices.contains(sIdx) {
-                            let wave = abs(sin(Double(idx) * 0.72 + Double(sIdx % 7) * 0.4))
-                            let env = 0.42 + 0.58 * sin(barFrac * .pi)
-                            return min(1.0, max(0.18, (0.28 + 0.72 * wave) * env))
-                        }
-                        return 0.28
-                    }()
-                    let isPlayed = barFrac <= playedFrac
-                    let fill: Color = isPlayed
-                        ? Color(red: 0.98, green: 0.68, blue: 0.14)
-                        : (barFrac <= generatedFrac ? Theme.textSecondary.opacity(0.45) : Theme.textSecondary.opacity(0.24))
-                    Capsule()
-                        .fill(fill)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: max(6, CGFloat(amp) * 44))
-                        .shadow(color: isPlayed ? Theme.accentColor.opacity(0.62) : Color.clear, radius: 5, x: 0, y: 0)
+            let playheadX = max(1.5, min(width - 1.5, width * CGFloat(min(1, max(0, playedFrac)))))
+            ZStack(alignment: .leading) {
+                HStack(alignment: .center, spacing: 2.5) {
+                    ForEach(0..<barCount, id: \.self) { idx in
+                        let barFrac = (Double(idx) + 0.5) / Double(barCount)
+                        let sampled = reader.waveformAmplitudes
+                        let amp: Double = {
+                            if sampled.indices.contains(idx) { return Double(sampled[idx]) }
+                            let sIdx = min(count - 1, Int(barFrac * Double(count)))
+                            if reader.sentences.indices.contains(sIdx) {
+                                let wave = abs(sin(Double(idx) * 0.72 + Double(sIdx % 7) * 0.4))
+                                let env = 0.42 + 0.58 * sin(barFrac * .pi)
+                                return min(1.0, max(0.18, (0.28 + 0.72 * wave) * env))
+                            }
+                            return 0.28
+                        }()
+                        let isPlayed = barFrac <= playedFrac
+                        let fill: Color = isPlayed
+                            ? Color(red: 0.98, green: 0.68, blue: 0.14)
+                            : (barFrac <= generatedFrac ? Theme.textSecondary.opacity(0.46) : Theme.textSecondary.opacity(0.22))
+                        Capsule()
+                            .fill(fill)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: max(6, CGFloat(amp) * 42))
+                    }
                 }
+                .frame(maxHeight: .infinity)
+
+                // Chapter ticks and bookmark dots along the bottom edge
+                ForEach(Array(chapterMarks.union(bmMarks)), id: \.self) { idx in
+                    let frac = CGFloat(min(0.98, max(0.02, Double(idx) / Double(max(1, count - 1)))))
+                    let isBookmark = bmMarks.contains(idx)
+                    Group {
+                        if isBookmark {
+                            Circle()
+                                .fill(Theme.accentColor)
+                                .frame(width: 6, height: 6)
+                        } else {
+                            RoundedRectangle(cornerRadius: 1)
+                                .fill(Theme.textPrimary.opacity(0.45))
+                                .frame(width: 2, height: 7)
+                        }
+                    }
+                    .offset(x: width * frac - (isBookmark ? 3 : 1), y: 21)
+                }
+
+                // Crisp vertical playhead
+                Capsule()
+                    .fill(isSepia ? sepiaText : Theme.textPrimary)
+                    .frame(width: 3, height: 48)
+                    .shadow(color: .black.opacity(0.35), radius: 2, x: 0, y: 0)
+                    .offset(x: playheadX - 1.5)
             }
             .frame(maxHeight: .infinity)
             .contentShape(Rectangle())
@@ -854,21 +993,103 @@ struct LiveReaderView: View {
                         let frac = max(0, min(1, Double(value.location.x / width)))
                         let fallback = min(count - 1, max(0, Int((frac * Double(count - 1)).rounded())))
                         let target = scrubPreviewIndex ?? fallback
+                        if target != reader.currentIndex {
+                            recordSnapBack(fromSentence: reader.currentIndex, elapsed: reader.elapsedDuration)
+                        }
                         reader.seek(toSentence: target)
                         scrubPreviewIndex = nil
                     }
             )
         }
-        .frame(height: 44)
+        .frame(height: 50)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Sentence progress scrubber")
         .accessibilityValue("Sentence \(currentIndex + 1) of \(count)")
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment: reader.skip(bySeconds: 15)
+            case .decrement: reader.skip(bySeconds: -15)
+            @unknown default: break
+            }
+        }
+    }
+
+    private func recordSnapBack(fromSentence index: Int, elapsed: Double) {
+        snapBackTarget = (sentenceIndex: index, elapsedSeconds: elapsed)
+        snapBackTask?.cancel()
+        snapBackTask = Task {
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                    snapBackTarget = nil
+                }
+            }
+        }
     }
 
     private var bottomControls: some View {
-        VStack(spacing: 8) {
+        let fadeBase: Color = isSepia ? Theme.sepiaBackground : Theme.backgroundColor
+        return VStack(spacing: 8) {
             if let error = reader.errorMessage, chromeVisible {
                 ErrorBanner(message: error)
+            }
+            if let toast = bookmarkUndoToast {
+                HStack(spacing: 10) {
+                    Image(systemName: toast.wasAdded ? "bookmark.fill" : "bookmark.slash")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.accentText)
+                    Text(toast.message)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button("Undo") {
+                        bookmarkUndoTask?.cancel()
+                        bookmarkUndoTask = nil
+                        _ = bookmarkStore.toggle(
+                            documentID: documentID,
+                            sentenceIndex: toast.sentenceIndex,
+                            snippet: toast.snippet,
+                            chapterIndex: toast.chapterIndex
+                        )
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                            bookmarkUndoToast = nil
+                        }
+                    }
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(Theme.accentText)
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(Theme.surfaceColor, in: Capsule())
+                .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
+                .shadow(color: .black.opacity(0.24), radius: 10, y: 4)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+            if let snap = snapBackTarget {
+                Button {
+                    haptic()
+                    snapBackTask?.cancel()
+                    snapBackTask = nil
+                    snapBackTarget = nil
+                    followPlayback = true
+                    reader.seek(toSentence: snap.sentenceIndex, autoplay: reader.isPlaying)
+                    scrollRequest = snap.sentenceIndex
+                } label: {
+                    Label("Back to \(PocketFormatters.time(snap.elapsedSeconds))", systemImage: "arrow.uturn.backward")
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(Theme.accentText)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Theme.surfaceColor, in: Capsule())
+                        .overlay(Capsule().strokeBorder(Theme.accentColor.opacity(0.6), lineWidth: 1))
+                        .shadow(color: .black.opacity(0.26), radius: 10, y: 4)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Jump back to \(PocketFormatters.time(snap.elapsedSeconds))")
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
             if let offlineNotice, chromeVisible {
                 HStack(spacing: 8) {
@@ -896,6 +1117,28 @@ struct LiveReaderView: View {
                 .floatingGlass(isCapsule: false)
             }
             if !isAudioDisplayMode {
+                if !followPlayback {
+                    Button {
+                        haptic()
+                        followPlayback = true
+                        scrollRequest = reader.currentIndex
+                    } label: {
+                        let destLabel = isBookMode
+                            ? "Jump to playing · Ch \(currentChapterIndex + 1)"
+                            : "Jump to playing"
+                        Label(destLabel, systemImage: "arrow.down")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.accentText)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(Theme.surfaceColor, in: Capsule())
+                            .overlay(Capsule().strokeBorder(Theme.accentColor.opacity(0.65), lineWidth: 1))
+                            .shadow(color: .black.opacity(0.28), radius: 10, y: 4)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Return to playing sentence")
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
                 if showHint && !hintSeen && chromeVisible { hintPill }
                 if showSearch && chromeVisible { searchBar }
                 dock
@@ -906,9 +1149,27 @@ struct LiveReaderView: View {
         }
         .frame(maxWidth: .infinity)
         .padding(.horizontal, 14)
-        .padding(.bottom, 8)
-        .animation(reduceMotion ? nil : .spring(duration: 0.35), value: followPlayback)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: showHint)
+        .padding(.top, isAudioDisplayMode ? 0 : 28)
+        .padding(.bottom, isAudioDisplayMode ? 148 : 8)
+        .background {
+            if !isAudioDisplayMode && (chromeVisible || !followPlayback || snapBackTarget != nil || bookmarkUndoToast != nil) {
+                LinearGradient(
+                    stops: [
+                        .init(color: fadeBase.opacity(0), location: 0),
+                        .init(color: fadeBase.opacity(0.88), location: 0.36),
+                        .init(color: fadeBase, location: 0.68),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .ignoresSafeArea(edges: .bottom)
+                .allowsHitTesting(false)
+            }
+        }
+        .animation(reduceMotion ? nil : .spring(duration: 0.32), value: followPlayback)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: showHint)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: bookmarkUndoToast?.message)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: snapBackTarget?.sentenceIndex)
     }
 
     // `Group` gives the if-without-else a single view to attach the
@@ -1336,33 +1597,24 @@ struct LiveReaderView: View {
     private var header: some View {
         let isBookmarked = bookmarkedIndices.contains(reader.currentIndex)
         return VStack(spacing: 0) {
-            ZStack {
+            HStack(alignment: .center, spacing: 6) {
+                PaperChromeButton(
+                    systemImage: isAudioDisplayMode ? "chevron.down" : "chevron.left",
+                    label: "Minimise reader",
+                    isBare: true
+                ) {
+                    dismiss()
+                }
+                .frame(minWidth: isAudioDisplayMode ? 44 : 70, alignment: .leading)
+
+                Spacer(minLength: 4)
+
                 readerModeToggle
-                    .frame(maxWidth: .infinity, alignment: .center)
+                    .layoutPriority(1)
 
-                HStack(alignment: .center, spacing: 4) {
-                    PaperChromeButton(
-                        systemImage: isAudioDisplayMode ? "chevron.down" : "chevron.left",
-                        label: "Minimise reader",
-                        isBare: true
-                    ) {
-                        dismiss()
-                    }
+                Spacer(minLength: 4)
 
-                    Spacer(minLength: 4)
-
-                    if !followPlayback && !isAudioDisplayMode {
-                        PaperChromeButton(
-                            systemImage: "arrow.up.to.line",
-                            label: "Return to playing sentence",
-                            isBare: true
-                        ) {
-                            haptic()
-                            followPlayback = true
-                            scrollRequest = reader.currentIndex
-                        }
-                    }
-
+                HStack(alignment: .center, spacing: 2) {
                     if !isAudioDisplayMode {
                         Button {
                             haptic()
@@ -1371,23 +1623,11 @@ struct LiveReaderView: View {
                             Text("Aa")
                                 .font(.system(size: 19, weight: .regular, design: .serif))
                                 .foregroundStyle(isSepia ? sepiaText : Theme.textPrimary)
-                                .frame(width: 38, height: Theme.minTouchTarget)
+                                .frame(width: 36, height: Theme.minTouchTarget)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(PressableButtonStyle())
                         .accessibilityLabel("Appearance")
-
-                        PaperChromeButton(
-                            systemImage: isBookmarked ? "bookmark.fill" : "bookmark",
-                            label: isBookmarked ? "Remove bookmark" : "Bookmark sentence",
-                            isBare: true,
-                            tint: isBookmarked ? Theme.accentText : (isSepia ? sepiaText : Theme.textPrimary)
-                        ) {
-                            haptic()
-                            if reader.sentences.indices.contains(reader.currentIndex) {
-                                toggleBookmark(reader.sentences[reader.currentIndex])
-                            }
-                        }
                     }
 
                     Menu {
@@ -1523,6 +1763,7 @@ struct LiveReaderView: View {
                     }
                     .accessibilityLabel("Reader options")
                 }
+                .frame(minWidth: isAudioDisplayMode ? 44 : 70, alignment: .trailing)
             }
             .padding(.horizontal, 12)
             .padding(.top, 4)
@@ -1532,15 +1773,24 @@ struct LiveReaderView: View {
                 Divider().overlay(Theme.hairline)
                 if reader.isBuffering || reader.errorMessage != nil || !appState.engine.isReady {
                     HStack(spacing: 6) {
-                        if reader.isBuffering { ProgressView().controlSize(.mini) }
+                        if reader.isBuffering {
+                            ProgressView().controlSize(.mini)
+                        } else if reader.errorMessage == nil && !appState.engine.isReady {
+                            Circle()
+                                .fill(Theme.accentColor)
+                                .frame(width: 6, height: 6)
+                        }
                         Text(statusLine)
-                            .font(.caption2)
+                            .font(.caption2.weight(.medium))
                             .foregroundStyle(reader.errorMessage != nil ? Theme.accentText : Theme.textSecondary)
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
-                    .padding(.vertical, 5)
-                    .padding(.horizontal, 16)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(Theme.surfaceColor.opacity(0.92), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.6))
+                    .padding(.vertical, 6)
                 }
             }
         }
@@ -1693,7 +1943,7 @@ struct LiveReaderView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, max(26, pageMargin))
                 .padding(.vertical, 12)
-                .padding(.bottom, 120)
+                .padding(.bottom, compactDock ? 128 : 176)
             }
             .simultaneousGesture(
                 DragGesture(minimumDistance: 14).onChanged { _ in
@@ -1961,12 +2211,36 @@ struct LiveReaderView: View {
 
     private func toggleBookmark(_ sentence: LiveReaderPlayer.Sentence) {
         haptic()
+        let chIdx: Int? = isBookMode ? currentChapterIndex : nil
         let added = bookmarkStore.toggle(
             documentID: documentID,
             sentenceIndex: sentence.id,
             snippet: sentence.text,
-            chapterIndex: isBookMode ? currentChapterIndex : nil
+            chapterIndex: chIdx
         )
+        let timeStr = PocketFormatters.time(reader.elapsedDuration)
+        let msg = added
+            ? (isBookMode ? "Saved Ch \(currentChapterIndex + 1) · \(timeStr)" : "Bookmarked · \(timeStr)")
+            : "Bookmark removed"
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+            bookmarkUndoToast = (
+                message: msg,
+                sentenceIndex: sentence.id,
+                snippet: sentence.text,
+                chapterIndex: chIdx,
+                wasAdded: added
+            )
+        }
+        bookmarkUndoTask?.cancel()
+        bookmarkUndoTask = Task {
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                    bookmarkUndoToast = nil
+                }
+            }
+        }
         AccessibilityAnnouncer.announce(
             added ? "Bookmarked sentence \(sentence.id + 1)"
                   : "Bookmark removed from sentence \(sentence.id + 1)")
@@ -2138,127 +2412,156 @@ struct LiveReaderView: View {
 
     private var dock: some View {
         let played = min(1, max(0, reader.playedFraction))
-        return HStack(spacing: 0) {
-            Button {
-                haptic()
-                contentsTab = .contents
-                activeSheet = .contents
-            } label: {
-                Image(systemName: "list.bullet")
-                    .font(.system(size: 17, weight: .medium))
-                    .foregroundStyle(Theme.textSecondary)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Circle())
+        let shape = RoundedRectangle(cornerRadius: compactDock ? 999 : 24, style: .continuous)
+        return VStack(spacing: 0) {
+            if !compactDock {
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Rectangle().fill(Theme.elevatedColor.opacity(0.65))
+                        Rectangle()
+                            .fill(Theme.accentColor)
+                            .frame(width: max(0, geo.size.width * played))
+                    }
+                }
+                .frame(height: 2.5)
+                .allowsHitTesting(false)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Contents and bookmarks")
 
-            Spacer(minLength: 4)
-
-            HStack(spacing: 20) {
-                Button { haptic(); reader.skip(bySeconds: -15) } label: {
-                    Image(systemName: "gobackward.15")
-                        .font(.system(size: 22, weight: .regular))
+            HStack(spacing: 0) {
+                Button {
+                    haptic()
+                    contentsTab = .contents
+                    activeSheet = .contents
+                } label: {
+                    Image(systemName: "list.bullet")
+                        .font(.system(size: 17, weight: .medium))
                         .foregroundStyle(Theme.textSecondary)
                         .frame(width: 44, height: 44)
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Back 15 seconds")
+                .accessibilityLabel("Contents and bookmarks")
 
-                Button { haptic(); reader.togglePlayPause() } label: {
-                    ZStack {
-                        Circle()
-                            .fill(
-                                LinearGradient(
-                                    colors: [
-                                        Color(red: 0.96, green: 0.68, blue: 0.18),
-                                        Color(red: 0.90, green: 0.56, blue: 0.10)
-                                    ],
-                                    startPoint: .top,
-                                    endPoint: .bottom
+                Spacer(minLength: 4)
+
+                HStack(spacing: 20) {
+                    Button { haptic(); reader.skip(bySeconds: -15) } label: {
+                        Image(systemName: "gobackward.15")
+                            .font(.system(size: 22, weight: .regular))
+                            .foregroundStyle(Theme.textSecondary)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Back 15 seconds")
+
+                    Button { haptic(); reader.togglePlayPause() } label: {
+                        ZStack {
+                            Circle()
+                                .fill(
+                                    LinearGradient(
+                                        colors: [
+                                            Color(red: 0.96, green: 0.68, blue: 0.18),
+                                            Color(red: 0.90, green: 0.56, blue: 0.10)
+                                        ],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
                                 )
-                            )
-                            .frame(width: 54, height: 54)
-                            .shadow(color: Color(red: 0.92, green: 0.58, blue: 0.10).opacity(0.38), radius: 12, x: 0, y: 4)
-                        if reader.isBuffering {
-                            ProgressView().tint(Color.white)
-                        } else {
-                            Image(systemName: reader.isPlaying ? "pause.fill" : "play.fill")
-                                .font(.system(size: 20, weight: .bold))
-                                .foregroundStyle(Color.white)
-                                .offset(x: reader.isPlaying ? 0 : 1.5)
+                                .frame(width: compactDock ? 50 : 48, height: compactDock ? 50 : 48)
+                                .shadow(color: Color(red: 0.92, green: 0.58, blue: 0.10).opacity(0.38), radius: 12, x: 0, y: 4)
+                            if reader.isBuffering {
+                                ProgressView().tint(Color.white)
+                            } else {
+                                Image(systemName: reader.isPlaying ? "pause.fill" : "play.fill")
+                                    .font(.system(size: 18, weight: .bold))
+                                    .foregroundStyle(Color.white)
+                                    .offset(x: reader.isPlaying ? 0 : 1.5)
+                            }
                         }
-                    }
-                    .contentShape(Circle())
-                }
-                .buttonStyle(PressableButtonStyle())
-                .accessibilityLabel(reader.isPlaying ? "Pause" : "Play")
-                .accessibilityHint("Magic tap also toggles playback")
-                .accessibilityAction(named: Text("Next sentence")) { reader.next() }
-                .accessibilityAction(named: Text("Previous sentence")) { reader.previous() }
-                .accessibilityAction(named: Text("Bookmark current sentence")) {
-                    if reader.sentences.indices.contains(reader.currentIndex) {
-                        toggleBookmark(reader.sentences[reader.currentIndex])
-                    }
-                }
-
-                Button { haptic(); reader.skip(bySeconds: 15) } label: {
-                    Image(systemName: "goforward.15")
-                        .font(.system(size: 22, weight: .regular))
-                        .foregroundStyle(Theme.textSecondary)
-                        .frame(width: 44, height: 44)
                         .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Forward 15 seconds")
-            }
-
-            Spacer(minLength: 4)
-
-            Menu {
-                ForEach(rates, id: \.self) { rate in
-                    Button {
-                        reader.playbackRate = rate
-                        if let bookClipID {
-                            appState.libraryStore.setPreferredRate(clipID: bookClipID, rate: rate)
-                        }
-                    } label: {
-                        if reader.playbackRate == rate {
-                            Label(PocketFormatters.speed(rate), systemImage: "checkmark")
-                        } else {
-                            Text(PocketFormatters.speed(rate))
+                    }
+                    .buttonStyle(PressableButtonStyle())
+                    .accessibilityLabel(reader.isPlaying ? "Pause" : "Play")
+                    .accessibilityHint("Magic tap also toggles playback")
+                    .accessibilityAction(named: Text("Next sentence")) { reader.next() }
+                    .accessibilityAction(named: Text("Previous sentence")) { reader.previous() }
+                    .accessibilityAction(named: Text("Bookmark current sentence")) {
+                        if reader.sentences.indices.contains(reader.currentIndex) {
+                            toggleBookmark(reader.sentences[reader.currentIndex])
                         }
                     }
+
+                    Button { haptic(); reader.skip(bySeconds: 15) } label: {
+                        Image(systemName: "goforward.15")
+                            .font(.system(size: 22, weight: .regular))
+                            .foregroundStyle(Theme.textSecondary)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Forward 15 seconds")
                 }
-            } label: {
-                Text(PocketFormatters.speed(reader.playbackRate))
-                    .font(.caption.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(Theme.textPrimary)
-                    .padding(.horizontal, 12)
-                    .frame(minHeight: 32)
-                    .background(Theme.elevatedColor.opacity(0.95), in: Capsule())
+
+                Spacer(minLength: 4)
+
+                Menu {
+                    ForEach(rates, id: \.self) { rate in
+                        Button {
+                            reader.playbackRate = rate
+                            if let bookClipID {
+                                appState.libraryStore.setPreferredRate(clipID: bookClipID, rate: rate)
+                            }
+                        } label: {
+                            if reader.playbackRate == rate {
+                                Label(PocketFormatters.speed(rate), systemImage: "checkmark")
+                            } else {
+                                Text(PocketFormatters.speed(rate))
+                            }
+                        }
+                    }
+                } label: {
+                    Text(PocketFormatters.speed(reader.playbackRate))
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(abs(reader.playbackRate - 1.0) > 0.01 ? Theme.accentText : Theme.textPrimary)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 32)
+                        .background(Theme.elevatedColor.opacity(0.95), in: Capsule())
+                }
+                .accessibilityLabel("Playback speed, applies immediately")
+                .accessibilityValue(PocketFormatters.speed(reader.playbackRate))
             }
-            .accessibilityLabel("Playback speed, applies immediately")
-            .accessibilityValue(PocketFormatters.speed(reader.playbackRate))
+            .padding(.horizontal, 14)
+            .frame(height: compactDock ? 68 : 62)
+
+            if !compactDock {
+                Divider().overlay(Theme.hairline)
+                HStack(spacing: 0) {
+                    sharedUtilityItems
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+            }
         }
-        .padding(.horizontal, 14)
-        .frame(maxWidth: .infinity)
-        .frame(height: 74)
-        .floatingGlass(isCapsule: true)
+        .clipShape(shape)
+        .background(Theme.surfaceColor.opacity(0.96), in: shape)
+        .overlay(shape.strokeBorder(Theme.hairline, lineWidth: 0.75))
+        .shadow(color: .black.opacity(effectiveColorScheme == .dark ? 0.36 : 0.14), radius: 18, x: 0, y: 8)
         .overlay(alignment: .bottom) {
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Color.clear)
-                    Capsule()
-                        .fill(Theme.textSecondary.opacity(0.45))
-                        .frame(width: max(0, geo.size.width * played), height: 2.5)
+            if compactDock {
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.clear)
+                        Capsule()
+                            .fill(Theme.accentColor.opacity(0.75))
+                            .frame(width: max(0, geo.size.width * played), height: 2.5)
+                    }
                 }
+                .frame(height: 2.5)
+                .padding(.horizontal, 34)
+                .padding(.bottom, 1)
+                .allowsHitTesting(false)
             }
-            .frame(height: 2.5)
-            .padding(.horizontal, 34)
-            .padding(.bottom, 1)
-            .allowsHitTesting(false)
         }
         .padding(.horizontal, 4)
         .accessibilityElement(children: .contain)
@@ -3149,6 +3452,9 @@ struct LiveReaderView: View {
                         Toggle("Dim played sentences", isOn: $appearance.dimPlayedSentences)
                             .tint(Theme.accentColor)
                             .accessibilityHint("Played sentences appear fainter than upcoming ones")
+                        Toggle("Compact single-row dock", isOn: $compactDock)
+                            .tint(Theme.accentColor)
+                            .accessibilityHint("Hides the Voice, Sleep, Bookmark, and AirPlay row in Page mode")
                         VStack(alignment: .leading, spacing: 6) {
                             Text("Page texture")
                                 .font(.caption.weight(.semibold))
@@ -3183,6 +3489,165 @@ struct LiveReaderView: View {
             }
         }
         .preferredColorScheme(appearance.theme.forcedColorScheme)
+    }
+
+    // MARK: - Quick Voice Picker Sheet
+
+    private var quickVoiceSheet: some View {
+        let voices = appState.voiceStore.allVoices
+        let selectedVoice = settings.voice
+        return NavigationStack {
+            ZStack {
+                AppBackground()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        if bookClipID != nil {
+                            PaperSheetSection {
+                                Toggle("Remember for this book", isOn: $quickVoiceRememberForBook)
+                                    .tint(Theme.accentColor)
+                            }
+                        }
+
+                        if reader.isOfflinePlayback {
+                            PaperSheetSection {
+                                Label(
+                                    "Switching voices changes to live speech for instant playback.",
+                                    systemImage: "waveform"
+                                )
+                                .font(.caption)
+                                .foregroundStyle(Theme.accentText)
+                            }
+                        }
+
+                        PaperSheetSection(title: "Voices") {
+                            VStack(spacing: 0) {
+                                ForEach(Array(voices.enumerated()), id: \.element.id) { idx, voice in
+                                    if idx > 0 { Divider().overlay(Theme.hairline) }
+                                    quickVoiceRow(voice: voice, isSelected: voice.name == selectedVoice.name && voice.isCloned == selectedVoice.isCloned)
+                                }
+                            }
+                        }
+
+                        Button {
+                            stopQuickVoicePreview()
+                            settingsTab = .narrator
+                            activeSheet = .settings
+                        } label: {
+                            Label("More voice & pacing settings…", systemImage: "slider.horizontal.3")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Theme.accentText)
+                                .frame(maxWidth: .infinity, minHeight: Theme.minTouchTarget)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(Theme.screenMargin)
+                }
+                .scrollContentBackground(.hidden)
+            }
+            .navigationTitle("Voice")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { activeSheet = nil }
+                }
+            }
+        }
+        .preferredColorScheme(appearance.theme.forcedColorScheme)
+        .onDisappear { stopQuickVoicePreview() }
+    }
+
+    private func quickVoiceRow(voice: VoiceProfile, isSelected: Bool) -> some View {
+        let previewURL = PresetVoices.bundledPreviewURL(for: voice)
+        let isPreviewing = previewingVoiceID == voice.id
+        return HStack(spacing: 12) {
+            Button {
+                haptic()
+                stopQuickVoicePreview()
+                var updated = settings
+                updated.voice = voice
+                if let bookClipID, quickVoiceRememberForBook {
+                    appState.libraryStore.setPreferredVoice(clipID: bookClipID, voice: voice)
+                } else {
+                    appState.select(voice)
+                }
+                applyReaderSettings(updated)
+                activeSheet = nil
+            } label: {
+                HStack(spacing: 12) {
+                    VoiceAvatar(name: voice.name, size: 34, isCloned: voice.isCloned)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(voice.name)
+                            .font(.subheadline.weight(isSelected ? .bold : .semibold))
+                            .foregroundStyle(isSelected ? Theme.accentText : Theme.textPrimary)
+                        Text(voice.toneDescription)
+                            .font(.caption)
+                            .foregroundStyle(Theme.textSecondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    if isSelected {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(Theme.accentText)
+                    }
+                }
+                .contentShape(Rectangle())
+                .padding(.vertical, 8)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(voice.name), \(voice.toneDescription)\(isSelected ? ", selected" : "")")
+
+            if let previewURL {
+                Button {
+                    haptic()
+                    toggleQuickVoicePreview(voiceID: voice.id, url: previewURL)
+                } label: {
+                    Image(systemName: isPreviewing ? "stop.fill" : "play.fill")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(isPreviewing ? Theme.onAccent : Theme.accentText)
+                        .frame(width: 32, height: 32)
+                        .background(isPreviewing ? Theme.accentColor : Theme.accentColor.opacity(0.14), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isPreviewing ? "Stop preview of \(voice.name)" : "Preview \(voice.name)")
+            }
+        }
+    }
+
+    private func toggleQuickVoicePreview(voiceID: UUID, url: URL) {
+        if previewingVoiceID == voiceID {
+            stopQuickVoicePreview()
+            return
+        }
+        stopQuickVoicePreview()
+        if reader.isPlaying && !wasPlayingBeforeVoicePreview {
+            wasPlayingBeforeVoicePreview = true
+            reader.pause()
+        }
+        do {
+            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio)
+            try AVAudioSession.sharedInstance().setActive(true)
+            let player = try AVAudioPlayer(contentsOf: url)
+            player.play()
+            quickVoicePreviewPlayer = player
+            previewingVoiceID = voiceID
+            let duration = max(0.5, player.duration)
+            Task {
+                try? await Task.sleep(nanoseconds: UInt64((duration + 0.15) * 1_000_000_000))
+                await MainActor.run {
+                    if self.previewingVoiceID == voiceID {
+                        self.stopQuickVoicePreview()
+                    }
+                }
+            }
+        } catch {
+            stopQuickVoicePreview()
+        }
+    }
+
+    private func stopQuickVoicePreview() {
+        quickVoicePreviewPlayer?.stop()
+        quickVoicePreviewPlayer = nil
+        previewingVoiceID = nil
     }
 
     private var highlightNoteSheet: some View {
