@@ -1082,6 +1082,7 @@ struct CloneView: View {
     }
 
     private func toggleWindowPreview() async {
+        guard !recorder.isRecording else { return }
         if isPreviewPlaying {
             appState.player.stop()
             return
@@ -1116,6 +1117,7 @@ struct CloneView: View {
     }
 
     private func previewCreatedVoice(_ voice: VoiceProfile) async {
+        guard !recorder.isRecording else { return }
         if appState.player.isPlaying && appState.player.playingKey == Self.testPreviewKey {
             appState.player.stop()
             return
@@ -1144,6 +1146,9 @@ struct CloneView: View {
                 replaceSample(url: result.url, duration: result.duration, name: "Recorded sample", isImported: false)
             }
         } else {
+            if appState.liveReader.isPlaying {
+                appState.liveReader.pause()
+            }
             if appState.player.playingKey == Self.previewKey || appState.player.isPlaying {
                 appState.player.stop()
             }

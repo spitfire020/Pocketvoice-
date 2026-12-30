@@ -525,6 +525,18 @@ extension TTSEngine {
                 lastVoiceIndex = voiceIndex
                 justPaused = false
 
+                if !Self.isSpeakableParagraph(segmentText) {
+                    justPaused = true
+                    if let rate = targetSampleRate {
+                        try await writeSilence(seconds: 0.35, sampleRate: rate)
+                    } else {
+                        pendingPauseSeconds.append(0.35)
+                    }
+                    done += 1
+                    progress(done, speechCount)
+                    continue
+                }
+
                 let voice = voices[min(voiceIndex, voices.count - 1)]
                 let synthesis = try await synthesizeLong(
                     text: segmentText,

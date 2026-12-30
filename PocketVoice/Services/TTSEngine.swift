@@ -115,6 +115,7 @@ final class TTSEngine {
     }
 
     @ObservationIgnored var pronunciationTransform: ((String) -> String)?
+    @ObservationIgnored var voicePronunciationTransform: ((String, VoiceProfile?) -> String)?
     private(set) var modelState: ModelState = .notPrepared
     /// Model download progress (0...1) while preparing; nil when unknown or not downloading.
     private(set) var downloadProgress: Double?
@@ -213,7 +214,9 @@ final class TTSEngine {
             prepareTask.cancel()
             await prepareTask.value
         }
+        activeBackgroundCancel?.cancel()
         await inferenceTail?.value
+        await awaitPendingStreamCleanup(maxWaitSeconds: 2.0)
         guard generation == switchGeneration else { return }
         manager = nil
         downloadProgress = nil
@@ -233,7 +236,9 @@ final class TTSEngine {
             prepareTask.cancel()
             await prepareTask.value
         }
+        activeBackgroundCancel?.cancel()
         await inferenceTail?.value
+        await awaitPendingStreamCleanup(maxWaitSeconds: 2.0)
         guard generation == switchGeneration else { return }
         manager = nil
         downloadProgress = nil
@@ -281,7 +286,9 @@ final class TTSEngine {
             prepareTask.cancel()
             await prepareTask.value
         }
+        activeBackgroundCancel?.cancel()
         await inferenceTail?.value
+        await awaitPendingStreamCleanup(maxWaitSeconds: 2.0)
         guard generation == switchGeneration else { return }
         manager = nil
         downloadProgress = nil
@@ -698,21 +705,26 @@ final class TTSEngine {
         return legacy
     }
 
-    private func prepareSpokenText(_ raw: String, normalize: Bool) -> String {
+    private func prepareSpokenText(_ raw: String, normalize: Bool, voice: VoiceProfile? = nil) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
         let shouldNormalize = normalize && language == .english
         let base = shouldNormalize ? SpeechTextNormalizer.normalize(trimmed) : trimmed
-        return (pronunciationTransform?(base) ?? base)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let transformed: String
+        if let voicePronunciationTransform {
+            transformed = voicePronunciationTransform(base, voice)
+        } else {
+            transformed = pronunciationTransform?(base) ?? base
+        }
+        return transformed.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    func preparedTextHash(for raw: String, normalize: Bool = true) -> String {
-        GenerationStorage.textHash(prepareSpokenText(raw, normalize: normalize))
+    func preparedTextHash(for raw: String, normalize: Bool = true, voice: VoiceProfile? = nil) -> String {
+        GenerationStorage.textHash(prepareSpokenText(raw, normalize: normalize, voice: voice))
     }
 
-    func preparedCheckpointInfo(for raw: String, normalize: Bool = true) -> (textHash: String, chunkTotal: Int) {
-        let trimmed = prepareSpokenText(raw, normalize: normalize)
+    func preparedCheckpointInfo(for raw: String, normalize: Bool = true, voice: VoiceProfile? = nil) -> (textHash: String, chunkTotal: Int) {
+        let trimmed = prepareSpokenText(raw, normalize: normalize, voice: voice)
         let split = SpeechTextNormalizer.paragraphs(from: trimmed)
         let count = max(1, split.isEmpty ? 1 : split.count)
         return (GenerationStorage.textHash(trimmed), count)
@@ -741,18 +753,34 @@ final class TTSEngine {
     }
 
     /// Synthesizes short speech (e.g. voice previews) and returns WAV data (24 kHz mono).
-    func synthesize(text: String, voice: VoiceProfile, normalizeText: Bool = true) async throws -> Data {
+    func synthesize(
+        text: String,
+        voice: VoiceProfile,
+        normalizeText: Bool = true,
+        expressivenessOverride: Expressiveness? = nil
+    ) async throws -> Data {
         try await withInferenceGate {
-            try await self.synthesizeLocked(text: text, voice: voice, normalizeText: normalizeText)
+            try await self.synthesizeLocked(
+                text: text,
+                voice: voice,
+                normalizeText: normalizeText,
+                expressivenessOverride: expressivenessOverride
+            )
         }
     }
 
-    private func synthesizeLocked(text: String, voice: VoiceProfile, normalizeText: Bool = true) async throws -> Data {
-        let trimmed = prepareSpokenText(text, normalize: normalizeText)
+    private func synthesizeLocked(
+        text: String,
+        voice: VoiceProfile,
+        normalizeText: Bool = true,
+        expressivenessOverride: Expressiveness? = nil
+    ) async throws -> Data {
+        let trimmed = prepareSpokenText(text, normalize: normalizeText, voice: voice)
         guard !trimmed.isEmpty else { throw EngineError.emptyText }
         let manager = try await requireManager()
         try Task.checkCancellation()
-        let temperature = Self.effectiveTemperature(for: expressiveness, language: language, isCloned: voice.isCloned)
+        let effectiveExp = expressivenessOverride ?? expressiveness
+        let temperature = Self.effectiveTemperature(for: effectiveExp, language: language, isCloned: voice.isCloned)
         activeOperations += 1
         idleUnloadTask?.cancel()
         defer {
@@ -789,7 +817,8 @@ final class TTSEngine {
         checkpointID: String? = nil,
         voiceProvider: (() -> VoiceProfile)? = nil,
         discardCheckpointOnSuccess: Bool = true,
-        isBackgroundJob: Bool = false
+        isBackgroundJob: Bool = false,
+        expressivenessOverride: Expressiveness? = nil
     ) async throws -> (url: URL, fromCache: Bool) {
         try await withInferenceGate(isBackgroundJob: isBackgroundJob) {
             try await self.synthesizeLongLocked(
@@ -798,7 +827,8 @@ final class TTSEngine {
                 onStreamStart: onStreamStart, onFrame: onFrame,
                 onParagraphTimings: onParagraphTimings,
                 checkpointID: checkpointID, voiceProvider: voiceProvider,
-                discardCheckpointOnSuccess: discardCheckpointOnSuccess)
+                discardCheckpointOnSuccess: discardCheckpointOnSuccess,
+                expressivenessOverride: expressivenessOverride)
         }
     }
 
@@ -813,14 +843,15 @@ final class TTSEngine {
         onParagraphTimings: (([ParagraphTiming]) -> Void)? = nil,
         checkpointID: String? = nil,
         voiceProvider: (() -> VoiceProfile)? = nil,
-        discardCheckpointOnSuccess: Bool = true
+        discardCheckpointOnSuccess: Bool = true,
+        expressivenessOverride: Expressiveness? = nil
     ) async throws -> (url: URL, fromCache: Bool) {
-        let trimmed = prepareSpokenText(text, normalize: normalizeText)
+        let initialVoice = voiceProvider?() ?? voice
+        let trimmed = prepareSpokenText(text, normalize: normalizeText, voice: initialVoice)
         guard !trimmed.isEmpty, Self.isSpeakableParagraph(trimmed) else { throw EngineError.emptyText }
         let requestedPrecision = precision
         let requestedLanguage = language
-        let requestedExpressiveness = expressiveness
-        let initialVoice = voiceProvider?() ?? voice
+        let requestedExpressiveness = expressivenessOverride ?? expressiveness
         let initialCacheURL = Self.synthesisCacheURL(
             text: trimmed,
             voice: initialVoice,
@@ -857,7 +888,7 @@ final class TTSEngine {
         try Task.checkCancellation()
         let activePrecision = precision
         let activeLanguage = language
-        let activeExpressiveness = expressiveness
+        let activeExpressiveness = expressivenessOverride ?? expressiveness
         let cacheURL = Self.synthesisCacheURL(
             text: trimmed,
             voice: initialVoice,

@@ -855,4 +855,94 @@ final class AuditImprovementsTests: XCTestCase {
         let withFM = store.missingOfflineChapters(for: book, skipFrontMatter: false)
         XCTAssertEqual(withFM.map(\.title), ["Copyright"])
     }
+
+    // MARK: - 16. Cross-subsystem conflict resolution
+
+    @MainActor
+    func testOpenSettingsAndImportCoordinatorDismissMutualPresentations() {
+        let appState = AppState()
+
+        appState.importCoordinator.request(.write)
+        XCTAssertNotNil(appState.importCoordinator.activeSheet)
+
+        appState.openSettings()
+        XCTAssertNil(appState.importCoordinator.activeSheet)
+
+        appState.importCoordinator.dismissAllPresentations()
+        appState.presentSettings = true
+        appState.importCoordinator.request(.addPicker)
+        XCTAssertFalse(appState.presentSettings)
+    }
+
+    @MainActor
+    func testDeleteClipAndDownloadCleanUpOfflineQueueAndLiveReader() throws {
+        let appState = AppState()
+        let clip = try XCTUnwrap(
+            appState.libraryStore.addOrFindText(
+                text: "Conflict test text for cleanup.",
+                voice: PresetVoices.defaultVoice,
+                sourceTitle: "Cleanup Test"
+            )?.clip
+        )
+        defer { appState.deleteClip(clip) }
+
+        XCTAssertTrue(appState.offlineQueue.enqueue(
+            clipID: clip.id,
+            chapterIndex: nil,
+            title: clip.displayTitle,
+            voice: PresetVoices.defaultVoice
+        ))
+        let settings = LiveReaderSettings(
+            voice: PresetVoices.defaultVoice,
+            secondVoice: PresetVoices.all[1],
+            controls: VoiceControls(),
+            expressiveness: .natural,
+            dialogue: false
+        )
+
+        appState.liveReaderClipID = clip.id
+        appState.presentLiveReader = true
+        appState.liveReader.configureOfflineSessionForTesting(text: clip.text, settings: settings)
+        appState.deleteClipDownload(clip)
+        XCTAssertFalse(appState.offlineQueue.hasActiveJob(forClipID: clip.id))
+        XCTAssertFalse(appState.presentLiveReader)
+
+        XCTAssertTrue(appState.offlineQueue.enqueue(
+            clipID: clip.id,
+            chapterIndex: nil,
+            title: clip.displayTitle,
+            voice: PresetVoices.defaultVoice
+        ))
+        appState.liveReaderClipID = clip.id
+        appState.presentLiveReader = true
+        appState.deleteClip(clip)
+        XCTAssertFalse(appState.offlineQueue.hasActiveJob(forClipID: clip.id))
+        XCTAssertNil(appState.liveReaderClipID)
+        XCTAssertFalse(appState.presentLiveReader)
+    }
+
+    @MainActor
+    func testVoicePronunciationTransformUsesTargetVoiceWithoutMutatingGlobalExpressiveness() {
+        let appState = AppState()
+        let originalVoice = appState.selectedVoice
+        let originalExp = appState.engine.expressiveness
+        let targetVoice = PresetVoices.all[1]
+        let originalTuning = appState.voiceStore.tuning(for: targetVoice)
+        defer {
+            appState.voiceStore.setTuning(originalTuning, for: targetVoice)
+            appState.select(originalVoice)
+            appState.engine.expressiveness = originalExp
+        }
+
+        appState.select(PresetVoices.all[0])
+        appState.engine.expressiveness = .steady
+        var updatedTuning = originalTuning
+        updatedTuning.pronunciations = [PronunciationEntry(word: "Pocket", spoken: "Pok-it")]
+        appState.voiceStore.setTuning(updatedTuning, for: targetVoice)
+
+        let targetInfo = appState.engine.preparedCheckpointInfo(for: "Pocket reader", voice: targetVoice)
+        let otherInfo = appState.engine.preparedCheckpointInfo(for: "Pocket reader", voice: PresetVoices.all[0])
+        XCTAssertNotEqual(targetInfo.textHash, otherInfo.textHash)
+        XCTAssertEqual(appState.engine.expressiveness, .steady)
+    }
 }

@@ -32,8 +32,18 @@ struct LibraryView: View {
     @State private var showSearchField = false
     @State private var clipToRename: LibraryClip?
     @State private var renameText = ""
-    @State private var clipToExport: LibraryClip?
-    @State private var audiobookToExport: (url: URL, title: String)?
+    private enum ActiveFileExport {
+        case clip(LibraryClip)
+        case audiobook(url: URL, title: String)
+    }
+
+    private enum ActiveLibrarySheet: String, Identifiable {
+        case offlineQueue
+        case collection
+        var id: String { rawValue }
+    }
+
+    @State private var activeFileExport: ActiveFileExport?
     @State private var exportingBookID: UUID?
     @State private var compressingBookID: UUID?
     @State private var regeneratingID: UUID?
@@ -44,7 +54,6 @@ struct LibraryView: View {
     @State private var clipToDelete: LibraryClip?
     @State private var selectedCollectionID: UUID?
     @State private var editingCollection: LibraryCollection?
-    @State private var showCollectionSheet = false
     @State private var collectionNameDraft = ""
     @State private var collectionIconDraft = "folder.fill"
     @State private var collectionDomainsDraft = ""
@@ -76,7 +85,7 @@ struct LibraryView: View {
         let note: String?
     }
     @State private var noticeMessage: String?
-    @State private var showOfflineQueueSheet = false
+    @State private var activeLibrarySheet: ActiveLibrarySheet?
     @AppStorage(OfflineGenerationQueue.skipFrontMatterDefaultsKey) private var skipFrontMatter = true
 
     private var visibleClips: [LibraryClip] {
@@ -210,7 +219,7 @@ struct LibraryView: View {
                     collectionDomainsDraft = ""
                     collectionVoiceKeyDraft = ""
                     collectionRateDraft = nil
-                    showCollectionSheet = true
+                    activeLibrarySheet = .collection
                 } label: {
                     Label("New collection…", systemImage: "folder.badge.plus")
                 }
@@ -287,7 +296,7 @@ struct LibraryView: View {
             }
             Divider()
             Button {
-                appState.presentSettings = true
+                appState.openSettings()
             } label: {
                 Label("Settings…", systemImage: "gearshape")
             }
@@ -348,7 +357,7 @@ struct LibraryView: View {
                             .accessibilityLabel(showSearchField ? "Close search" : "Search library")
                             libraryMenu
                             SettingsGearButton(isActive: appState.presentSettings) {
-                                appState.presentSettings = true
+                                appState.openSettings()
                             }
                         }
 
@@ -536,12 +545,18 @@ struct LibraryView: View {
             }
             .navigationTitle("Library")
             .toolbar(.hidden, for: .navigationBar)
-            .sheet(isPresented: $showOfflineQueueSheet) {
-                offlineQueueSheet(accent: accent)
-                    .presentationBackground(Theme.backgroundColor)
-                    .presentationCornerRadius(28)
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
+            .sheet(item: $activeLibrarySheet) { sheet in
+                switch sheet {
+                case .offlineQueue:
+                    offlineQueueSheet(accent: accent)
+                        .presentationBackground(Theme.backgroundColor)
+                        .presentationCornerRadius(28)
+                        .presentationDetents([.medium, .large])
+                        .presentationDragIndicator(.visible)
+                case .collection:
+                    collectionEditorSheet
+                        .paperSheet()
+                }
             }
             .alert("Rename clip", isPresented: Binding(
                 get: { clipToRename != nil },
@@ -577,45 +592,59 @@ struct LibraryView: View {
             }
             .fileExporter(
                 isPresented: Binding(
-                    get: { clipToExport != nil },
-                    set: { if !$0 { clipToExport = nil } }
-                ),
-                document: clipToExport.map { WAVFileDocument(url: appState.libraryStore.url(for: $0)) },
-                contentType: clipToExport?.filename.lowercased().hasSuffix(".m4a") == true ? .mpeg4Audio : .wav,
-                defaultFilename: sanitizedFilename(clipToExport?.displayTitle ?? "Pocket Reader clip")
-            ) { result in
-                if case .failure(let error) = result {
-                    errorMessage = "Could not save file: \(error.localizedDescription)"
-                }
-                clipToExport = nil
-            }
-            .fileExporter(
-                isPresented: Binding(
-                    get: { audiobookToExport != nil },
+                    get: { activeFileExport != nil },
                     set: { presented in
                         if !presented {
-                            if let url = audiobookToExport?.url {
+                            if case .audiobook(let url, _) = activeFileExport {
                                 try? FileManager.default.removeItem(at: url)
                             }
-                            audiobookToExport = nil
+                            activeFileExport = nil
                         }
                     }
                 ),
-                document: audiobookToExport.map { WAVFileDocument(url: $0.url) },
-                contentType: UTType(filenameExtension: "m4b") ?? .mpeg4Audio,
-                defaultFilename: sanitizedFilename(audiobookToExport?.title ?? "Pocket Reader audiobook")
+                document: {
+                    switch activeFileExport {
+                    case .clip(let clip):
+                        return WAVFileDocument(url: appState.libraryStore.url(for: clip))
+                    case .audiobook(let url, _):
+                        return WAVFileDocument(url: url)
+                    case nil:
+                        return nil
+                    }
+                }(),
+                contentType: {
+                    switch activeFileExport {
+                    case .clip(let clip):
+                        return clip.filename.lowercased().hasSuffix(".m4a") ? .mpeg4Audio : .wav
+                    case .audiobook:
+                        return UTType(filenameExtension: "m4b") ?? .mpeg4Audio
+                    case nil:
+                        return .wav
+                    }
+                }(),
+                defaultFilename: {
+                    switch activeFileExport {
+                    case .clip(let clip):
+                        return sanitizedFilename(clip.displayTitle)
+                    case .audiobook(_, let title):
+                        return sanitizedFilename(title)
+                    case nil:
+                        return "Pocket Reader"
+                    }
+                }()
             ) { result in
                 if case .failure(let error) = result {
-                    errorMessage = "Could not export audiobook: \(error.localizedDescription)"
+                    switch activeFileExport {
+                    case .audiobook:
+                        errorMessage = "Could not export audiobook: \(error.localizedDescription)"
+                    case .clip, nil:
+                        errorMessage = "Could not save file: \(error.localizedDescription)"
+                    }
                 }
-                if let url = audiobookToExport?.url {
+                if case .audiobook(let url, _) = activeFileExport {
                     try? FileManager.default.removeItem(at: url)
                 }
-                audiobookToExport = nil
-            }
-            .sheet(isPresented: $showCollectionSheet) {
-                collectionEditorSheet
-                    .paperSheet()
+                activeFileExport = nil
             }
         }
     }
@@ -732,7 +761,7 @@ struct LibraryView: View {
                     collectionDomainsDraft = ""
                     collectionVoiceKeyDraft = ""
                     collectionRateDraft = nil
-                    showCollectionSheet = true
+                    activeLibrarySheet = .collection
                 } label: {
                     Label("New", systemImage: "plus")
                         .font(.caption.weight(.semibold))
@@ -822,7 +851,7 @@ struct LibraryView: View {
         collectionDomainsDraft = col.autoAddDomains.joined(separator: ", ")
         collectionVoiceKeyDraft = col.preferredVoicePresetID ?? col.preferredVoiceID?.uuidString ?? ""
         collectionRateDraft = col.preferredRate
-        showCollectionSheet = true
+        activeLibrarySheet = .collection
     }
 
     private var collectionEditorSheet: some View {
@@ -996,7 +1025,7 @@ struct LibraryView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { showCollectionSheet = false }
+                    Button("Cancel") { activeLibrarySheet = nil }
                         .foregroundStyle(Theme.textSecondary)
                 }
                 ToolbarItem(placement: .confirmationAction) {
@@ -1020,7 +1049,7 @@ struct LibraryView: View {
                             preferredVoiceName: chosenVoice?.name,
                             preferredRate: collectionRateDraft
                         )
-                        showCollectionSheet = false
+                        activeLibrarySheet = nil
                     }
                     .fontWeight(.semibold)
                     .foregroundStyle(Theme.accentText)
@@ -1264,7 +1293,7 @@ struct LibraryView: View {
             .strokeBorder(Theme.hairline, lineWidth: 0.75))
         .contentShape(Rectangle())
         .onTapGesture {
-            showOfflineQueueSheet = true
+            activeLibrarySheet = .offlineQueue
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(titleText), \(subtitleText)")
@@ -1440,7 +1469,7 @@ struct LibraryView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { showOfflineQueueSheet = false }
+                    Button("Done") { activeLibrarySheet = nil }
                 }
             }
         }
@@ -2417,7 +2446,7 @@ struct LibraryView: View {
                 if clip.isBook || clip.isDownloaded || clip.durationSeconds == nil {
                     openClip(clip)
                 } else {
-                    Task { await regenerate(clip) }
+                    enqueueOffline(clip)
                 }
             } label: {
                 ZStack {
@@ -2575,7 +2604,7 @@ struct LibraryView: View {
                 .disabled(isBusy)
             }
             Button {
-                clipToExport = clip
+                activeFileExport = .clip(clip)
             } label: {
                 Label("Save to Files", systemImage: "folder")
             }
@@ -2659,7 +2688,7 @@ struct LibraryView: View {
                                 to: outURL
                             )
                             exportingBookID = nil
-                            audiobookToExport = (url: outURL, title: clip.displayTitle)
+                            activeFileExport = .audiobook(url: outURL, title: clip.displayTitle)
                         } catch {
                             exportingBookID = nil
                             try? FileManager.default.removeItem(at: outURL)

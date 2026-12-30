@@ -36,7 +36,7 @@ struct ContentView: View {
             .onChange(of: appState.selectedTab) { _, tab in
                 if tab == .about && horizontalSizeClass != .regular {
                     appState.selectedTab = lastNonSettingsTab
-                    appState.presentSettings = true
+                    appState.openSettings()
                 } else {
                     visitedTabs.insert(tab)
                     if tab != .about {
@@ -60,7 +60,7 @@ struct ContentView: View {
                 }
                 if appState.selectedTab == .about && horizontalSizeClass != .regular {
                     appState.selectedTab = lastNonSettingsTab
-                    appState.presentSettings = true
+                    appState.openSettings()
                 } else {
                     visitedTabs.insert(appState.selectedTab)
                 }
@@ -576,7 +576,7 @@ struct FloatingTabBar: View {
                 let selected = isSelected(item.tab)
                 Button {
                     if item.tab == .about {
-                        appState.presentSettings = true
+                        appState.openSettings()
                     } else {
                         appState.presentSettings = false
                         appState.selectedTab = item.tab
@@ -837,7 +837,7 @@ struct HomeView: View {
             HStack(alignment: .center, spacing: 6) {
                 Spacer(minLength: 4)
                 narratorPill
-                SettingsGearButton(isActive: appState.presentSettings) { appState.presentSettings = true }
+                SettingsGearButton(isActive: appState.presentSettings) { appState.openSettings() }
             }
             VStack(alignment: .leading, spacing: 2) {
                 Text(Self.eyebrowDateFormatter.string(from: Date()).uppercased())

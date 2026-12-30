@@ -47,6 +47,23 @@ final class AppState {
     }
     var presentPlayer = false
     var presentSettings = false
+    @ObservationIgnored private var deferredSettingsTask: Task<Void, Never>?
+
+    func openSettings() {
+        deferredSettingsTask?.cancel()
+        deferredSettingsTask = nil
+        if importCoordinator.hasActivePresentation {
+            importCoordinator.dismissAllPresentations()
+            deferredSettingsTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                guard !Task.isCancelled, let self else { return }
+                self.deferredSettingsTask = nil
+                self.presentSettings = true
+            }
+        } else {
+            presentSettings = true
+        }
+    }
     /// Remaining library clips after Play all. The reader opens the next
     /// clip when the current session finishes.
     var readerQueue: [UUID] = []
@@ -148,6 +165,7 @@ final class AppState {
                                 chapterIndex: activeIndex,
                                 disclosureVoiceName: resolved.voice.isCloned ? resolved.voice.name : nil
                             )
+                            self.markOfflineQueueSatisfied(clipID: clip.id, chapterIndex: activeIndex)
                             self.importCoordinator.notice = "Saved offline audio for Chapter \(activeIndex + 1)."
                         } catch {
                             self.importCoordinator.errorMessage = "Couldn't save chapter audio: \(error.localizedDescription)"
@@ -352,16 +370,20 @@ final class AppState {
         Task { @MainActor in
             defer { try? FileManager.default.removeItem(at: fileURL) }
             if let clipID, let chapterIndex {
-                _ = try? await libraryStore.saveChapterAudioAsM4AAsync(
+                if (try? await libraryStore.saveChapterAudioAsM4AAsync(
                     wavFileURL: fileURL,
                     clipID: clipID,
                     chapterIndex: chapterIndex,
                     disclosureVoiceName: voice.isCloned ? voice.name : nil
-                )
+                )) != nil {
+                    markOfflineQueueSatisfied(clipID: clipID, chapterIndex: chapterIndex)
+                }
             } else if let clipID {
-                if let saved = try? await libraryStore.attachAudioAsync(to: clipID, wavFileURL: fileURL, voice: voice),
-                   player.playingKey != saved.id.uuidString {
-                    try? await convertClipToM4A(saved)
+                if let saved = try? await libraryStore.attachAudioAsync(to: clipID, wavFileURL: fileURL, voice: voice) {
+                    markOfflineQueueSatisfied(clipID: clipID, chapterIndex: nil)
+                    if player.playingKey != saved.id.uuidString {
+                        try? await convertClipToM4A(saved)
+                    }
                 }
             } else {
                 if let saved = try? await libraryStore.addAsync(
@@ -390,12 +412,14 @@ final class AppState {
             Task { @MainActor in
                 guard let fileURL = await liveReader.assembledWAVFileURLAsync() else { return }
                 defer { try? FileManager.default.removeItem(at: fileURL) }
-                _ = try? await libraryStore.saveChapterAudioAsM4AAsync(
+                if (try? await libraryStore.saveChapterAudioAsM4AAsync(
                     wavFileURL: fileURL,
                     clipID: clipID,
                     chapterIndex: chapterIndex,
                     disclosureVoiceName: voice.isCloned ? voice.name : nil
-                )
+                )) != nil {
+                    markOfflineQueueSatisfied(clipID: clipID, chapterIndex: chapterIndex)
+                }
             }
             return
         }
@@ -405,8 +429,11 @@ final class AppState {
             defer { try? FileManager.default.removeItem(at: fileURL) }
             if let saved = try? await libraryStore.attachAudioAsync(
                 to: clipID, wavFileURL: fileURL, voice: voice
-            ), player.playingKey != saved.id.uuidString {
-                try? await convertClipToM4A(saved)
+            ) {
+                markOfflineQueueSatisfied(clipID: clipID, chapterIndex: nil)
+                if player.playingKey != saved.id.uuidString {
+                    try? await convertClipToM4A(saved)
+                }
             }
         }
     }
@@ -480,6 +507,7 @@ final class AppState {
                                 wavFileURL: fileURL,
                                 voice: resolved.voice
                             )
+                            self.markOfflineQueueSatisfied(clipID: clip.id, chapterIndex: nil)
                             self.importCoordinator.notice = "Saved offline audio for “\(clip.displayTitle)”."
                         } catch {
                             self.importCoordinator.errorMessage = "Couldn't save audio: \(error.localizedDescription)"
@@ -712,6 +740,12 @@ final class AppState {
         engine.pronunciationTransform = { [weak self] raw in
             guard let self else { return raw }
             let perVoice = self.voiceStore.applyVoicePronunciations(to: raw, voiceKey: self.selectedVoiceKey)
+            return self.pronunciationStore.apply(to: perVoice)
+        }
+        engine.voicePronunciationTransform = { [weak self] raw, voice in
+            guard let self else { return raw }
+            let key = voice.map(VoiceStore.favouriteKey(for:)) ?? self.selectedVoiceKey
+            let perVoice = self.voiceStore.applyVoicePronunciations(to: raw, voiceKey: key)
             return self.pronunciationStore.apply(to: perVoice)
         }
         engine.onForegroundIdle = { [weak self] in
@@ -1005,15 +1039,32 @@ final class AppState {
             if !liveReader.isPlaying { presentLiveReader = false }
             let route = url.pathComponents.dropFirst().first?.lowercased()
             switch route {
-            case "home", "today": selectedTab = .home
-            case "library": selectedTab = .library
+            case "home", "today":
+                importCoordinator.dismissAllPresentations()
+                selectedTab = .home
+            case "library":
+                importCoordinator.dismissAllPresentations()
+                selectedTab = .library
             case "create", "speak", "add", "capture":
                 selectedTab = .library
                 importCoordinator.request(.write)
-            case "voices", "voice": selectedTab = .voices
-            case "clone": selectedTab = .clone
-            case "stats", "insights": selectedTab = .stats
-            case "about", "settings": selectedTab = .about
+            case "voices", "voice":
+                importCoordinator.dismissAllPresentations()
+                selectedTab = .voices
+            case "clone":
+                importCoordinator.dismissAllPresentations()
+                selectedTab = .clone
+            case "stats", "insights":
+                importCoordinator.dismissAllPresentations()
+                selectedTab = .stats
+            case "about", "settings":
+                if UIDevice.current.userInterfaceIdiom == .pad {
+                    importCoordinator.dismissAllPresentations()
+                    selectedTab = .about
+                } else {
+                    selectedTab = .about
+                    openSettings()
+                }
             default: break
             }
         } else if host == "continue" {
@@ -1157,14 +1208,51 @@ final class AppState {
         return voice.id.uuidString == selectedVoiceKey
     }
 
+    func markOfflineQueueSatisfied(clipID: UUID, chapterIndex: Int?) {
+        let removed = offlineQueue.removePendingJobs { job in
+            job.clipID == clipID && job.chapterIndex == chapterIndex
+        }
+        if removed > 0 {
+            scheduleBackgroundGenerationIfNeeded()
+        }
+    }
+
+    func cancelOfflineJobs(forClipID clipID: UUID) {
+        let wasRunning = offlineQueue.runningJob?.clipID == clipID
+        offlineQueue.removeJobs(forClipID: clipID)
+        if wasRunning {
+            queueTask?.cancel()
+            scheduleBackgroundGenerationIfNeeded()
+            if !offlineQueue.isPaused, offlineQueue.nextPendingJob() != nil {
+                Task { @MainActor [weak self] in
+                    self?.startOfflineQueueIfNeeded()
+                }
+            }
+        } else {
+            scheduleBackgroundGenerationIfNeeded()
+        }
+    }
+
+    func handleDeletedClonedVoice(_ voiceID: UUID) {
+        if offlineQueue.runningJob?.voiceID == voiceID {
+            queueTask?.cancel()
+        }
+    }
+
     func deleteClip(_ clip: LibraryClip) {
         let key = clip.id.uuidString
         player.removeFromQueue(key: key)
         if player.playingKey == key {
             player.stop(persistPosition: false)
         }
+        if liveReaderClipID == clip.id {
+            liveReader.stop()
+            presentLiveReader = false
+            liveReaderClipID = nil
+            liveReaderChapterIndex = nil
+        }
         lastSavedPositions.removeValue(forKey: clip.id)
-        offlineQueue.removeJobs(forClipID: clip.id)
+        cancelOfflineJobs(forClipID: clip.id)
         libraryStore.delete(clip)
     }
 
@@ -1174,7 +1262,12 @@ final class AppState {
         if player.playingKey == key {
             player.stop(persistPosition: false)
         }
+        if liveReaderClipID == clip.id && liveReader.isOfflinePlayback {
+            liveReader.stop()
+            presentLiveReader = false
+        }
         lastSavedPositions.removeValue(forKey: clip.id)
+        cancelOfflineJobs(forClipID: clip.id)
         libraryStore.deleteDownload(clip)
     }
 
@@ -1526,6 +1619,7 @@ final class AppState {
             }
         }
         let priorLanguage = engine.language
+        var queueSwitchedLanguageTo: SpeechLanguage?
         var completedAny = false
         var interrupted = false
 
@@ -1552,6 +1646,7 @@ final class AppState {
                     )
                     continue
                 }
+                queueSwitchedLanguageTo = targetLang
                 await engine.setLanguage(targetLang, autoPrepare: false)
             }
 
@@ -1572,7 +1667,7 @@ final class AppState {
 
                 offlineQueue.markRunning(job.id)
                 let checkpointID = GenerationStorage.checkpointIdentity(clipID: clip.id, chapterIndex: chapterIndex, text: text)
-                let checkpointInfo = engine.preparedCheckpointInfo(for: text)
+                let checkpointInfo = engine.preparedCheckpointInfo(for: text, voice: voice)
                 let isResuming = GenerationCheckpointStore().hasResumableProgress(
                     identity: checkpointID,
                     textHash: checkpointInfo.textHash,
@@ -1630,7 +1725,7 @@ final class AppState {
                 }
                 offlineQueue.markRunning(job.id)
                 let checkpointID = GenerationStorage.checkpointIdentity(clipID: clip.id, chapterIndex: nil, text: clip.text)
-                let checkpointInfo = engine.preparedCheckpointInfo(for: clip.text)
+                let checkpointInfo = engine.preparedCheckpointInfo(for: clip.text, voice: voice)
                 let isResuming = GenerationCheckpointStore().hasResumableProgress(
                     identity: checkpointID,
                     textHash: checkpointInfo.textHash,
@@ -1685,7 +1780,10 @@ final class AppState {
             }
         }
 
-        if engine.language != priorLanguage && !isForegroundSynthesisBusy {
+        if let switched = queueSwitchedLanguageTo,
+           engine.language == switched,
+           engine.language != priorLanguage,
+           !isForegroundSynthesisBusy {
             await engine.setLanguage(priorLanguage, autoPrepare: false)
         }
         if interrupted {

@@ -1073,16 +1073,22 @@ final class LiveReaderPlayer {
             ) {
                 sentenceSamples = [Float](repeating: 0, count: max(1, Int(silenceDuration * sampleRate)))
             } else {
-                engine.expressiveness = settings.expressiveness
                 let wav: Data
                 if spokenText.count > 400 {
                     let result = try await engine.synthesizeLong(
-                        text: spokenText, voice: voice, progress: { _, _ in }
+                        text: spokenText,
+                        voice: voice,
+                        progress: { _, _ in },
+                        expressivenessOverride: settings.expressiveness
                     )
                     wav = try Data(contentsOf: result.url)
                     if !result.fromCache { try? FileManager.default.removeItem(at: result.url) }
                 } else {
-                    wav = try await engine.synthesize(text: spokenText, voice: voice)
+                    wav = try await engine.synthesize(
+                        text: spokenText,
+                        voice: voice,
+                        expressivenessOverride: settings.expressiveness
+                    )
                 }
                 try Task.checkCancellation()
                 guard sessionToken == token else { return }
