@@ -969,4 +969,366 @@ final class AuditImprovementsTests: XCTestCase {
         XCTAssertNotEqual(targetInfo.textHash, otherInfo.textHash)
         XCTAssertEqual(appState.engine.expressiveness, .steady)
     }
+
+    // MARK: - 17. Line-by-line audit (2026-12-30) regression tests
+
+    private func makeMinimalPCM16WAV(sampleCount: Int, sampleRate: Int = 24_000, oddTrailingByte: Bool = false) -> Data {
+        let dataBytes = UInt32(sampleCount * 2 + (oddTrailingByte ? 1 : 0))
+        var wav = Data(capacity: 44 + Int(dataBytes))
+        func u16(_ v: UInt16) {
+            wav.append(UInt8(v & 0xFF))
+            wav.append(UInt8((v >> 8) & 0xFF))
+        }
+        func u32(_ v: UInt32) {
+            for shift in [0, 8, 16, 24] {
+                wav.append(UInt8((v >> shift) & 0xFF))
+            }
+        }
+        wav.append(Data("RIFF".utf8)); u32(36 + dataBytes)
+        wav.append(Data("WAVEfmt ".utf8)); u32(16); u16(1); u16(1)
+        u32(UInt32(sampleRate)); u32(UInt32(sampleRate * 2))
+        u16(2); u16(16)
+        wav.append(Data("data".utf8)); u32(dataBytes)
+        wav.append(Data(repeating: 0, count: Int(dataBytes)))
+        return wav
+    }
+
+    @MainActor
+    func testContainedFileURLAndDeleteEmptyFilenameBookPreservesLibrary() async throws {
+        let parent = try makeTempDir(prefix: "ContainmentParent")
+        let libDir = parent.appendingPathComponent("Library", isDirectory: true)
+        let outsideFile = parent.appendingPathComponent("outside.wav")
+        try Data("keep-outside".utf8).write(to: outsideFile)
+
+        // Strict filename containment checks.
+        XCTAssertNil(LibraryStore.containedFileURL(filename: "", under: libDir))
+        XCTAssertNil(LibraryStore.containedFileURL(filename: "   ", under: libDir))
+        XCTAssertNil(LibraryStore.containedFileURL(filename: ".", under: libDir))
+        XCTAssertNil(LibraryStore.containedFileURL(filename: "..", under: libDir))
+        XCTAssertNil(LibraryStore.containedFileURL(filename: "../outside.wav", under: libDir))
+        XCTAssertNil(LibraryStore.containedFileURL(filename: "sub/file.wav", under: libDir))
+        XCTAssertNil(LibraryStore.containedFileURL(filename: "sub\\file.wav", under: libDir))
+        XCTAssertNil(LibraryStore.containedFileURL(filename: "bad\0.wav", under: libDir))
+        XCTAssertNotNil(LibraryStore.containedFileURL(filename: "valid.wav", under: libDir))
+
+        let store = LibraryStore(libraryRoot: libDir)
+        let sourceWAV = parent.appendingPathComponent("source.wav")
+        try makeMinimalPCM16WAV(sampleCount: 2400).write(to: sourceWAV)
+
+        let sibling = try store.add(
+            wavFileURL: sourceWAV,
+            text: "Sibling clip that must survive book deletion.",
+            voiceName: "Alba",
+            sourceTitle: "Survivor"
+        )
+        let siblingURL = libDir.appendingPathComponent(sibling.filename)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: siblingURL.path))
+
+        let (book, _) = try await store.addBookAsync(
+            title: "Multi-chapter Book",
+            sourceKind: .epub,
+            chapters: [ImportedChapter(title: "Ch 1", text: "Chapter one text.")],
+            voice: PresetVoices.defaultVoice
+        )
+        XCTAssertEqual(book.filename, "")
+
+        store.delete(book)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: libDir.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: libDir.appendingPathComponent("clips.json").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: siblingURL.path))
+        XCTAssertNotNil(store.clip(withID: sibling.id))
+
+        // Direct traversal removal and updateText/deleteDownload/restoreDownload never delete root or escape files.
+        LibraryStore.removeContainedFile(filename: "../outside.wav", under: libDir)
+        LibraryStore.removeContainedFile(filename: "", under: libDir)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outsideFile.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: libDir.path))
+
+        let traversalClip = LibraryClip(
+            id: UUID(),
+            text: "Old text",
+            voiceName: "Alba",
+            filename: "../outside.wav",
+            createdAt: Date(),
+            isDownloaded: true
+        )
+        let emptyClip = LibraryClip(
+            id: UUID(),
+            text: "Old empty filename clip",
+            voiceName: "Alba",
+            filename: "",
+            createdAt: Date(),
+            isDownloaded: true
+        )
+        let edgeLibDir = parent.appendingPathComponent("EdgeLibrary", isDirectory: true)
+        try FileManager.default.createDirectory(at: edgeLibDir, withIntermediateDirectories: true)
+        let edgeSibling = edgeLibDir.appendingPathComponent("survivor.wav")
+        try Data("survivor".utf8).write(to: edgeSibling)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let seededData = try encoder.encode([traversalClip, emptyClip])
+        try seededData.write(to: edgeLibDir.appendingPathComponent("clips.json"), options: .atomic)
+        let edgeStore = LibraryStore(libraryRoot: edgeLibDir)
+
+        edgeStore.deleteDownload(traversalClip)
+        edgeStore.deleteDownload(emptyClip)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outsideFile.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: edgeLibDir.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: edgeSibling.path))
+
+        XCTAssertTrue(edgeStore.updateText(clipID: emptyClip.id, text: "Updated empty filename clip"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: edgeLibDir.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: edgeSibling.path))
+
+        _ = try await edgeStore.attachAudioAsync(to: emptyClip.id, wavFileURL: sourceWAV, voice: PresetVoices.defaultVoice)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: edgeLibDir.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: edgeSibling.path))
+
+        let restored = try edgeStore.restoreDownload(traversalClip, wavFileURL: sourceWAV)
+        XCTAssertTrue(restored)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outsideFile.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: edgeSibling.path))
+    }
+
+    func testCorruptZIP64AndLocalHeaderDoNotTrap() async throws {
+        let dir = try makeTempDir(prefix: "ZIP64Overflow")
+        func appendU16(_ data: inout Data, _ v: UInt16) {
+            data.append(UInt8(v & 0xFF))
+            data.append(UInt8((v >> 8) & 0xFF))
+        }
+        func appendU32(_ data: inout Data, _ v: UInt32) {
+            for shift in [0, 8, 16, 24] { data.append(UInt8((v >> shift) & 0xFF)) }
+        }
+        func appendU64(_ data: inout Data, _ v: UInt64) {
+            for shift in stride(from: 0, to: 64, by: 8) { data.append(UInt8((v >> shift) & 0xFF)) }
+        }
+
+        // Case 1: ZIP64 EOCD locator with zip64Offset = UInt64.max (must throw cleanly, not trap).
+        var zip1 = Data()
+        appendU32(&zip1, 0x0706_4B50) // ZIP64 EOCD locator signature
+        appendU32(&zip1, 0)           // disk number
+        appendU64(&zip1, UInt64.max)  // overflowing zip64 EOCD offset
+        appendU32(&zip1, 1)           // total disks
+        appendU32(&zip1, 0x0605_4B50) // classic EOCD signature
+        appendU16(&zip1, 0); appendU16(&zip1, 0)
+        appendU16(&zip1, 0xFFFF); appendU16(&zip1, 0xFFFF)
+        appendU32(&zip1, 0xFFFF_FFFF)
+        appendU32(&zip1, 0xFFFF_FFFF)
+        appendU16(&zip1, 0)
+        let url1 = dir.appendingPathComponent("overflow-z64.epub")
+        try zip1.write(to: url1)
+        do {
+            _ = try await DocumentImporter.extractEPUBBook(from: url1)
+            XCTFail("Expected unreadable error for overflowing ZIP64 EOCD offset")
+        } catch is DocumentImporter.ImportError {
+            // Expected
+        }
+
+        // Case 2: Central directory entry with ZIP64 localHeaderOffset = UInt64.max.
+        var zip2 = Data()
+        let entryName = Data("META-INF/container.xml".utf8)
+        var extra = Data()
+        appendU16(&extra, 0x0001)     // ZIP64 extra field tag
+        appendU16(&extra, 8)          // only local header offset present
+        appendU64(&extra, UInt64.max) // overflowing local header offset
+
+        let cdStart = UInt32(zip2.count)
+        appendU32(&zip2, 0x0201_4B50) // CD header signature
+        appendU16(&zip2, 45); appendU16(&zip2, 45)
+        appendU16(&zip2, 0); appendU16(&zip2, 0) // flags, method=stored
+        appendU16(&zip2, 0); appendU16(&zip2, 0) // time, date
+        appendU32(&zip2, 0)           // crc32
+        appendU32(&zip2, 0); appendU32(&zip2, 0) // compressed, uncompressed
+        appendU16(&zip2, UInt16(entryName.count))
+        appendU16(&zip2, UInt16(extra.count))
+        appendU16(&zip2, 0)           // comment len
+        appendU16(&zip2, 0); appendU16(&zip2, 0) // disk start, internal attrs
+        appendU32(&zip2, 0)           // external attrs
+        appendU32(&zip2, 0xFFFF_FFFF) // sentinel -> read from ZIP64 extra
+        zip2.append(entryName)
+        zip2.append(extra)
+        let cdSize = UInt32(zip2.count) - cdStart
+
+        appendU32(&zip2, 0x0605_4B50)
+        appendU16(&zip2, 0); appendU16(&zip2, 0)
+        appendU16(&zip2, 1); appendU16(&zip2, 1)
+        appendU32(&zip2, cdSize)
+        appendU32(&zip2, cdStart)
+        appendU16(&zip2, 0)
+
+        let url2 = dir.appendingPathComponent("overflow-local.epub")
+        try zip2.write(to: url2)
+        do {
+            _ = try await DocumentImporter.extractEPUBBook(from: url2)
+            XCTFail("Expected unreadable error for overflowing ZIP local header offset")
+        } catch is DocumentImporter.ImportError {
+            // Expected
+        }
+    }
+
+    func testDecodeBoundedImageForOCRAndSymlinkedEPUBBundle() async throws {
+        XCTAssertEqual(OCRService.maxImagePixels, 40_000_000)
+        XCTAssertThrowsError(try DocumentImporter.decodeBoundedImageForOCR(data: Data("not-an-image".utf8)))
+
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 32))
+        let pngData = renderer.pngData { ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 32))
+        }
+        let decoded = try DocumentImporter.decodeBoundedImageForOCR(data: pngData)
+        XCTAssertNotNil(decoded.cgImage)
+
+        // Symlinked file inside a directory-bundle EPUB must be ignored.
+        let dir = try makeTempDir(prefix: "SymlinkEPUB")
+        let secret = dir.appendingPathComponent("secret.xml")
+        try Data("<container/>".utf8).write(to: secret)
+        let bundle = dir.appendingPathComponent("book.epub", isDirectory: true)
+        let metaDir = bundle.appendingPathComponent("META-INF", isDirectory: true)
+        try FileManager.default.createDirectory(at: metaDir, withIntermediateDirectories: true)
+        let linkURL = metaDir.appendingPathComponent("container.xml")
+        try FileManager.default.createSymbolicLink(at: linkURL, withDestinationURL: secret)
+        do {
+            _ = try await DocumentImporter.extractEPUBBook(from: bundle)
+            XCTFail("Expected symlinked container.xml to be ignored")
+        } catch is DocumentImporter.ImportError {
+            // Expected
+        }
+    }
+
+    @MainActor
+    func testCorruptCollectionsAndOfflineQueueArePreserved() throws {
+        let dir = try makeTempDir(prefix: "PreserveCorrupt")
+        let collectionsURL = dir.appendingPathComponent("collections.json")
+        let corruptCollections = "{not valid collections json"
+        try corruptCollections.write(to: collectionsURL, atomically: true, encoding: .utf8)
+
+        let store = LibraryStore(libraryRoot: dir)
+        _ = store.saveCollection(name: "New Folder", icon: "folder.fill", rawDomains: "example.com")
+        XCTAssertEqual(try String(contentsOf: collectionsURL, encoding: .utf8), corruptCollections)
+
+        let queueURL = dir.appendingPathComponent("generation-queue.json")
+        let backupURL = URL(fileURLWithPath: queueURL.path + ".bak")
+        let corruptQueue = "{not valid queue json"
+        let corruptBak = "{not valid bak json"
+        try corruptQueue.write(to: queueURL, atomically: true, encoding: .utf8)
+        try corruptBak.write(to: backupURL, atomically: true, encoding: .utf8)
+
+        let queue = OfflineGenerationQueue(queueURL: queueURL)
+        _ = queue.enqueue(clipID: UUID(), chapterIndex: nil, title: "Should Not Overwrite", voice: PresetVoices.defaultVoice)
+        XCTAssertEqual(try String(contentsOf: queueURL, encoding: .utf8), corruptQueue)
+        XCTAssertEqual(try String(contentsOf: backupURL, encoding: .utf8), corruptBak)
+    }
+
+    func testCloneSafetyStreamingDisclosureAppendsValidLISTINFO() throws {
+        let dir = try makeTempDir(prefix: "StreamingDisclosure")
+        for isOdd in [false, true] {
+            let wavURL = dir.appendingPathComponent(isOdd ? "odd.wav" : "even.wav")
+            try makeMinimalPCM16WAV(sampleCount: 80, oddTrailingByte: isOdd).write(to: wavURL)
+
+            CloneSafety.addingDisclosure(toFileAt: wavURL, voiceName: "Test Clone")
+            let data = try Data(contentsOf: wavURL)
+            XCTAssertGreaterThan(data.count, 60)
+
+            let riffSize = UInt32(data[4])
+                | (UInt32(data[5]) << 8)
+                | (UInt32(data[6]) << 16)
+                | (UInt32(data[7]) << 24)
+            XCTAssertEqual(Int(riffSize), data.count - 8)
+
+            let disclosedText = String(bytes: data, encoding: .isoLatin1) ?? ""
+            XCTAssertTrue(disclosedText.contains("LIST"))
+            XCTAssertTrue(disclosedText.contains("INFO"))
+            XCTAssertTrue(disclosedText.contains("ICMT"))
+            XCTAssertTrue(disclosedText.contains("Test Clone"))
+            XCTAssertTrue(disclosedText.contains("ISFT"))
+            XCTAssertTrue(disclosedText.contains("Pocket Reader"))
+        }
+    }
+
+    func testExportM4AAndM4BRejectSourceEqualsDestinationAndPreserveExisting() async throws {
+        let dir = try makeTempDir(prefix: "ExportSafety")
+        let wavURL = dir.appendingPathComponent("input.wav")
+        let original = makeMinimalPCM16WAV(sampleCount: 4800)
+        try original.write(to: wavURL)
+
+        do {
+            try await AudioProcessing.exportM4A(from: wavURL, to: wavURL)
+            XCTFail("exportM4A must reject source == destination")
+        } catch {
+            // Expected
+        }
+        XCTAssertEqual(try Data(contentsOf: wavURL), original)
+
+        do {
+            try await AudioProcessing.exportM4B(
+                chapters: [.init(title: "Ch 1", url: wavURL)],
+                title: "Same Path",
+                to: wavURL
+            )
+            XCTFail("exportM4B must reject destination matching an input chapter")
+        } catch {
+            // Expected
+        }
+        XCTAssertEqual(try Data(contentsOf: wavURL), original)
+
+        let existingDest = dir.appendingPathComponent("existing.m4b")
+        let sentinel = Data("existing-audiobook".utf8)
+        try sentinel.write(to: existingDest)
+        let badChapter = dir.appendingPathComponent("missing.wav")
+        do {
+            try await AudioProcessing.exportM4B(
+                chapters: [.init(title: "Missing", url: badChapter)],
+                title: "Should Fail",
+                to: existingDest
+            )
+            XCTFail("exportM4B must fail for missing chapter")
+        } catch {
+            // Expected
+        }
+        XCTAssertEqual(try Data(contentsOf: existingDest), sentinel)
+    }
+
+    func testClipboardShareRejectsNonFiniteOrNegativeExpires() {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        for bad in ["inf", "-inf", "nan", "-10", "0", "1e30"] {
+            let raw = "\(ClipboardSharePayload.marker)\nExpires: \(bad)\n---\nHello world"
+            XCTAssertEqual(ClipboardSharePayload.parse(raw, now: now), .expired, "Expected .expired for Expires: \(bad)")
+        }
+
+        let validFuture = Int(now.addingTimeInterval(600).timeIntervalSince1970)
+        let validRaw = "\(ClipboardSharePayload.marker)\nTitle: Good\nExpires: \(validFuture)\n---\nHello world"
+        guard case .valid(let payload) = ClipboardSharePayload.parse(validRaw, now: now) else {
+            return XCTFail("Expected valid clipboard share payload")
+        }
+        XCTAssertEqual(payload.title, "Good")
+        XCTAssertEqual(payload.body, "Hello world")
+    }
+
+    @MainActor
+    func testLibraryStoreRejectsNonFiniteAndNegativeNumericMutations() throws {
+        let dir = try makeTempDir(prefix: "NumericGuards")
+        let store = LibraryStore(libraryRoot: dir)
+        let clip = try XCTUnwrap(store.addOrFindText(text: "Guard test body.", voice: PresetVoices.defaultVoice)?.clip)
+
+        store.setPreferredRate(clipID: clip.id, rate: 1.25)
+        store.setDuration(clip, seconds: 120)
+        store.updatePosition(clipID: clip.id, position: 30)
+        store.addBookmark(clip, position: 15, label: "Valid")
+
+        for badFloat in [Float.nan, .infinity, -.infinity, 0, -1.0] {
+            store.setPreferredRate(clipID: clip.id, rate: badFloat)
+        }
+        for badDouble in [Double.nan, .infinity, -.infinity, -5.0] {
+            store.setDuration(clip, seconds: badDouble)
+            store.updatePosition(clipID: clip.id, position: badDouble)
+            store.addBookmark(clip, position: badDouble, label: "Invalid")
+        }
+
+        let updated = try XCTUnwrap(store.clip(withID: clip.id))
+        XCTAssertEqual(updated.preferredRate, 1.25)
+        XCTAssertEqual(updated.durationSeconds, 120)
+        XCTAssertEqual(updated.lastPosition, 30)
+        XCTAssertEqual(updated.bookmarks.count, 1)
+        XCTAssertEqual(updated.bookmarks.first?.label, "Valid")
+    }
 }

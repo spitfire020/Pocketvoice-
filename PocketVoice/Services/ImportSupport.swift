@@ -315,8 +315,14 @@ enum OCRTextProcessor {
 /// PDF pages, and camera scans. Previously each importer carried its
 /// own copy of this code and discarded confidence and geometry.
 enum OCRService {
+    static let maxImagePixels: Int = 40_000_000
+
     static func recognizeText(in image: UIImage) async throws -> OCRProcessingResult {
         guard let cgImage = image.cgImage else {
+            throw OCRServiceError.unreadableImage
+        }
+        let (pixels, overflow) = cgImage.width.multipliedReportingOverflow(by: cgImage.height)
+        guard !overflow, pixels > 0, pixels <= maxImagePixels else {
             throw OCRServiceError.unreadableImage
         }
         return try await recognizeText(

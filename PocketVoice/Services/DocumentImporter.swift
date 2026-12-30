@@ -1,5 +1,6 @@
 import Compression
 import Foundation
+import ImageIO
 import UIKit
 import UniformTypeIdentifiers
 
@@ -166,11 +167,38 @@ enum DocumentImporter {
 
     // MARK: - OCR
 
-    private static func extractImageOCR(_ url: URL) async throws -> ImportedText {
-        let data = try withCoordinatedAccess(to: url) { try readCapped($0, limit: maxBytes) }
-        guard let image = UIImage(data: data) else {
+    static let maxOCRImagePixels: Int = 40_000_000
+    static let maxOCRThumbnailDimension: Int = 4_096
+
+    /// Validates an image's encoded pixel dimensions without allocating its full
+    /// bitmap, then decodes a downsampled CGImage suitable for Vision OCR.
+    static func decodeBoundedImageForOCR(data: Data) throws -> UIImage {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+              let height = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+              width > 0, height > 0 else {
             throw ImportError.unreadable("not a valid image")
         }
+        let (pixels, overflow) = width.multipliedReportingOverflow(by: height)
+        guard !overflow, pixels <= maxOCRImagePixels else {
+            throw ImportError.unreadable("image resolution exceeds the 40 megapixel safety limit")
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxOCRThumbnailDimension,
+            kCGImageSourceShouldCacheImmediately: false,
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            throw ImportError.unreadable("not a valid image")
+        }
+        return UIImage(cgImage: cgImage)
+    }
+
+    private static func extractImageOCR(_ url: URL) async throws -> ImportedText {
+        let data = try withCoordinatedAccess(to: url) { try readCapped($0, limit: maxBytes) }
+        let image = try decodeBoundedImageForOCR(data: data)
         let ocr: OCRProcessingResult
         do {
             ocr = try await OCRService.recognizeText(in: image)
@@ -1045,10 +1073,10 @@ private struct EPUBDirectoryReader: EPUBReadable {
 
     init(rootURL: URL) throws {
         let fm = FileManager.default
-        let standardizedRoot = rootURL.standardizedFileURL.path
+        let standardizedRoot = rootURL.resolvingSymlinksInPath().standardizedFileURL.path
         guard let enumerator = fm.enumerator(
             at: rootURL,
-            includingPropertiesForKeys: [.isRegularFileKey],
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
             options: [.skipsHiddenFiles]
         ) else {
             throw DocumentImporter.ImportError.unreadable("couldn't open EPUB folder")
@@ -1056,9 +1084,9 @@ private struct EPUBDirectoryReader: EPUBReadable {
         var map: [String: URL] = [:]
         var names: [String] = []
         for case let fileURL as URL in enumerator {
-            let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey])
-            guard values?.isRegularFile == true else { continue }
-            let path = fileURL.standardizedFileURL.path
+            let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard values?.isSymbolicLink != true, values?.isRegularFile == true else { continue }
+            let path = fileURL.resolvingSymlinksInPath().standardizedFileURL.path
             guard path.hasPrefix(standardizedRoot + "/") else { continue }
             let rel = String(path.dropFirst(standardizedRoot.count + 1))
             map[rel] = fileURL
@@ -1134,9 +1162,12 @@ private enum EPUBZipParser {
             }
             let locator = try source.read(at: eocdFileOffset - 20, count: 20)
             guard locator.u32(at: 0) == 0x0706_4B50,
-                  let zip64Offset = locator.u64(at: 8),
-                  zip64Offset + 56 <= totalLength
+                  let zip64Offset = locator.u64(at: 8)
             else {
+                throw DocumentImporter.ImportError.unreadable("corrupt ZIP64 EPUB directory")
+            }
+            let (zip64End, zip64Overflow) = zip64Offset.addingReportingOverflow(56)
+            guard !zip64Overflow, zip64End <= totalLength else {
                 throw DocumentImporter.ImportError.unreadable("corrupt ZIP64 EPUB directory")
             }
             let z64 = try source.read(at: zip64Offset, count: 56)
@@ -1260,7 +1291,8 @@ private enum EPUBZipParser {
     }
 
     static func extract(_ entry: EPUBZipEntry, from source: EPUBByteSource, maxOutputBytes: Int) throws -> Data {
-        guard entry.localHeaderOffset + 30 <= source.length else {
+        let (localHeaderEnd, headerOverflow) = entry.localHeaderOffset.addingReportingOverflow(30)
+        guard !headerOverflow, localHeaderEnd <= source.length else {
             throw DocumentImporter.ImportError.unreadable("corrupt EPUB entry \(entry.name)")
         }
         let header = try source.read(at: entry.localHeaderOffset, count: 30)
@@ -1270,8 +1302,10 @@ private enum EPUBZipParser {
         else {
             throw DocumentImporter.ImportError.unreadable("corrupt EPUB entry \(entry.name)")
         }
-        let dataStart = entry.localHeaderOffset + 30 + nameLength + extraLength
-        guard dataStart <= source.length,
+        let (withName, nameOverflow) = localHeaderEnd.addingReportingOverflow(nameLength)
+        let (dataStart, extraOverflow) = withName.addingReportingOverflow(extraLength)
+        guard !nameOverflow, !extraOverflow,
+              dataStart <= source.length,
               entry.compressedSize <= source.length - dataStart,
               let compressedCount = Int(exactly: entry.compressedSize)
         else {
