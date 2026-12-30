@@ -267,6 +267,83 @@ struct GenerationQueueJob: Codable, Identifiable, Equatable, Sendable {
     var updatedAt: Date = Date()
 }
 
+/// Classification of synthesis failures that indict the model/runtime itself
+/// (CoreML/E5RT/ANE prediction), not the chapter being generated. Every queued
+/// job will fail identically until the manager/compute configuration changes,
+/// so these must trip a circuit breaker instead of burning each job's retries
+/// (the 2026-12-30 "90 failed" incident: 90 chapters x 3 attempts, one cause).
+enum ModelLevelFailure {
+    static func isModelLevel(_ error: Error) -> Bool {
+        var current: NSError? = error as NSError
+        var depth = 0
+        while let nsError = current, depth < 5 {
+            let domain = nsError.domain.lowercased()
+            let text = (nsError.localizedDescription + " " + (nsError.userInfo[NSLocalizedFailureReasonErrorKey] as? String ?? "")).lowercased()
+            if domain.contains("coreml") || domain.contains("e5rt")
+                || text.contains("ml program")
+                || text.contains("asynchronous prediction")
+                || text.contains("aneprogram")
+                || text.contains("e5rt") {
+                return true
+            }
+            current = nsError.userInfo[NSUnderlyingErrorKey] as? NSError
+            depth += 1
+        }
+        return false
+    }
+
+    /// Full diagnostic identity (domain/code chain), not just the truncated
+    /// localized description the queue card can show.
+    static func diagnosticDescription(for error: Error) -> String {
+        var parts: [String] = []
+        var current: NSError? = error as NSError
+        var depth = 0
+        while let nsError = current, depth < 5 {
+            parts.append("[\(nsError.domain) \(nsError.code)] \(nsError.localizedDescription)")
+            current = nsError.userInfo[NSUnderlyingErrorKey] as? NSError
+            depth += 1
+        }
+        return parts.joined(separator: " <- ")
+    }
+}
+
+/// Staged self-heal for model-level failures. Each stage is tried at most once
+/// per failure streak; the streak (and stage) reset on the next success, and
+/// the final stage pauses the whole queue rather than failing every job.
+enum ModelRecoveryPolicy {
+    enum Stage: Equatable {
+        case recreateManager
+        case compatibilityComputeUnits
+        case compactInt8
+        case pauseQueue
+    }
+
+    /// Consecutive identical model-level failures tolerated before pausing
+    /// when no recovery stage remains.
+    static let pauseThreshold = 3
+
+    static func stage(
+        forConsecutiveFailures failures: Int,
+        compatibilityAlreadyOn: Bool,
+        alreadyCompact: Bool
+    ) -> Stage {
+        switch failures {
+        case ...1:
+            return .recreateManager
+        case 2:
+            if !compatibilityAlreadyOn { return .compatibilityComputeUnits }
+            return alreadyCompact ? .pauseQueue : .compactInt8
+        default:
+            if failures >= pauseThreshold && alreadyCompact && compatibilityAlreadyOn {
+                return .pauseQueue
+            }
+            if !alreadyCompact { return .compactInt8 }
+            if !compatibilityAlreadyOn { return .compatibilityComputeUnits }
+            return .pauseQueue
+        }
+    }
+}
+
 enum GenerationQueuePolicy {
     static let maxAttempts = 3
     static let taskIdentifier = "com.vignesh.pocketvoice.generation"

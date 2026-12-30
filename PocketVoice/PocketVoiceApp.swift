@@ -33,6 +33,9 @@ final class AppState {
     @ObservationIgnored private var queueBackoffTask: Task<Void, Never>?
     @ObservationIgnored private var queueTaskID = 0
     @ObservationIgnored private var queueRunID = 0
+    /// Consecutive model-level (CoreML/E5RT) failures in the offline queue;
+    /// drives the staged self-heal circuit breaker. Reset on any success.
+    @ObservationIgnored private var consecutiveModelFailures = 0
     @ObservationIgnored private var queuePausedForBackground = false
     @ObservationIgnored private var pendingOpenTask: Task<Void, Never>?
     var isProcessingOfflineQueue = false
@@ -1673,7 +1676,44 @@ final class AppState {
 
     /// Classifies an offline generation error and updates the queue.
     /// Returns `true` when the entire queue should pause and stop draining.
-    private func handleOfflineJobError(_ error: Error, job: GenerationQueueJob) -> Bool {
+    ///
+    /// Model-level failures (CoreML/E5RT prediction errors) trip a circuit
+    /// breaker instead of per-job retries: the job is yielded back to pending
+    /// without consuming an attempt, the engine self-heals in stages
+    /// (fresh manager -> Compatibility compute units -> Compact int8), and
+    /// only when every stage is exhausted does the whole queue pause. This
+    /// replaces the old behaviour where one poisoned manager failed every
+    /// queued chapter three times ("90 failed", 2026-12-30).
+    private func handleOfflineJobError(_ error: Error, job: GenerationQueueJob) async -> Bool {
+        if ModelLevelFailure.isModelLevel(error) {
+            consecutiveModelFailures += 1
+            let diagnostic = ModelLevelFailure.diagnosticDescription(for: error)
+            TTSEngine.logError("Offline queue model-level failure #\(consecutiveModelFailures): \(diagnostic)")
+            let stage = ModelRecoveryPolicy.stage(
+                forConsecutiveFailures: consecutiveModelFailures,
+                compatibilityAlreadyOn: engine.useCompatibilityComputeUnits,
+                alreadyCompact: engine.precision == .compact
+            )
+            switch stage {
+            case .recreateManager:
+                offlineQueue.yieldRunningJobToPending(job.id)
+                _ = await engine.recreateManagerAfterModelFailure()
+                return false
+            case .compatibilityComputeUnits:
+                offlineQueue.yieldRunningJobToPending(job.id)
+                await engine.setCompatibilityComputeUnits(true)
+                return false
+            case .compactInt8:
+                offlineQueue.yieldRunningJobToPending(job.id)
+                await engine.setPrecision(.compact)
+                return false
+            case .pauseQueue:
+                offlineQueue.pauseAll(
+                    reason: "Speech model keeps failing on-device (\(diagnostic)). Queue paused so chapters are not marked failed — restart Pocket Reader, then Resume."
+                )
+                return true
+            }
+        }
         if let err = error as? TTSEngine.EngineError {
             switch err {
             case .thermalPaused(let msg), .insufficientStorage(let msg), .modelUnavailable(let msg):
@@ -1814,6 +1854,7 @@ final class AppState {
                     engine.discardCheckpoint(identity: checkpointID)
                     offlineQueue.markCompleted(job.id)
                     completedAny = true
+                    consecutiveModelFailures = 0
                 } catch is CancellationError {
                     offlineQueue.yieldRunningJobToPending(job.id)
                     if isForegroundSynthesisBusy && !offlineQueue.isPaused {
@@ -1822,7 +1863,7 @@ final class AppState {
                     interrupted = true
                     break
                 } catch {
-                    if handleOfflineJobError(error, job: job) {
+                    if await handleOfflineJobError(error, job: job) {
                         interrupted = true
                         break
                     }
@@ -1883,6 +1924,7 @@ final class AppState {
                         try? await convertClipToM4A(latestClip)
                         offlineQueue.markCompleted(job.id)
                         completedAny = true
+                    consecutiveModelFailures = 0
                     } else if libraryStore.clip(withID: job.clipID) == nil {
                         engine.discardCheckpoint(identity: checkpointID)
                         offlineQueue.markCompleted(job.id)
@@ -1901,7 +1943,7 @@ final class AppState {
                     interrupted = true
                     break
                 } catch {
-                    if handleOfflineJobError(error, job: job) {
+                    if await handleOfflineJobError(error, job: job) {
                         interrupted = true
                         break
                     }
