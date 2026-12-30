@@ -739,6 +739,92 @@ enum CloneSafety {
         return data
     }
 
+
+    /// Designed-voice DSP variant: varispeed pitch/pace shift (formants move
+    /// with pitch) plus a one-pole warmth/brightness blend, peak-normalised
+    /// to -3 dBFS and capped at the encoder's 10 s window. Input must be
+    /// PCM16 WAV (engine output is 24 kHz mono; stereo is mixed down).
+    /// Returns nil on malformed/empty input rather than trapping.
+    static func designedVariantWAV(from wav: Data, recipe: DesignedVoiceRecipe) -> Data? {
+        let data = wav.startIndex == 0 ? wav : Data(wav)
+        guard data.count >= 44,
+              data[0..<4] == Data("RIFF".utf8), data[8..<12] == Data("WAVE".utf8)
+        else { return nil }
+        func u16(_ o: Int) -> Int { Int(data[o]) | Int(data[o + 1]) << 8 }
+        func u32(_ o: Int) -> Int {
+            Int(data[o]) | Int(data[o + 1]) << 8 | Int(data[o + 2]) << 16 | Int(data[o + 3]) << 24
+        }
+        var channels = 1, sampleRate = 24_000, bits = 16
+        var pcmStart: Int?, pcmCount = 0
+        var offset = 12
+        while offset + 8 <= data.count {
+            let id = String(bytes: data[offset..<offset + 4], encoding: .ascii) ?? ""
+            let size = u32(offset + 4)
+            guard size >= 0, offset + 8 + size <= data.count + 1 else { return nil }
+            if id == "fmt ", size >= 16 {
+                channels = max(1, u16(offset + 10))
+                sampleRate = max(1, u32(offset + 12))
+                bits = u16(offset + 22)
+            } else if id == "data" {
+                pcmStart = offset + 8
+                pcmCount = min(size, data.count - (offset + 8))
+                break
+            }
+            offset += 8 + size + (size % 2)
+        }
+        guard bits == 16, let start = pcmStart, pcmCount >= channels * 2 else { return nil }
+        let frames = pcmCount / (channels * 2)
+        guard frames > sampleRate / 2 else { return nil } // need > 0.5 s
+        var mono = [Float](repeating: 0, count: frames)
+        for i in 0..<frames {
+            var sum: Float = 0
+            for ch in 0..<channels {
+                let o = start + (i * channels + ch) * 2
+                sum += Float(Int16(bitPattern: UInt16(data[o]) | UInt16(data[o + 1]) << 8)) / 32_768
+            }
+            mono[i] = sum / Float(channels)
+        }
+        // Varispeed: step > 1 raises pitch and shortens; pace divides step.
+        let pitch = min(4.0, max(-4.0, recipe.pitchSemitones))
+        let pace = min(1.15, max(0.85, recipe.paceFactor))
+        let step = pow(2.0, pitch / 12.0) / pace
+        let outCount = min(sampleRate * 10, max(1, Int(Double(frames) / step)))
+        var out = [Float](repeating: 0, count: outCount)
+        for i in 0..<outCount {
+            let pos = Double(i) * step
+            let lo = min(frames - 1, Int(pos))
+            let hi = min(frames - 1, lo + 1)
+            let frac = Float(pos - Double(lo))
+            out[i] = mono[lo] * (1 - frac) + mono[hi] * frac
+        }
+        // Warmth/brightness: blend with one-pole low-pass (dark) or its
+        // complementary high-pass residue (bright).
+        let brightness = Float(min(1.0, max(-1.0, recipe.brightness)))
+        if abs(brightness) > 0.01 {
+            let alpha: Float = 0.18
+            var lp: Float = 0
+            for i in out.indices {
+                lp += alpha * (out[i] - lp)
+                out[i] = brightness < 0
+                    ? out[i] * (1 + brightness * 0.7) + lp * (-brightness * 0.7)
+                    : out[i] + (out[i] - lp) * brightness * 0.6
+            }
+        }
+        let peak = out.reduce(Float(0)) { max($0, abs($1)) }
+        guard peak > 1e-4 else { return nil }
+        let gain = min(4.0, 0.708 / peak)
+        var pcm = Data(capacity: 44 + outCount * 2)
+        pcm.append(makePCM16WAVHeader(sampleRate: sampleRate, dataByteCount: UInt32(outCount * 2)))
+        var payload = [UInt8](repeating: 0, count: outCount * 2)
+        for i in 0..<outCount {
+            let v = max(-0.99, min(0.99, out[i] * gain))
+            let s16 = UInt16(bitPattern: Int16((v * 32_767).rounded()))
+            payload[i * 2] = UInt8(s16 & 0xFF); payload[i * 2 + 1] = UInt8(s16 >> 8)
+        }
+        pcm.append(contentsOf: payload)
+        return pcm
+    }
+
     /// Returns WAV data with a LIST/INFO chunk disclosing synthetic origin
     /// (ICMT comment + ISFT software). Non-WAV data returned unchanged.
     static func addingDisclosure(to wav: Data, voiceName: String) -> Data {

@@ -1241,3 +1241,81 @@ final class PerformanceCacheTests: XCTestCase {
         XCTAssertEqual(reader.sentenceIndex(forFraction: 1), 3)
     }
 }
+
+final class DesignedVoicesTests: XCTestCase {
+    func testCatalogueLicenceCleanAndUnique() {
+        XCTAssertEqual(DesignedVoices.all.count, 8)
+        XCTAssertEqual(Set(DesignedVoices.all.map(\.id)).count, 8)
+        XCTAssertEqual(Set(DesignedVoices.all.map(\.name)).count, 8)
+        for recipe in DesignedVoices.all {
+            XCTAssertTrue(recipe.isLicenceClean, recipe.id)
+            XCTAssertFalse(PresetVoices.excludedIDs.contains(recipe.seedPresetID))
+            XCTAssertNotNil(recipe.seedVoice)
+            XCTAssertTrue((-4.0...4.0).contains(recipe.pitchSemitones))
+            XCTAssertTrue((0.85...1.15).contains(recipe.paceFactor))
+        }
+    }
+
+    func testRecipeCacheKeyChangesWithParameters() {
+        var a = DesignedVoices.all[0]
+        let key = a.cacheKey
+        a.pitchSemitones += 1
+        XCTAssertNotEqual(a.cacheKey, key)
+    }
+
+    func testDesignedProfileRoundTripsAndOldJSONDecodes() throws {
+        let recipe = DesignedVoices.all[0]
+        let voice = VoiceProfile(
+            id: UUID(), name: recipe.name, kind: .cloned, presetID: nil,
+            referenceFilename: "r.wav", voiceDataFilename: "v.bin",
+            createdAt: Date(), designedRecipe: recipe)
+        let decoded = try JSONDecoder().decode(
+            VoiceProfile.self, from: JSONEncoder().encode(voice))
+        XCTAssertEqual(decoded.designedRecipe, recipe)
+        XCTAssertTrue(decoded.isDesigned)
+        // voices.json from before designed voices has no designedRecipe key.
+        let old = #"{"id":"\#(UUID().uuidString)","name":"Old","kind":"cloned","createdAt":0}"#
+        let oldVoice = try JSONDecoder().decode(VoiceProfile.self, from: Data(old.utf8))
+        XCTAssertNil(oldVoice.designedRecipe)
+    }
+
+    func testDSPVariantShiftsDurationAndRejectsGarbage() {
+        // 2 s 220 Hz sine, 24 kHz mono PCM16.
+        let rate = 24_000, frames = rate * 2
+        var wav = Data()
+        func u32(_ v: UInt32) { var x = v.littleEndian; withUnsafeBytes(of: &x) { wav.append(contentsOf: $0) } }
+        func u16(_ v: UInt16) { var x = v.littleEndian; withUnsafeBytes(of: &x) { wav.append(contentsOf: $0) } }
+        wav.append(Data("RIFF".utf8)); u32(UInt32(36 + frames * 2)); wav.append(Data("WAVEfmt ".utf8))
+        u32(16); u16(1); u16(1); u32(UInt32(rate)); u32(UInt32(rate * 2)); u16(2); u16(16)
+        wav.append(Data("data".utf8)); u32(UInt32(frames * 2))
+        for i in 0..<frames {
+            let v = Int16(0.5 * 32_767 * sin(2 * Double.pi * 220 * Double(i) / Double(rate)))
+            u16(UInt16(bitPattern: v))
+        }
+        var up = DesignedVoices.all[0]; up.pitchSemitones = 12; up.paceFactor = 1; up.brightness = 0
+        let shifted = CloneSafety.designedVariantWAV(from: wav, recipe: up)
+        XCTAssertNotNil(shifted)
+        // +12 semitones varispeed halves duration: 44 + ~1 s of PCM.
+        XCTAssertEqual(shifted?.count ?? 0, 44 + rate * 2, accuracy: 8)
+        XCTAssertNil(CloneSafety.designedVariantWAV(from: Data([0, 1, 2]), recipe: up))
+        XCTAssertNil(CloneSafety.designedVariantWAV(from: Data(), recipe: up))
+    }
+
+    func testSynthesisCacheKeyIncludesRecipe() {
+        let recipe = DesignedVoices.all[0]
+        let id = UUID()
+        func voice(_ r: DesignedVoiceRecipe?) -> VoiceProfile {
+            VoiceProfile(id: id, name: "Rowan", kind: .cloned, presetID: nil,
+                         referenceFilename: "r.wav", voiceDataFilename: "v.bin",
+                         createdAt: Date(), designedRecipe: r)
+        }
+        let a = TTSEngine.synthesisCacheURL(
+            text: "hi", voice: voice(recipe), precision: .full,
+            expressiveness: .natural, normalized: true)
+        var changed = recipe; changed.brightness = 0.9
+        let b = TTSEngine.synthesisCacheURL(
+            text: "hi", voice: voice(changed), precision: .full,
+            expressiveness: .natural, normalized: true)
+        XCTAssertNotEqual(a, b)
+    }
+}

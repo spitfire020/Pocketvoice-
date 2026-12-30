@@ -15,6 +15,9 @@ struct VoicesView: View {
     @State private var voiceToDelete: VoiceProfile?
     @State private var studioVoice: VoiceProfile?
     @State private var isPreviewingActive = false
+    @State private var designedBusyID: String?
+    @State private var designedError: String?
+    @State private var designedReferenceCache: [String: Data] = [:]
     @State private var activePreviewTask: Task<Void, Never>?
     @ScaledMetric(relativeTo: .largeTitle) private var headerTitleSize: CGFloat = 36
 
@@ -41,6 +44,7 @@ struct VoicesView: View {
                         } else {
                             cloneHeroBanner
                             activeNarratorStrip
+                            designedVoicesSection
                             Text("NARRATORS")
                                 .font(.caption2.weight(.bold)).tracking(1.3)
                                 .foregroundStyle(Theme.textSecondary)
@@ -369,6 +373,152 @@ struct VoicesView: View {
             } catch {
                 return
             }
+        }
+    }
+
+    // MARK: - Designed voices (Voice Studio)
+
+    private var designedVoicesSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("DESIGNED VOICES")
+                .font(.caption2.weight(.bold)).tracking(1.3)
+                .foregroundStyle(Theme.textSecondary)
+            Text("New narrators designed on-device from licensed preset seeds. Audition, then save — the saved voice reads like any clone.")
+                .font(.caption)
+                .foregroundStyle(Theme.textSecondary)
+            if let designedError {
+                ErrorBanner(message: designedError)
+            }
+            ForEach(DesignedVoices.all) { recipe in
+                designedCard(recipe)
+            }
+        }
+    }
+
+    private func designedCard(_ recipe: DesignedVoiceRecipe) -> some View {
+        let saved = appState.voiceStore.clonedVoices.first { $0.designedRecipe?.id == recipe.id }
+        let busy = designedBusyID == recipe.id
+        return HStack(spacing: 12) {
+            AcousticVoiceOrb(name: recipe.name, size: 44, isCloned: true, isActive: saved.map(appState.isSelected) ?? false)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("\(recipe.name) · \(recipe.character)")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1)
+                Text("Designed from \(recipe.seedName) · \(recipe.licence)")
+                    .font(.caption2)
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            Button {
+                Task { await auditionDesigned(recipe) }
+            } label: {
+                if busy {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: "play.fill").font(.caption.weight(.bold))
+                }
+            }
+            .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
+            .background(Theme.elevatedColor.opacity(0.75), in: Circle())
+            .buttonStyle(PressableButtonStyle())
+            .disabled(designedBusyID != nil)
+            .accessibilityLabel("Audition designed voice \(recipe.name), \(recipe.character)")
+            Button(saved == nil ? "Save" : "Use") {
+                if let saved {
+                    appState.select(saved)
+                } else {
+                    Task { await saveDesigned(recipe) }
+                }
+            }
+            .font(.caption.weight(.bold))
+            .foregroundStyle(Theme.accentText)
+            .padding(.horizontal, 14)
+            .frame(minHeight: Theme.minTouchTarget)
+            .background(Theme.surfaceColor, in: Capsule())
+            .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
+            .buttonStyle(PressableButtonStyle())
+            .disabled(designedBusyID != nil)
+            .accessibilityLabel(saved == nil ? "Save designed voice \(recipe.name)" : "Use designed voice \(recipe.name)")
+        }
+        .padding(12)
+        .background(Theme.surfaceColor.opacity(0.65), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.75))
+    }
+
+    /// Seed passage -> DSP variant reference WAV (cached per recipe).
+    private func designedReference(_ recipe: DesignedVoiceRecipe) async throws -> Data {
+        if let cached = designedReferenceCache[recipe.cacheKey] { return cached }
+        guard recipe.isLicenceClean, let seed = recipe.seedVoice else {
+            throw TTSEngine.EngineError.cloneFailed("Designed voice seed is not licence-clean.")
+        }
+        let seedWAV = try await appState.engine.synthesize(
+            text: DesignedVoices.referencePassage, voice: seed)
+        guard let variant = CloneSafety.designedVariantWAV(from: seedWAV, recipe: recipe) else {
+            throw TTSEngine.EngineError.cloneFailed("Could not design this voice from its seed sample.")
+        }
+        designedReferenceCache[recipe.cacheKey] = variant
+        return variant
+    }
+
+    private func auditionDesigned(_ recipe: DesignedVoiceRecipe) async {
+        designedError = nil
+        designedBusyID = recipe.id
+        defer { designedBusyID = nil }
+        do {
+            let wav = try await designedReference(recipe)
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("designed-audition-\(recipe.id).wav")
+            try wav.write(to: url, options: .atomic)
+            appState.player.play(
+                url: url, key: "designed-audition-\(recipe.id)",
+                title: "\(recipe.name) audition", text: DesignedVoices.referencePassage)
+        } catch {
+            designedError = "Audition failed: \(TTSEngine.friendlyMessage(for: error))"
+        }
+    }
+
+    private func saveDesigned(_ recipe: DesignedVoiceRecipe) async {
+        designedError = nil
+        designedBusyID = recipe.id
+        defer { designedBusyID = nil }
+        let id = UUID()
+        let referenceFilename = "\(id.uuidString)-reference.wav"
+        let voiceDataFilename = "\(id.uuidString)-voice.bin"
+        let referenceDestination = AppDirectories.voices.appendingPathComponent(referenceFilename)
+        let voiceDataDestination = AppDirectories.voices.appendingPathComponent(voiceDataFilename)
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("designed-reference-\(id.uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        do {
+            let wav = try await designedReference(recipe)
+            try wav.write(to: tempURL, options: .atomic)
+            AppDirectories.ensureCreated()
+            _ = try await Task.detached(priority: .userInitiated) {
+                try CloneSafety.prepareReferenceWAV(
+                    sourceURL: tempURL, destinationURL: referenceDestination,
+                    startSeconds: 0, durationSeconds: 10)
+            }.value
+            try await appState.engine.cloneVoice(
+                referenceURL: referenceDestination, savingTo: voiceDataDestination)
+            let voice = VoiceProfile(
+                id: id, name: recipe.name, kind: .cloned, presetID: nil,
+                referenceFilename: referenceFilename,
+                voiceDataFilename: voiceDataFilename,
+                createdAt: Date(), designedRecipe: recipe)
+            appState.voiceStore.add(voice)
+            let versionedDest = TTSEngine.cachedVoiceDataURL(
+                for: id, language: appState.engine.language)
+            if versionedDest.standardizedFileURL != voiceDataDestination.standardizedFileURL {
+                try? FileManager.default.removeItem(at: versionedDest)
+                try? FileManager.default.copyItem(at: voiceDataDestination, to: versionedDest)
+            }
+            appState.select(voice)
+        } catch {
+            try? FileManager.default.removeItem(at: referenceDestination)
+            try? FileManager.default.removeItem(at: voiceDataDestination)
+            designedError = "Saving \(recipe.name) failed: \(TTSEngine.friendlyMessage(for: error))"
         }
     }
 

@@ -23,6 +23,10 @@ struct VoiceProfile: Identifiable, Codable, Equatable, Hashable {
     /// File name (inside Documents/Voices) of the saved PocketTtsVoiceData. Cloned only.
     var voiceDataFilename: String?
     var createdAt: Date
+    /// Present only for Voice Studio designed voices (stored as clones so
+    /// every existing playback/cache path works unchanged). Optional so
+    /// voices.json written by older builds still decodes.
+    var designedRecipe: DesignedVoiceRecipe? = nil
 
     init(
         id: UUID,
@@ -59,8 +63,10 @@ struct VoiceProfile: Identifiable, Codable, Equatable, Hashable {
     }
 
     var isCloned: Bool { kind == .cloned }
+    var isDesigned: Bool { designedRecipe != nil }
     var toneDescription: String {
-        isCloned ? "Custom clone" : PresetVoices.tone(for: self)
+        if let designedRecipe { return "Designed · \(designedRecipe.character)" }
+        return isCloned ? "Custom clone" : PresetVoices.tone(for: self)
     }
 
     static func preset(id: String, name: String) -> VoiceProfile {
@@ -185,6 +191,76 @@ enum PresetVoices {
     }
 
     static var defaultVoice: VoiceProfile { all[0] }
+}
+
+/// A designed voice recipe: a licensed preset seed speaks a fixed passage,
+/// the reference is pitch/tempo/EQ transformed on-device, then encoded
+/// through the normal clone pipeline ("design once, clone forever").
+/// Pocket TTS conditioning frames are content-entangled and FluidAudio
+/// exposes no supported embedding/KV blending API, so DSP-variant recipes
+/// are the safe shipped route; true prompt blending stays R&D.
+struct DesignedVoiceRecipe: Codable, Equatable, Hashable, Identifiable {
+    var id: String
+    var name: String
+    var character: String
+    var seedPresetID: String
+    var seedName: String
+    var licence: String
+    /// Varispeed pitch shift; formants move with it, which is the character change.
+    var pitchSemitones: Double
+    /// Additional pace factor applied with the pitch shift (1 = unchanged).
+    var paceFactor: Double
+    /// -1 (dark/warm) ... +1 (bright), one-pole EQ blend.
+    var brightness: Double
+
+    var seedVoice: VoiceProfile? {
+        PresetVoices.all.first { $0.presetID == seedPresetID }
+    }
+    var isLicenceClean: Bool {
+        !PresetVoices.excludedIDs.contains(seedPresetID)
+            && PresetVoices.licences[seedPresetID] == licence
+            && (licence == "CC0" || licence == "CC BY 4.0")
+            && seedVoice != nil
+    }
+    /// Stable cache/audition key: any recipe change busts cached audio.
+    var cacheKey: String {
+        "designed-v1|\(id)|\(seedPresetID)|\(pitchSemitones)|\(paceFactor)|\(brightness)"
+    }
+}
+
+enum DesignedVoices {
+    static let referencePassage =
+        "The morning light came slowly over the hills, and the whole valley " +
+        "seemed to hold its breath. She opened the old book, smiled at the " +
+        "first familiar line, and began to read aloud."
+    static let auditionSentence = "Hello. I am your new narrator, ready to read your next book aloud."
+
+    static let all: [DesignedVoiceRecipe] = [
+        .init(id: "warm-storyteller", name: "Rowan", character: "Warm Storyteller",
+              seedPresetID: "caro_davy", seedName: "Caro Davy", licence: "CC0",
+              pitchSemitones: -1.5, paceFactor: 0.97, brightness: -0.4),
+        .init(id: "calm-historian", name: "Ellis", character: "Calm Historian",
+              seedPresetID: "paul", seedName: "Paul", licence: "CC BY 4.0",
+              pitchSemitones: -2.0, paceFactor: 0.95, brightness: -0.3),
+        .init(id: "deep-documentarian", name: "Marcus", character: "Deep Documentarian",
+              seedPresetID: "charles", seedName: "Charles", licence: "CC BY 4.0",
+              pitchSemitones: -2.5, paceFactor: 0.98, brightness: -0.5),
+        .init(id: "bright-companion", name: "Mira", character: "Bright Companion",
+              seedPresetID: "jane", seedName: "Jane", licence: "CC BY 4.0",
+              pitchSemitones: 1.5, paceFactor: 1.02, brightness: 0.5),
+        .init(id: "serene-guide", name: "Noor", character: "Serene Guide",
+              seedPresetID: "mary", seedName: "Mary", licence: "CC BY 4.0",
+              pitchSemitones: -1.0, paceFactor: 0.94, brightness: -0.2),
+        .init(id: "bold-adventurer", name: "Diego", character: "Bold Adventurer",
+              seedPresetID: "marius", seedName: "Marius", licence: "CC0",
+              pitchSemitones: -1.0, paceFactor: 1.04, brightness: 0.3),
+        .init(id: "gentle-poet", name: "Wren", character: "Gentle Poet",
+              seedPresetID: "anna", seedName: "Anna", licence: "CC BY 4.0",
+              pitchSemitones: 1.0, paceFactor: 0.95, brightness: 0.2),
+        .init(id: "youthful-spark", name: "Kiko", character: "Youthful Spark",
+              seedPresetID: "eve", seedName: "Eve", licence: "CC BY 4.0",
+              pitchSemitones: 2.5, paceFactor: 1.03, brightness: 0.6),
+    ]
 }
 
 /// Verified Pocket TTS language packs shipped by FluidAudio v0.18.8 (`v2.1/*`).
