@@ -349,6 +349,9 @@ struct LibraryView: View {
                             .buttonStyle(PressableButtonStyle())
                             .accessibilityLabel(showSearchField ? "Close search" : "Search library")
                             libraryMenu
+                            SettingsGearButton(isActive: appState.presentSettings) {
+                                appState.presentSettings = true
+                            }
                         }
 
                         if showSearchField || !searchText.isEmpty {

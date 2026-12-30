@@ -1222,7 +1222,7 @@ struct CloneView: View {
         do {
             AppDirectories.ensureCreated()
             _ = try await Task.detached(priority: .userInitiated) {
-                try CloneSafety.sliceWAV(
+                try CloneSafety.prepareReferenceWAV(
                     sourceURL: clonedSampleURL,
                     destinationURL: referenceDestination,
                     startSeconds: sliceStart,
@@ -1233,7 +1233,6 @@ struct CloneView: View {
                 referenceURL: referenceDestination,
                 savingTo: voiceDataDestination
             )
-
             let savedVoice: VoiceProfile
             if let replacing = replacingVoice {
                 appState.voiceStore.replaceSample(
@@ -1255,6 +1254,12 @@ struct CloneView: View {
                 )
                 appState.voiceStore.add(voice)
                 savedVoice = voice
+            }
+
+            let versionedDest = TTSEngine.cachedVoiceDataURL(for: targetID, language: appState.engine.language)
+            if versionedDest.standardizedFileURL != voiceDataDestination.standardizedFileURL {
+                try? FileManager.default.removeItem(at: versionedDest)
+                try? FileManager.default.copyItem(at: voiceDataDestination, to: versionedDest)
             }
 
             if makeDefaultVoice {

@@ -1,5 +1,7 @@
 import XCTest
 import UIKit
+import AVFoundation
+import FluidAudio
 @testable import PocketVoice
 
 final class AuditImprovementsTests: XCTestCase {
@@ -614,5 +616,144 @@ final class AuditImprovementsTests: XCTestCase {
         XCTAssertTrue(OfflineGenerationQueue.isSkipFrontMatterEnabled(defaults: suite))
         suite.set(false, forKey: OfflineGenerationQueue.skipFrontMatterDefaultsKey)
         XCTAssertFalse(OfflineGenerationQueue.isSkipFrontMatterEnabled(defaults: suite))
+    }
+
+    // MARK: - 14. Voice cloning conditioning, cache validation & temperature clamp
+
+    func testCloneSafetyConditionReferenceSamplesNormalizesTrimsAndCaps() {
+        let rate = 24_000.0
+        // 1 s silence + 4 s quiet sine with DC offset + 1 s long pause + 2 s quiet sine + 1 s silence
+        let silent1s = [Float](repeating: 0.05, count: Int(rate))
+        let tone4s = (0..<Int(rate * 4)).map { i in
+            0.05 + 0.02 * sinf(Float(2.0 * Double.pi * 220.0 * Double(i) / rate))
+        }
+        let tone2s = (0..<Int(rate * 2)).map { i in
+            0.05 + 0.02 * sinf(Float(2.0 * Double.pi * 240.0 * Double(i) / rate))
+        }
+        let raw = silent1s + tone4s + silent1s + tone2s + silent1s
+        let conditioned = CloneSafety.conditionReferenceSamples(raw, sampleRate: rate)
+
+        XCTAssertGreaterThanOrEqual(conditioned.count, Int(rate * 5.5))
+        XCTAssertLessThan(conditioned.count, raw.count - Int(rate * 1.5))
+        XCTAssertLessThanOrEqual(conditioned.count, Int(rate * 10.0))
+
+        let peak = conditioned.map { abs($0) }.max() ?? 0
+        XCTAssertLessThanOrEqual(peak, 0.99)
+        XCTAssertGreaterThan(peak, 0.12)
+        // Edge fades should bring exact boundary samples close to 0.
+        XCTAssertLessThan(abs(conditioned.first ?? 1), 0.01)
+        XCTAssertLessThan(abs(conditioned.last ?? 1), 0.01)
+        // Long 14 s input must be capped at 10 s (240,000 samples).
+        let longRaw = (0..<Int(rate * 14)).map { i in
+            0.2 * sinf(Float(2.0 * Double.pi * 200.0 * Double(i) / rate))
+        }
+        XCTAssertEqual(CloneSafety.conditionReferenceSamples(longRaw, sampleRate: rate).count, 240_000)
+    }
+
+    func testCloneSafetyPrepareReferenceWAVResamplesTo24kMono() throws {
+        let dir = try makeTempDir(prefix: "PrepareRefWAV")
+        let srcURL = dir.appendingPathComponent("src48k.wav")
+        let dstURL = dir.appendingPathComponent("ref24k.wav")
+
+        // Create a 4 s 48 kHz mono PCM WAV with a 220 Hz tone.
+        let srcRate: Double = 48_000
+        let format = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: srcRate, channels: 1, interleaved: false))
+        let file = try AVAudioFile(forWriting: srcURL, settings: format.settings)
+        let frames = AVAudioFrameCount(srcRate * 4.0)
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames))
+        buffer.frameLength = frames
+        let ptr = try XCTUnwrap(buffer.floatChannelData?[0])
+        for i in 0..<Int(frames) {
+            ptr[i] = 0.15 * sinf(Float(2.0 * Double.pi * 220.0 * Double(i) / srcRate))
+        }
+        try file.write(from: buffer)
+
+        let outDuration = try CloneSafety.prepareReferenceWAV(
+            sourceURL: srcURL,
+            destinationURL: dstURL,
+            startSeconds: 0,
+            durationSeconds: 10
+        )
+        XCTAssertGreaterThanOrEqual(outDuration, 3.0)
+        XCTAssertLessThanOrEqual(outDuration, 10.0)
+
+        let outFile = try AVAudioFile(forReading: dstURL)
+        XCTAssertEqual(Int(outFile.fileFormat.sampleRate.rounded()), 24_000)
+        XCTAssertEqual(outFile.fileFormat.channelCount, 1)
+    }
+
+    func testTTSEngineClonedTemperatureClampAndValidation() {
+        XCTAssertEqual(
+            TTSEngine.effectiveTemperature(for: .lively, language: .english, isCloned: true),
+            0.35,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            TTSEngine.effectiveTemperature(for: .steady, language: .english, isCloned: true),
+            0.20,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            TTSEngine.effectiveTemperature(for: .lively, language: .english, isCloned: false),
+            0.65,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            TTSEngine.effectiveTemperature(for: .lively, language: .spanish, isCloned: true),
+            0.65,
+            accuracy: 0.001
+        )
+
+        let dim = PocketTtsConstants.embeddingDim
+        let valid = PocketTtsVoiceData(audioPrompt: [Float](repeating: 0.1, count: 10 * dim), promptLength: 10)
+        let tooShort = PocketTtsVoiceData(audioPrompt: [Float](repeating: 0.1, count: 2 * dim), promptLength: 2)
+        let nanData = PocketTtsVoiceData(audioPrompt: [Float](repeating: .nan, count: 10 * dim), promptLength: 10)
+        let silentData = PocketTtsVoiceData(audioPrompt: [Float](repeating: 0, count: 10 * dim), promptLength: 10)
+        let hugeData = PocketTtsVoiceData(audioPrompt: [Float](repeating: 1e5, count: 10 * dim), promptLength: 10)
+
+        XCTAssertTrue(TTSEngine.isValidClonedVoiceData(valid))
+        XCTAssertFalse(TTSEngine.isValidClonedVoiceData(tooShort))
+        XCTAssertFalse(TTSEngine.isValidClonedVoiceData(nanData))
+        XCTAssertFalse(TTSEngine.isValidClonedVoiceData(silentData))
+        XCTAssertFalse(TTSEngine.isValidClonedVoiceData(hugeData))
+    }
+
+    @MainActor
+    func testVoiceStoreDeletesPerLanguageCachedVoiceData() throws {
+        let dir = try makeTempDir(prefix: "VoiceStoreCache")
+        let store = VoiceStore(voicesDirectory: dir)
+        let id = UUID()
+        let voice = VoiceProfile(
+            id: id,
+            name: "Clone A",
+            kind: .cloned,
+            presetID: nil,
+            referenceFilename: "\(id.uuidString)-reference.wav",
+            voiceDataFilename: "\(id.uuidString)-voice.bin",
+            createdAt: Date()
+        )
+        store.add(voice)
+
+        let enCache = TTSEngine.cachedVoiceDataURL(for: id, language: .english, voicesDir: dir)
+        let esCache = TTSEngine.cachedVoiceDataURL(for: id, language: .spanish, voicesDir: dir)
+        let otherID = UUID()
+        let otherCache = TTSEngine.cachedVoiceDataURL(for: otherID, language: .english, voicesDir: dir)
+        try Data([1, 2, 3]).write(to: enCache)
+        try Data([4, 5, 6]).write(to: esCache)
+        try Data([7, 8, 9]).write(to: otherCache)
+
+        store.replaceSample(
+            for: id,
+            referenceFilename: "\(id.uuidString)-new-reference.wav",
+            voiceDataFilename: "\(id.uuidString)-new-voice.bin"
+        )
+        XCTAssertFalse(FileManager.default.fileExists(atPath: enCache.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: esCache.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: otherCache.path))
+
+        try Data([1, 2, 3]).write(to: enCache)
+        store.delete(voice)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: enCache.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: otherCache.path))
     }
 }

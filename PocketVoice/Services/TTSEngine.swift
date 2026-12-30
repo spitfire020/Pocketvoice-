@@ -608,6 +608,27 @@ final class TTSEngine {
         return manager
     }
 
+    nonisolated static let cloneCacheVersion = "v2"
+
+    nonisolated static func cachedVoiceDataURL(
+        for voiceID: UUID,
+        language: SpeechLanguage,
+        voicesDir: URL = AppDirectories.voices
+    ) -> URL {
+        voicesDir.appendingPathComponent("\(voiceID.uuidString)-voice-\(language.rawValue)-\(cloneCacheVersion).bin")
+    }
+
+    nonisolated static func isValidClonedVoiceData(_ voiceData: PocketTtsVoiceData) -> Bool {
+        guard voiceData.promptLength >= 6, !voiceData.audioPrompt.isEmpty else { return false }
+        var maxAbs: Float = 0
+        for v in voiceData.audioPrompt {
+            guard v.isFinite else { return false }
+            let m = abs(v)
+            if m > maxAbs { maxAbs = m }
+        }
+        return maxAbs > 1e-4 && maxAbs < 1e4
+    }
+
     nonisolated private static func loadClonedVoiceData(for voice: VoiceProfile, using manager: PocketTtsManager) throws -> PocketTtsVoiceData {
         guard let filename = voice.voiceDataFilename else {
             throw EngineError.missingVoiceData
@@ -617,6 +638,49 @@ final class TTSEngine {
             throw EngineError.missingVoiceData
         }
         return try manager.loadClonedVoice(from: url)
+    }
+
+    private func resolveClonedVoiceData(for voice: VoiceProfile, using manager: PocketTtsManager) async throws -> PocketTtsVoiceData {
+        let versionedURL = Self.cachedVoiceDataURL(for: voice.id, language: language)
+        if FileManager.default.fileExists(atPath: versionedURL.path) {
+            if let loaded = try? await Task.detached(priority: .userInitiated, operation: {
+                try manager.loadClonedVoice(from: versionedURL)
+            }).value,
+               Self.isValidClonedVoiceData(loaded) {
+                return loaded
+            }
+        }
+        if let refName = voice.referenceFilename {
+            let refURL = AppDirectories.voices.appendingPathComponent(refName)
+            if FileManager.default.fileExists(atPath: refURL.path) {
+                let tempURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("clone-reenc-\(UUID().uuidString).wav")
+                defer { try? FileManager.default.removeItem(at: tempURL) }
+                _ = try await Task.detached(priority: .userInitiated) {
+                    try CloneSafety.prepareReferenceWAV(
+                        sourceURL: refURL,
+                        destinationURL: tempURL,
+                        startSeconds: 0,
+                        durationSeconds: 10
+                    )
+                }.value
+                let fresh = try await manager.cloneVoice(from: tempURL)
+                guard Self.isValidClonedVoiceData(fresh) else {
+                    throw EngineError.cloneFailed("Voice encoding produced invalid audio data. Try recording or uploading a clearer 5–10 second sample.")
+                }
+                try? await Task.detached(priority: .utility) {
+                    try manager.saveClonedVoice(fresh, to: versionedURL)
+                }.value
+                return fresh
+            }
+        }
+        let legacy = try await Task.detached(priority: .userInitiated) {
+            try Self.loadClonedVoiceData(for: voice, using: manager)
+        }.value
+        guard Self.isValidClonedVoiceData(legacy) else {
+            throw EngineError.cloneFailed("Saved voice data looks corrupted. Replace the sample in Voices to re-clone.")
+        }
+        return legacy
     }
 
     private func prepareSpokenText(_ raw: String, normalize: Bool) -> String {
@@ -632,13 +696,22 @@ final class TTSEngine {
         GenerationStorage.textHash(prepareSpokenText(raw, normalize: normalize))
     }
 
-    private static func effectiveTemperature(for expressiveness: Expressiveness, language: SpeechLanguage) -> Float {
+    static func effectiveTemperature(
+        for expressiveness: Expressiveness,
+        language: SpeechLanguage,
+        isCloned: Bool = false
+    ) -> Float {
+        let base: Float
         if language == .english {
-            return expressiveness.temperature
+            base = expressiveness.temperature
+        } else {
+            // Non-English packs default to 0.7 upstream (vs. 0.3 for English 2026-10).
+            base = min(0.95, max(0.3, expressiveness.temperature + 0.4))
         }
-        // Non-English packs default to 0.7 upstream (vs. 0.3 for English 2026-10).
-        let offset: Float = 0.4
-        return min(0.95, max(0.3, expressiveness.temperature + offset))
+        if isCloned {
+            return language == .english ? min(base, 0.35) : min(base, 0.65)
+        }
+        return base
     }
 
     /// Synthesizes short speech (e.g. voice previews) and returns WAV data (24 kHz mono).
@@ -653,7 +726,7 @@ final class TTSEngine {
         guard !trimmed.isEmpty else { throw EngineError.emptyText }
         let manager = try await requireManager()
         try Task.checkCancellation()
-        let temperature = Self.effectiveTemperature(for: expressiveness, language: language)
+        let temperature = Self.effectiveTemperature(for: expressiveness, language: language, isCloned: voice.isCloned)
         activeOperations += 1
         idleUnloadTask?.cancel()
         defer {
@@ -668,9 +741,7 @@ final class TTSEngine {
             let presetID = voice.presetID ?? PresetVoices.defaultVoice.presetID ?? "alba"
             return try await manager.synthesize(text: trimmed, voice: presetID, temperature: temperature)
         case .cloned:
-            let voiceData = try await Task.detached(priority: .userInitiated) {
-                try Self.loadClonedVoiceData(for: voice, using: manager)
-            }.value
+            let voiceData = try await resolveClonedVoiceData(for: voice, using: manager)
             return try await manager.synthesize(text: trimmed, voiceData: voiceData, temperature: temperature)
         }
     }
@@ -806,7 +877,6 @@ final class TTSEngine {
             }
         }
 
-        let temperature = Self.effectiveTemperature(for: activeExpressiveness, language: activeLanguage)
         let sampleRate = PocketTtsConstants.audioSampleRate
         let baseCPS = Self.estimatedCharsPerSecond()
         let priorRTFx = Self.estimatedRTFx(for: activePrecision)
@@ -919,6 +989,7 @@ final class TTSEngine {
         defer { GenerationGuard.shared.releaseKeepAwake(reason: "tts-long") }
 
         var mixedVoice = manifest.mixedVoice
+        var clonedVoiceCache: [UUID: PocketTtsVoiceData] = [:]
         for index in resumeIndex..<paragraphs.count {
             try Task.checkCancellation()
             let thermalState = ProcessInfo.processInfo.thermalState
@@ -941,6 +1012,23 @@ final class TTSEngine {
             if GenerationStorage.voiceKey(for: paragraphVoice) != GenerationStorage.voiceKey(for: initialVoice) {
                 mixedVoice = true
             }
+            let paragraphTemp = Self.effectiveTemperature(
+                for: activeExpressiveness,
+                language: activeLanguage,
+                isCloned: paragraphVoice.isCloned
+            )
+            let paragraphClonedData: PocketTtsVoiceData?
+            if paragraphVoice.isCloned {
+                if let cached = clonedVoiceCache[paragraphVoice.id] {
+                    paragraphClonedData = cached
+                } else {
+                    let resolved = try await resolveClonedVoiceData(for: paragraphVoice, using: manager)
+                    clonedVoiceCache[paragraphVoice.id] = resolved
+                    paragraphClonedData = resolved
+                }
+            } else {
+                paragraphClonedData = nil
+            }
             if index > 0 {
                 try appendSamples(silenceSamples)
             }
@@ -953,8 +1041,9 @@ final class TTSEngine {
                     text: paragraphs[index],
                     voice: paragraphVoice,
                     manager: manager,
-                    temperature: temperature,
-                    estimatedAudioSeconds: estimatedParagraphAudio
+                    temperature: paragraphTemp,
+                    estimatedAudioSeconds: estimatedParagraphAudio,
+                    resolvedClonedVoiceData: paragraphClonedData
                 )
             } catch EngineError.timedOut {
                 try Task.checkCancellation()
@@ -970,8 +1059,9 @@ final class TTSEngine {
                     text: paragraphs[index],
                     voice: paragraphVoice,
                     manager: manager,
-                    temperature: temperature,
-                    estimatedAudioSeconds: estimatedParagraphAudio
+                    temperature: paragraphTemp,
+                    estimatedAudioSeconds: estimatedParagraphAudio,
+                    resolvedClonedVoiceData: paragraphClonedData
                 )
                 activeInferenceElapsedSeconds += max(0, Date().timeIntervalSince(retryStartedAt))
             }
@@ -1092,7 +1182,8 @@ final class TTSEngine {
         voice: VoiceProfile,
         manager: PocketTtsManager,
         temperature: Float,
-        estimatedAudioSeconds: Double
+        estimatedAudioSeconds: Double,
+        resolvedClonedVoiceData: PocketTtsVoiceData? = nil
     ) async throws -> [Float] {
         let firstFrameLimit = GenerationThermalPolicy.watchdogTimeoutSeconds(estimatedAudioSeconds: estimatedAudioSeconds)
         let stallLimit = GenerationThermalPolicy.stalledStreamSeconds
@@ -1129,9 +1220,18 @@ final class TTSEngine {
                                     maxTokensPerChunk: PocketTtsConstants.preferredTokensPerChunk
                                 )
                             case .cloned:
-                                let voiceData = try await Task.detached(priority: .userInitiated) {
-                                    try Self.loadClonedVoiceData(for: voice, using: manager)
-                                }.value
+                                let voiceData: PocketTtsVoiceData
+                                if let resolvedClonedVoiceData {
+                                    voiceData = resolvedClonedVoiceData
+                                } else {
+                                    let loaded = try await Task.detached(priority: .userInitiated) {
+                                        try Self.loadClonedVoiceData(for: voice, using: manager)
+                                    }.value
+                                    guard Self.isValidClonedVoiceData(loaded) else {
+                                        throw EngineError.cloneFailed("Saved voice data looks corrupted. Replace the sample in Voices to re-clone.")
+                                    }
+                                    voiceData = loaded
+                                }
                                 try Task.checkCancellation()
                                 stream = try await manager.synthesizeStreaming(
                                     text: text,
@@ -1357,6 +1457,9 @@ final class TTSEngine {
             }
         }
         let voiceData = try await manager.cloneVoice(from: referenceURL)
+        guard Self.isValidClonedVoiceData(voiceData) else {
+            throw EngineError.cloneFailed("Voice encoding produced invalid audio data. Try recording or uploading a clearer 5–10 second sample.")
+        }
         try await Task.detached(priority: .userInitiated) {
             try manager.saveClonedVoice(voiceData, to: voiceDataURL)
         }.value

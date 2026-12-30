@@ -102,7 +102,7 @@ struct VoicesView: View {
     }
 
     private var voicesHeader: some View {
-        HStack(alignment: .center, spacing: 8) {
+        HStack(alignment: .center, spacing: 6) {
             if segment == .phrases {
                 Button {
                     withAnimation(.easeInOut(duration: 0.2)) { segment = .voices }
@@ -191,6 +191,9 @@ struct VoicesView: View {
                     .contentShape(Rectangle())
             }
             .accessibilityLabel("Voices options")
+            SettingsGearButton(isActive: appState.presentSettings) {
+                appState.presentSettings = true
+            }
         }
     }
 

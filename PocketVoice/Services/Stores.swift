@@ -145,6 +145,7 @@ final class VoiceStore {
         if let oldData, oldData != voiceDataFilename {
             try? FileManager.default.removeItem(at: voicesDirectory.appendingPathComponent(oldData))
         }
+        removeCachedVoiceDataFiles(for: voiceID)
         clonedVoices[index].referenceFilename = referenceFilename
         clonedVoices[index].voiceDataFilename = voiceDataFilename
         save()
@@ -157,6 +158,7 @@ final class VoiceStore {
                 at: voicesDirectory.appendingPathComponent(filename)
             )
         }
+        removeCachedVoiceDataFiles(for: voice.id)
         let key = Self.favouriteKey(for: voice)
         clonedVoices.removeAll { $0.id == voice.id }
         pronunciationRegexCache.removeValue(forKey: key)
@@ -170,6 +172,20 @@ final class VoiceStore {
             )
         }
         save()
+    }
+
+    private func removeCachedVoiceDataFiles(for voiceID: UUID) {
+        let prefix = "\(voiceID.uuidString)-voice-"
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: voicesDirectory,
+            includingPropertiesForKeys: nil
+        ) else { return }
+        for entry in entries {
+            let name = entry.lastPathComponent
+            if name.hasPrefix(prefix) && name.hasSuffix(".bin") {
+                try? FileManager.default.removeItem(at: entry)
+            }
+        }
     }
 
     private func load() {
