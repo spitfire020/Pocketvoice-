@@ -491,20 +491,37 @@ struct AboutView: View {
 
         return Card(style: .standard, padding: 14) {
             VStack(alignment: .leading, spacing: 0) {
-                // Speech model (Full fp16 only)
+                // Speech model precision (Compact int8 / Full fp16)
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Full speech model")
+                            Text("Speech model")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(Theme.textPrimary)
-                            Text("\(appState.engine.language.displayName) · fp16 · \(appState.engine.language.sizeLabel) · offline")
+                            Text("\(appState.engine.language.displayName) · \(appState.engine.precision.rawValue) · \(appState.engine.precision.approximateMB) MB · offline")
                                 .font(.caption2)
                                 .foregroundStyle(Theme.textSecondary)
                         }
                         Spacer(minLength: 4)
                         modelStorageAction
                     }
+                    Picker("Model precision", selection: Binding(
+                        get: { appState.engine.precision },
+                        set: { newPrecision in
+                            Task { await appState.engine.setPrecision(newPrecision) }
+                        }
+                    )) {
+                        ForEach(TTSEngine.ModelPrecision.allCases) { precision in
+                            Text(precision == .compact ? "Compact int8" : "Full fp16")
+                                .tag(precision)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .disabled(appState.engine.modelState == .loading || appState.engine.modelState == .preparing)
+                    .accessibilityLabel("Model precision")
+                    Text("Compact uses less memory and is the automatic fallback if Full fails on-device. Both packs can stay downloaded.")
+                        .font(.caption2)
+                        .foregroundStyle(Theme.textSecondary)
                     if appState.engine.modelState == .preparing,
                        let progress = appState.engine.downloadProgress {
                         ProgressView(value: progress).tint(Theme.accentColor)
@@ -1309,7 +1326,8 @@ struct AboutView: View {
             "Theme: \(ThemeManager.shared.palette.rawValue)",
             "App group: \(AppGroupResolver.diagnosticDescription)",
             "Model state: \(String(describing: appState.engine.modelState))",
-            "Model: \(TTSEngine.ModelPrecision.full.title)",
+            "Model: \(appState.engine.precision.title)",
+            "Compatibility mode: \(appState.engine.useCompatibilityComputeUnits ? "on" : "off")",
             "Free storage: \(freeText)",
             "Library: \(appState.libraryStore.clips.count) clips, \(PocketFormatters.bytes(appState.libraryStore.downloadedBytes)) downloaded",
             "Cloned voices: \(appState.voiceStore.clonedVoices.count), \(PocketFormatters.bytes(voicesBytes))",

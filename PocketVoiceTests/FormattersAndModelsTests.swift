@@ -1098,3 +1098,89 @@ final class SprintBReaderTests: XCTestCase {
         XCTAssertEqual(store.url(for: clip).deletingLastPathComponent().standardizedFileURL, dir.standardizedFileURL)
     }
 }
+
+
+final class ModelFailureRecoveryTests: XCTestCase {
+    func testCoreMLProgramErrorIsModelLevel() {
+        let error = NSError(
+            domain: "com.apple.CoreML",
+            code: 3,
+            userInfo: [NSLocalizedDescriptionKey: "Unable to compute the asynchronous prediction using ML Program. It can be an invalid input data or broken/unsupported model."]
+        )
+        XCTAssertTrue(ModelLevelFailure.isModelLevel(error))
+    }
+
+    func testUnderlyingCoreMLErrorIsModelLevel() {
+        let underlying = NSError(domain: "com.apple.CoreML", code: 1, userInfo: nil)
+        let wrapped = NSError(
+            domain: "PocketVoice",
+            code: 9,
+            userInfo: [NSUnderlyingErrorKey: underlying]
+        )
+        XCTAssertTrue(ModelLevelFailure.isModelLevel(wrapped))
+    }
+
+    func testOrdinaryErrorsAreNotModelLevel() {
+        XCTAssertFalse(ModelLevelFailure.isModelLevel(
+            NSError(domain: NSURLErrorDomain, code: NSURLErrorNotConnectedToInternet, userInfo: nil)
+        ))
+        XCTAssertFalse(ModelLevelFailure.isModelLevel(TTSEngine.EngineError.emptyText))
+    }
+
+    func testDiagnosticIncludesDomainAndCode() {
+        let error = NSError(domain: "com.apple.CoreML", code: 42, userInfo: [NSLocalizedDescriptionKey: "boom"])
+        let diagnostic = ModelLevelFailure.diagnosticDescription(for: error)
+        XCTAssertTrue(diagnostic.contains("com.apple.CoreML"))
+        XCTAssertTrue(diagnostic.contains("42"))
+        XCTAssertTrue(diagnostic.contains("boom"))
+    }
+
+    func testRecoveryStagesEscalateThenPause() {
+        XCTAssertEqual(
+            ModelRecoveryPolicy.stage(forConsecutiveFailures: 1, compatibilityAlreadyOn: false, alreadyCompact: false),
+            .recreateManager
+        )
+        XCTAssertEqual(
+            ModelRecoveryPolicy.stage(forConsecutiveFailures: 2, compatibilityAlreadyOn: false, alreadyCompact: false),
+            .compatibilityComputeUnits
+        )
+        XCTAssertEqual(
+            ModelRecoveryPolicy.stage(forConsecutiveFailures: 3, compatibilityAlreadyOn: true, alreadyCompact: false),
+            .compactInt8
+        )
+        XCTAssertEqual(
+            ModelRecoveryPolicy.stage(forConsecutiveFailures: 4, compatibilityAlreadyOn: true, alreadyCompact: true),
+            .pauseQueue
+        )
+    }
+
+    func testRecoverySkipsStagesAlreadyActive() {
+        XCTAssertEqual(
+            ModelRecoveryPolicy.stage(forConsecutiveFailures: 2, compatibilityAlreadyOn: true, alreadyCompact: false),
+            .compactInt8
+        )
+        XCTAssertEqual(
+            ModelRecoveryPolicy.stage(forConsecutiveFailures: 2, compatibilityAlreadyOn: true, alreadyCompact: true),
+            .pauseQueue
+        )
+    }
+
+    @MainActor
+    func testYieldedJobDoesNotConsumeAttemptOrFail() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ModelFailureQueueTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let queue = OfflineGenerationQueue(queueURL: dir.appendingPathComponent("generation-queue.json"))
+        let voice = PresetVoices.all[0]
+        XCTAssertTrue(queue.enqueue(clipID: UUID(), chapterIndex: 0, title: "Ch 1", voice: voice))
+        let job = try XCTUnwrap(queue.nextPendingJob())
+        queue.markRunning(job.id)
+        // Circuit-breaker path: yield instead of markFailedOrRetry.
+        queue.yieldRunningJobToPending(job.id)
+        let yielded = try XCTUnwrap(queue.jobs.first)
+        XCTAssertEqual(yielded.status, .pending)
+        XCTAssertEqual(yielded.attempts, 0)
+        XCTAssertEqual(queue.failedCount, 0)
+    }
+}

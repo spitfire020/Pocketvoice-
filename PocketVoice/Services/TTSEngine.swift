@@ -158,8 +158,11 @@ final class TTSEngine {
     var isCachedOnDisk: Bool { Self.isModelCached(for: precision, language: language) }
 
     init() {
-        precision = .full
-        UserDefaults.standard.set(ModelPrecision.full.rawValue, forKey: Self.precisionDefaultsKey)
+        // Honour the saved precision. Forcing fp16 here (and deleting the
+        // int8 pack on prepare) made Compact unreachable and removed the
+        // only lighter fallback when fp16/ANE prediction fails on-device.
+        let savedPrecision = UserDefaults.standard.string(forKey: Self.precisionDefaultsKey)
+        precision = savedPrecision.flatMap(ModelPrecision.init(rawValue:)) ?? .full
         let savedLang = UserDefaults.standard.string(forKey: SpeechLanguage.defaultsKey)
         language = savedLang.flatMap(SpeechLanguage.init(rawValue:)) ?? .english
         let savedExp = UserDefaults.standard.string(forKey: Self.expressivenessDefaultsKey)
@@ -226,6 +229,66 @@ final class TTSEngine {
         downloadPhaseText = "Preparing download…"
         modelState = .notPrepared
         await prepare()
+    }
+
+    /// Switches model precision (Compact int8 / Full fp16), persisting the
+    /// choice. Both packs may stay on disk; switching back needs no download.
+    func setPrecision(_ newPrecision: ModelPrecision) async {
+        guard newPrecision != precision else {
+            if modelState != .ready { await prepare() }
+            return
+        }
+        switchGeneration += 1
+        let generation = switchGeneration
+        precision = newPrecision
+        UserDefaults.standard.set(newPrecision.rawValue, forKey: Self.precisionDefaultsKey)
+        if let prepareTask {
+            prepareTask.cancel()
+            await prepareTask.value
+        }
+        activeBackgroundCancel?.cancel()
+        await inferenceTail?.value
+        let drained = await awaitPendingStreamCleanup(maxWaitSeconds: 4.0)
+        guard generation == switchGeneration else { return }
+        guard drained else {
+            modelState = .failed("The previous generation is still finishing on-device. Wait a moment and retry, or restart Pocket Reader.")
+            return
+        }
+        manager = nil
+        downloadProgress = nil
+        downloadPhaseText = "Preparing download…"
+        modelState = .notPrepared
+        refreshDownloadedLanguages()
+        await prepare()
+    }
+
+    /// Drops the resident manager after a model-level prediction failure and
+    /// loads a fresh one. A manager that has thrown an E5RT/ANE program error
+    /// must never be reused: it stays `.ready` and fails every later job
+    /// identically. Returns false if a previous inference is still stuck
+    /// inside CoreML, in which case no new inference may start.
+    @discardableResult
+    func recreateManagerAfterModelFailure() async -> Bool {
+        switchGeneration += 1
+        let generation = switchGeneration
+        if let prepareTask {
+            prepareTask.cancel()
+            await prepareTask.value
+        }
+        await inferenceTail?.value
+        let drained = await awaitPendingStreamCleanup(maxWaitSeconds: 4.0)
+        guard generation == switchGeneration else { return false }
+        guard drained else {
+            manager = nil
+            modelState = .failed("The previous generation is still finishing on-device. Wait a moment and retry, or restart Pocket Reader.")
+            return false
+        }
+        manager = nil
+        downloadProgress = nil
+        downloadPhaseText = "Preparing download…"
+        modelState = .notPrepared
+        await prepare()
+        return modelState == .ready
     }
 
     /// Temporarily forces CPU-only compute units for `BGProcessingTask` runs
@@ -371,6 +434,10 @@ final class TTSEngine {
                 let computeUnits: PocketTtsComputeUnits = bgCPUMode
                     ? .uniform(.cpuOnly)
                     : (useCompat ? .avoidNeuralEngine : .default)
+                // `placement` only selects the model variant (.gpu pairs with
+                // .avoidNeuralEngine / CPU-only per FluidAudio docs); actual
+                // compute placement is governed by `computeUnits` above, so
+                // background CPU mode really is CPU-only despite `.gpu` here.
                 let manager = PocketTtsManager(
                     language: fluidLanguage,
                     precision: selectedPrecision.fluidPrecision,
@@ -407,7 +474,9 @@ final class TTSEngine {
                     }
                 }
                 if let languageRoot {
-                    Self.deleteUnusedPrecisionPack(in: languageRoot, keeping: selectedPrecision)
+                    // Keep both precision packs: deleting the unused one
+                    // (~217 MB) forced a re-download on every switch and
+                    // destroyed the int8 fallback exactly when it was needed.
                     UserDefaults.standard.set(languageRoot.path, forKey: Self.cacheRootKey(for: selectedPrecision, language: selectedLanguage))
                     self.refreshDownloadedLanguages()
                 }
@@ -459,16 +528,6 @@ final class TTSEngine {
             try? await Task.sleep(nanoseconds: Self.idleUnloadSeconds * 1_000_000_000)
             guard !Task.isCancelled else { return }
             await MainActor.run { self?.unloadIfIdle() }
-        }
-    }
-
-    /// Removes the FlowLM variant for the precision not in use (~217 MB).
-    private static func deleteUnusedPrecisionPack(in languageRoot: URL, keeping precision: ModelPrecision) {
-        let unused = precision == .compact
-            ? ["flowlm_step.mlmodelc", "flowlm_step_ane.mlmodelc"]
-            : ["flowlm_stepv2.mlmodelc", "flowlm_stepv2_ane.mlmodelc"]
-        for name in unused {
-            try? FileManager.default.removeItem(at: languageRoot.appendingPathComponent(name))
         }
     }
 
@@ -1415,6 +1474,9 @@ final class TTSEngine {
         let nsError = error as NSError
         if nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileWriteOutOfSpaceError {
             return "Not enough free storage for the speech model. Free up space and try again."
+        }
+        if ModelLevelFailure.isModelLevel(error) {
+            return "The on-device speech model failed to compute (\(ModelLevelFailure.diagnosticDescription(for: error))). Pocket Reader will retry with a fresh model, Compatibility mode, then Compact int8."
         }
         return "\(error.localizedDescription) Please try again; if it keeps happening, enable Compatibility mode in Settings."
     }
