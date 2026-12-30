@@ -510,7 +510,7 @@ final class TTSEngine {
         }
     }
 
-    private static func synthesisCacheURL(
+    nonisolated static func synthesisCacheURL(
         text: String,
         voice: VoiceProfile,
         precision: ModelPrecision,
@@ -518,7 +518,11 @@ final class TTSEngine {
         normalized: Bool,
         language: SpeechLanguage = .english
     ) -> URL {
-        let voiceKey = voice.presetID ?? voice.id.uuidString
+        // Cloned voices: reference filename changes on every replace-sample,
+        // so including it (plus cloneCacheVersion) busts stale garbled audio
+        // cached under the same voice UUID.
+        let voiceKey = voice.presetID
+            ?? "\(voice.id.uuidString)|\(voice.referenceFilename ?? "")|\(cloneCacheVersion)"
         let langPrefix = language == .english ? "" : "\(language.rawValue)|"
         let digest = SHA256.hash(data: Data("\(langPrefix)\(precision.rawValue)|\(expressiveness.rawValue)|\(normalized ? "n1" : "n0")|\(voiceKey)|\(text)".utf8))
         let hex = digest.map { String(format: "%02x", $0) }.joined()
@@ -656,7 +660,7 @@ final class TTSEngine {
         return manager
     }
 
-    nonisolated static let cloneCacheVersion = "v2"
+    nonisolated static let cloneCacheVersion = "v3"
 
     nonisolated static func cachedVoiceDataURL(
         for voiceID: UUID,

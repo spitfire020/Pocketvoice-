@@ -70,6 +70,27 @@ enum CloneSafety {
         if peak < 0.08 { issues.append("✕ Too quiet — move closer (20–30 cm) and speak up.") }
         else if rms < 0.03 { issues.append("⚠ Low level — background noise may affect the clone.") }
         if silenceFrac > 0.6 { issues.append("⚠ Mostly silence — speak continuously through the script.") }
+        // SNR estimate: quietest-decile block RMS (noise floor) vs loudest-decile
+        // (speech). A noisy room clones garbled even at good peak level, so block
+        // rather than warn when speech barely rises above the floor.
+        let blockSize = max(1, Int(sampleRate * 0.02))
+        var blockRMS: [Float] = []
+        var idx = 0
+        while idx < count {
+            let end = min(count, idx + blockSize)
+            var sumSq: Double = 0
+            for i in idx..<end { let v = samples[i].isFinite ? Double(samples[i]) : 0; sumSq += v * v }
+            blockRMS.append(Float((sumSq / Double(max(1, end - idx))).squareRoot()))
+            idx = end
+        }
+        if blockRMS.count >= 20 {
+            let sorted = blockRMS.sorted()
+            let noise = sorted[max(0, sorted.count / 10 - 1)]
+            let speech = sorted[min(sorted.count - 1, sorted.count * 9 / 10)]
+            if noise > 0.01, speech > 0, speech / noise < 2.5 {
+                issues.append("✕ Too much background noise — record in a quieter room, phone 20–30 cm away.")
+            }
+        }
         return QualityReport(duration: duration, peak: peak, rms: rms,
                              clippingFraction: clipFrac, silenceFraction: silenceFrac, issues: issues)
     }
@@ -430,7 +451,8 @@ enum CloneSafety {
 
     /// Conditions mono float samples for PocketTTS Mimi voice cloning:
     /// DC removal, 80 Hz high-pass rumble filter, head/tail silence trimming (preserving ≥3 s when available),
-    /// long-pause compaction, 10 s cap, -18 dBFS active-RMS leveling, soft-knee peak limiting, and 15 ms edge fades.
+    /// 10 s cap, peak normalise to -3 dBFS (gain capped 4x), and 15 ms edge fades.
+    /// No pause compaction, RMS leveling or limiting — see step 5.
     static func conditionReferenceSamples(_ rawSamples: [Float], sampleRate: Double) -> [Float] {
         guard !rawSamples.isEmpty, sampleRate > 0, sampleRate.isFinite else { return [] }
 
@@ -516,54 +538,12 @@ enum CloneSafety {
             }
         }
 
-        // 5. Compact internal silences longer than 0.55 s (27 blocks) down to 0.22 s (11 blocks).
-        let fadeLen = max(1, Int(sampleRate * 0.01))
-        var compacted: [Float] = []
-        compacted.reserveCapacity(trimEndIdx - trimStartIdx)
-        let firstBlock = trimStartIdx / blockSize
-        let lastBlock = min(blockCount - 1, max(firstBlock, (trimEndIdx - 1) / blockSize))
-        var b = firstBlock
-        while b <= lastBlock {
-            if blockRMS[b] < silenceThreshold {
-                var runEnd = b
-                while runEnd <= lastBlock && blockRMS[runEnd] < silenceThreshold {
-                    runEnd += 1
-                }
-                let runLen = runEnd - b
-                let keepBlocks = runLen > 27 ? 11 : runLen
-                let runStartSample = max(trimStartIdx, b * blockSize)
-                let runEndSample = min(trimEndIdx, runEnd * blockSize)
-                if runLen > 27 {
-                    let halfKeep = (keepBlocks * blockSize) / 2
-                    let headEnd = min(runEndSample, runStartSample + halfKeep)
-                    let tailStart = max(headEnd, runEndSample - halfKeep)
-                    let headFadeStart = max(runStartSample, headEnd - fadeLen)
-                    for i in runStartSample..<headEnd {
-                        var s = samples[i]
-                        if i >= headFadeStart && headEnd > headFadeStart {
-                            s *= Float(headEnd - i) / Float(headEnd - headFadeStart)
-                        }
-                        compacted.append(s)
-                    }
-                    let tailFadeEnd = min(runEndSample, tailStart + fadeLen)
-                    for i in tailStart..<runEndSample {
-                        var s = samples[i]
-                        if i < tailFadeEnd && tailFadeEnd > tailStart {
-                            s *= Float(i - tailStart) / Float(tailFadeEnd - tailStart)
-                        }
-                        compacted.append(s)
-                    }
-                } else {
-                    compacted.append(contentsOf: samples[runStartSample..<runEndSample])
-                }
-                b = runEnd
-            } else {
-                let sStart = max(trimStartIdx, b * blockSize)
-                let sEnd = min(trimEndIdx, (b + 1) * blockSize)
-                compacted.append(contentsOf: samples[sStart..<sEnd])
-                b += 1
-            }
-        }
+        // 5. Keep the trimmed window as recorded. Internal pauses are NOT
+        // compacted/spliced: PR #89's pause compaction + -18 dBFS leveling
+        // (up to 12x gain) + soft-knee limiting amplified room noise and
+        // squashed peaks, producing garbled clones the user could not hear
+        // in preview. Conditioning is now head/tail trim + peak normalise.
+        var compacted = Array(samples[trimStartIdx..<trimEndIdx])
         guard !compacted.isEmpty else { return [] }
 
         // 6. Cap to Mimi encoder's 10 s (240,000 samples @ 24 kHz) window.
@@ -572,45 +552,14 @@ enum CloneSafety {
             compacted = Array(compacted[0..<maxSamples])
         }
 
-        // 7. Recompute active speech RMS and level to -18 dBFS (0.126) with smooth soft-knee limiting.
-        let finalBlocks = (compacted.count + blockSize - 1) / blockSize
-        var finalBlockRMS = [Float](repeating: 0, count: finalBlocks)
-        var finalPeakRMS: Float = 0
-        var finalSumSq: Double = 0
-        for fb in 0..<finalBlocks {
-            let start = fb * blockSize
-            let end = min(compacted.count, start + blockSize)
-            var bSumSq: Double = 0
-            for i in start..<end {
-                let v = Double(compacted[i])
-                bSumSq += v * v
+        // 7. Peak-normalise to -3 dBFS (0.708), gain capped at 4x so a quiet,
+        // noisy capture is not amplified into the encoder.
+        let peak = compacted.reduce(Float(0)) { max($0, abs($1)) }
+        if peak > 1e-4 {
+            let gain = min(4.0, 0.708 / peak)
+            for i in compacted.indices {
+                compacted[i] = max(-0.99, min(0.99, compacted[i] * gain))
             }
-            finalSumSq += bSumSq
-            let rms = Float((bSumSq / Double(max(1, end - start))).squareRoot())
-            finalBlockRMS[fb] = rms
-            if rms > finalPeakRMS { finalPeakRMS = rms }
-        }
-        let finalGate = finalPeakRMS * 0.2
-        var fActSumSq: Double = 0
-        var fActCount = 0
-        for fb in 0..<finalBlocks where finalBlockRMS[fb] >= finalGate && finalPeakRMS > 0 {
-            let r = Double(finalBlockRMS[fb])
-            fActSumSq += r * r
-            fActCount += 1
-        }
-        let finalActiveRMS = fActCount > 0
-            ? Float((fActSumSq / Double(fActCount)).squareRoot())
-            : Float((finalSumSq / Double(compacted.count)).squareRoot())
-        let gain: Float = finalActiveRMS > 1e-4 ? min(12.0, max(0.25, 0.126 / finalActiveRMS)) : 1.0
-
-        for i in compacted.indices {
-            var v = compacted[i] * gain
-            let a = abs(v)
-            if a > 0.80 {
-                let over = (a - 0.80) / 0.09
-                v = (v >= 0 ? 1 : -1) * (0.80 + 0.09 * tanhf(over))
-            }
-            compacted[i] = max(-0.99, min(0.99, v))
         }
 
         // 8. 15 ms raised-cosine boundary fades to prevent onset/offset clicks.
