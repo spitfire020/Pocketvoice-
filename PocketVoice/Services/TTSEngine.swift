@@ -141,8 +141,7 @@ final class TTSEngine {
     /// E5RT (unordered_map::at); actor isolation does not prevent
     /// re-entrancy at suspension points, so queue explicitly.
     @ObservationIgnored private var inferenceTail: Task<Void, Never>?
-    @ObservationIgnored private var pendingStreamCleanupTask: Task<Void, Never>?
-    @ObservationIgnored private var pendingStreamCleanupID: UUID?
+    @ObservationIgnored private var pendingStreamCleanups: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private(set) var activeForegroundWaiters: Int = 0
     @ObservationIgnored private var activeBackgroundCancel: (id: UUID, cancel: () -> Void)?
     @ObservationIgnored var onForegroundIdle: (() -> Void)?
@@ -216,8 +215,12 @@ final class TTSEngine {
         }
         activeBackgroundCancel?.cancel()
         await inferenceTail?.value
-        await awaitPendingStreamCleanup(maxWaitSeconds: 2.0)
+        let drained = await awaitPendingStreamCleanup(maxWaitSeconds: 4.0)
         guard generation == switchGeneration else { return }
+        guard drained else {
+            modelState = .failed("The previous generation is still finishing on-device. Wait a moment and retry, or restart Pocket Reader.")
+            return
+        }
         manager = nil
         downloadProgress = nil
         downloadPhaseText = "Preparing download…"
@@ -238,8 +241,12 @@ final class TTSEngine {
         }
         activeBackgroundCancel?.cancel()
         await inferenceTail?.value
-        await awaitPendingStreamCleanup(maxWaitSeconds: 2.0)
+        let drained = await awaitPendingStreamCleanup(maxWaitSeconds: 4.0)
         guard generation == switchGeneration else { return }
+        guard drained else {
+            modelState = .failed("The previous generation is still finishing on-device. Wait a moment and retry, or restart Pocket Reader.")
+            return
+        }
         manager = nil
         downloadProgress = nil
         downloadPhaseText = "Preparing download…"
@@ -288,8 +295,12 @@ final class TTSEngine {
         }
         activeBackgroundCancel?.cancel()
         await inferenceTail?.value
-        await awaitPendingStreamCleanup(maxWaitSeconds: 2.0)
+        let drained = await awaitPendingStreamCleanup(maxWaitSeconds: 4.0)
         guard generation == switchGeneration else { return }
+        guard drained else {
+            modelState = .failed("The previous generation is still finishing on-device. Wait a moment and retry, or restart Pocket Reader.")
+            return
+        }
         manager = nil
         downloadProgress = nil
         downloadPhaseText = "Preparing download…"
@@ -565,16 +576,26 @@ final class TTSEngine {
         }
     }
 
-    private func awaitPendingStreamCleanup(maxWaitSeconds: Double = 4.0) async {
-        guard let cleanup = pendingStreamCleanupTask else { return }
-        await withTaskGroup(of: Void.self) { group in
-            group.addTask { await cleanup.value }
-            group.addTask {
-                try? await Task.sleep(nanoseconds: UInt64(maxWaitSeconds * 1_000_000_000))
+    @discardableResult
+    private func awaitPendingStreamCleanup(maxWaitSeconds: Double = 4.0) async -> Bool {
+        while !pendingStreamCleanups.isEmpty {
+            let tasks = Array(pendingStreamCleanups.values)
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    for task in tasks { await task.value }
+                }
+                group.addTask {
+                    try? await Task.sleep(nanoseconds: UInt64(maxWaitSeconds * 1_000_000_000))
+                }
+                await group.next()
+                group.cancelAll()
             }
-            await group.next()
-            group.cancelAll()
+            if !pendingStreamCleanups.isEmpty {
+                // Still stuck inside CoreML/E5RT — caller must not start another inference.
+                return false
+            }
         }
+        return true
     }
 
     func withInferenceGate<T>(
@@ -598,7 +619,12 @@ final class TTSEngine {
         let bgID = isBackgroundJob ? UUID() : nil
         let task = Task { @MainActor in
             await previous?.value
-            await self.awaitPendingStreamCleanup()
+            let drained = await self.awaitPendingStreamCleanup()
+            guard drained else {
+                throw EngineError.timedOut(
+                    "The previous generation is still finishing on-device. Wait a moment and try again, or restart Pocket Reader."
+                )
+            }
             try Task.checkCancellation()
             return try await operation()
         }
@@ -1113,7 +1139,12 @@ final class TTSEngine {
                             "Your device is very warm. Progress is saved through paragraph \(index) of \(paragraphs.count) — let it cool down and tap Retry to resume."
                         )
                     }
-                    await awaitPendingStreamCleanup(maxWaitSeconds: 2.0)
+                    let drained = await awaitPendingStreamCleanup(maxWaitSeconds: 2.0)
+                    guard drained else {
+                        throw EngineError.timedOut(
+                            "The previous generation is still finishing on-device. Progress is saved through paragraph \(index) of \(paragraphs.count) — wait a moment and tap Retry, or restart Pocket Reader."
+                        )
+                    }
                     try await Task.sleep(nanoseconds: 500_000_000)
                     try Task.checkCancellation()
                     let retryStartedAt = Date()
@@ -1272,10 +1303,7 @@ final class TTSEngine {
                     let consumerID = UUID()
                     let consumerTask = Task { @MainActor in
                         defer {
-                            if self.pendingStreamCleanupID == consumerID {
-                                self.pendingStreamCleanupTask = nil
-                                self.pendingStreamCleanupID = nil
-                            }
+                            self.pendingStreamCleanups.removeValue(forKey: consumerID)
                         }
                         var samples: [Float] = []
                         do {
@@ -1341,8 +1369,7 @@ final class TTSEngine {
                             }
                         }
                     }
-                    self.pendingStreamCleanupID = consumerID
-                    self.pendingStreamCleanupTask = consumerTask
+                    self.pendingStreamCleanups[consumerID] = consumerTask
 
                     let watchdogTask = Task { @MainActor in
                         while !Task.isCancelled {

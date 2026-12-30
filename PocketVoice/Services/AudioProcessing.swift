@@ -160,7 +160,10 @@ enum AudioProcessing {
         to destination: URL,
         disclosureVoiceName: String? = nil
     ) async throws {
-        try? FileManager.default.removeItem(at: destination)
+        guard source.standardizedFileURL != destination.standardizedFileURL else {
+            throw NSError(domain: "PocketVoice", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "Export destination must be different from the source file."])
+        }
         let asset = AVURLAsset(url: source)
         guard let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else {
             throw NSError(domain: "PocketVoice", code: 1,
@@ -180,11 +183,15 @@ enum AudioProcessing {
 
             session.metadata = [description, software]
         }
-        do {
-            try await session.export(to: destination, as: .m4a)
-        } catch {
-            try? FileManager.default.removeItem(at: destination)
-            throw error
+        let staging = destination.deletingLastPathComponent()
+            .appendingPathComponent(".\(UUID().uuidString).export.m4a")
+        defer { try? FileManager.default.removeItem(at: staging) }
+        try await session.export(to: staging, as: .m4a)
+        let fm = FileManager.default
+        if fm.fileExists(atPath: destination.path) {
+            _ = try fm.replaceItemAt(destination, withItemAt: staging)
+        } else {
+            try fm.moveItem(at: staging, to: destination)
         }
     }
 
@@ -248,10 +255,18 @@ enum AudioProcessing {
             )
         }
 
+        let destStd = destination.standardizedFileURL
+        guard !chapters.contains(where: { $0.url.standardizedFileURL == destStd }) else {
+            throw NSError(
+                domain: "PocketVoice",
+                code: 17,
+                userInfo: [NSLocalizedDescriptionKey: "Export destination must be different from the input chapter files."]
+            )
+        }
+
         let staging = destination.deletingLastPathComponent()
             .appendingPathComponent(".\(UUID().uuidString).tmp.m4a")
         try? FileManager.default.removeItem(at: staging)
-        try? FileManager.default.removeItem(at: destination)
 
         let reader = try AVAssetReader(asset: composition)
         let readerSettings: [String: Any] = [
@@ -507,12 +522,16 @@ enum AudioProcessing {
                     userInfo: [NSLocalizedDescriptionKey: "Audiobook export did not complete cleanly."]
                 )
             }
-            try FileManager.default.moveItem(at: staging, to: destination)
+            let fm = FileManager.default
+            if fm.fileExists(atPath: destination.path) {
+                _ = try fm.replaceItemAt(destination, withItemAt: staging)
+            } else {
+                try fm.moveItem(at: staging, to: destination)
+            }
         } catch {
             writer.cancelWriting()
             reader.cancelReading()
             try? FileManager.default.removeItem(at: staging)
-            try? FileManager.default.removeItem(at: destination)
             throw error
         }
     }

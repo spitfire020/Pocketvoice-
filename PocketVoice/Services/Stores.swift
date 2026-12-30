@@ -140,10 +140,10 @@ final class VoiceStore {
         let oldRef = clonedVoices[index].referenceFilename
         let oldData = clonedVoices[index].voiceDataFilename
         if let oldRef, oldRef != referenceFilename {
-            try? FileManager.default.removeItem(at: voicesDirectory.appendingPathComponent(oldRef))
+            LibraryStore.removeContainedFile(filename: oldRef, under: voicesDirectory)
         }
         if let oldData, oldData != voiceDataFilename {
-            try? FileManager.default.removeItem(at: voicesDirectory.appendingPathComponent(oldData))
+            LibraryStore.removeContainedFile(filename: oldData, under: voicesDirectory)
         }
         removeCachedVoiceDataFiles(for: voiceID)
         clonedVoices[index].referenceFilename = referenceFilename
@@ -154,9 +154,7 @@ final class VoiceStore {
     func delete(_ voice: VoiceProfile) {
         guard voice.isCloned else { return }
         for filename in [voice.referenceFilename, voice.voiceDataFilename].compactMap({ $0 }) {
-            try? FileManager.default.removeItem(
-                at: voicesDirectory.appendingPathComponent(filename)
-            )
+            LibraryStore.removeContainedFile(filename: filename, under: voicesDirectory)
         }
         removeCachedVoiceDataFiles(for: voice.id)
         let key = Self.favouriteKey(for: voice)
@@ -282,6 +280,7 @@ final class LibraryStore {
     @ObservationIgnored private var fileSizes: [UUID: Int64] = [:]
     @ObservationIgnored private var bookAudioBytes: [UUID: Int64] = [:]
     @ObservationIgnored private var loadFailed = false
+    @ObservationIgnored private var collectionsLoadFailed = false
     @ObservationIgnored private var unreadableExternalTextIDs: Set<UUID> = []
     @ObservationIgnored private var lastChapterProgressSaveAt: [UUID: Date] = [:]
     @ObservationIgnored private let libraryRoot: URL
@@ -313,7 +312,7 @@ final class LibraryStore {
         }
         load()
         loadCollections()
-        if libraryRoot == AppDirectories.library {
+        if libraryRoot == AppDirectories.library && !loadFailed {
             LiveReaderDiskStore().pruneOrphans(validClipIDs: Set(clips.map(\.id)))
         }
     }
@@ -462,20 +461,54 @@ final class LibraryStore {
             break
         case .loaded(let decoded):
             collections = decoded
+            collectionsLoadFailed = false
         case .recovered(let decoded, let notice):
             collections = decoded
+            collectionsLoadFailed = false
             recoveryNotice = recoveryNotice ?? notice
         case .failed(let message):
+            collectionsLoadFailed = true
             errorMessage = errorMessage ?? message
         }
     }
 
     private func saveCollections() {
+        guard !collectionsLoadFailed else { return }
         try? ResilientJSONStore.save(collections, to: collectionsURL, prettyPrinted: true)
     }
 
     func url(for clip: LibraryClip) -> URL {
         libraryRoot.appendingPathComponent(clip.filename)
+    }
+
+    /// Strict single-filename URL resolver preventing empty filenames,
+    /// directory deletion, and `../` path traversal outside `root`.
+    nonisolated static func containedFileURL(filename: String, under root: URL) -> URL? {
+        let trimmed = filename.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed != ".",
+              trimmed != "..",
+              !trimmed.contains("/"),
+              !trimmed.contains("\\"),
+              !trimmed.contains("\0")
+        else { return nil }
+        let rootPath = root.resolvingSymlinksInPath().standardizedFileURL.path
+        let candidate = root.appendingPathComponent(trimmed, isDirectory: false)
+        let resolvedPath = candidate.resolvingSymlinksInPath().standardizedFileURL.path
+        guard resolvedPath.hasPrefix(rootPath + "/"),
+              resolvedPath != rootPath
+        else { return nil }
+        return candidate
+    }
+
+    /// Removes a regular file only if `filename` resolves strictly inside `root`.
+    nonisolated static func removeContainedFile(filename: String, under root: URL) {
+        guard let target = containedFileURL(filename: filename, under: root) else { return }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: target.path, isDirectory: &isDir),
+              !isDir.boolValue
+        else { return }
+        try? FileManager.default.removeItem(at: target)
     }
 
     nonisolated private static func fileSize(at url: URL) -> Int64 {
@@ -508,6 +541,9 @@ final class LibraryStore {
             try processed.write(to: destination, options: .atomic)
         } else {
             try FileManager.default.copyItem(at: wavFileURL, to: destination)
+            if voiceID != nil {
+                CloneSafety.addingDisclosure(toFileAt: destination, voiceName: voiceName)
+            }
         }
         let clip = LibraryClip(
             id: id,
@@ -567,6 +603,9 @@ final class LibraryStore {
                 try processed.write(to: destination, options: .atomic)
             } else {
                 try FileManager.default.copyItem(at: wavFileURL, to: destination)
+                if voiceID != nil {
+                    CloneSafety.addingDisclosure(toFileAt: destination, voiceName: voiceName)
+                }
             }
             return (Self.fileSize(at: destination), WAVStitcher.duration(ofFileAt: destination))
         }.value
@@ -1156,7 +1195,7 @@ final class LibraryStore {
         }
         let filename = "\(current.id.uuidString).wav"
         let destination = libraryRoot.appendingPathComponent(filename)
-        let previousURL = url(for: current)
+        let oldFilename = current.filename
         let staging = libraryRoot.appendingPathComponent(".\(current.id.uuidString)-\(UUID().uuidString).wav.tmp")
         let polish = VoicePolishPreset.preferred
         let isCloned = voice.isCloned
@@ -1172,6 +1211,9 @@ final class LibraryStore {
                     try processed.write(to: staging, options: .atomic)
                 } else {
                     try FileManager.default.copyItem(at: wavFileURL, to: staging)
+                    if isCloned {
+                        CloneSafety.addingDisclosure(toFileAt: staging, voiceName: voiceName)
+                    }
                 }
                 let size = Self.fileSize(at: staging)
                 guard size > 0 else {
@@ -1218,8 +1260,9 @@ final class LibraryStore {
             throw NSError(domain: "PocketVoice", code: 6,
                           userInfo: [NSLocalizedDescriptionKey: errorMessage ?? "Could not update clip metadata."])
         }
-        if previousURL.standardizedFileURL != destination.standardizedFileURL {
-            try? FileManager.default.removeItem(at: previousURL)
+        if let prevURL = Self.containedFileURL(filename: oldFilename, under: libraryRoot),
+           prevURL.standardizedFileURL != destination.standardizedFileURL {
+            Self.removeContainedFile(filename: oldFilename, under: libraryRoot)
         }
         LiveReaderDiskStore().removeAll(clipID: clipID)
         return clips[idx]
@@ -1227,7 +1270,7 @@ final class LibraryStore {
 
     /// Deletes the clip and its audio file entirely.
     func delete(_ clip: LibraryClip) {
-        try? FileManager.default.removeItem(at: url(for: clip))
+        Self.removeContainedFile(filename: clip.filename, under: libraryRoot)
         try? FileManager.default.removeItem(at: AppDirectories.clipTextURL(for: clip.id, under: libraryRoot))
         try? FileManager.default.removeItem(at: AppDirectories.bookDirectory(for: clip.id, under: libraryRoot))
         GenerationCheckpointStore().removeAll(clipID: clip.id)
@@ -1259,7 +1302,7 @@ final class LibraryStore {
             recomputeDownloadedBytes()
             return
         }
-        try? FileManager.default.removeItem(at: url(for: clip))
+        Self.removeContainedFile(filename: clip.filename, under: libraryRoot)
         GenerationCheckpointStore().removeAll(clipID: clip.id)
         fileSizes.removeValue(forKey: clip.id)
         update(clip.id) { $0.isDownloaded = false; $0.lastPosition = 0; $0.paragraphTimings = nil }
@@ -1403,7 +1446,7 @@ final class LibraryStore {
         let filename = "\(current.id.uuidString).wav"
         let root = libraryRoot
         let destination = root.appendingPathComponent(filename)
-        let previousURL = url(for: current)
+        let oldFilename = current.filename
         let staging = root.appendingPathComponent(".\(current.id.uuidString)-\(UUID().uuidString).wav.tmp")
         let hasVoiceID = voice?.isCloned ?? (current.voiceID != nil)
         let voiceName = voice?.name ?? current.voiceName
@@ -1419,6 +1462,9 @@ final class LibraryStore {
                     try processed.write(to: staging, options: .atomic)
                 } else {
                     try FileManager.default.copyItem(at: wavFileURL, to: staging)
+                    if hasVoiceID {
+                        CloneSafety.addingDisclosure(toFileAt: staging, voiceName: voiceName)
+                    }
                 }
                 let size = Self.fileSize(at: staging)
                 guard size > 0 else {
@@ -1481,8 +1527,9 @@ final class LibraryStore {
                 throw NSError(domain: "PocketVoice", code: 6,
                               userInfo: [NSLocalizedDescriptionKey: errorMessage ?? "Could not save restored clip metadata."])
             }
-            if previousURL.standardizedFileURL != destination.standardizedFileURL {
-                try? FileManager.default.removeItem(at: previousURL)
+            if let prevURL = Self.containedFileURL(filename: oldFilename, under: root),
+               prevURL.standardizedFileURL != destination.standardizedFileURL {
+                Self.removeContainedFile(filename: oldFilename, under: root)
             }
             recomputeDownloadedBytes()
             GenerationCheckpointStore().removeAll(clipID: stillPresent.id)
@@ -1502,7 +1549,7 @@ final class LibraryStore {
         }
         let filename = "\(current.id.uuidString).wav"
         let destination = libraryRoot.appendingPathComponent(filename)
-        let previousURL = url(for: current)
+        let oldFilename = current.filename
         let staging = libraryRoot.appendingPathComponent(".\(current.id.uuidString)-\(UUID().uuidString).wav.tmp")
         do {
             if Self.fileSize(at: wavFileURL) <= 25_000_000,
@@ -1514,6 +1561,9 @@ final class LibraryStore {
                 try processed.write(to: staging, options: .atomic)
             } else {
                 try FileManager.default.copyItem(at: wavFileURL, to: staging)
+                if current.voiceID != nil {
+                    CloneSafety.addingDisclosure(toFileAt: staging, voiceName: current.voiceName)
+                }
             }
             let size = Self.fileSize(at: staging)
             guard size > 0 else {
@@ -1550,8 +1600,9 @@ final class LibraryStore {
                 throw NSError(domain: "PocketVoice", code: 6,
                               userInfo: [NSLocalizedDescriptionKey: errorMessage ?? "Could not save restored clip metadata."])
             }
-            if previousURL.standardizedFileURL != destination.standardizedFileURL {
-                try? FileManager.default.removeItem(at: previousURL)
+            if let prevURL = Self.containedFileURL(filename: oldFilename, under: libraryRoot),
+               prevURL.standardizedFileURL != destination.standardizedFileURL {
+                Self.removeContainedFile(filename: oldFilename, under: libraryRoot)
             }
             recomputeDownloadedBytes()
             GenerationCheckpointStore().removeAll(clipID: current.id)
@@ -1563,6 +1614,7 @@ final class LibraryStore {
     }
 
     func setPreferredRate(clipID: UUID, rate: Float) {
+        guard rate.isFinite, rate > 0 else { return }
         update(clipID) { $0.preferredRate = rate }
     }
 
@@ -1585,8 +1637,8 @@ final class LibraryStore {
         guard !convertingIDs.contains(clip.id) else { return }
         guard let current = clips.first(where: { $0.id == clip.id }),
               current.isDownloaded,
-              current.filename.lowercased().hasSuffix(".wav") else { return }
-        let source = url(for: current)
+              current.filename.lowercased().hasSuffix(".wav"),
+              let source = Self.containedFileURL(filename: current.filename, under: libraryRoot) else { return }
         let originalFilename = current.filename
         guard FileManager.default.fileExists(atPath: source.path) else { return }
         let newName = "\(current.id.uuidString).m4a"
@@ -1629,7 +1681,7 @@ final class LibraryStore {
                 throw NSError(domain: "PocketVoice", code: 7,
                               userInfo: [NSLocalizedDescriptionKey: errorMessage ?? "Could not save M4A metadata."])
             }
-            try? FileManager.default.removeItem(at: source)
+            Self.removeContainedFile(filename: originalFilename, under: libraryRoot)
             recomputeDownloadedBytes()
         } catch {
             try? FileManager.default.removeItem(at: staging)
@@ -1638,6 +1690,7 @@ final class LibraryStore {
     }
 
     func addBookmark(_ clip: LibraryClip, position: Double, label: String) {
+        guard position.isFinite, position >= 0 else { return }
         update(clip.id) { $0.bookmarks.append(ClipBookmark(positionSeconds: position, label: label)); $0.bookmarks.sort { $0.positionSeconds < $1.positionSeconds } }
     }
     func removeBookmark(_ clip: LibraryClip, bookmarkID: UUID) {
@@ -1652,10 +1705,12 @@ final class LibraryStore {
     }
 
     func setDuration(_ clip: LibraryClip, seconds: Double) {
+        guard seconds.isFinite, seconds >= 0 else { return }
         update(clip.id) { $0.durationSeconds = seconds }
     }
 
     func updatePosition(clipID: UUID, position: Double, completed: Bool? = nil) {
+        guard position.isFinite, position >= 0 else { return }
         guard let index = clips.firstIndex(where: { $0.id == clipID }) else { return }
         var changed = false
         if clips[index].lastPosition != position {
@@ -1689,7 +1744,7 @@ final class LibraryStore {
         if existing.text == trimmed {
             return true
         }
-        let staleAudioURL = existing.isDownloaded ? url(for: existing) : nil
+        let staleAudioFilename = existing.isDownloaded ? existing.filename : nil
         let ok = update(clipID) { clip in
             clip.text = trimmed
             if clip.isDownloaded {
@@ -1705,8 +1760,8 @@ final class LibraryStore {
             GenerationCheckpointStore().removeAll(clipID: clipID)
             LiveReaderDiskStore().removeAll(clipID: clipID)
         }
-        if ok, let staleAudioURL {
-            try? FileManager.default.removeItem(at: staleAudioURL)
+        if ok, let staleAudioFilename {
+            Self.removeContainedFile(filename: staleAudioFilename, under: libraryRoot)
             fileSizes.removeValue(forKey: clipID)
             recomputeDownloadedBytes()
         }

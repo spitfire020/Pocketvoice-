@@ -256,6 +256,7 @@ final class OfflineGenerationQueue {
     var lastRecoveryNotice: String?
 
     @ObservationIgnored private let queueURL: URL
+    @ObservationIgnored private var loadFailed = false
     private var backupURL: URL {
         URL(fileURLWithPath: queueURL.path + ".bak")
     }
@@ -602,12 +603,16 @@ final class OfflineGenerationQueue {
         if let data = try? Data(contentsOf: queueURL),
            let decoded = try? decoder.decode([GenerationQueueJob].self, from: data) {
             jobs = decoded
+            loadFailed = false
         } else if let bakData = try? Data(contentsOf: backupURL),
                   let decoded = try? decoder.decode([GenerationQueueJob].self, from: bakData) {
             jobs = decoded
+            loadFailed = false
             lastRecoveryNotice = "Recovered offline queue from backup."
             save()
         } else {
+            loadFailed = true
+            lastRecoveryNotice = "Could not read saved offline queue; existing queue files were preserved."
             return
         }
 
@@ -628,6 +633,7 @@ final class OfflineGenerationQueue {
     }
 
     private func save() {
+        guard !loadFailed else { return }
         let fm = FileManager.default
         try? fm.createDirectory(at: queueURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         let encoder = JSONEncoder()

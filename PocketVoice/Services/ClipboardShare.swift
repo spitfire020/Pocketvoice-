@@ -101,8 +101,15 @@ struct ClipboardSharePayload: Equatable {
                     title = String(line.dropFirst("Title: ".count))
                 } else if line.hasPrefix("URL: ") {
                     sourceURL = String(line.dropFirst("URL: ".count))
-                } else if line.hasPrefix("Expires: "),
-                          let seconds = TimeInterval(String(line.dropFirst("Expires: ".count))) {
+                } else if line.hasPrefix("Expires: ") {
+                    let rawExpiry = String(line.dropFirst("Expires: ".count))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard let seconds = TimeInterval(rawExpiry),
+                          seconds.isFinite,
+                          seconds > 0,
+                          seconds <= Date.distantFuture.timeIntervalSince1970 else {
+                        return .expired
+                    }
                     expiresAt = Date(timeIntervalSince1970: seconds)
                 }
             }

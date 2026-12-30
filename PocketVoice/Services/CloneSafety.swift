@@ -828,4 +828,49 @@ enum CloneSafety {
         withUnsafeBytes(of: &riffSize) { out.replaceSubrange(4..<8, with: $0) }
         return out
     }
+
+    /// Appends a RIFF `LIST/INFO` synthetic-voice disclosure chunk to a WAV file
+    /// in place using constant memory (used for cloned WAVs exceeding the 25 MB
+    /// in-memory polish threshold).
+    static func addingDisclosure(toFileAt url: URL, voiceName: String) {
+        guard let handle = try? FileHandle(forUpdating: url) else { return }
+        defer { try? handle.close() }
+        guard let header = try? handle.read(upToCount: 12),
+              header.count == 12,
+              header[0..<4] == Data("RIFF".utf8),
+              header[8..<12] == Data("WAVE".utf8),
+              let endOffset = try? handle.seekToEnd(),
+              endOffset >= 44
+        else { return }
+        func subchunk(_ id: String, _ text: String) -> Data {
+            var payload = Data(text.utf8); payload.append(0)
+            if payload.count % 2 == 1 { payload.append(0) }
+            var out = Data(id.utf8)
+            var size = UInt32(payload.count).littleEndian
+            withUnsafeBytes(of: &size) { out.append(contentsOf: $0) }
+            out.append(payload); return out
+        }
+        var info = Data("INFO".utf8)
+        info.append(subchunk("ICMT", "Synthetic audio generated on-device by Pocket Reader with cloned voice '\(voiceName)'. Not a real recording."))
+        info.append(subchunk("ISFT", "Pocket Reader"))
+        var list = Data("LIST".utf8)
+        var listSize = UInt32(info.count).littleEndian
+        withUnsafeBytes(of: &listSize) { list.append(contentsOf: $0) }
+        list.append(info)
+
+        // Pad odd file lengths to preserve RIFF even-byte chunk alignment.
+        let padByte: Data = (endOffset % 2 == 1) ? Data([0]) : Data()
+        let newTotal = endOffset + UInt64(padByte.count) + UInt64(list.count)
+        guard newTotal >= 8, let riffSizeU32 = UInt32(exactly: newTotal - 8) else { return }
+        do {
+            try handle.seek(toOffset: endOffset)
+            if !padByte.isEmpty { try handle.write(contentsOf: padByte) }
+            try handle.write(contentsOf: list)
+            try handle.seek(toOffset: 4)
+            var riffSize = riffSizeU32.littleEndian
+            try handle.write(contentsOf: withUnsafeBytes(of: &riffSize) { Data($0) })
+        } catch {
+            // Leave file untouched on I/O errors.
+        }
+    }
 }
