@@ -889,17 +889,18 @@ final class LibraryStore {
 
     func queueableChapters(
         for clip: LibraryClip,
-        skipFrontMatter: Bool = OfflineGenerationQueue.isSkipFrontMatterEnabled()
+        skipFrontMatter: Bool? = nil
     ) -> [BookChapter] {
         guard clip.isBook, let chapters = clip.chapters, !chapters.isEmpty else { return [] }
         let speakable = chapters.filter { !$0.needsOCR }
         guard !speakable.isEmpty else { return [] }
-        return FrontMatterDetector.partition(chapters: speakable, skipFrontMatter: skipFrontMatter).queueable
+        let skipFM = skipFrontMatter ?? OfflineGenerationQueue.isSkipFrontMatterEnabled()
+        return FrontMatterDetector.partition(chapters: speakable, skipFrontMatter: skipFM).queueable
     }
 
     func missingOfflineChapters(
         for clip: LibraryClip,
-        skipFrontMatter: Bool = OfflineGenerationQueue.isSkipFrontMatterEnabled()
+        skipFrontMatter: Bool? = nil
     ) -> [BookChapter] {
         queueableChapters(for: clip, skipFrontMatter: skipFrontMatter).filter {
             savedChapterAudioURL(clipID: clip.id, chapterIndex: $0.index) == nil
