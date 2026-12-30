@@ -1495,6 +1495,7 @@ struct LibraryView: View {
     }
 
     private func openClip(_ clip: LibraryClip) {
+        guard !isBusy(clip) else { return }
         appState.openLibraryClip(clip)
     }
 
@@ -2106,7 +2107,7 @@ struct LibraryView: View {
         let isPlayingThis = (appState.liveReaderClipID == clip.id && appState.liveReader.isPlaying)
             || (appState.player.playingKey == clip.id.uuidString && appState.player.isPlaying)
         let isConverting = appState.libraryStore.convertingIDs.contains(clip.id)
-        let isBusy = isConverting || regeneratingID == clip.id
+        let busy = isBusy(clip)
         let ringProgress = clip.isCompleted ? 1.0 : fraction(of: clip)
         let sourceLabel: String = {
             if let sourceURL = clip.sourceURL, let host = URL(string: sourceURL)?.host {
@@ -2127,7 +2128,7 @@ struct LibraryView: View {
 
         return HStack(spacing: 8) {
             Button {
-                guard !isConverting else { return }
+                guard !busy else { return }
                 openClip(clip)
             } label: {
                 HStack(spacing: 12) {
@@ -2174,6 +2175,7 @@ struct LibraryView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .disabled(busy)
 
             if !clip.isBook && !clip.isDownloaded {
                 if isDownloadingThis || isQueuedThis {
@@ -2198,7 +2200,7 @@ struct LibraryView: View {
             }
 
             Button {
-                guard !isConverting else { return }
+                guard !busy else { return }
                 if isPlayingThis {
                     if appState.liveReaderClipID == clip.id && appState.liveReader.isPlaying {
                         appState.liveReader.togglePlayPause()
@@ -2223,7 +2225,7 @@ struct LibraryView: View {
                             .rotationEffect(.degrees(-90))
                             .frame(width: 34, height: 34)
                     }
-                    if isBusy {
+                    if busy {
                         ProgressView().controlSize(.mini).tint(accent)
                     } else if clip.isCompleted {
                         Image(systemName: "checkmark")
@@ -2240,13 +2242,14 @@ struct LibraryView: View {
                 .contentShape(Circle())
             }
             .buttonStyle(PressableButtonStyle())
+            .disabled(busy)
             .accessibilityLabel(isPlayingThis ? "Pause \(clip.displayTitle)" : "Play \(clip.displayTitle)")
 
             Menu {
                 clipMenuContent(
                     clip: clip,
                     url: appState.libraryStore.url(for: clip),
-                    isBusy: isBusy,
+                    isBusy: busy,
                     isConverting: isConverting
                 )
             } label: {
@@ -2299,7 +2302,7 @@ struct LibraryView: View {
 
     private var playableVisibleClips: [LibraryClip] {
         visibleClips.filter { clip in
-            !appState.libraryStore.convertingIDs.contains(clip.id)
+            !isBusy(clip)
                 && (clip.isBook || !clip.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
     }
@@ -2316,35 +2319,39 @@ struct LibraryView: View {
         )
     }
 
+    private func applyQueueOutcome(_ outcome: AppState.LibraryQueueOutcome, for clip: LibraryClip) {
+        switch outcome {
+        case .started:
+            noticeMessage = "Playing \(clip.displayTitle)"
+        case .queuedNext:
+            noticeMessage = "Queued next: \(clip.displayTitle)"
+        case .addedToEnd:
+            noticeMessage = "Added to Up Next: \(clip.displayTitle)"
+        case .alreadyPlaying:
+            noticeMessage = "Already playing: \(clip.displayTitle)"
+        case .alreadyQueued:
+            noticeMessage = "Already in Up Next: \(clip.displayTitle)"
+        case .failed(let message):
+            errorMessage = message
+        }
+    }
+
     private func queueClipNext(_ clip: LibraryClip) {
-        if appState.player.playingKey != nil && !appState.hasLiveReaderSession && clip.isDownloaded {
-            if appState.player.playNext(queueItem(for: clip)) {
-                noticeMessage = "Queued next: \(clip.displayTitle)"
-            } else {
-                errorMessage = appState.player.errorMessage
-            }
+        guard !isBusy(clip) else {
+            noticeMessage = "Wait until \(clip.displayTitle) finishes processing."
             return
         }
-        appState.readerQueue.removeAll { $0 == clip.id }
-        appState.readerQueue.insert(clip.id, at: 0)
-        noticeMessage = "Queued next: \(clip.displayTitle)"
+        let outcome = appState.queueLibraryClip(clip, placement: .next)
+        applyQueueOutcome(outcome, for: clip)
     }
 
     private func appendClipToQueue(_ clip: LibraryClip) {
-        if appState.player.playingKey != nil && !appState.hasLiveReaderSession && clip.isDownloaded {
-            if appState.player.enqueue(queueItem(for: clip)) {
-                noticeMessage = "Added to Up Next: \(clip.displayTitle)"
-            } else {
-                errorMessage = appState.player.errorMessage
-            }
+        guard !isBusy(clip) else {
+            noticeMessage = "Wait until \(clip.displayTitle) finishes processing."
             return
         }
-        if !appState.readerQueue.contains(clip.id) {
-            appState.readerQueue.append(clip.id)
-            noticeMessage = "Added to Up Next: \(clip.displayTitle)"
-        } else {
-            noticeMessage = "Already in Up Next: \(clip.displayTitle)"
-        }
+        let outcome = appState.queueLibraryClip(clip, placement: .end)
+        applyQueueOutcome(outcome, for: clip)
     }
 
     private func enqueuePlayNext(_ clip: LibraryClip) {
@@ -2353,8 +2360,10 @@ struct LibraryView: View {
 
     private func playAll(_ clips: [LibraryClip]) {
         errorMessage = nil
-        // Play-all opens the first clip in the live reader and queues the rest.
-        let playable = clips.filter { $0.isBook || !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        // Play-all opens the first non-busy clip in the live reader and queues the rest.
+        let playable = clips.filter {
+            !isBusy($0) && ($0.isBook || !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
         guard let first = playable.first else {
             noticeMessage = nil
             errorMessage = "None of these clips could be opened."
@@ -2367,8 +2376,14 @@ struct LibraryView: View {
     }
 
     private func queueAll(_ clips: [LibraryClip]) {
-        let targets = clips.filter { !appState.libraryStore.convertingIDs.contains($0.id) }
+        let targets = clips.filter {
+            !isBusy($0) && ($0.isBook || !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
         guard !targets.isEmpty else { return }
+        if !appState.hasLiveReaderSession && appState.player.playingKey == nil {
+            playAll(targets)
+            return
+        }
         if appState.player.playingKey != nil && !appState.hasLiveReaderSession {
             let offlineTargets = targets.filter { !$0.isBook && $0.isDownloaded }
             if offlineTargets.count == targets.count {
@@ -2394,7 +2409,7 @@ struct LibraryView: View {
         }
         let existing = Set(appState.readerQueue)
         var added = 0
-        for clip in targets where !existing.contains(clip.id) {
+        for clip in targets where !existing.contains(clip.id) && clip.id != appState.liveReaderClipID {
             appState.readerQueue.append(clip.id)
             added += 1
         }
@@ -2412,8 +2427,7 @@ struct LibraryView: View {
         let isPlayingThis = (appState.liveReaderClipID == clip.id && appState.liveReader.isPlaying)
             || (appState.player.playingKey == clip.id.uuidString && appState.player.isPlaying)
         let isConverting = appState.libraryStore.convertingIDs.contains(clip.id)
-        let isRegenerating = regeneratingID == clip.id
-        let isBusy = isConverting || isRegenerating
+        let busy = isBusy(clip)
         let isM4A = clip.filename.lowercased().hasSuffix(".m4a")
         let ringProgress = clip.isCompleted ? 1.0 : fraction(of: clip)
 
@@ -2451,7 +2465,7 @@ struct LibraryView: View {
 
         return HStack(spacing: 12) {
             Button {
-                guard !isConverting else { return }
+                guard !busy else { return }
                 if isPlayingThis {
                     if appState.liveReaderClipID == clip.id && appState.liveReader.isPlaying {
                         appState.liveReader.togglePlayPause()
@@ -2480,7 +2494,7 @@ struct LibraryView: View {
                         .fill(isPlayingThis ? Theme.accentColor : ((clip.isDownloaded || clip.isBook) ? Theme.elevatedColor : Theme.surfaceColor))
                         .frame(width: 38, height: 38)
                         .overlay(Circle().strokeBorder(isPlayingThis ? Color.clear : Theme.hairline, lineWidth: 0.75))
-                    if isBusy {
+                    if busy {
                         if let downloadProgress, downloadProgress.clipID == clip.id {
                             Text("\(downloadProgress.percent)%")
                                 .font(.system(size: 9, weight: .bold).monospacedDigit())
@@ -2502,11 +2516,11 @@ struct LibraryView: View {
                 .frame(width: 44, height: 44)
             }
             .buttonStyle(PressableButtonStyle())
-            .disabled(isConverting)
+            .disabled(busy)
             .accessibilityLabel(isPlayingThis ? "Pause \(clip.displayTitle)" : "Play \(clip.displayTitle)")
 
             Button {
-                guard !isConverting else { return }
+                guard !busy else { return }
                 openClip(clip)
             } label: {
                 VStack(alignment: .leading, spacing: 2) {
@@ -2527,6 +2541,7 @@ struct LibraryView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .disabled(busy)
             .accessibilityLabel(clip.isDownloaded
                 ? "\(clip.displayTitle), \(clipMeta(clip))"
                 : "\(clip.displayTitle), \(clip.durationSeconds == nil ? "ready to read" : "not downloaded")")
@@ -2540,7 +2555,7 @@ struct LibraryView: View {
             }
 
             Menu {
-                clipMenuContent(clip: clip, url: url, isBusy: isBusy, isConverting: isConverting)
+                clipMenuContent(clip: clip, url: url, isBusy: busy, isConverting: isConverting)
             } label: {
                 Image(systemName: "ellipsis")
                     .font(.subheadline.weight(.semibold))

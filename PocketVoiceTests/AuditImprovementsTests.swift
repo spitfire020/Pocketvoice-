@@ -1609,4 +1609,65 @@ final class AuditImprovementsTests: XCTestCase {
         XCTAssertNil(appState.player.playingKey)
         XCTAssertFalse(appState.player.isPlaying)
     }
+
+    @MainActor
+    func testQueueLibraryClipStartsWhenIdleAndSkipsActiveOrBusy() throws {
+        let appState = AppState()
+        let clipA = try XCTUnwrap(
+            appState.libraryStore.addOrFindText(
+                text: "First clip body for queue regression test.",
+                voice: PresetVoices.defaultVoice,
+                sourceTitle: "Queue A"
+            )?.clip
+        )
+        let clipB = try XCTUnwrap(
+            appState.libraryStore.addOrFindText(
+                text: "Second clip body for queue regression test.",
+                voice: PresetVoices.defaultVoice,
+                sourceTitle: "Queue B"
+            )?.clip
+        )
+        let settings = LiveReaderSettings(
+            voice: PresetVoices.defaultVoice,
+            secondVoice: PresetVoices.all[1],
+            controls: VoiceControls(),
+            expressiveness: .natural,
+            dialogue: false
+        )
+        defer {
+            appState.liveReader.stop()
+            appState.player.stop(persistPosition: false)
+            appState.readerQueue = []
+            appState.libraryStore.endDownload(clipID: clipA.id)
+            appState.deleteClip(clipA)
+            appState.deleteClip(clipB)
+        }
+
+        // Idle Play-next starts immediately instead of dead-ending in readerQueue.
+        appState.liveReader.stop()
+        appState.player.stop(persistPosition: false)
+        appState.readerQueue = []
+        let idleOutcome = appState.queueLibraryClip(clipA, placement: .next)
+        XCTAssertEqual(idleOutcome, .started)
+        XCTAssertEqual(appState.liveReaderClipID, clipA.id)
+        XCTAssertFalse(appState.readerQueue.contains(clipA.id))
+
+        // While clipA is active in LiveReader, queuing clipA must not re-queue it.
+        appState.liveReader.configureOfflineSessionForTesting(text: clipA.text, settings: settings)
+        XCTAssertEqual(appState.queueLibraryClip(clipA, placement: .next), .alreadyPlaying)
+        XCTAssertEqual(appState.queueLibraryClip(clipA, placement: .end), .alreadyPlaying)
+
+        // While clipA is active, clipB queues cleanly at front/end without duplicate.
+        XCTAssertEqual(appState.queueLibraryClip(clipB, placement: .end), .addedToEnd)
+        XCTAssertEqual(appState.queueLibraryClip(clipB, placement: .end), .alreadyQueued)
+        XCTAssertEqual(appState.queueLibraryClip(clipB, placement: .next), .queuedNext)
+        XCTAssertEqual(appState.readerQueue, [clipB.id])
+
+        // playLibraryQueue must skip a clip that is currently downloading.
+        appState.readerQueue = []
+        appState.libraryStore.beginDownload(clipID: clipA.id, isResuming: false)
+        appState.playLibraryQueue([clipA, clipB])
+        XCTAssertEqual(appState.liveReaderClipID, clipB.id)
+        XCTAssertFalse(appState.readerQueue.contains(clipA.id))
+    }
 }

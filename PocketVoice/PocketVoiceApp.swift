@@ -556,11 +556,71 @@ final class AppState {
 
     /// Opens the first clip in the reader and queues the rest.
     func playLibraryQueue(_ clips: [LibraryClip]) {
-        let playable = clips.filter { !libraryStore.convertingIDs.contains($0.id) }
+        let playable = clips.filter {
+            !libraryStore.convertingIDs.contains($0.id) && !libraryStore.isDownloading($0)
+        }
         guard let first = playable.first else { return }
         readerQueue = Array(playable.dropFirst().map(\.id))
         player.stop()
         openLibraryClip(first)
+    }
+
+    enum LibraryQueuePlacement {
+        case next
+        case end
+    }
+
+    enum LibraryQueueOutcome: Equatable {
+        case started
+        case queuedNext
+        case addedToEnd
+        case alreadyPlaying
+        case alreadyQueued
+        case failed(String?)
+    }
+
+    /// Queues a library clip for playback next or at the end of Up Next.
+    /// If no reader or offline player session is active, starts playback immediately
+    /// instead of silently parking the clip in `readerQueue`.
+    @discardableResult
+    func queueLibraryClip(_ clip: LibraryClip, placement: LibraryQueuePlacement) -> LibraryQueueOutcome {
+        if (hasLiveReaderSession && liveReaderClipID == clip.id)
+            || (!hasLiveReaderSession && player.playingKey == clip.id.uuidString) {
+            return .alreadyPlaying
+        }
+        if !hasLiveReaderSession && player.playingKey == nil {
+            readerQueue.removeAll { $0 == clip.id }
+            openLibraryClip(clip)
+            return .started
+        }
+        if player.playingKey != nil && !hasLiveReaderSession && clip.isDownloaded {
+            let item = AudioPlayer.QueueItem(
+                url: libraryStore.url(for: clip),
+                key: clip.id.uuidString,
+                title: clip.displayTitle,
+                subtitle: clip.voiceName,
+                text: clip.text,
+                preferredRate: clip.preferredRate,
+                paragraphTimings: clip.paragraphTimings
+            )
+            let ok = (placement == .next) ? player.playNext(item) : player.enqueue(item)
+            if ok {
+                return placement == .next ? .queuedNext : .addedToEnd
+            }
+            return .failed(player.errorMessage)
+        }
+        switch placement {
+        case .next:
+            readerQueue.removeAll { $0 == clip.id }
+            readerQueue.insert(clip.id, at: 0)
+            return .queuedNext
+        case .end:
+            if readerQueue.contains(clip.id) {
+                return .alreadyQueued
+            }
+            readerQueue.append(clip.id)
+            return .addedToEnd
+        }
     }
 
     static let autoAdvanceDefaultsKey = "autoAdvanceUnread"
