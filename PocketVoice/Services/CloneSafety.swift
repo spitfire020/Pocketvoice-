@@ -656,6 +656,16 @@ enum CloneSafety {
 
         let srcCount = Int(sourceBuffer.frameLength)
         let targetRate: Double = 24_000
+        var mixedMono = [Float](repeating: 0, count: srcCount)
+        for i in 0..<srcCount {
+            var sum: Float = 0
+            for ch in 0..<channelCount {
+                let s = srcChannels[ch][i]
+                if s.isFinite { sum += s }
+            }
+            mixedMono[i] = sum / Float(channelCount)
+        }
+
         let monoSamples: [Float]
         if abs(sampleRate - targetRate) > 1 {
             guard let monoSrcFormat = AVAudioFormat(
@@ -664,57 +674,69 @@ enum CloneSafety {
                   let monoDstFormat = AVAudioFormat(
                 commonFormat: .pcmFormatFloat32, sampleRate: targetRate, channels: 1, interleaved: false
             ),
-                  let monoSrcBuffer = AVAudioPCMBuffer(pcmFormat: monoSrcFormat, frameCapacity: AVAudioFrameCount(srcCount)),
-                  let monoSrcData = monoSrcBuffer.floatChannelData,
                   let converter = AVAudioConverter(from: monoSrcFormat, to: monoDstFormat) else {
                 throw ExtractionError.readerFailed("Could not initialize mastering resampler.")
             }
             converter.sampleRateConverterAlgorithm = AVSampleRateConverterAlgorithm_Mastering
             converter.sampleRateConverterQuality = AVAudioQuality.max.rawValue
 
-            monoSrcBuffer.frameLength = AVAudioFrameCount(srcCount)
-            for i in 0..<srcCount {
-                var mixed: Float = 0
-                for ch in 0..<channelCount {
-                    let s = srcChannels[ch][i]
-                    if s.isFinite { mixed += s }
-                }
-                monoSrcData[0][i] = mixed / Float(channelCount)
+            let estimatedOut = max(1, Int((Double(srcCount) * targetRate / sampleRate).rounded(.up)) + 1024)
+            var resampled: [Float] = []
+            resampled.reserveCapacity(estimatedOut)
+
+            let outChunkCapacity: AVAudioFrameCount = 8_192
+            guard let dstChunk = AVAudioPCMBuffer(pcmFormat: monoDstFormat, frameCapacity: outChunkCapacity) else {
+                throw ExtractionError.emptyAudio
             }
 
-            let outCapacity = AVAudioFrameCount(max(1, Int((Double(srcCount) * targetRate / sampleRate).rounded(.up)) + 1024))
-            guard let dstBuffer = AVAudioPCMBuffer(pcmFormat: monoDstFormat, frameCapacity: outCapacity) else {
-                throw ExtractionError.emptyAudio
-            }
-            var supplied = false
-            var convError: NSError?
-            let status = converter.convert(to: dstBuffer, error: &convError) { _, outStatus in
-                if supplied {
-                    outStatus.pointee = .endOfStream
-                    return nil
+            var readOffset = 0
+            var loops = 0
+            let maxLoops = max(64, (srcCount / 256) + 64)
+            while loops < maxLoops {
+                loops += 1
+                dstChunk.frameLength = 0
+                var convError: NSError?
+                let status = converter.convert(to: dstChunk, error: &convError) { inNumPackets, outStatus in
+                    if readOffset >= mixedMono.count {
+                        outStatus.pointee = .endOfStream
+                        return nil
+                    }
+                    let count = min(mixedMono.count - readOffset, max(1, Int(inNumPackets)))
+                    guard let inChunk = AVAudioPCMBuffer(
+                        pcmFormat: monoSrcFormat,
+                        frameCapacity: AVAudioFrameCount(count)
+                    ),
+                          let inData = inChunk.floatChannelData else {
+                        outStatus.pointee = .noDataNow
+                        return nil
+                    }
+                    inChunk.frameLength = AVAudioFrameCount(count)
+                    mixedMono.withUnsafeBufferPointer { srcPtr in
+                        if let base = srcPtr.baseAddress {
+                            inData[0].update(from: base + readOffset, count: count)
+                        }
+                    }
+                    readOffset += count
+                    outStatus.pointee = .haveData
+                    return inChunk
                 }
-                supplied = true
-                outStatus.pointee = .haveData
-                return monoSrcBuffer
+                if status == .error, let convError {
+                    throw ExtractionError.readerFailed(convError.localizedDescription)
+                }
+                if dstChunk.frameLength > 0, let dstData = dstChunk.floatChannelData {
+                    resampled.append(
+                        contentsOf: UnsafeBufferPointer(start: dstData[0], count: Int(dstChunk.frameLength))
+                    )
+                }
+                if status == .endOfStream
+                    || (status == .inputRanDry && readOffset >= mixedMono.count && dstChunk.frameLength == 0) {
+                    break
+                }
             }
-            if status == .error, let convError {
-                throw ExtractionError.readerFailed(convError.localizedDescription)
-            }
-            guard let dstData = dstBuffer.floatChannelData, dstBuffer.frameLength > 0 else {
-                throw ExtractionError.emptyAudio
-            }
-            monoSamples = Array(UnsafeBufferPointer(start: dstData[0], count: Int(dstBuffer.frameLength)))
+            guard !resampled.isEmpty else { throw ExtractionError.emptyAudio }
+            monoSamples = resampled
         } else {
-            var mixed = [Float](repeating: 0, count: srcCount)
-            for i in 0..<srcCount {
-                var sum: Float = 0
-                for ch in 0..<channelCount {
-                    let s = srcChannels[ch][i]
-                    if s.isFinite { sum += s }
-                }
-                mixed[i] = sum / Float(channelCount)
-            }
-            monoSamples = mixed
+            monoSamples = mixedMono
         }
 
         let conditioned = conditionReferenceSamples(monoSamples, sampleRate: targetRate)

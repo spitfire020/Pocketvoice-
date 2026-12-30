@@ -655,18 +655,31 @@ final class AuditImprovementsTests: XCTestCase {
         let srcURL = dir.appendingPathComponent("src48k.wav")
         let dstURL = dir.appendingPathComponent("ref24k.wav")
 
-        // Create a 4 s 48 kHz mono PCM WAV with a 220 Hz tone.
-        let srcRate: Double = 48_000
-        let format = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: srcRate, channels: 1, interleaved: false))
-        let file = try AVAudioFile(forWriting: srcURL, settings: format.settings)
-        let frames = AVAudioFrameCount(srcRate * 4.0)
-        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames))
-        buffer.frameLength = frames
-        let ptr = try XCTUnwrap(buffer.floatChannelData?[0])
-        for i in 0..<Int(frames) {
-            ptr[i] = 0.15 * sinf(Float(2.0 * Double.pi * 220.0 * Double(i) / srcRate))
+        // Write a finalized 4 s 48 kHz mono 16-bit LE PCM WAV atomically (matching AudioRecorder output).
+        let srcRate = 48_000
+        let frameCount = srcRate * 4
+        let dataByteCount = UInt32(frameCount * 2)
+        var wav = Data(capacity: 44 + Int(dataByteCount))
+        func appendU16(_ v: UInt16) {
+            wav.append(UInt8(v & 0xFF))
+            wav.append(UInt8((v >> 8) & 0xFF))
         }
-        try file.write(from: buffer)
+        func appendU32(_ v: UInt32) {
+            for shift in [0, 8, 16, 24] {
+                wav.append(UInt8((v >> shift) & 0xFF))
+            }
+        }
+        wav.append(Data("RIFF".utf8)); appendU32(36 + dataByteCount)
+        wav.append(Data("WAVEfmt ".utf8)); appendU32(16); appendU16(1); appendU16(1)
+        appendU32(UInt32(srcRate)); appendU32(UInt32(srcRate * 2))
+        appendU16(2); appendU16(16)
+        wav.append(Data("data".utf8)); appendU32(dataByteCount)
+        for i in 0..<frameCount {
+            let s = sin(2.0 * Double.pi * 220.0 * Double(i) / Double(srcRate)) * 0.15
+            let pcm = Int16((s * 32_767.0).rounded())
+            appendU16(UInt16(bitPattern: pcm))
+        }
+        try wav.write(to: srcURL, options: .atomic)
 
         let outDuration = try CloneSafety.prepareReferenceWAV(
             sourceURL: srcURL,
@@ -860,7 +873,18 @@ final class AuditImprovementsTests: XCTestCase {
 
     @MainActor
     func testOpenSettingsAndImportCoordinatorDismissMutualPresentations() {
+        let previousOnboarding = UserDefaults.standard.object(forKey: "hasSeenOnboarding")
+        UserDefaults.standard.set(true, forKey: "hasSeenOnboarding")
         let appState = AppState()
+        defer {
+            appState.importCoordinator.dismissAllPresentations()
+            appState.cancelPendingSettingsPresentation()
+            if let previousOnboarding {
+                UserDefaults.standard.set(previousOnboarding, forKey: "hasSeenOnboarding")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "hasSeenOnboarding")
+            }
+        }
 
         appState.importCoordinator.request(.write)
         XCTAssertNotNil(appState.importCoordinator.activeSheet)

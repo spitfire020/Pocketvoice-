@@ -136,7 +136,7 @@ final class ImportCoordinator {
         activeSheet = nil
         isPresentingFileImporter = false
         showYouTubeHelp = false
-        appState?.presentSettings = false
+        appState?.cancelPendingSettingsPresentation()
     }
 
     /// Presents a new sheet, file importer, or alert cleanly. If another
@@ -148,7 +148,7 @@ final class ImportCoordinator {
             activeSheet = nil
             isPresentingFileImporter = false
             showYouTubeHelp = false
-            appState?.presentSettings = false
+            appState?.cancelPendingSettingsPresentation()
             deferredPresentationTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 200_000_000)
                 guard !Task.isCancelled, self != nil else { return }

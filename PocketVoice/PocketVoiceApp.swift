@@ -64,6 +64,12 @@ final class AppState {
             presentSettings = true
         }
     }
+
+    func cancelPendingSettingsPresentation() {
+        deferredSettingsTask?.cancel()
+        deferredSettingsTask = nil
+        presentSettings = false
+    }
     /// Remaining library clips after Play all. The reader opens the next
     /// clip when the current session finishes.
     var readerQueue: [UUID] = []
