@@ -364,4 +364,59 @@ final class AudioProcessingTests: XCTestCase {
             XCTAssertEqual(groups.count, 2)
         }
     }
+
+    // MARK: - Clone capture / conditioning regressions (garbled raw preview, 2026-12-30)
+
+    func testConditioningPeakNormalisesWithoutAmplifyingNoise() {
+        // Quiet speech-like bursts (peak 0.05) with room noise between.
+        var samples: [Float] = []
+        for i in 0..<24_000 * 6 {
+            let t = Double(i) / 24_000
+            let inBurst = (i / 12_000) % 2 == 0
+            samples.append(inBurst ? Float(0.05 * sin(2 * Double.pi * 220 * t)) : 0.004)
+        }
+        let conditioned = CloneSafety.conditionReferenceSamples(samples, sampleRate: 24_000)
+        XCTAssertFalse(conditioned.isEmpty)
+        let peak = conditioned.reduce(Float(0)) { max($0, abs($1)) }
+        // Peak-normalised to -3 dBFS, gain capped at 4x: 0.05 peak -> <= 0.21,
+        // never the old 12x RMS leveling that amplified room noise.
+        XCTAssertLessThanOrEqual(peak, 0.708 + 0.001)
+        XCTAssertLessThanOrEqual(peak, 0.05 * 4 + 0.02)
+        // Internal pauses are preserved, not spliced out.
+        XCTAssertGreaterThan(Double(conditioned.count) / 24_000, 5.0)
+    }
+
+    func testConditioningCapsAtTenSecondsAndBoundsPeak() {
+        let samples = (0..<24_000 * 14).map { Float(0.9 * sin(2 * Double.pi * 180 * Double($0) / 24_000)) }
+        let conditioned = CloneSafety.conditionReferenceSamples(samples, sampleRate: 24_000)
+        XCTAssertLessThanOrEqual(conditioned.count, 24_000 * 10)
+        XCTAssertLessThanOrEqual(conditioned.reduce(Float(0)) { max($0, abs($1)) }, 0.708 + 0.001)
+    }
+
+    func testQualityBlocksNoisyRoom() {
+        // Speech barely above a loud noise floor: SNR block, not just a warning.
+        var samples: [Float] = []
+        for i in 0..<24_000 * 6 {
+            let t = Double(i) / 24_000
+            let inBurst = (i / 12_000) % 2 == 0
+            samples.append(inBurst ? Float(0.2 * sin(2 * Double.pi * 220 * t)) : Float(0.08 * sin(2 * Double.pi * 90 * t)))
+        }
+        let report = CloneSafety.analyseSamples(samples, sampleRate: 24_000)
+        XCTAssertEqual(report?.isUsable, false)
+        XCTAssertTrue(report?.issues.contains { $0.contains("background noise") } ?? false)
+    }
+
+    func testSynthesisCacheKeyChangesWithReferenceSample() {
+        let id = UUID()
+        func voice(_ ref: String) -> VoiceProfile {
+            VoiceProfile(id: id, name: "Clone", kind: .cloned, presetID: nil,
+                         referenceFilename: ref, voiceDataFilename: "v.bin",
+                         createdAt: Date(timeIntervalSince1970: 0))
+        }
+        let a = TTSEngine.synthesisCacheURL(text: "hello", voice: voice("a-reference.wav"),
+                                            precision: .full, expressiveness: .natural, normalized: true)
+        let b = TTSEngine.synthesisCacheURL(text: "hello", voice: voice("b-reference.wav"),
+                                            precision: .full, expressiveness: .natural, normalized: true)
+        XCTAssertNotEqual(a, b, "Replacing a clone sample must bust cached synthesis audio")
+    }
 }

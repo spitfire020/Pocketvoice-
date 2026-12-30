@@ -17,6 +17,10 @@ final class AudioRecorder {
     private(set) var elapsed: TimeInterval = 0
     private(set) var level: Float = 0
     private(set) var permission: PermissionState = .unknown
+    /// Human-readable active input (e.g. "iPhone Microphone"), shown before recording.
+    private(set) var inputRouteName: String?
+    /// Set when capture would use a narrowband Bluetooth HFP mic; recording is blocked.
+    private(set) var routeWarning: String?
     var errorMessage: String?
 
     /// Called when the recorder hits `maxDuration` or stops on interruption.
@@ -84,7 +88,7 @@ final class AudioRecorder {
             .appendingPathComponent("reference-\(UUID().uuidString).wav")
         let settings: [String: Any] = [
             AVFormatIDKey: Int(kAudioFormatLinearPCM),
-            AVSampleRateKey: 48_000,
+            AVSampleRateKey: 24_000,
             AVNumberOfChannelsKey: 1,
             AVLinearPCMBitDepthKey: 16,
             AVLinearPCMIsFloatKey: false,
@@ -97,11 +101,33 @@ final class AudioRecorder {
         onActiveURLChange?(url)
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker])
+            // .default mode keeps system AGC / noise suppression / echo cancellation.
+            // PR #89's .measurement mode disabled all three and produced quiet,
+            // room-heavy, garbled reference samples on device. Deliberately omit
+            // .allowBluetooth so a headset cannot claim capture via narrowband HFP.
+            try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothA2DP])
+            if let builtIn = session.availableInputs?.first(where: { $0.portType == .builtInMic }) {
+                try? session.setPreferredInput(builtIn)
+            }
             try session.setActive(true)
+            let inputs = session.currentRoute.inputs
+            inputRouteName = inputs.first?.portName
+            if inputs.contains(where: { $0.portType == .bluetoothHFP }) {
+                routeWarning = "Bluetooth headset mic is active — it records narrowband, garbled audio. Disconnect it and record with the iPhone microphone."
+                onActiveURLChange?(nil)
+                try? FileManager.default.removeItem(at: url)
+                try? session.setActive(false, options: .notifyOthersOnDeactivation)
+                errorMessage = routeWarning
+                return
+            }
+            routeWarning = nil
 
             let recorder = try AVAudioRecorder(url: url, settings: settings)
             recorder.isMeteringEnabled = true
+            recorder.prepareToRecord()
+            // Pre-roll: let the route switch settle so the first syllable is not
+            // eaten by the input-change transient.
+            try? await Task.sleep(for: .milliseconds(350))
             guard recorder.record(forDuration: Self.maxDuration) else {
                 onActiveURLChange?(nil)
                 try? FileManager.default.removeItem(at: url)

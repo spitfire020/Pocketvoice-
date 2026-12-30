@@ -57,17 +57,17 @@ struct CloneView: View {
     private var suggestedScript: String {
         switch appState.engine.language {
         case .english:
-            return "The morning light came through the window as I made a cup of tea. Outside, the street was quiet, and somewhere in the distance a train was passing."
+            return "The morning light came through the window as I made a cup of tea, and the street outside was quiet."
         case .french:
-            return "La lumière du matin entrait par la fenêtre pendant que je préparais une tasse de thé. Dehors, la rue était calme et un train passait au loin."
+            return "La lumière du matin entrait par la fenêtre pendant que je préparais une tasse de thé."
         case .german:
-            return "Das Morgenlicht fiel durch das Fenster, während ich mir eine Tasse Tee zubereitete. Draußen war die Straße still, und in der Ferne fuhr ein Zug vorbei."
+            return "Das Morgenlicht fiel durch das Fenster, während ich mir eine Tasse Tee zubereitete."
         case .italian:
-            return "La luce del mattino entrava dalla finestra mentre preparavo una tazza di tè. Fuori la strada era silenziosa e in lontananza passava un treno."
+            return "La luce del mattino entrava dalla finestra mentre preparavo una tazza di tè."
         case .portuguese:
-            return "A luz da manhã entrava pela janela enquanto eu preparava uma xícara de chá. Lá fora a rua estava tranquila, e ao longe um trem passava."
+            return "A luz da manhã entrava pela janela enquanto eu preparava uma xícara de chá."
         case .spanish:
-            return "La luz de la mañana entraba por la ventana mientras preparaba una taza de té. Afuera la calle estaba tranquila y a lo lejos pasaba un tren."
+            return "La luz de la mañana entraba por la ventana mientras preparaba una taza de té."
         }
     }
 
@@ -493,6 +493,16 @@ struct CloneView: View {
                         Text("\(PocketFormatters.time(displayedTime)) / \(PocketFormatters.time(AudioRecorder.maxDuration))")
                             .font(.caption.monospacedDigit().weight(.semibold))
                             .foregroundStyle(Theme.textPrimary)
+                    }
+                    if let route = recorder.inputRouteName {
+                        Text("Input: \(route) · keep level in the green, phone 20–30 cm away")
+                            .font(.caption)
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                    if let warning = recorder.routeWarning {
+                        Text(warning)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.danger)
                     }
                     liveRecordWaveform
                     Text("“\(suggestedScript)”")
@@ -1114,12 +1124,7 @@ struct CloneView: View {
             return
         }
         guard let sampleURL else { return }
-        let total = sampleDuration ?? 0
         let length = effectiveWindowDuration
-        if total <= length + 0.25 && trimStart <= 0.1 {
-            appState.player.toggle(url: sampleURL, key: Self.previewKey, title: "Selected sample")
-            return
-        }
         let tempURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("clone-preview-\(UUID().uuidString).wav")
         if let old = previewTempURL {
@@ -1127,8 +1132,10 @@ struct CloneView: View {
         }
         let start = trimStart
         do {
+            // Preview the exact conditioned file the encoder receives on save,
+            // not the raw slice — conditioning damage must be audible first.
             _ = try await Task.detached(priority: .userInitiated) {
-                try CloneSafety.sliceWAV(
+                try CloneSafety.prepareReferenceWAV(
                     sourceURL: sampleURL,
                     destinationURL: tempURL,
                     startSeconds: start,
@@ -1136,7 +1143,7 @@ struct CloneView: View {
                 )
             }.value
             previewTempURL = tempURL
-            appState.player.play(url: tempURL, key: Self.previewKey, title: "Selected window")
+            appState.player.play(url: tempURL, key: Self.previewKey, title: "Selected window", preferredRate: 1.0)
         } catch {
             errorMessage = "Could not preview window: \(TTSEngine.friendlyMessage(for: error))"
         }
