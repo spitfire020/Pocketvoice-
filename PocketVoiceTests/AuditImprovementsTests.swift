@@ -1580,7 +1580,19 @@ final class AuditImprovementsTests: XCTestCase {
     @MainActor
     func testBundledVoicePreviewsResolveAndSkipActivePlaybackSafeWhenIdle() {
         let appState = AppState()
-        for voice in PresetVoices.all {
+        // 22 commercially usable presets: 19 original + estelle/giovanni/lola.
+        XCTAssertEqual(PresetVoices.all.count, 22)
+        let ids = Set(PresetVoices.all.compactMap(\.presetID))
+        XCTAssertEqual(ids.count, 22, "Preset IDs must be unique")
+        XCTAssertTrue(ids.isDisjoint(with: PresetVoices.excludedIDs),
+                      "Non-commercial / unstated-licence voices must never ship")
+        for id in ids {
+            let licence = PresetVoices.licences[id]
+            XCTAssertTrue(licence == "CC0" || licence == "CC BY 4.0",
+                          "Preset \(id) has no clear commercial licence: \(licence ?? "missing")")
+        }
+        XCTAssertTrue(PresetVoices.bundledPreviewIDs.isSubset(of: ids))
+        for voice in PresetVoices.all where PresetVoices.bundledPreviewIDs.contains(voice.presetID ?? "") {
             let url = PresetVoices.bundledPreviewURL(for: voice)
             XCTAssertNotNil(url, "Missing bundled preview for preset voice \(voice.name)")
             if let url {
