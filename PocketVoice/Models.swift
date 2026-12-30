@@ -42,7 +42,8 @@ struct VoiceProfile: Identifiable, Codable, Equatable, Hashable {
 /// Commercially usable Pocket TTS preset voices (CC BY 4.0 or CC0 recordings).
 /// The upstream `cosette` (Expresso) and `jean` (EARS) voices are
 /// CC BY-NC 4.0 (non-commercial) and are deliberately excluded, as are
-/// voices whose recording licence Kyutai does not state.
+/// `daan`, `juergen`, and `rafael`, whose recording licence Kyutai does
+/// not state. Full per-voice licence manifest: `docs/VOICE_LICENCES.md`.
 enum PresetVoices {
     static let all: [VoiceProfile] = [
         .preset(id: "alba", name: "Alba"),
@@ -52,10 +53,13 @@ enum PresetVoices {
         .preset(id: "caro_davy", name: "Caro Davy"),
         .preset(id: "charles", name: "Charles"),
         .preset(id: "eponine", name: "Eponine"),
+        .preset(id: "estelle", name: "Estelle"),
         .preset(id: "eve", name: "Eve"),
         .preset(id: "fantine", name: "Fantine"),
         .preset(id: "george", name: "George"),
+        .preset(id: "giovanni", name: "Giovanni"),
         .preset(id: "jane", name: "Jane"),
+        .preset(id: "lola", name: "Lola"),
         .preset(id: "javert", name: "Javert"),
         .preset(id: "marius", name: "Marius"),
         .preset(id: "mary", name: "Mary"),
@@ -76,10 +80,13 @@ enum PresetVoices {
         "caro_davy": ("Warm · Storytelling", "Warm"),
         "charles": ("Very deep · Brisk", "Very deep"),
         "eponine": ("Mellow · Balanced", "Mellow"),
+        "estelle": ("French narrator", "French"),
         "eve": ("Light · Brisk", "Light"),
         "fantine": ("Clear · Lively", "Clear"),
         "george": ("Baritone · Brisk", "Baritone"),
+        "giovanni": ("Italian narrator", "Italian"),
         "jane": ("Bright · Lively", "Bright"),
+        "lola": ("Spanish narrator", "Spanish"),
         "javert": ("Very deep · Unhurried", "Unhurried"),
         "marius": ("Baritone · Energetic", "Energetic"),
         "mary": ("Clear · Smooth", "Smooth"),
@@ -103,6 +110,32 @@ enum PresetVoices {
         }
         return profile.short
     }
+
+    /// Recording licence per preset ID, mirroring `docs/VOICE_LICENCES.md`.
+    /// Only CC0 / CC BY 4.0 voices may be listed in `all`.
+    static let licences: [String: String] = [
+        "alba": "CC BY 4.0", "anna": "CC BY 4.0", "azelma": "CC BY 4.0",
+        "bill_boerst": "CC0", "caro_davy": "CC0", "charles": "CC BY 4.0",
+        "eponine": "CC BY 4.0", "estelle": "CC0", "eve": "CC BY 4.0",
+        "fantine": "CC BY 4.0", "george": "CC BY 4.0", "giovanni": "CC0",
+        "jane": "CC BY 4.0", "javert": "CC0", "lola": "CC0",
+        "marius": "CC0", "mary": "CC BY 4.0", "michael": "CC BY 4.0",
+        "paul": "CC BY 4.0", "peter_yearsley": "CC0", "stuart_bell": "CC0",
+        "vera": "CC BY 4.0",
+    ]
+
+    /// Upstream pack voices deliberately excluded: non-commercial or
+    /// licence not stated by Kyutai. Never add these to `all`.
+    static let excludedIDs: Set<String> = ["cosette", "jean", "daan", "juergen", "rafael"]
+
+    /// Presets with a pre-rendered preview in `VoicePreviews/`. The rest
+    /// synthesise their preview on first tap (VoicePickerGrid fallback)
+    /// until bundled previews are rendered for them.
+    static let bundledPreviewIDs: Set<String> = [
+        "alba", "anna", "azelma", "bill_boerst", "caro_davy", "charles",
+        "eponine", "eve", "fantine", "george", "jane", "javert", "marius",
+        "mary", "michael", "paul", "peter_yearsley", "stuart_bell", "vera",
+    ]
 
     static let previewSentence = "Hello! This is how I sound reading your text aloud."
 
