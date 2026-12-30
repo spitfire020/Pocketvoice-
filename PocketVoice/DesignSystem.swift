@@ -1752,18 +1752,25 @@ extension View {
 
 /// Shared 44pt settings gear used on Home, Library, Voices, and Speak.
 struct SettingsGearButton: View {
+    @Environment(\.colorScheme) private var colorScheme
     var isBare: Bool = false
+    var isActive: Bool = false
     var action: () -> Void
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: "gearshape")
-                .font(.system(size: isBare ? 20 : 17, weight: isBare ? .regular : .semibold))
-                .foregroundStyle(Theme.textPrimary)
+            Image(systemName: isActive ? "gearshape.fill" : "gearshape")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(isActive ? Theme.accentText : Theme.textPrimary)
                 .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
                 .background {
                     if !isBare {
-                        Circle().fill(Theme.surfaceColor)
+                        Circle()
+                            .fill(Theme.surfaceColor.opacity(0.94))
+                            .shadow(
+                                color: Color.black.opacity(colorScheme == .dark ? 0.25 : 0.08),
+                                radius: 4, x: 0, y: 2
+                            )
                     }
                 }
                 .overlay {
@@ -1775,6 +1782,7 @@ struct SettingsGearButton: View {
         }
         .buttonStyle(PressableButtonStyle())
         .accessibilityLabel("Settings")
+        .accessibilityHint("Opens app settings")
     }
 }
 

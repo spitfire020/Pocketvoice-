@@ -274,7 +274,7 @@ struct SpeakView: View {
                         .foregroundStyle(Theme.textPrimary)
                 }
                 Spacer(minLength: 4)
-                SettingsGearButton { appState.presentSettings = true }
+                SettingsGearButton(isActive: appState.presentSettings) { appState.openSettings() }
             }
             Text("Write from scratch, paste a note, or tap a starter below.")
                 .font(.subheadline)

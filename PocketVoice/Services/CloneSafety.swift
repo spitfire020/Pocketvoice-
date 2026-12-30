@@ -428,6 +428,336 @@ enum CloneSafety {
         return Double(frameCount) / sampleRate
     }
 
+    /// Conditions mono float samples for PocketTTS Mimi voice cloning:
+    /// DC removal, 80 Hz high-pass rumble filter, head/tail silence trimming (preserving ≥3 s when available),
+    /// long-pause compaction, 10 s cap, -18 dBFS active-RMS leveling, soft-knee peak limiting, and 15 ms edge fades.
+    static func conditionReferenceSamples(_ rawSamples: [Float], sampleRate: Double) -> [Float] {
+        guard !rawSamples.isEmpty, sampleRate > 0, sampleRate.isFinite else { return [] }
+
+        // 1. Sanitize non-finite samples and remove DC offset.
+        var samples = [Float](repeating: 0, count: rawSamples.count)
+        var sum: Double = 0
+        for i in rawSamples.indices {
+            let v = rawSamples[i].isFinite ? rawSamples[i] : 0
+            samples[i] = v
+            sum += Double(v)
+        }
+        let mean = Float(sum / Double(samples.count))
+        for i in samples.indices {
+            samples[i] -= mean
+        }
+
+        // 2. 1-pole high-pass filter at 80 Hz to remove rumble and handling thumps.
+        let rc = Float(1.0 / (2.0 * Double.pi * 80.0))
+        let dt = Float(1.0 / sampleRate)
+        let alpha = rc / (rc + dt)
+        var prevX: Float = 0
+        var prevY: Float = 0
+        for i in samples.indices {
+            let x = samples[i]
+            let y = alpha * (prevY + x - prevX)
+            prevX = x
+            prevY = y
+            samples[i] = y
+        }
+
+        // 3. Per-block RMS (20 ms blocks) for speech activity detection.
+        let blockSize = max(1, Int(sampleRate * 0.02))
+        let blockCount = (samples.count + blockSize - 1) / blockSize
+        var blockRMS = [Float](repeating: 0, count: blockCount)
+        var peakBlockRMS: Float = 0
+        var totalSumSq: Double = 0
+        for b in 0..<blockCount {
+            let start = b * blockSize
+            let end = min(samples.count, start + blockSize)
+            var bSumSq: Double = 0
+            for i in start..<end {
+                let v = Double(samples[i])
+                bSumSq += v * v
+            }
+            totalSumSq += bSumSq
+            let rms = Float((bSumSq / Double(max(1, end - start))).squareRoot())
+            blockRMS[b] = rms
+            if rms > peakBlockRMS { peakBlockRMS = rms }
+        }
+        let overallRMS = Float((totalSumSq / Double(samples.count)).squareRoot())
+        let activeGate = peakBlockRMS * 0.2
+        var activeSumSq: Double = 0
+        var activeCount = 0
+        for b in 0..<blockCount where blockRMS[b] >= activeGate && peakBlockRMS > 0 {
+            let r = Double(blockRMS[b])
+            activeSumSq += r * r
+            activeCount += 1
+        }
+        let initialActiveRMS = activeCount > 0 ? Float((activeSumSq / Double(activeCount)).squareRoot()) : overallRMS
+        let silenceThreshold = max(0.004, initialActiveRMS * 0.12)
+
+        // 4. Trim leading & trailing silence, keeping a 60 ms (3-block) margin and ≥3.0 s when available.
+        let firstActive = blockRMS.firstIndex(where: { $0 >= silenceThreshold }) ?? 0
+        let lastActive = blockRMS.lastIndex(where: { $0 >= silenceThreshold }) ?? (blockCount - 1)
+        let trimStartBlock = max(0, firstActive - 3)
+        let trimEndBlock = min(blockCount - 1, lastActive + 3)
+        var trimStartIdx = trimStartBlock * blockSize
+        var trimEndIdx = min(samples.count, (trimEndBlock + 1) * blockSize)
+        if trimEndIdx <= trimStartIdx {
+            trimStartIdx = 0
+            trimEndIdx = samples.count
+        }
+        let minSamples = Int(sampleRate * 3.0)
+        if samples.count >= minSamples && (trimEndIdx - trimStartIdx) < minSamples {
+            let deficit = minSamples - (trimEndIdx - trimStartIdx)
+            let addLeft = min(trimStartIdx, deficit / 2)
+            let addRight = min(samples.count - trimEndIdx, deficit - addLeft)
+            trimStartIdx -= addLeft
+            trimEndIdx += addRight
+            if (trimEndIdx - trimStartIdx) < minSamples {
+                let remaining = minSamples - (trimEndIdx - trimStartIdx)
+                trimStartIdx = max(0, trimStartIdx - remaining)
+            }
+        }
+
+        // 5. Compact internal silences longer than 0.55 s (27 blocks) down to 0.22 s (11 blocks).
+        let fadeLen = max(1, Int(sampleRate * 0.01))
+        var compacted: [Float] = []
+        compacted.reserveCapacity(trimEndIdx - trimStartIdx)
+        let firstBlock = trimStartIdx / blockSize
+        let lastBlock = min(blockCount - 1, max(firstBlock, (trimEndIdx - 1) / blockSize))
+        var b = firstBlock
+        while b <= lastBlock {
+            if blockRMS[b] < silenceThreshold {
+                var runEnd = b
+                while runEnd <= lastBlock && blockRMS[runEnd] < silenceThreshold {
+                    runEnd += 1
+                }
+                let runLen = runEnd - b
+                let keepBlocks = runLen > 27 ? 11 : runLen
+                let runStartSample = max(trimStartIdx, b * blockSize)
+                let runEndSample = min(trimEndIdx, runEnd * blockSize)
+                if runLen > 27 {
+                    let halfKeep = (keepBlocks * blockSize) / 2
+                    let headEnd = min(runEndSample, runStartSample + halfKeep)
+                    let tailStart = max(headEnd, runEndSample - halfKeep)
+                    let headFadeStart = max(runStartSample, headEnd - fadeLen)
+                    for i in runStartSample..<headEnd {
+                        var s = samples[i]
+                        if i >= headFadeStart && headEnd > headFadeStart {
+                            s *= Float(headEnd - i) / Float(headEnd - headFadeStart)
+                        }
+                        compacted.append(s)
+                    }
+                    let tailFadeEnd = min(runEndSample, tailStart + fadeLen)
+                    for i in tailStart..<runEndSample {
+                        var s = samples[i]
+                        if i < tailFadeEnd && tailFadeEnd > tailStart {
+                            s *= Float(i - tailStart) / Float(tailFadeEnd - tailStart)
+                        }
+                        compacted.append(s)
+                    }
+                } else {
+                    compacted.append(contentsOf: samples[runStartSample..<runEndSample])
+                }
+                b = runEnd
+            } else {
+                let sStart = max(trimStartIdx, b * blockSize)
+                let sEnd = min(trimEndIdx, (b + 1) * blockSize)
+                compacted.append(contentsOf: samples[sStart..<sEnd])
+                b += 1
+            }
+        }
+        guard !compacted.isEmpty else { return [] }
+
+        // 6. Cap to Mimi encoder's 10 s (240,000 samples @ 24 kHz) window.
+        let maxSamples = max(1, Int(sampleRate * 10.0))
+        if compacted.count > maxSamples {
+            compacted = Array(compacted[0..<maxSamples])
+        }
+
+        // 7. Recompute active speech RMS and level to -18 dBFS (0.126) with smooth soft-knee limiting.
+        let finalBlocks = (compacted.count + blockSize - 1) / blockSize
+        var finalBlockRMS = [Float](repeating: 0, count: finalBlocks)
+        var finalPeakRMS: Float = 0
+        var finalSumSq: Double = 0
+        for fb in 0..<finalBlocks {
+            let start = fb * blockSize
+            let end = min(compacted.count, start + blockSize)
+            var bSumSq: Double = 0
+            for i in start..<end {
+                let v = Double(compacted[i])
+                bSumSq += v * v
+            }
+            finalSumSq += bSumSq
+            let rms = Float((bSumSq / Double(max(1, end - start))).squareRoot())
+            finalBlockRMS[fb] = rms
+            if rms > finalPeakRMS { finalPeakRMS = rms }
+        }
+        let finalGate = finalPeakRMS * 0.2
+        var fActSumSq: Double = 0
+        var fActCount = 0
+        for fb in 0..<finalBlocks where finalBlockRMS[fb] >= finalGate && finalPeakRMS > 0 {
+            let r = Double(finalBlockRMS[fb])
+            fActSumSq += r * r
+            fActCount += 1
+        }
+        let finalActiveRMS = fActCount > 0
+            ? Float((fActSumSq / Double(fActCount)).squareRoot())
+            : Float((finalSumSq / Double(compacted.count)).squareRoot())
+        let gain: Float = finalActiveRMS > 1e-4 ? min(12.0, max(0.25, 0.126 / finalActiveRMS)) : 1.0
+
+        for i in compacted.indices {
+            var v = compacted[i] * gain
+            let a = abs(v)
+            if a > 0.80 {
+                let over = (a - 0.80) / 0.09
+                v = (v >= 0 ? 1 : -1) * (0.80 + 0.09 * tanhf(over))
+            }
+            compacted[i] = max(-0.99, min(0.99, v))
+        }
+
+        // 8. 15 ms raised-cosine boundary fades to prevent onset/offset clicks.
+        let boundaryFade = min(compacted.count / 4, max(1, Int(sampleRate * 0.015)))
+        for i in 0..<boundaryFade {
+            let g = Float(0.5 - 0.5 * cos(Double.pi * Double(i) / Double(boundaryFade)))
+            compacted[i] *= g
+            compacted[compacted.count - 1 - i] *= g
+        }
+        return compacted
+    }
+
+    /// Reads `[startSeconds, startSeconds + durationSeconds]` from `sourceURL`, mixes to mono,
+    /// resamples to 24 kHz with AVAudioConverter Mastering quality when needed, applies
+    /// `conditionReferenceSamples`, and writes a clean 24 kHz mono 16-bit LE PCM WAV.
+    static func prepareReferenceWAV(
+        sourceURL: URL,
+        destinationURL: URL,
+        startSeconds: TimeInterval,
+        durationSeconds: TimeInterval
+    ) throws -> TimeInterval {
+        let file = try AVAudioFile(forReading: sourceURL)
+        let format = file.processingFormat
+        let sampleRate = format.sampleRate
+        let channelCount = Int(format.channelCount)
+        guard file.length > 0, sampleRate > 0, sampleRate.isFinite, channelCount > 0 else {
+            throw ExtractionError.emptyAudio
+        }
+        let startFrame = AVAudioFramePosition(max(0, min(Double(file.length), startSeconds * sampleRate)))
+        let available = max(0, file.length - startFrame)
+        let desired = AVAudioFramePosition(max(0.1, durationSeconds) * sampleRate)
+        let framesToRead = AVAudioFrameCount(min(available, desired))
+        guard framesToRead > 0 else { throw ExtractionError.emptyAudio }
+
+        file.framePosition = startFrame
+        guard let sourceBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: framesToRead) else {
+            throw ExtractionError.emptyAudio
+        }
+        try file.read(into: sourceBuffer, frameCount: framesToRead)
+        guard let srcChannels = sourceBuffer.floatChannelData, sourceBuffer.frameLength > 0 else {
+            throw ExtractionError.emptyAudio
+        }
+
+        let srcCount = Int(sourceBuffer.frameLength)
+        let targetRate: Double = 24_000
+        var mixedMono = [Float](repeating: 0, count: srcCount)
+        for i in 0..<srcCount {
+            var sum: Float = 0
+            for ch in 0..<channelCount {
+                let s = srcChannels[ch][i]
+                if s.isFinite { sum += s }
+            }
+            mixedMono[i] = sum / Float(channelCount)
+        }
+
+        let monoSamples: [Float]
+        if abs(sampleRate - targetRate) > 1 {
+            guard let monoSrcFormat = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false
+            ),
+                  let monoDstFormat = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32, sampleRate: targetRate, channels: 1, interleaved: false
+            ),
+                  let converter = AVAudioConverter(from: monoSrcFormat, to: monoDstFormat) else {
+                throw ExtractionError.readerFailed("Could not initialize mastering resampler.")
+            }
+            converter.sampleRateConverterAlgorithm = AVSampleRateConverterAlgorithm_Mastering
+            converter.sampleRateConverterQuality = AVAudioQuality.max.rawValue
+
+            let estimatedOut = max(1, Int((Double(srcCount) * targetRate / sampleRate).rounded(.up)) + 1024)
+            var resampled: [Float] = []
+            resampled.reserveCapacity(estimatedOut)
+
+            let outChunkCapacity: AVAudioFrameCount = 8_192
+            guard let dstChunk = AVAudioPCMBuffer(pcmFormat: monoDstFormat, frameCapacity: outChunkCapacity) else {
+                throw ExtractionError.emptyAudio
+            }
+
+            var readOffset = 0
+            var loops = 0
+            let maxLoops = max(64, (srcCount / 256) + 64)
+            while loops < maxLoops {
+                loops += 1
+                dstChunk.frameLength = 0
+                var convError: NSError?
+                let status = converter.convert(to: dstChunk, error: &convError) { inNumPackets, outStatus in
+                    if readOffset >= mixedMono.count {
+                        outStatus.pointee = .endOfStream
+                        return nil
+                    }
+                    let count = min(mixedMono.count - readOffset, max(1, Int(inNumPackets)))
+                    guard let inChunk = AVAudioPCMBuffer(
+                        pcmFormat: monoSrcFormat,
+                        frameCapacity: AVAudioFrameCount(count)
+                    ),
+                          let inData = inChunk.floatChannelData else {
+                        outStatus.pointee = .noDataNow
+                        return nil
+                    }
+                    inChunk.frameLength = AVAudioFrameCount(count)
+                    mixedMono.withUnsafeBufferPointer { srcPtr in
+                        if let base = srcPtr.baseAddress {
+                            inData[0].update(from: base + readOffset, count: count)
+                        }
+                    }
+                    readOffset += count
+                    outStatus.pointee = .haveData
+                    return inChunk
+                }
+                if status == .error, let convError {
+                    throw ExtractionError.readerFailed(convError.localizedDescription)
+                }
+                if dstChunk.frameLength > 0, let dstData = dstChunk.floatChannelData {
+                    resampled.append(
+                        contentsOf: UnsafeBufferPointer(start: dstData[0], count: Int(dstChunk.frameLength))
+                    )
+                }
+                if status == .endOfStream
+                    || (status == .inputRanDry && readOffset >= mixedMono.count && dstChunk.frameLength == 0) {
+                    break
+                }
+            }
+            guard !resampled.isEmpty else { throw ExtractionError.emptyAudio }
+            monoSamples = resampled
+        } else {
+            monoSamples = mixedMono
+        }
+
+        let conditioned = conditionReferenceSamples(monoSamples, sampleRate: targetRate)
+        guard !conditioned.isEmpty else { throw ExtractionError.emptyAudio }
+
+        let frameCount = conditioned.count
+        var pcm = Data(capacity: 44 + frameCount * 2)
+        pcm.append(makePCM16WAVHeader(sampleRate: 24_000, dataByteCount: UInt32(frameCount * 2)))
+        var payload = [UInt8](repeating: 0, count: frameCount * 2)
+        for i in 0..<frameCount {
+            let clamped = max(-1.0, min(1.0, conditioned[i]))
+            let intSample = UInt16(bitPattern: Int16((clamped * 32_767.0).rounded()))
+            payload[i * 2] = UInt8(intSample & 0xFF)
+            payload[i * 2 + 1] = UInt8(intSample >> 8)
+        }
+        pcm.append(contentsOf: payload)
+        try? FileManager.default.removeItem(at: destinationURL)
+        try pcm.write(to: destinationURL, options: .atomic)
+        return Double(frameCount) / targetRate
+    }
+
     private static func makePCM16WAVHeader(sampleRate: Int, dataByteCount: UInt32) -> Data {
         var data = Data(capacity: 44)
         func append32(_ value: UInt32) {

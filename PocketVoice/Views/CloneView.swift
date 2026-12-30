@@ -1082,6 +1082,7 @@ struct CloneView: View {
     }
 
     private func toggleWindowPreview() async {
+        guard !recorder.isRecording else { return }
         if isPreviewPlaying {
             appState.player.stop()
             return
@@ -1116,6 +1117,7 @@ struct CloneView: View {
     }
 
     private func previewCreatedVoice(_ voice: VoiceProfile) async {
+        guard !recorder.isRecording else { return }
         if appState.player.isPlaying && appState.player.playingKey == Self.testPreviewKey {
             appState.player.stop()
             return
@@ -1144,6 +1146,9 @@ struct CloneView: View {
                 replaceSample(url: result.url, duration: result.duration, name: "Recorded sample", isImported: false)
             }
         } else {
+            if appState.liveReader.isPlaying {
+                appState.liveReader.pause()
+            }
             if appState.player.playingKey == Self.previewKey || appState.player.isPlaying {
                 appState.player.stop()
             }
@@ -1222,7 +1227,7 @@ struct CloneView: View {
         do {
             AppDirectories.ensureCreated()
             _ = try await Task.detached(priority: .userInitiated) {
-                try CloneSafety.sliceWAV(
+                try CloneSafety.prepareReferenceWAV(
                     sourceURL: clonedSampleURL,
                     destinationURL: referenceDestination,
                     startSeconds: sliceStart,
@@ -1233,7 +1238,6 @@ struct CloneView: View {
                 referenceURL: referenceDestination,
                 savingTo: voiceDataDestination
             )
-
             let savedVoice: VoiceProfile
             if let replacing = replacingVoice {
                 appState.voiceStore.replaceSample(
@@ -1255,6 +1259,12 @@ struct CloneView: View {
                 )
                 appState.voiceStore.add(voice)
                 savedVoice = voice
+            }
+
+            let versionedDest = TTSEngine.cachedVoiceDataURL(for: targetID, language: appState.engine.language)
+            if versionedDest.standardizedFileURL != voiceDataDestination.standardizedFileURL {
+                try? FileManager.default.removeItem(at: versionedDest)
+                try? FileManager.default.copyItem(at: voiceDataDestination, to: versionedDest)
             }
 
             if makeDefaultVoice {

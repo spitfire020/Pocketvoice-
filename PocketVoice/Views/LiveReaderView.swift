@@ -1641,9 +1641,7 @@ struct LiveReaderView: View {
                         }
                         if let clip = bookClip {
                             if isBookMode {
-                                let missing = bookChapters.filter {
-                                    !$0.needsOCR && appState.libraryStore.savedChapterAudioURL(clipID: clip.id, chapterIndex: $0.index) == nil
-                                }.count
+                                let missing = appState.libraryStore.missingOfflineChapters(for: clip).count
                                 if missing > 0 {
                                     Button {
                                         let r = appState.enqueueBookDownload(clip)
@@ -3837,9 +3835,7 @@ struct LiveReaderView: View {
         if isBookMode {
             let missingCount: Int = {
                 guard let clip = bookClip else { return 0 }
-                return bookChapters.filter {
-                    !$0.needsOCR && appState.libraryStore.savedChapterAudioURL(clipID: clip.id, chapterIndex: $0.index) == nil
-                }.count
+                return appState.libraryStore.missingOfflineChapters(for: clip).count
             }()
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .center) {

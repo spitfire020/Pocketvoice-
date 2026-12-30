@@ -36,7 +36,7 @@ struct ContentView: View {
             .onChange(of: appState.selectedTab) { _, tab in
                 if tab == .about && horizontalSizeClass != .regular {
                     appState.selectedTab = lastNonSettingsTab
-                    appState.presentSettings = true
+                    appState.openSettings()
                 } else {
                     visitedTabs.insert(tab)
                     if tab != .about {
@@ -60,7 +60,7 @@ struct ContentView: View {
                 }
                 if appState.selectedTab == .about && horizontalSizeClass != .regular {
                     appState.selectedTab = lastNonSettingsTab
-                    appState.presentSettings = true
+                    appState.openSettings()
                 } else {
                     visitedTabs.insert(appState.selectedTab)
                 }
@@ -541,6 +541,7 @@ struct FloatingTabBar: View {
         Item(tab: .home, title: "Home", icon: "house"),
         Item(tab: .library, title: "Library", icon: "books.vertical"),
         Item(tab: .voices, title: "Voices", icon: "waveform"),
+        Item(tab: .about, title: "Settings", icon: "gearshape"),
     ]
 
     private func tabIcon(_ icon: String, selected: Bool) -> String {
@@ -548,14 +549,19 @@ struct FloatingTabBar: View {
         switch icon {
         case "house": return "house.fill"
         case "books.vertical": return "books.vertical.fill"
+        case "gearshape": return "gearshape.fill"
         default: return icon
         }
     }
 
     private func isSelected(_ tab: AppTab) -> Bool {
+        if appState.presentSettings {
+            return tab == .about
+        }
         switch appState.selectedTab {
-        case .stats, .about: return tab == .home
+        case .stats: return tab == .home
         case .clone: return tab == .voices
+        case .about: return tab == .about
         default: return appState.selectedTab == tab
         }
     }
@@ -569,14 +575,19 @@ struct FloatingTabBar: View {
             ForEach(items) { item in
                 let selected = isSelected(item.tab)
                 Button {
-                    appState.selectedTab = item.tab
+                    if item.tab == .about {
+                        appState.openSettings()
+                    } else {
+                        appState.presentSettings = false
+                        appState.selectedTab = item.tab
+                    }
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 } label: {
                     VStack(spacing: 3) {
                         Image(systemName: tabIcon(item.icon, selected: selected))
                             .font(.system(size: 19, weight: selected ? .semibold : .regular))
                         Text(item.title)
-                            .font(.system(size: 10.5, weight: selected ? .semibold : .medium))
+                            .font(.system(size: 10, weight: selected ? .semibold : .medium))
                             .lineLimit(1)
                             .minimumScaleFactor(0.8)
                         Circle()
@@ -593,7 +604,7 @@ struct FloatingTabBar: View {
                 .accessibilityAddTraits(selected ? [.isSelected] : [])
             }
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 6)
         .padding(.vertical, 4)
         .frame(height: 62)
         .floatingGlass(isCapsule: true)
@@ -826,7 +837,7 @@ struct HomeView: View {
             HStack(alignment: .center, spacing: 6) {
                 Spacer(minLength: 4)
                 narratorPill
-                SettingsGearButton(isBare: true) { appState.presentSettings = true }
+                SettingsGearButton(isActive: appState.presentSettings) { appState.openSettings() }
             }
             VStack(alignment: .leading, spacing: 2) {
                 Text(Self.eyebrowDateFormatter.string(from: Date()).uppercased())

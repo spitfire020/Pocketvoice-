@@ -1,5 +1,7 @@
 import XCTest
 import UIKit
+import AVFoundation
+import FluidAudio
 @testable import PocketVoice
 
 final class AuditImprovementsTests: XCTestCase {
@@ -614,5 +616,357 @@ final class AuditImprovementsTests: XCTestCase {
         XCTAssertTrue(OfflineGenerationQueue.isSkipFrontMatterEnabled(defaults: suite))
         suite.set(false, forKey: OfflineGenerationQueue.skipFrontMatterDefaultsKey)
         XCTAssertFalse(OfflineGenerationQueue.isSkipFrontMatterEnabled(defaults: suite))
+    }
+
+    // MARK: - 14. Voice cloning conditioning, cache validation & temperature clamp
+
+    func testCloneSafetyConditionReferenceSamplesNormalizesTrimsAndCaps() {
+        let rate = 24_000.0
+        // 1 s silence + 4 s quiet sine with DC offset + 1 s long pause + 2 s quiet sine + 1 s silence
+        let silent1s = [Float](repeating: 0.05, count: Int(rate))
+        let tone4s = (0..<Int(rate * 4)).map { i in
+            0.05 + 0.02 * sinf(Float(2.0 * Double.pi * 220.0 * Double(i) / rate))
+        }
+        let tone2s = (0..<Int(rate * 2)).map { i in
+            0.05 + 0.02 * sinf(Float(2.0 * Double.pi * 240.0 * Double(i) / rate))
+        }
+        let raw = silent1s + tone4s + silent1s + tone2s + silent1s
+        let conditioned = CloneSafety.conditionReferenceSamples(raw, sampleRate: rate)
+
+        XCTAssertGreaterThanOrEqual(conditioned.count, Int(rate * 5.5))
+        XCTAssertLessThan(conditioned.count, raw.count - Int(rate * 1.5))
+        XCTAssertLessThanOrEqual(conditioned.count, Int(rate * 10.0))
+
+        let peak = conditioned.map { abs($0) }.max() ?? 0
+        XCTAssertLessThanOrEqual(peak, 0.99)
+        XCTAssertGreaterThan(peak, 0.12)
+        // Edge fades should bring exact boundary samples close to 0.
+        XCTAssertLessThan(abs(conditioned.first ?? 1), 0.01)
+        XCTAssertLessThan(abs(conditioned.last ?? 1), 0.01)
+        // Long 14 s input must be capped at 10 s (240,000 samples).
+        let longRaw = (0..<Int(rate * 14)).map { i in
+            0.2 * sinf(Float(2.0 * Double.pi * 200.0 * Double(i) / rate))
+        }
+        XCTAssertEqual(CloneSafety.conditionReferenceSamples(longRaw, sampleRate: rate).count, 240_000)
+    }
+
+    func testCloneSafetyPrepareReferenceWAVResamplesTo24kMono() throws {
+        let dir = try makeTempDir(prefix: "PrepareRefWAV")
+        let srcURL = dir.appendingPathComponent("src48k.wav")
+        let dstURL = dir.appendingPathComponent("ref24k.wav")
+
+        // Write a finalized 4 s 48 kHz mono 16-bit LE PCM WAV atomically (matching AudioRecorder output).
+        let srcRate = 48_000
+        let frameCount = srcRate * 4
+        let dataByteCount = UInt32(frameCount * 2)
+        var wav = Data(capacity: 44 + Int(dataByteCount))
+        func appendU16(_ v: UInt16) {
+            wav.append(UInt8(v & 0xFF))
+            wav.append(UInt8((v >> 8) & 0xFF))
+        }
+        func appendU32(_ v: UInt32) {
+            for shift in [0, 8, 16, 24] {
+                wav.append(UInt8((v >> shift) & 0xFF))
+            }
+        }
+        wav.append(Data("RIFF".utf8)); appendU32(36 + dataByteCount)
+        wav.append(Data("WAVEfmt ".utf8)); appendU32(16); appendU16(1); appendU16(1)
+        appendU32(UInt32(srcRate)); appendU32(UInt32(srcRate * 2))
+        appendU16(2); appendU16(16)
+        wav.append(Data("data".utf8)); appendU32(dataByteCount)
+        for i in 0..<frameCount {
+            let s = sin(2.0 * Double.pi * 220.0 * Double(i) / Double(srcRate)) * 0.15
+            let pcm = Int16((s * 32_767.0).rounded())
+            appendU16(UInt16(bitPattern: pcm))
+        }
+        try wav.write(to: srcURL, options: .atomic)
+
+        let outDuration = try CloneSafety.prepareReferenceWAV(
+            sourceURL: srcURL,
+            destinationURL: dstURL,
+            startSeconds: 0,
+            durationSeconds: 10
+        )
+        XCTAssertGreaterThanOrEqual(outDuration, 3.0)
+        XCTAssertLessThanOrEqual(outDuration, 10.0)
+
+        let outFile = try AVAudioFile(forReading: dstURL)
+        XCTAssertEqual(Int(outFile.fileFormat.sampleRate.rounded()), 24_000)
+        XCTAssertEqual(outFile.fileFormat.channelCount, 1)
+    }
+
+    @MainActor
+    func testTTSEngineClonedTemperatureClampAndValidation() {
+        XCTAssertEqual(
+            TTSEngine.effectiveTemperature(for: .lively, language: .english, isCloned: true),
+            0.35,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            TTSEngine.effectiveTemperature(for: .steady, language: .english, isCloned: true),
+            0.20,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            TTSEngine.effectiveTemperature(for: .lively, language: .english, isCloned: false),
+            0.65,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            TTSEngine.effectiveTemperature(for: .lively, language: .spanish, isCloned: true),
+            0.65,
+            accuracy: 0.001
+        )
+
+        let dim = PocketTtsConstants.embeddingDim
+        let valid = PocketTtsVoiceData(audioPrompt: [Float](repeating: 0.1, count: 10 * dim), promptLength: 10)
+        let tooShort = PocketTtsVoiceData(audioPrompt: [Float](repeating: 0.1, count: 2 * dim), promptLength: 2)
+        let nanData = PocketTtsVoiceData(audioPrompt: [Float](repeating: .nan, count: 10 * dim), promptLength: 10)
+        let silentData = PocketTtsVoiceData(audioPrompt: [Float](repeating: 0, count: 10 * dim), promptLength: 10)
+        let hugeData = PocketTtsVoiceData(audioPrompt: [Float](repeating: 1e5, count: 10 * dim), promptLength: 10)
+
+        XCTAssertTrue(TTSEngine.isValidClonedVoiceData(valid))
+        XCTAssertFalse(TTSEngine.isValidClonedVoiceData(tooShort))
+        XCTAssertFalse(TTSEngine.isValidClonedVoiceData(nanData))
+        XCTAssertFalse(TTSEngine.isValidClonedVoiceData(silentData))
+        XCTAssertFalse(TTSEngine.isValidClonedVoiceData(hugeData))
+    }
+
+    @MainActor
+    func testVoiceStoreDeletesPerLanguageCachedVoiceData() throws {
+        let dir = try makeTempDir(prefix: "VoiceStoreCache")
+        let store = VoiceStore(voicesDirectory: dir)
+        let id = UUID()
+        let voice = VoiceProfile(
+            id: id,
+            name: "Clone A",
+            kind: .cloned,
+            presetID: nil,
+            referenceFilename: "\(id.uuidString)-reference.wav",
+            voiceDataFilename: "\(id.uuidString)-voice.bin",
+            createdAt: Date()
+        )
+        store.add(voice)
+
+        let enCache = TTSEngine.cachedVoiceDataURL(for: id, language: .english, voicesDir: dir)
+        let esCache = TTSEngine.cachedVoiceDataURL(for: id, language: .spanish, voicesDir: dir)
+        let otherID = UUID()
+        let otherCache = TTSEngine.cachedVoiceDataURL(for: otherID, language: .english, voicesDir: dir)
+        try Data([1, 2, 3]).write(to: enCache)
+        try Data([4, 5, 6]).write(to: esCache)
+        try Data([7, 8, 9]).write(to: otherCache)
+
+        store.replaceSample(
+            for: id,
+            referenceFilename: "\(id.uuidString)-new-reference.wav",
+            voiceDataFilename: "\(id.uuidString)-new-voice.bin"
+        )
+        XCTAssertFalse(FileManager.default.fileExists(atPath: enCache.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: esCache.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: otherCache.path))
+
+        try Data([1, 2, 3]).write(to: enCache)
+        store.delete(voice)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: enCache.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: otherCache.path))
+    }
+
+    // MARK: - 15. Offline generation reliability & front-matter parity
+
+    func testCheckpointHasResumableProgressDoesNotDeleteOnMismatch() throws {
+        let dir = try makeTempDir(prefix: "CheckpointNonDestructive")
+        let store = GenerationCheckpointStore(root: dir)
+        let identity = "clip-non-destructive"
+        let validHash = GenerationStorage.textHash("Paragraph one\n\nParagraph two\n\nParagraph three")
+        try store.prepare(identity: identity, textHash: validHash, chunkTotal: 3)
+        _ = try store.saveChunk(
+            identity: identity,
+            index: 0,
+            samples: [Float](repeating: 0.1, count: 480),
+            peak: 0.1,
+            voiceKey: "alba",
+            textHash: validHash,
+            chunkTotal: 3
+        )
+
+        XCTAssertFalse(store.hasResumableProgress(identity: identity, textHash: validHash, chunkTotal: 5))
+        XCTAssertFalse(store.hasResumableProgress(identity: identity, textHash: "wrong-hash", chunkTotal: 3))
+
+        let reloaded = try XCTUnwrap(store.loadValidManifest(identity: identity, textHash: validHash, chunkTotal: 3))
+        XCTAssertEqual(reloaded.chunks.count, 1)
+        XCTAssertEqual(reloaded.completedPrefixCount, 1)
+    }
+
+    func testTTSEngineSpeakableParagraphFilter() {
+        XCTAssertFalse(TTSEngine.isSpeakableParagraph("* * *"))
+        XCTAssertFalse(TTSEngine.isSpeakableParagraph("• • •"))
+        XCTAssertFalse(TTSEngine.isSpeakableParagraph("—"))
+        XCTAssertFalse(TTSEngine.isSpeakableParagraph("   ...   "))
+        XCTAssertTrue(TTSEngine.isSpeakableParagraph("Chapter 1"))
+        XCTAssertTrue(TTSEngine.isSpeakableParagraph("Hello!"))
+    }
+
+    @MainActor
+    func testOfflineQueueRetryFailedAndPauseAll() throws {
+        let dir = try makeTempDir(prefix: "QueueRetryPause")
+        let queue = OfflineGenerationQueue(queueURL: dir.appendingPathComponent("generation-queue.json"))
+        let voice = PresetVoices.defaultVoice
+        let clipA = UUID()
+        let clipB = UUID()
+
+        XCTAssertTrue(queue.enqueue(clipID: clipA, chapterIndex: nil, title: "A", voice: voice))
+        XCTAssertTrue(queue.enqueue(clipID: clipB, chapterIndex: nil, title: "B", voice: voice))
+        let idA = try XCTUnwrap(queue.jobs.first(where: { $0.clipID == clipA })?.id)
+        let idB = try XCTUnwrap(queue.jobs.first(where: { $0.clipID == clipB })?.id)
+
+        queue.markRunning(idA)
+        queue.pauseAll(reason: "Device is warm")
+        XCTAssertTrue(queue.isPaused)
+        XCTAssertEqual(queue.jobs.first(where: { $0.id == idA })?.status, .paused)
+        XCTAssertEqual(queue.jobs.first(where: { $0.id == idA })?.attempts, 0)
+        XCTAssertEqual(queue.jobs.first(where: { $0.id == idA })?.lastError, "Device is warm")
+        XCTAssertEqual(queue.jobs.first(where: { $0.id == idB })?.status, .paused)
+
+        queue.resumeAll()
+        XCTAssertFalse(queue.isPaused)
+        queue.markRunning(idA)
+        queue.markFailedOrRetry(idA, error: "Corrupted text", retryable: false)
+        XCTAssertEqual(queue.failedCount, 1)
+
+        XCTAssertEqual(queue.retryFailed(), 1)
+        XCTAssertEqual(queue.failedCount, 0)
+        let retried = try XCTUnwrap(queue.jobs.first(where: { $0.id == idA }))
+        XCTAssertEqual(retried.status, .pending)
+        XCTAssertEqual(retried.attempts, 0)
+        XCTAssertNil(retried.lastError)
+    }
+
+    @MainActor
+    func testLibraryStoreMissingOfflineChaptersRespectsSkipFrontMatterAndRevision() throws {
+        let dir = try makeTempDir(prefix: "BookMissingFM")
+        let store = LibraryStore(libraryRoot: dir)
+        let chapters = [
+            ImportedChapter(title: "Copyright", text: String(repeating: "c", count: 300)),
+            ImportedChapter(title: "Chapter 1", text: String(repeating: "a", count: 4_000)),
+        ]
+        let added = try store.addBook(
+            title: "Test Book",
+            sourceKind: .epub,
+            chapters: chapters,
+            voice: PresetVoices.defaultVoice
+        )
+        let book = added.clip
+
+        let wavURL = dir.appendingPathComponent("ch1.wav")
+        let header = Data(repeating: 0, count: 44)
+        try header.write(to: wavURL)
+        let beforeRev = store.chapterAudioRevision
+        try store.saveChapterAudio(wavFileURL: wavURL, clipID: book.id, chapterIndex: 1)
+        XCTAssertGreaterThan(store.chapterAudioRevision, beforeRev)
+
+        XCTAssertTrue(store.missingOfflineChapters(for: book, skipFrontMatter: true).isEmpty)
+        let withFM = store.missingOfflineChapters(for: book, skipFrontMatter: false)
+        XCTAssertEqual(withFM.map(\.title), ["Copyright"])
+    }
+
+    // MARK: - 16. Cross-subsystem conflict resolution
+
+    @MainActor
+    func testOpenSettingsAndImportCoordinatorDismissMutualPresentations() {
+        let previousOnboarding = UserDefaults.standard.object(forKey: "hasSeenOnboarding")
+        UserDefaults.standard.set(true, forKey: "hasSeenOnboarding")
+        let appState = AppState()
+        defer {
+            appState.importCoordinator.dismissAllPresentations()
+            appState.cancelPendingSettingsPresentation()
+            if let previousOnboarding {
+                UserDefaults.standard.set(previousOnboarding, forKey: "hasSeenOnboarding")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "hasSeenOnboarding")
+            }
+        }
+
+        appState.importCoordinator.request(.write)
+        XCTAssertNotNil(appState.importCoordinator.activeSheet)
+
+        appState.openSettings()
+        XCTAssertNil(appState.importCoordinator.activeSheet)
+
+        appState.importCoordinator.dismissAllPresentations()
+        appState.presentSettings = true
+        appState.importCoordinator.request(.addPicker)
+        XCTAssertFalse(appState.presentSettings)
+    }
+
+    @MainActor
+    func testDeleteClipAndDownloadCleanUpOfflineQueueAndLiveReader() throws {
+        let appState = AppState()
+        let clip = try XCTUnwrap(
+            appState.libraryStore.addOrFindText(
+                text: "Conflict test text for cleanup.",
+                voice: PresetVoices.defaultVoice,
+                sourceTitle: "Cleanup Test"
+            )?.clip
+        )
+        defer { appState.deleteClip(clip) }
+
+        XCTAssertTrue(appState.offlineQueue.enqueue(
+            clipID: clip.id,
+            chapterIndex: nil,
+            title: clip.displayTitle,
+            voice: PresetVoices.defaultVoice
+        ))
+        let settings = LiveReaderSettings(
+            voice: PresetVoices.defaultVoice,
+            secondVoice: PresetVoices.all[1],
+            controls: VoiceControls(),
+            expressiveness: .natural,
+            dialogue: false
+        )
+
+        appState.liveReaderClipID = clip.id
+        appState.presentLiveReader = true
+        appState.liveReader.configureOfflineSessionForTesting(text: clip.text, settings: settings)
+        appState.deleteClipDownload(clip)
+        XCTAssertFalse(appState.offlineQueue.hasActiveJob(forClipID: clip.id))
+        XCTAssertFalse(appState.presentLiveReader)
+
+        XCTAssertTrue(appState.offlineQueue.enqueue(
+            clipID: clip.id,
+            chapterIndex: nil,
+            title: clip.displayTitle,
+            voice: PresetVoices.defaultVoice
+        ))
+        appState.liveReaderClipID = clip.id
+        appState.presentLiveReader = true
+        appState.deleteClip(clip)
+        XCTAssertFalse(appState.offlineQueue.hasActiveJob(forClipID: clip.id))
+        XCTAssertNil(appState.liveReaderClipID)
+        XCTAssertFalse(appState.presentLiveReader)
+    }
+
+    @MainActor
+    func testVoicePronunciationTransformUsesTargetVoiceWithoutMutatingGlobalExpressiveness() {
+        let appState = AppState()
+        let originalVoice = appState.selectedVoice
+        let originalExp = appState.engine.expressiveness
+        let targetVoice = PresetVoices.all[1]
+        let originalTuning = appState.voiceStore.tuning(for: targetVoice)
+        defer {
+            appState.voiceStore.setTuning(originalTuning, for: targetVoice)
+            appState.select(originalVoice)
+            appState.engine.expressiveness = originalExp
+        }
+
+        appState.select(PresetVoices.all[0])
+        appState.engine.expressiveness = .steady
+        var updatedTuning = originalTuning
+        updatedTuning.pronunciations = [PronunciationEntry(word: "Pocket", spoken: "Pok-it")]
+        appState.voiceStore.setTuning(updatedTuning, for: targetVoice)
+
+        let targetInfo = appState.engine.preparedCheckpointInfo(for: "Pocket reader", voice: targetVoice)
+        let otherInfo = appState.engine.preparedCheckpointInfo(for: "Pocket reader", voice: PresetVoices.all[0])
+        XCTAssertNotEqual(targetInfo.textHash, otherInfo.textHash)
+        XCTAssertEqual(appState.engine.expressiveness, .steady)
     }
 }

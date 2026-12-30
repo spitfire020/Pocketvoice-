@@ -122,8 +122,12 @@ final class ImportCoordinator {
 
     // MARK: - Presentation helpers
 
-    private var hasAnyPresentation: Bool {
+    var hasActivePresentation: Bool {
         activeSheet != nil || isPresentingFileImporter || showYouTubeHelp
+    }
+
+    private var hasAnyPresentation: Bool {
+        hasActivePresentation || (appState?.presentSettings == true)
     }
 
     func dismissAllPresentations() {
@@ -132,6 +136,7 @@ final class ImportCoordinator {
         activeSheet = nil
         isPresentingFileImporter = false
         showYouTubeHelp = false
+        appState?.cancelPendingSettingsPresentation()
     }
 
     /// Presents a new sheet, file importer, or alert cleanly. If another
@@ -143,6 +148,7 @@ final class ImportCoordinator {
             activeSheet = nil
             isPresentingFileImporter = false
             showYouTubeHelp = false
+            appState?.cancelPendingSettingsPresentation()
             deferredPresentationTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 200_000_000)
                 guard !Task.isCancelled, self != nil else { return }

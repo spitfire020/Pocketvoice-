@@ -145,6 +145,7 @@ final class VoiceStore {
         if let oldData, oldData != voiceDataFilename {
             try? FileManager.default.removeItem(at: voicesDirectory.appendingPathComponent(oldData))
         }
+        removeCachedVoiceDataFiles(for: voiceID)
         clonedVoices[index].referenceFilename = referenceFilename
         clonedVoices[index].voiceDataFilename = voiceDataFilename
         save()
@@ -157,6 +158,7 @@ final class VoiceStore {
                 at: voicesDirectory.appendingPathComponent(filename)
             )
         }
+        removeCachedVoiceDataFiles(for: voice.id)
         let key = Self.favouriteKey(for: voice)
         clonedVoices.removeAll { $0.id == voice.id }
         pronunciationRegexCache.removeValue(forKey: key)
@@ -170,6 +172,20 @@ final class VoiceStore {
             )
         }
         save()
+    }
+
+    private func removeCachedVoiceDataFiles(for voiceID: UUID) {
+        let prefix = "\(voiceID.uuidString)-voice-"
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: voicesDirectory,
+            includingPropertiesForKeys: nil
+        ) else { return }
+        for entry in entries {
+            let name = entry.lastPathComponent
+            if name.hasPrefix(prefix) && name.hasSuffix(".bin") {
+                try? FileManager.default.removeItem(at: entry)
+            }
+        }
     }
 
     private func load() {
@@ -252,6 +268,9 @@ final class LibraryStore {
     private(set) var collections: [LibraryCollection] = []
     private(set) var downloadedBytes: Int64 = 0
     private(set) var convertingIDs: Set<UUID> = []
+    /// Bumped whenever on-disk book chapter audio is saved, compressed, or deleted
+    /// so SwiftUI views querying disk presence stay reactive.
+    private(set) var chapterAudioRevision: Int = 0
     /// Active offline download, if any. Library rows read this for
     /// percentage, chunk progress, and ETA.
     private(set) var downloadProgress: LibraryDownloadProgress?
@@ -860,11 +879,32 @@ final class LibraryStore {
 
     /// Returns the saved offline audio URL for a book chapter if it exists on disk.
     func savedChapterAudioURL(clipID: UUID, chapterIndex: Int) -> URL? {
+        _ = chapterAudioRevision
         let wav = AppDirectories.chapterAudioURL(clipID: clipID, index: chapterIndex, ext: "wav", under: libraryRoot)
         if FileManager.default.fileExists(atPath: wav.path) { return wav }
         let m4a = AppDirectories.chapterAudioURL(clipID: clipID, index: chapterIndex, ext: "m4a", under: libraryRoot)
         if FileManager.default.fileExists(atPath: m4a.path) { return m4a }
         return nil
+    }
+
+    func queueableChapters(
+        for clip: LibraryClip,
+        skipFrontMatter: Bool? = nil
+    ) -> [BookChapter] {
+        guard clip.isBook, let chapters = clip.chapters, !chapters.isEmpty else { return [] }
+        let speakable = chapters.filter { !$0.needsOCR }
+        guard !speakable.isEmpty else { return [] }
+        let skipFM = skipFrontMatter ?? OfflineGenerationQueue.isSkipFrontMatterEnabled()
+        return FrontMatterDetector.partition(chapters: speakable, skipFrontMatter: skipFM).queueable
+    }
+
+    func missingOfflineChapters(
+        for clip: LibraryClip,
+        skipFrontMatter: Bool? = nil
+    ) -> [BookChapter] {
+        queueableChapters(for: clip, skipFrontMatter: skipFrontMatter).filter {
+            savedChapterAudioURL(clipID: clip.id, chapterIndex: $0.index) == nil
+        }
     }
 
     /// Reads one chapter's UTF-8 text from disk.
@@ -1050,6 +1090,7 @@ final class LibraryStore {
 
     /// Returns downloaded offline chapters in reading order (`.m4a` preferred, `.wav` fallback).
     func downloadedChapterAudio(for clip: LibraryClip) -> [(chapter: BookChapter, url: URL)] {
+        _ = chapterAudioRevision
         guard let chapters = clip.chapters, !chapters.isEmpty else { return [] }
         return chapters.compactMap { chapter in
             guard let audioURL = savedChapterAudioURL(clipID: clip.id, chapterIndex: chapter.index) else {
@@ -1195,6 +1236,9 @@ final class LibraryStore {
         clips.removeAll { $0.id == clip.id }
         fileSizes.removeValue(forKey: clip.id)
         bookAudioBytes.removeValue(forKey: clip.id)
+        if clip.isBook {
+            chapterAudioRevision &+= 1
+        }
         unreadableExternalTextIDs.remove(clip.id)
         lastChapterProgressSaveAt.removeValue(forKey: clip.id)
         recomputeDownloadedBytes()
@@ -1211,6 +1255,7 @@ final class LibraryStore {
             GenerationCheckpointStore().removeAll(clipID: clip.id)
             LiveReaderDiskStore().removeAll(clipID: clip.id)
             bookAudioBytes.removeValue(forKey: clip.id)
+            chapterAudioRevision &+= 1
             recomputeDownloadedBytes()
             return
         }
@@ -1349,6 +1394,7 @@ final class LibraryStore {
     func restoreDownloadAsync(
         _ clip: LibraryClip,
         wavFileURL: URL,
+        voice: VoiceProfile? = nil,
         paragraphTimings: [ParagraphTiming]? = nil
     ) async throws -> Bool {
         guard let current = clips.first(where: { $0.id == clip.id }) else {
@@ -1359,8 +1405,8 @@ final class LibraryStore {
         let destination = root.appendingPathComponent(filename)
         let previousURL = url(for: current)
         let staging = root.appendingPathComponent(".\(current.id.uuidString)-\(UUID().uuidString).wav.tmp")
-        let hasVoiceID = current.voiceID != nil
-        let voiceName = current.voiceName
+        let hasVoiceID = voice?.isCloned ?? (current.voiceID != nil)
+        let voiceName = voice?.name ?? current.voiceName
 
         let staged: (size: Int64, duration: Double?) = try await Task.detached(priority: .userInitiated) {
             do {
@@ -1401,6 +1447,9 @@ final class LibraryStore {
             let previousDownloaded = stillPresent.isDownloaded
             let previousDuration = stillPresent.durationSeconds
             let previousTimings = stillPresent.paragraphTimings
+            let previousVoiceName = stillPresent.voiceName
+            let previousVoiceID = stillPresent.voiceID
+            let previousVoicePresetID = stillPresent.voicePresetID
             let previousSize = fileSizes[stillPresent.id]
             fileSizes[stillPresent.id] = staged.size
             let saved = update(stillPresent.id) {
@@ -1408,6 +1457,11 @@ final class LibraryStore {
                 $0.isDownloaded = true
                 $0.durationSeconds = staged.duration
                 $0.paragraphTimings = paragraphTimings
+                if let voice {
+                    $0.voiceName = voice.name
+                    $0.voiceID = voice.isCloned ? voice.id : nil
+                    $0.voicePresetID = voice.presetID
+                }
             }
             guard saved else {
                 if !previousDownloaded {
@@ -1419,6 +1473,9 @@ final class LibraryStore {
                     clips[idx].isDownloaded = previousDownloaded
                     clips[idx].durationSeconds = previousDuration
                     clips[idx].paragraphTimings = previousTimings
+                    clips[idx].voiceName = previousVoiceName
+                    clips[idx].voiceID = previousVoiceID
+                    clips[idx].voicePresetID = previousVoicePresetID
                 }
                 recomputeDownloadedBytes()
                 throw NSError(domain: "PocketVoice", code: 6,
@@ -1664,8 +1721,11 @@ final class LibraryStore {
     }
 
     func fileSize(of clip: LibraryClip) -> Int64? {
-        if clip.isBook, let bookBytes = bookAudioBytes[clip.id], bookBytes > 0 {
-            return bookBytes
+        if clip.isBook {
+            _ = chapterAudioRevision
+            if let bookBytes = bookAudioBytes[clip.id], bookBytes > 0 {
+                return bookBytes
+            }
         }
         guard clip.isDownloaded else { return nil }
         return fileSizes[clip.id]
@@ -1679,6 +1739,7 @@ final class LibraryStore {
         } else {
             bookAudioBytes.removeValue(forKey: clipID)
         }
+        chapterAudioRevision &+= 1
     }
 
     private nonisolated static func directoryAudioBytes(at dir: URL) -> Int64 {

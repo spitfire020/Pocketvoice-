@@ -102,7 +102,7 @@ struct VoicesView: View {
     }
 
     private var voicesHeader: some View {
-        HStack(alignment: .center, spacing: 8) {
+        HStack(alignment: .center, spacing: 6) {
             if segment == .phrases {
                 Button {
                     withAnimation(.easeInOut(duration: 0.2)) { segment = .voices }
@@ -179,7 +179,7 @@ struct VoicesView: View {
                 }
                 Divider()
                 Button {
-                    appState.presentSettings = true
+                    appState.openSettings()
                 } label: {
                     Label("Settings…", systemImage: "gearshape")
                 }
@@ -191,6 +191,9 @@ struct VoicesView: View {
                     .contentShape(Rectangle())
             }
             .accessibilityLabel("Voices options")
+            SettingsGearButton(isActive: appState.presentSettings) {
+                appState.openSettings()
+            }
         }
     }
 
@@ -422,6 +425,7 @@ struct VoicesView: View {
                 try? FileManager.default.removeItem(at: cacheURL)
             }
             if appState.isSelected(voiceToDelete) { appState.select(PresetVoices.defaultVoice) }
+            appState.handleDeletedClonedVoice(voiceToDelete.id)
             appState.voiceStore.delete(voiceToDelete)
         }
         voiceToDelete = nil
@@ -784,27 +788,15 @@ private struct VoiceStudioSheet: View {
         if isA { isPreviewingA = true } else { isPreviewingB = true }
         defer { if isA { isPreviewingA = false } else { isPreviewingB = false } }
 
-        let targetKey = VoiceStore.favouriteKey(for: target)
         let targetTuning = appState.voiceStore.tuning(for: target)
-        let previousExp = appState.engine.expressiveness
-        let previousTransform = appState.engine.pronunciationTransform
-        if let exp = TTSEngine.Expressiveness(rawValue: targetTuning.stylePresetRaw) {
-            appState.engine.expressiveness = exp
-        }
-        let voiceStore = appState.voiceStore
-        let pronunciationStore = appState.pronunciationStore
-        // Apply target's per-voice overrides + global dictionary exactly once.
-        appState.engine.pronunciationTransform = { raw in
-            let perVoice = voiceStore.applyVoicePronunciations(to: raw, voiceKey: targetKey)
-            return pronunciationStore.apply(to: perVoice)
-        }
-        defer {
-            appState.engine.expressiveness = previousExp
-            appState.engine.pronunciationTransform = previousTransform
-        }
+        let styleOverride = TTSEngine.Expressiveness(rawValue: targetTuning.stylePresetRaw)
 
         do {
-            let wav = try await appState.engine.synthesize(text: textToSpeak, voice: target)
+            let wav = try await appState.engine.synthesize(
+                text: textToSpeak,
+                voice: target,
+                expressivenessOverride: styleOverride
+            )
             let url = FileManager.default.temporaryDirectory
                 .appendingPathComponent("studio-preview-\(isA ? "a" : "b")-\(target.id.uuidString).wav")
             try wav.write(to: url, options: .atomic)

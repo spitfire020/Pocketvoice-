@@ -84,17 +84,20 @@ final class AudioRecorder {
             .appendingPathComponent("reference-\(UUID().uuidString).wav")
         let settings: [String: Any] = [
             AVFormatIDKey: Int(kAudioFormatLinearPCM),
-            AVSampleRateKey: 24_000,
+            AVSampleRateKey: 48_000,
             AVNumberOfChannelsKey: 1,
             AVLinearPCMBitDepthKey: 16,
             AVLinearPCMIsFloatKey: false,
             AVLinearPCMIsBigEndianKey: false,
+            AVEncoderAudioQualityKey: AVAudioQuality.max.rawValue,
+            AVSampleRateConverterAudioQualityKey: AVAudioQuality.max.rawValue,
+            AVSampleRateConverterAlgorithmKey: AVSampleRateConverterAlgorithm_Mastering,
         ]
 
         onActiveURLChange?(url)
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
+            try session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker])
             try session.setActive(true)
 
             let recorder = try AVAudioRecorder(url: url, settings: settings)
