@@ -682,6 +682,7 @@ final class AuditImprovementsTests: XCTestCase {
         XCTAssertEqual(outFile.fileFormat.channelCount, 1)
     }
 
+    @MainActor
     func testTTSEngineClonedTemperatureClampAndValidation() {
         XCTAssertEqual(
             TTSEngine.effectiveTemperature(for: .lively, language: .english, isCloned: true),
