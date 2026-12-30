@@ -22,11 +22,32 @@ final class BackgroundGeneration {
     private final class TaskIDBox: @unchecked Sendable {
         private let lock = NSLock()
         private var value: UIBackgroundTaskIdentifier = .invalid
-        func set(_ id: UIBackgroundTaskIdentifier) {
-            lock.lock(); value = id; lock.unlock()
+        private var expired = false
+
+        /// Stores `id` unless expiration already raced ahead. Returns `false` if expired.
+        func setOrExpire(_ id: UIBackgroundTaskIdentifier) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if expired { return false }
+            value = id
+            return true
         }
+
         func take() -> UIBackgroundTaskIdentifier {
-            lock.lock(); let id = value; value = .invalid; lock.unlock(); return id
+            lock.lock()
+            defer { lock.unlock() }
+            let id = value
+            value = .invalid
+            return id
+        }
+
+        func expire() -> UIBackgroundTaskIdentifier {
+            lock.lock()
+            defer { lock.unlock() }
+            expired = true
+            let id = value
+            value = .invalid
+            return id
         }
     }
 
@@ -57,9 +78,7 @@ final class BackgroundGeneration {
         }
         endBackgroundTask(forKey: key)
         let box = TaskIDBox()
-        let id = UIApplication.shared.beginBackgroundTask(withName: "PocketVoice generation (\(key))") { [weak self] in
-            let expiredID = box.take()
-            guard expiredID != .invalid else { return }
+        let invokeExpirationCleanup: @Sendable () -> Void = { [weak self] in
             let cleanup: @MainActor () -> Void = {
                 onExpiration?()
                 if self?.tasks[key]?.box === box {
@@ -71,12 +90,21 @@ final class BackgroundGeneration {
             } else {
                 Task { @MainActor in cleanup() }
             }
+        }
+        let id = UIApplication.shared.beginBackgroundTask(withName: "PocketVoice generation (\(key))") {
+            let expiredID = box.expire()
+            guard expiredID != .invalid else { return }
+            invokeExpirationCleanup()
             // End promptly inside the expiration handler without blocking on main.sync.
             UIApplication.shared.endBackgroundTask(expiredID)
         }
-        box.set(id)
-        if id != .invalid {
+        guard id != .invalid else { return }
+        if box.setOrExpire(id) {
             tasks[key] = TaskEntry(box: box, title: title)
+        } else {
+            // Expiration handler raced ahead before `setOrExpire`; end immediately.
+            invokeExpirationCleanup()
+            UIApplication.shared.endBackgroundTask(id)
         }
     }
 
@@ -635,15 +663,25 @@ final class OfflineGenerationQueue {
     private func save() {
         guard !loadFailed else { return }
         let fm = FileManager.default
-        try? fm.createDirectory(at: queueURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let data = try? encoder.encode(jobs) else { return }
-        if fm.fileExists(atPath: queueURL.path) {
-            try? fm.removeItem(at: backupURL)
-            try? fm.copyItem(at: queueURL, to: backupURL)
+        do {
+            try fm.createDirectory(at: queueURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let data = try encoder.encode(jobs)
+            if fm.fileExists(atPath: queueURL.path) {
+                let stagedBackup = URL(fileURLWithPath: backupURL.path + ".tmp")
+                try? fm.removeItem(at: stagedBackup)
+                try fm.copyItem(at: queueURL, to: stagedBackup)
+                if fm.fileExists(atPath: backupURL.path) {
+                    _ = try fm.replaceItemAt(backupURL, withItemAt: stagedBackup)
+                } else {
+                    try fm.moveItem(at: stagedBackup, to: backupURL)
+                }
+            }
+            try data.write(to: queueURL, options: .atomic)
+        } catch {
+            lastRecoveryNotice = "Could not save offline queue: \(error.localizedDescription)"
         }
-        try? data.write(to: queueURL, options: .atomic)
     }
 }

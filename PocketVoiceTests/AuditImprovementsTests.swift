@@ -1331,4 +1331,207 @@ final class AuditImprovementsTests: XCTestCase {
         XCTAssertEqual(updated.bookmarks.count, 1)
         XCTAssertEqual(updated.bookmarks.first?.label, "Valid")
     }
+
+    // MARK: - 18. Wave 2 Storage & State P1 regression tests
+
+    func testCheckpointSanitizedIdentityAndDuplicateIndexDoNotCrash() {
+        XCTAssertEqual(GenerationStorage.sanitizedIdentity(""), "anonymous")
+        XCTAssertEqual(GenerationStorage.sanitizedIdentity("."), "anonymous")
+        XCTAssertEqual(GenerationStorage.sanitizedIdentity(".."), "anonymous")
+        XCTAssertEqual(GenerationStorage.sanitizedIdentity("..."), "anonymous")
+        XCTAssertFalse(GenerationStorage.sanitizedIdentity(".hidden").hasPrefix("."))
+
+        let prefix = String(repeating: "a", count: 130)
+        let idA = GenerationStorage.sanitizedIdentity(prefix + "-one")
+        let idB = GenerationStorage.sanitizedIdentity(prefix + "-two")
+        XCTAssertLessThanOrEqual(idA.count, 120)
+        XCTAssertLessThanOrEqual(idB.count, 120)
+        XCTAssertNotEqual(idA, idB)
+
+        let manifest = GenerationCheckpointManifest(
+            identity: "dup",
+            textHash: "h",
+            chunkTotal: 2,
+            chunks: [
+                GenerationChunkRecord(index: 0, sampleCount: 10, peak: 0.2, voiceKey: "v", filename: "0000.f32"),
+                GenerationChunkRecord(index: 0, sampleCount: 10, peak: 0.3, voiceKey: "v", filename: "0000.f32"),
+                GenerationChunkRecord(index: 1, sampleCount: 10, peak: 0.2, voiceKey: "v", filename: "0001.f32"),
+            ]
+        )
+        XCTAssertEqual(manifest.completedPrefixCount, 2)
+    }
+
+    func testCheckpointSaveChunkValidationAndContainment() throws {
+        let dir = try makeTempDir(prefix: "CheckpointValidation")
+        let store = GenerationCheckpointStore(root: dir)
+        let identity = "clip-validation"
+        let samples = [Float](repeating: 0.1, count: 64)
+
+        XCTAssertThrowsError(try store.saveChunk(
+            identity: identity,
+            index: -1,
+            samples: samples,
+            peak: 0.1,
+            voiceKey: "alba",
+            textHash: "hash-a",
+            chunkTotal: 2
+        ))
+
+        try store.prepare(identity: identity, textHash: "hash-a", chunkTotal: 2)
+        _ = try store.saveChunk(
+            identity: identity,
+            index: 0,
+            samples: samples,
+            peak: 0.1,
+            voiceKey: "alba",
+            textHash: "hash-a",
+            chunkTotal: 2
+        )
+
+        // Mismatched textHash and chunkTotal must fail without corrupting existing manifest.
+        XCTAssertThrowsError(try store.saveChunk(
+            identity: identity,
+            index: 1,
+            samples: samples,
+            peak: 0.1,
+            voiceKey: "alba",
+            textHash: "hash-b",
+            chunkTotal: 2
+        ))
+        XCTAssertThrowsError(try store.saveChunk(
+            identity: identity,
+            index: 1,
+            samples: samples,
+            peak: 0.1,
+            voiceKey: "alba",
+            textHash: "hash-a",
+            chunkTotal: 5
+        ))
+
+        let valid = try XCTUnwrap(store.loadValidManifest(identity: identity, textHash: "hash-a", chunkTotal: 2))
+        XCTAssertEqual(valid.chunks.count, 1)
+        XCTAssertEqual(valid.chunks.first?.index, 0)
+
+        // Path-traversal filename in tampered manifest must be dropped on load.
+        let tampered = GenerationCheckpointManifest(
+            identity: identity,
+            textHash: "hash-a",
+            chunkTotal: 2,
+            chunks: [
+                GenerationChunkRecord(index: 0, sampleCount: 64, peak: 0.1, voiceKey: "alba", filename: "0000.f32"),
+                GenerationChunkRecord(index: 1, sampleCount: 64, peak: 0.1, voiceKey: "alba", filename: "../secret.f32"),
+            ]
+        )
+        let data = try JSONEncoder().encode(tampered)
+        try data.write(to: store.manifestURL(for: identity), options: .atomic)
+        let filtered = try XCTUnwrap(store.loadValidManifest(identity: identity, textHash: "hash-a", chunkTotal: 2))
+        XCTAssertEqual(filtered.chunks.map(\.index), [0])
+        XCTAssertNil(store.loadChunkSamples(identity: identity, record: tampered.chunks[1]))
+    }
+
+    func testCheckpointConcurrentSaveChunkPreservesAllRecords() async throws {
+        let dir = try makeTempDir(prefix: "CheckpointConcurrent")
+        let store = GenerationCheckpointStore(root: dir)
+        let identity = "clip-concurrent"
+        let total = 8
+        try store.prepare(identity: identity, textHash: "concurrent-hash", chunkTotal: total)
+
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for idx in 0..<total {
+                group.addTask {
+                    let workerStore = GenerationCheckpointStore(root: dir)
+                    let samples = [Float](repeating: Float(idx + 1) * 0.05, count: 32)
+                    _ = try workerStore.saveChunk(
+                        identity: identity,
+                        index: idx,
+                        samples: samples,
+                        peak: 0.5,
+                        voiceKey: "alba",
+                        textHash: "concurrent-hash",
+                        chunkTotal: total
+                    )
+                }
+            }
+            try await group.waitForAll()
+        }
+
+        let loaded = try XCTUnwrap(store.loadValidManifest(identity: identity, textHash: "concurrent-hash", chunkTotal: total))
+        XCTAssertEqual(loaded.chunks.count, total)
+        XCTAssertEqual(loaded.completedPrefixCount, total)
+    }
+
+    @MainActor
+    func testBookDedupeDoesNotCollideOnSameTitleKindAndCounts() async throws {
+        let dir = try makeTempDir(prefix: "BookDedupe")
+        let store = LibraryStore(libraryRoot: dir)
+        let chaptersA = [
+            ImportedChapter(title: "Ch 1", text: "AAAA"),
+            ImportedChapter(title: "Ch 2", text: "BBBB"),
+        ]
+        let chaptersB = [
+            ImportedChapter(title: "Part 1", text: "AA"),
+            ImportedChapter(title: "Part 2", text: "BBBBBB"),
+        ]
+
+        let first = try store.addBook(
+            title: "Digest",
+            sourceURL: "https://example.com/1",
+            sourceKind: .epub,
+            chapters: chaptersA,
+            voice: PresetVoices.defaultVoice
+        )
+        XCTAssertTrue(first.isNew)
+
+        let sameSourceAndChapters = try store.addBook(
+            title: "Digest",
+            sourceURL: "https://example.com/1",
+            sourceKind: .epub,
+            chapters: chaptersA,
+            voice: PresetVoices.defaultVoice
+        )
+        XCTAssertFalse(sameSourceAndChapters.isNew)
+        XCTAssertEqual(sameSourceAndChapters.clip.id, first.clip.id)
+
+        let differentSource = try store.addBook(
+            title: "Digest",
+            sourceURL: "https://example.com/2",
+            sourceKind: .epub,
+            chapters: chaptersA,
+            voice: PresetVoices.defaultVoice
+        )
+        XCTAssertTrue(differentSource.isNew)
+
+        let differentChapters = try await store.addBookAsync(
+            title: "Digest",
+            sourceURL: "https://example.com/1",
+            sourceKind: .epub,
+            chapters: chaptersB,
+            voice: PresetVoices.defaultVoice
+        )
+        XCTAssertTrue(differentChapters.isNew)
+        XCTAssertEqual(store.clips.count, 3)
+    }
+
+    @MainActor
+    func testFlushPendingSaveAndQueueSaveErrorReporting() throws {
+        let dir = try makeTempDir(prefix: "FlushAndQueueErr")
+        let store = LibraryStore(libraryRoot: dir)
+        let clip = try XCTUnwrap(store.addOrFindText(text: "Flush me safely.", voice: PresetVoices.defaultVoice)?.clip)
+        store.updatePosition(clipID: clip.id, position: 77.25)
+        store.flushPendingSave()
+        // Calling flushPendingSave again drains any in-flight saveQueue work cleanly.
+        store.flushPendingSave()
+
+        let reloaded = LibraryStore(libraryRoot: dir)
+        XCTAssertEqual(reloaded.clip(withID: clip.id)?.lastPosition ?? 0, 77.25, accuracy: 0.01)
+
+        // Point queueURL beneath a regular file so load() sees missing, then save() fails loudly.
+        let blockerFile = dir.appendingPathComponent("not-a-directory")
+        try Data("block".utf8).write(to: blockerFile)
+        let badQueueURL = blockerFile.appendingPathComponent("generation-queue.json")
+        let queue = OfflineGenerationQueue(queueURL: badQueueURL)
+        XCTAssertNil(queue.lastRecoveryNotice)
+        _ = queue.enqueue(clipID: UUID(), chapterIndex: nil, title: "Fail Write", voice: PresetVoices.defaultVoice)
+        XCTAssertTrue(queue.lastRecoveryNotice?.contains("Could not save offline queue") == true)
+    }
 }

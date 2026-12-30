@@ -596,14 +596,15 @@ final class ImportCoordinator {
 
     // MARK: - Save & open
 
-    func acceptSharedText(_ text: String, title: String?, sourceURL: String?) {
+    @discardableResult
+    func acceptSharedText(_ text: String, title: String?, sourceURL: String?) -> Bool {
         didHandleImportOnLaunch = true
         let imported = ImportedText(
             title: title,
             text: text,
             sourceURL: sourceURL.flatMap { URL(string: $0) }
         )
-        accept(imported, shared: true)
+        return accept(imported, shared: true) != nil
     }
 
     @discardableResult

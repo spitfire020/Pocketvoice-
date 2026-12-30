@@ -139,6 +139,13 @@ final class VoiceStore {
         guard let index = clonedVoices.firstIndex(where: { $0.id == voiceID }) else { return }
         let oldRef = clonedVoices[index].referenceFilename
         let oldData = clonedVoices[index].voiceDataFilename
+        clonedVoices[index].referenceFilename = referenceFilename
+        clonedVoices[index].voiceDataFilename = voiceDataFilename
+        guard save() else {
+            clonedVoices[index].referenceFilename = oldRef
+            clonedVoices[index].voiceDataFilename = oldData
+            return
+        }
         if let oldRef, oldRef != referenceFilename {
             LibraryStore.removeContainedFile(filename: oldRef, under: voicesDirectory)
         }
@@ -146,19 +153,21 @@ final class VoiceStore {
             LibraryStore.removeContainedFile(filename: oldData, under: voicesDirectory)
         }
         removeCachedVoiceDataFiles(for: voiceID)
-        clonedVoices[index].referenceFilename = referenceFilename
-        clonedVoices[index].voiceDataFilename = voiceDataFilename
-        save()
     }
 
     func delete(_ voice: VoiceProfile) {
-        guard voice.isCloned else { return }
-        for filename in [voice.referenceFilename, voice.voiceDataFilename].compactMap({ $0 }) {
+        guard voice.isCloned,
+              let index = clonedVoices.firstIndex(where: { $0.id == voice.id }) else { return }
+        let removed = clonedVoices.remove(at: index)
+        guard save() else {
+            clonedVoices.insert(removed, at: min(index, clonedVoices.count))
+            return
+        }
+        for filename in [removed.referenceFilename, removed.voiceDataFilename].compactMap({ $0 }) {
             LibraryStore.removeContainedFile(filename: filename, under: voicesDirectory)
         }
-        removeCachedVoiceDataFiles(for: voice.id)
-        let key = Self.favouriteKey(for: voice)
-        clonedVoices.removeAll { $0.id == voice.id }
+        removeCachedVoiceDataFiles(for: removed.id)
+        let key = Self.favouriteKey(for: removed)
         pronunciationRegexCache.removeValue(forKey: key)
         if tunings.removeValue(forKey: key) != nil {
             saveTunings()
@@ -169,7 +178,6 @@ final class VoiceStore {
                 forKey: Self.favouritesDefaultsKey
             )
         }
-        save()
     }
 
     private func removeCachedVoiceDataFiles(for voiceID: UUID) {
@@ -236,7 +244,11 @@ final class VoiceStore {
             }
             tuningsLoadFailed = false
         }
-        try? ResilientJSONStore.save(tunings, to: tuningsURL, prettyPrinted: true)
+        do {
+            try ResilientJSONStore.save(tunings, to: tuningsURL, prettyPrinted: true)
+        } catch {
+            errorMessage = "Voice settings could not be saved: \(error.localizedDescription)"
+        }
     }
 
     @discardableResult
@@ -474,7 +486,11 @@ final class LibraryStore {
 
     private func saveCollections() {
         guard !collectionsLoadFailed else { return }
-        try? ResilientJSONStore.save(collections, to: collectionsURL, prettyPrinted: true)
+        do {
+            try ResilientJSONStore.save(collections, to: collectionsURL, prettyPrinted: true)
+        } catch {
+            errorMessage = "Collections could not be saved: \(error.localizedDescription)"
+        }
     }
 
     func url(for clip: LibraryClip) -> URL {
@@ -764,6 +780,40 @@ final class LibraryStore {
         AppDirectories.chapterAudioURL(clipID: clipID, index: chapterIndex, ext: ext, under: libraryRoot)
     }
 
+    private func matchesExistingBook(
+        _ clip: LibraryClip,
+        resolvedTitle: String?,
+        resolvedSource: String?,
+        sourceKind: BookSourceKind,
+        chapters: [ImportedChapter],
+        totalChars: Int,
+        preview: String
+    ) -> Bool {
+        guard clip.isBook,
+              clip.bookSourceKind == sourceKind,
+              let existingChapters = clip.chapters,
+              existingChapters.count == chapters.count,
+              clip.totalChapterCharacters == totalChars
+        else { return false }
+        let existingTitle = (clip.sourceTitle ?? clip.title)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch (resolvedTitle, existingTitle) {
+        case let (lhs?, rhs?):
+            guard lhs.caseInsensitiveCompare(rhs) == .orderedSame else { return false }
+        case (nil, nil):
+            break
+        default:
+            return false
+        }
+        if resolvedSource != nil || clip.sourceURL != nil {
+            guard clip.sourceURL == resolvedSource else { return false }
+        }
+        guard existingChapters.elementsEqual(chapters, by: { $0.title == $1.title && $0.characterCount == $1.text.count }) else {
+            return false
+        }
+        let expectedText = preview.isEmpty ? (resolvedTitle ?? "Book") : preview
+        return clip.text == expectedText
+    }
+
     /// Saves an imported multi-chapter EPUB/PDF book to external chapter files under
     /// `Documents/Library/books/<clipID>/chapters/<index>.txt` and inserts compact
     /// metadata into `clips.json`. Rolls back the chapter folder if saving metadata fails.
@@ -789,17 +839,18 @@ final class LibraryStore {
         let cleanSource = sourceURL?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedSource = (cleanSource?.isEmpty == false) ? cleanSource : nil
         let totalChars = chapters.reduce(0) { $0 + $1.text.count }
+        let preview = Self.bookPreviewText(from: chapters)
 
-        // Dedupe books on (title, sourceKind, chapter count, total character count)
-        // so two books sharing a similar opening preview never collide.
-        if let existing = clips.first(where: { clip in
-            guard clip.isBook,
-                  clip.bookSourceKind == sourceKind,
-                  clip.chapters?.count == chapters.count,
-                  clip.totalChapterCharacters == totalChars
-            else { return false }
-            let existingTitle = (clip.title ?? clip.sourceTitle)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            return existingTitle == resolvedTitle
+        if let existing = clips.first(where: {
+            matchesExistingBook(
+                $0,
+                resolvedTitle: resolvedTitle,
+                resolvedSource: resolvedSource,
+                sourceKind: sourceKind,
+                chapters: chapters,
+                totalChars: totalChars,
+                preview: preview
+            )
         }) {
             return (existing, false)
         }
@@ -1270,22 +1321,34 @@ final class LibraryStore {
 
     /// Deletes the clip and its audio file entirely.
     func delete(_ clip: LibraryClip) {
-        Self.removeContainedFile(filename: clip.filename, under: libraryRoot)
-        try? FileManager.default.removeItem(at: AppDirectories.clipTextURL(for: clip.id, under: libraryRoot))
-        try? FileManager.default.removeItem(at: AppDirectories.bookDirectory(for: clip.id, under: libraryRoot))
-        GenerationCheckpointStore().removeAll(clipID: clip.id)
-        LiveReaderDiskStore().removeAll(clipID: clip.id)
-        CoverArt.deleteCover(filename: clip.coverFilename, under: libraryRoot)
-        clips.removeAll { $0.id == clip.id }
-        fileSizes.removeValue(forKey: clip.id)
-        bookAudioBytes.removeValue(forKey: clip.id)
-        if clip.isBook {
+        guard let index = clips.firstIndex(where: { $0.id == clip.id }) else {
+            Self.removeContainedFile(filename: clip.filename, under: libraryRoot)
+            try? FileManager.default.removeItem(at: AppDirectories.clipTextURL(for: clip.id, under: libraryRoot))
+            try? FileManager.default.removeItem(at: AppDirectories.bookDirectory(for: clip.id, under: libraryRoot))
+            GenerationCheckpointStore().removeAll(clipID: clip.id)
+            LiveReaderDiskStore().removeAll(clipID: clip.id)
+            CoverArt.deleteCover(filename: clip.coverFilename, under: libraryRoot)
+            return
+        }
+        let removed = clips.remove(at: index)
+        guard save() else {
+            clips.insert(removed, at: min(index, clips.count))
+            return
+        }
+        Self.removeContainedFile(filename: removed.filename, under: libraryRoot)
+        try? FileManager.default.removeItem(at: AppDirectories.clipTextURL(for: removed.id, under: libraryRoot))
+        try? FileManager.default.removeItem(at: AppDirectories.bookDirectory(for: removed.id, under: libraryRoot))
+        GenerationCheckpointStore().removeAll(clipID: removed.id)
+        LiveReaderDiskStore().removeAll(clipID: removed.id)
+        CoverArt.deleteCover(filename: removed.coverFilename, under: libraryRoot)
+        fileSizes.removeValue(forKey: removed.id)
+        bookAudioBytes.removeValue(forKey: removed.id)
+        if removed.isBook {
             chapterAudioRevision &+= 1
         }
-        unreadableExternalTextIDs.remove(clip.id)
-        lastChapterProgressSaveAt.removeValue(forKey: clip.id)
+        unreadableExternalTextIDs.remove(removed.id)
+        lastChapterProgressSaveAt.removeValue(forKey: removed.id)
         recomputeDownloadedBytes()
-        save()
     }
 
     /// Deletes only the downloaded audio, keeping the clip (and its text)
@@ -1302,10 +1365,13 @@ final class LibraryStore {
             recomputeDownloadedBytes()
             return
         }
+        if clips.contains(where: { $0.id == clip.id }) {
+            let ok = update(clip.id) { $0.isDownloaded = false; $0.lastPosition = 0; $0.paragraphTimings = nil }
+            guard ok else { return }
+        }
         Self.removeContainedFile(filename: clip.filename, under: libraryRoot)
         GenerationCheckpointStore().removeAll(clipID: clip.id)
         fileSizes.removeValue(forKey: clip.id)
-        update(clip.id) { $0.isDownloaded = false; $0.lastPosition = 0; $0.paragraphTimings = nil }
         recomputeDownloadedBytes()
     }
 
@@ -1337,17 +1403,18 @@ final class LibraryStore {
         let cleanSource = sourceURL?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedSource = (cleanSource?.isEmpty == false) ? cleanSource : nil
         let totalChars = nonEmpty.reduce(0) { $0 + $1.text.count }
+        let bookPreview = Self.bookPreviewText(from: chapters)
 
-        if let existing = clips.first(where: { clip in
-            guard clip.isBook,
-                  clip.bookSourceKind == sourceKind,
-                  clip.chapters?.count == nonEmpty.count,
-                  clip.totalChapterCharacters == totalChars
-            else { return false }
-            if let t = resolvedTitle, let et = clip.sourceTitle ?? clip.title {
-                return t.caseInsensitiveCompare(et) == .orderedSame
-            }
-            return resolvedTitle == nil && (clip.sourceTitle ?? clip.title) == nil
+        if let existing = clips.first(where: {
+            matchesExistingBook(
+                $0,
+                resolvedTitle: resolvedTitle,
+                resolvedSource: resolvedSource,
+                sourceKind: sourceKind,
+                chapters: nonEmpty,
+                totalChars: totalChars,
+                preview: bookPreview
+            )
         }) {
             return (existing, false)
         }
@@ -1771,8 +1838,15 @@ final class LibraryStore {
     @discardableResult
     private func update(_ id: UUID, _ mutate: (inout LibraryClip) -> Void) -> Bool {
         guard let index = clips.firstIndex(where: { $0.id == id }) else { return false }
+        let previous = clips[index]
         mutate(&clips[index])
-        return save()
+        if save() {
+            return true
+        }
+        if let currentIndex = clips.firstIndex(where: { $0.id == id }) {
+            clips[currentIndex] = previous
+        }
+        return false
     }
 
     func fileSize(of clip: LibraryClip) -> Int64? {
@@ -1959,9 +2033,12 @@ final class LibraryStore {
         }
     }
 
-    /// Flushes any debounced `clips.json` save immediately (e.g. on app backgrounding).
+    /// Flushes any debounced or in-flight `clips.json` save immediately (e.g. on app backgrounding).
     func flushPendingSave() {
-        guard hasPendingSave else { return }
+        guard hasPendingSave else {
+            saveQueue.sync {}
+            return
+        }
         pendingSaveTask?.cancel()
         pendingSaveTask = nil
         save()

@@ -25,7 +25,7 @@ struct GenerationCheckpointManifest: Codable, Equatable, Sendable {
 
     /// Highest contiguous completed prefix starting at chunk 0.
     var completedPrefixCount: Int {
-        let byIndex = Dictionary(uniqueKeysWithValues: chunks.map { ($0.index, $0) })
+        let byIndex = Dictionary(chunks.map { ($0.index, $0) }, uniquingKeysWith: { _, latest in latest })
         var count = 0
         while byIndex[count] != nil { count += 1 }
         return count
@@ -70,9 +70,18 @@ enum GenerationStorage {
 
     static func sanitizedIdentity(_ raw: String) -> String {
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_."))
-        let cleaned = raw.unicodeScalars.map { allowed.contains($0) ? Character($0) : "-" }
-        let joined = String(cleaned)
-        return joined.isEmpty ? "anonymous" : String(joined.prefix(120))
+        var cleaned = String(raw.unicodeScalars.map { allowed.contains($0) ? Character($0) : "-" })
+        // Never allow `.`, `..`, leading dots (hidden files), or all-dot identities.
+        if cleaned.isEmpty || cleaned.allSatisfy({ $0 == "." }) {
+            cleaned = "anonymous"
+        } else if cleaned.hasPrefix(".") {
+            cleaned = "-" + cleaned.drop(while: { $0 == "." })
+        }
+        if cleaned.count > 120 {
+            let suffix = textHash(raw).prefix(16)
+            return "\(cleaned.prefix(103))-\(suffix)"
+        }
+        return cleaned
     }
 
     static func liveReaderIdentity(clipID: UUID?, chapterIndex: Int?, text: String) -> String {
@@ -125,6 +134,7 @@ enum GenerationStorage {
 /// Crash-safe on-disk paragraph checkpoints. All methods are safe to call
 /// off the main actor.
 final class GenerationCheckpointStore: @unchecked Sendable {
+    private static let manifestLock = NSRecursiveLock()
     let root: URL
     private let fileManager: FileManager
 
@@ -154,6 +164,8 @@ final class GenerationCheckpointStore: @unchecked Sendable {
         chunkTotal: Int,
         removeOnMismatch: Bool = true
     ) -> GenerationCheckpointManifest? {
+        Self.manifestLock.lock()
+        defer { Self.manifestLock.unlock() }
         ensureRoot()
         let url = manifestURL(for: identity)
         guard fileManager.fileExists(atPath: url.path),
@@ -168,9 +180,11 @@ final class GenerationCheckpointStore: @unchecked Sendable {
             return nil
         }
 
+        let dir = directory(for: identity)
         manifest.chunks = manifest.chunks.filter { record in
-            let file = chunkURL(identity: identity, filename: record.filename)
-            guard record.sampleCount > 0,
+            guard record.index >= 0,
+                  record.sampleCount > 0,
+                  let file = LibraryStore.containedFileURL(filename: record.filename, under: dir),
                   let size = fileSize(at: file),
                   size == Int64(record.sampleCount * MemoryLayout<Float>.size)
             else { return false }
@@ -181,6 +195,8 @@ final class GenerationCheckpointStore: @unchecked Sendable {
 
     @discardableResult
     func prepare(identity: String, textHash: String, chunkTotal: Int) throws -> GenerationCheckpointManifest {
+        Self.manifestLock.lock()
+        defer { Self.manifestLock.unlock() }
         ensureRoot()
         if let existing = loadValidManifest(identity: identity, textHash: textHash, chunkTotal: chunkTotal) {
             return existing
@@ -207,14 +223,40 @@ final class GenerationCheckpointStore: @unchecked Sendable {
         textHash: String? = nil,
         chunkTotal: Int? = nil
     ) throws -> GenerationChunkRecord {
-        guard !samples.isEmpty else {
-            throw CocoaError(.fileWriteUnknown)
+        guard index >= 0, !samples.isEmpty else {
+            throw CocoaError(.fileWriteInvalidFileName)
         }
+        Self.manifestLock.lock()
+        defer { Self.manifestLock.unlock() }
+
         let dir = directory(for: identity)
+        var manifest = loadManifestIgnoringValidation(identity: identity) ?? GenerationCheckpointManifest(
+            identity: identity,
+            textHash: textHash ?? "",
+            chunkTotal: chunkTotal ?? max(index + 1, 1),
+            chunks: []
+        )
+        if let textHash, !textHash.isEmpty {
+            if !manifest.textHash.isEmpty && manifest.textHash != textHash {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            manifest.textHash = textHash
+        }
+        if let chunkTotal {
+            guard index < chunkTotal else {
+                throw CocoaError(.fileWriteInvalidFileName)
+            }
+            if !manifest.chunks.isEmpty && manifest.chunkTotal != chunkTotal {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            manifest.chunkTotal = chunkTotal
+        }
+
         try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
         let filename = String(format: "%04d.f32", index)
         let destination = dir.appendingPathComponent(filename)
         let staging = dir.appendingPathComponent(".\(filename).\(UUID().uuidString).tmp")
+        defer { try? fileManager.removeItem(at: staging) }
         try writeFloats(samples, to: staging)
         if fileManager.fileExists(atPath: destination.path) {
             _ = try fileManager.replaceItemAt(destination, withItemAt: staging)
@@ -222,18 +264,6 @@ final class GenerationCheckpointStore: @unchecked Sendable {
             try fileManager.moveItem(at: staging, to: destination)
         }
 
-        var manifest = loadManifestIgnoringValidation(identity: identity) ?? GenerationCheckpointManifest(
-            identity: identity,
-            textHash: textHash ?? "",
-            chunkTotal: chunkTotal ?? max(index + 1, 1),
-            chunks: []
-        )
-        if manifest.textHash.isEmpty, let textHash, !textHash.isEmpty {
-            manifest.textHash = textHash
-        }
-        if let chunkTotal, manifest.chunkTotal < chunkTotal {
-            manifest.chunkTotal = chunkTotal
-        }
         let record = GenerationChunkRecord(
             index: index,
             sampleCount: samples.count,
@@ -249,15 +279,21 @@ final class GenerationCheckpointStore: @unchecked Sendable {
     }
 
     func loadChunkSamples(identity: String, record: GenerationChunkRecord) -> [Float]? {
-        let url = chunkURL(identity: identity, filename: record.filename)
+        guard let url = LibraryStore.containedFileURL(filename: record.filename, under: directory(for: identity)) else {
+            return nil
+        }
         return readFloats(from: url, sampleCount: record.sampleCount)
     }
 
     func remove(identity: String) {
+        Self.manifestLock.lock()
+        defer { Self.manifestLock.unlock() }
         try? fileManager.removeItem(at: directory(for: identity))
     }
 
     func removeAll(clipID: UUID) {
+        Self.manifestLock.lock()
+        defer { Self.manifestLock.unlock() }
         let prefix = clipID.uuidString
         guard let items = try? fileManager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return }
         for item in items where item.lastPathComponent == prefix || item.lastPathComponent.hasPrefix(prefix + "-ch") {
@@ -302,6 +338,7 @@ final class GenerationCheckpointStore: @unchecked Sendable {
 
 /// Durable per-sentence WAV cache for Live Reader.
 final class LiveReaderDiskStore: @unchecked Sendable {
+    private static let manifestLock = NSRecursiveLock()
     let root: URL
     private let fileManager: FileManager
 
@@ -323,6 +360,8 @@ final class LiveReaderDiskStore: @unchecked Sendable {
     }
 
     func prepare(identity: String, textHash: String, sentenceCount: Int) throws -> LiveReaderManifest {
+        Self.manifestLock.lock()
+        defer { Self.manifestLock.unlock() }
         ensureRoot()
         if let existing = loadValidManifest(identity: identity, textHash: textHash, sentenceCount: sentenceCount) {
             return existing
@@ -342,6 +381,8 @@ final class LiveReaderDiskStore: @unchecked Sendable {
     }
 
     func loadValidManifest(identity: String, textHash: String, sentenceCount: Int) -> LiveReaderManifest? {
+        Self.manifestLock.lock()
+        defer { Self.manifestLock.unlock() }
         ensureRoot()
         let url = manifestURL(for: identity)
         guard fileManager.fileExists(atPath: url.path),
@@ -351,9 +392,11 @@ final class LiveReaderDiskStore: @unchecked Sendable {
         if manifest.textHash != textHash || manifest.sentenceCount != sentenceCount {
             return nil
         }
+        let dir = directory(for: identity)
         manifest.sentences = manifest.sentences.filter { record in
-            let file = directory(for: identity).appendingPathComponent(record.filename)
-            guard record.sampleCount > 0,
+            guard record.index >= 0,
+                  record.sampleCount > 0,
+                  let file = LibraryStore.containedFileURL(filename: record.filename, under: dir),
                   fileManager.fileExists(atPath: file.path),
                   let size = fileSize(at: file),
                   size > 44
@@ -371,6 +414,11 @@ final class LiveReaderDiskStore: @unchecked Sendable {
         duration: Double,
         voiceKey: String
     ) throws -> LiveReaderSentenceRecord {
+        guard index >= 0 else {
+            throw CocoaError(.fileWriteInvalidFileName)
+        }
+        Self.manifestLock.lock()
+        defer { Self.manifestLock.unlock() }
         let dir = directory(for: identity)
         try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
         let filename = "sentence-\(index).wav"
@@ -398,6 +446,8 @@ final class LiveReaderDiskStore: @unchecked Sendable {
     }
 
     func removeSentence(identity: String, index: Int) {
+        Self.manifestLock.lock()
+        defer { Self.manifestLock.unlock() }
         let file = sentenceURL(identity: identity, index: index)
         try? fileManager.removeItem(at: file)
         guard var manifest = loadManifestIgnoringValidation(identity: identity) else { return }
