@@ -292,16 +292,29 @@ struct PocketVoiceLiveActivity: Widget {
                         }
                     }
                 }
-                Button(intent: TogglePlaybackIntent()) {
-                    Image(systemName: context.state.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(WidgetPalette.onAccent(for: .dark))
-                        .frame(width: 44, height: 44)
-                        .background(accent, in: Circle())
-                        .contentShape(Circle())
+                HStack(spacing: 8) {
+                    Button(intent: SkipBackwardIntent()) {
+                        Image(systemName: "gobackward.15")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 40, height: 40)
+                            .background(Color.white.opacity(0.16), in: Circle())
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Back 15 seconds")
+
+                    Button(intent: TogglePlaybackIntent()) {
+                        Image(systemName: context.state.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(WidgetPalette.onAccent(for: .dark))
+                            .frame(width: 44, height: 44)
+                            .background(accent, in: Circle())
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(context.state.isPlaying ? "Pause" : "Play")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(context.state.isPlaying ? "Pause" : "Play")
             }
             .padding()
             .widgetURL(URL(string: "pocketvoice://continue"))
@@ -327,14 +340,26 @@ struct PocketVoiceLiveActivity: Widget {
                     }
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    Button(intent: TogglePlaybackIntent()) {
-                        Image(systemName: context.state.isPlaying ? "pause.fill" : "play.fill")
-                            .foregroundStyle(WidgetPalette.accentColor(for: .dark))
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
+                    HStack(spacing: 2) {
+                        Button(intent: SkipBackwardIntent()) {
+                            Image(systemName: "gobackward.15")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .frame(minWidth: 36, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Back 15 seconds")
+
+                        Button(intent: TogglePlaybackIntent()) {
+                            Image(systemName: context.state.isPlaying ? "pause.fill" : "play.fill")
+                                .foregroundStyle(WidgetPalette.accentColor(for: .dark))
+                                .frame(minWidth: 40, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(context.state.isPlaying ? "Pause" : "Play")
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(context.state.isPlaying ? "Pause" : "Play")
                 }
             } compactLeading: {
                 Image(systemName: "waveform")

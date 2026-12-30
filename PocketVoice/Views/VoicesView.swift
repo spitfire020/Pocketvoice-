@@ -16,6 +16,7 @@ struct VoicesView: View {
     @State private var studioVoice: VoiceProfile?
     @State private var isPreviewingActive = false
     @State private var activePreviewTask: Task<Void, Never>?
+    @ScaledMetric(relativeTo: .largeTitle) private var headerTitleSize: CGFloat = 36
 
     var body: some View {
         NavigationStack {
@@ -25,11 +26,21 @@ struct VoicesView: View {
                     LazyVStack(alignment: .leading, spacing: 18) {
                         voicesHeader
 
+                        PaperSegmentedPicker(
+                            options: [
+                                (value: Segment.voices, title: "Narrators", systemImage: String?.some("waveform")),
+                                (value: Segment.phrases, title: "Phrase Board", systemImage: String?.some("text.quote")),
+                            ],
+                            selection: $segment
+                        )
+                        .accessibilityLabel("Voices view mode")
+
                         if segment == .phrases {
                             PhraseBoardView()
                                 .transition(.opacity)
                         } else {
                             cloneHeroBanner
+                            activeNarratorStrip
                             Text("NARRATORS")
                                 .font(.caption2.weight(.bold)).tracking(1.3)
                                 .foregroundStyle(Theme.textSecondary)
@@ -50,7 +61,8 @@ struct VoicesView: View {
                                 },
                                 showsTitle: false,
                                 externalCompareMode: $compareMode,
-                                externalSearchVisible: showSearch
+                                externalSearchVisible: showSearch,
+                                selectOnFirstTap: true
                             )
                         }
                     }
@@ -103,30 +115,12 @@ struct VoicesView: View {
 
     private var voicesHeader: some View {
         HStack(alignment: .center, spacing: 6) {
-            if segment == .phrases {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.2)) { segment = .voices }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "chevron.left")
-                            .font(.caption.weight(.bold))
-                        Text("Voices")
-                            .font(.subheadline.weight(.semibold))
-                    }
-                    .foregroundStyle(Theme.accentText)
-                    .padding(.horizontal, 10)
-                    .frame(minHeight: 36)
-                    .background(Theme.surfaceColor, in: Capsule())
-                    .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
-                }
-                .buttonStyle(PressableButtonStyle())
-                .accessibilityLabel("Back to Voices")
-            }
-            Text(segment == .voices ? "Voices" : "Phrases")
-                .font(.system(size: segment == .phrases ? 28 : 36, weight: .semibold, design: .serif))
+            Text("Voices")
+                .font(.system(size: headerTitleSize, weight: .semibold, design: .serif))
                 .foregroundStyle(Theme.textPrimary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
+                .accessibilityAddTraits(.isHeader)
             Spacer(minLength: 4)
             if segment == .voices {
                 languageMenuPill
@@ -136,25 +130,15 @@ struct VoicesView: View {
                     Image(systemName: showSearch ? "xmark" : "magnifyingglass")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(Theme.textPrimary)
-                        .frame(width: 38, height: 38)
+                        .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
                         .background(Theme.elevatedColor.opacity(0.75), in: Circle())
+                        .contentShape(Circle())
                 }
                 .buttonStyle(PressableButtonStyle())
                 .accessibilityLabel(showSearch ? "Close voice search" : "Search voices")
             }
             Menu {
-                Button {
-                    segment = .voices
-                } label: {
-                    Label("Narrators", systemImage: segment == .voices ? "checkmark" : "waveform")
-                }
-                Button {
-                    segment = .phrases
-                } label: {
-                    Label("Phrase board", systemImage: segment == .phrases ? "checkmark" : "text.quote")
-                }
                 if segment == .voices {
-                    Divider()
                     Picker("Layout", selection: $layoutRaw) {
                         Label("Grid", systemImage: "square.grid.2x2")
                             .tag(VoicePickerGrid.Layout.grid.rawValue)
@@ -170,30 +154,21 @@ struct VoicesView: View {
                         Label(compareMode ? "Exit A/B compare" : "Compare two voices (A/B)",
                               systemImage: "arrow.left.arrow.right")
                     }
-                    Button {
-                        studioVoice = appState.selectedVoice
-                    } label: {
-                        Label("Voice Studio for \(appState.selectedVoice.name)…",
-                              systemImage: "slider.horizontal.3")
-                    }
                 }
-                Divider()
                 Button {
-                    appState.openSettings()
+                    studioVoice = appState.selectedVoice
                 } label: {
-                    Label("Settings…", systemImage: "gearshape")
+                    Label("Voice Studio for \(appState.selectedVoice.name)…",
+                          systemImage: "slider.horizontal.3")
                 }
             } label: {
                 Image(systemName: "ellipsis")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(compareMode ? Theme.accentText : Theme.textPrimary)
-                    .frame(width: 32, height: 38)
+                    .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
                     .contentShape(Rectangle())
             }
             .accessibilityLabel("Voices options")
-            SettingsGearButton(isActive: appState.presentSettings) {
-                appState.openSettings()
-            }
         }
     }
 

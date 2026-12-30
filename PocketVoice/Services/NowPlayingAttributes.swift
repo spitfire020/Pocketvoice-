@@ -67,6 +67,7 @@ enum WidgetPalette {
 
 extension Notification.Name {
     static let pocketVoiceTogglePlayback = Notification.Name("com.vignesh.pocketvoice.togglePlayback")
+    static let pocketVoiceSkipBackward = Notification.Name("com.vignesh.pocketvoice.skipBackward")
 }
 
 /// Interactive Lock Screen / Dynamic Island play/pause button.
@@ -78,6 +79,20 @@ struct TogglePlaybackIntent: LiveActivityIntent {
     func perform() async throws -> some IntentResult {
         await MainActor.run {
             NotificationCenter.default.post(name: .pocketVoiceTogglePlayback, object: nil)
+        }
+        return .result()
+    }
+}
+
+/// Interactive Lock Screen / Dynamic Island -15s rewind button.
+/// Runs in the host app process and notifies `AppState`.
+struct SkipBackwardIntent: LiveActivityIntent {
+    static let title: LocalizedStringResource = "Back 15 Seconds"
+    static let openAppWhenRun = false
+
+    func perform() async throws -> some IntentResult {
+        await MainActor.run {
+            NotificationCenter.default.post(name: .pocketVoiceSkipBackward, object: nil)
         }
         return .result()
     }

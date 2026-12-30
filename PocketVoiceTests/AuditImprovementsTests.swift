@@ -1534,4 +1534,79 @@ final class AuditImprovementsTests: XCTestCase {
         _ = queue.enqueue(clipID: UUID(), chapterIndex: nil, title: "Fail Write", voice: PresetVoices.defaultVoice)
         XCTAssertTrue(queue.lastRecoveryNotice?.contains("Could not save offline queue") == true)
     }
+
+    // MARK: - 19. UI/UX polish invariants
+
+    @MainActor
+    func testLastDocumentClipResolvesByUUIDAfterRename() throws {
+        let appState = AppState()
+        let prevID = UserDefaults.standard.object(forKey: AppState.lastDocClipIDKey)
+        let prevTitle = UserDefaults.standard.object(forKey: AppState.lastDocTitleKey)
+        let clip = try XCTUnwrap(
+            appState.libraryStore.addOrFindText(
+                text: "Testing UUID-based resolution for the Continue hero card.",
+                voice: PresetVoices.defaultVoice,
+                sourceTitle: "Original Title"
+            )?.clip
+        )
+        defer {
+            appState.deleteClip(clip)
+            if let prevID {
+                UserDefaults.standard.set(prevID, forKey: AppState.lastDocClipIDKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: AppState.lastDocClipIDKey)
+            }
+            if let prevTitle {
+                UserDefaults.standard.set(prevTitle, forKey: AppState.lastDocTitleKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: AppState.lastDocTitleKey)
+            }
+        }
+
+        UserDefaults.standard.set(clip.id.uuidString, forKey: AppState.lastDocClipIDKey)
+        UserDefaults.standard.set("Original Title", forKey: AppState.lastDocTitleKey)
+        XCTAssertEqual(appState.lastDocumentClip?.id, clip.id)
+
+        // Rename the clip; lookup must still resolve by UUID and reflect the updated title.
+        appState.libraryStore.rename(clip, to: "Renamed Essay")
+        XCTAssertEqual(appState.lastDocumentClip?.id, clip.id)
+        XCTAssertEqual(appState.lastDocumentClip?.displayTitle, "Renamed Essay")
+
+        // After deletion, lookup must cleanly return nil instead of dangling.
+        appState.deleteClip(clip)
+        XCTAssertNil(appState.lastDocumentClip)
+    }
+
+    @MainActor
+    func testBundledVoicePreviewsResolveAndSkipActivePlaybackSafeWhenIdle() {
+        let appState = AppState()
+        for voice in PresetVoices.all {
+            let url = PresetVoices.bundledPreviewURL(for: voice)
+            XCTAssertNotNil(url, "Missing bundled preview for preset voice \(voice.name)")
+            if let url {
+                XCTAssertTrue(
+                    FileManager.default.fileExists(atPath: url.path),
+                    "Bundled preview file missing on disk for \(voice.name): \(url.path)"
+                )
+            }
+        }
+
+        let clone = VoiceProfile(
+            id: UUID(),
+            name: "Clone Sample",
+            kind: .cloned,
+            presetID: nil,
+            referenceFilename: "ref.wav",
+            voiceDataFilename: "voice.bin",
+            createdAt: Date()
+        )
+        XCTAssertNil(PresetVoices.bundledPreviewURL(for: clone))
+
+        // Idle skip must be a safe no-op without throwing or mutating playingKey.
+        appState.player.stop(persistPosition: false)
+        appState.skipActivePlayback(by: -15)
+        appState.skipActivePlayback(by: 15)
+        XCTAssertNil(appState.player.playingKey)
+        XCTAssertFalse(appState.player.isPlaying)
+    }
 }

@@ -263,6 +263,22 @@ final class AppState {
                 defaults.integer(forKey: Self.lastDocSentenceKey))
     }
 
+    var lastDocumentClip: LibraryClip? {
+        guard let idString = UserDefaults.standard.string(forKey: Self.lastDocClipIDKey),
+              let uuid = UUID(uuidString: idString) else {
+            return nil
+        }
+        return libraryStore.clip(withID: uuid)
+    }
+
+    func skipActivePlayback(by seconds: Double) {
+        if hasLiveReaderSession {
+            liveReader.skip(bySeconds: seconds)
+        } else if player.playingKey != nil {
+            player.skip(by: seconds)
+        }
+    }
+
     /// On launch, reopen the last document in the reader, paused at the
     /// saved sentence — the book opens where you left it. Returns true
     /// when a document was resumed.
@@ -700,6 +716,7 @@ final class AppState {
     /// Lets PlayerView trigger saving the currently generated Speak preview and receive the new LibraryClip.
     @ObservationIgnored var onSaveActiveSpeak: (@MainActor () async -> LibraryClip?)?
     @ObservationIgnored private var togglePlaybackObserver: NSObjectProtocol?
+    @ObservationIgnored private var skipBackwardObserver: NSObjectProtocol?
     @ObservationIgnored private var sharedInboxObserver: NSObjectProtocol?
     @ObservationIgnored private var continueListeningObserver: NSObjectProtocol?
     @ObservationIgnored private var isCheckingClipboardShare = false
@@ -849,6 +866,15 @@ final class AppState {
                 }
             }
         }
+        skipBackwardObserver = NotificationCenter.default.addObserver(
+            forName: .pocketVoiceSkipBackward,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.skipActivePlayback(by: -15)
+            }
+        }
         sharedInboxObserver = NotificationCenter.default.addObserver(
             forName: .pocketVoiceSharedInboxDidUpdate,
             object: nil,
@@ -874,6 +900,9 @@ final class AppState {
     deinit {
         if let togglePlaybackObserver {
             NotificationCenter.default.removeObserver(togglePlaybackObserver)
+        }
+        if let skipBackwardObserver {
+            NotificationCenter.default.removeObserver(skipBackwardObserver)
         }
         if let sharedInboxObserver {
             NotificationCenter.default.removeObserver(sharedInboxObserver)
@@ -1071,13 +1100,8 @@ final class AppState {
                 importCoordinator.dismissAllPresentations()
                 selectedTab = .stats
             case "about", "settings":
-                if UIDevice.current.userInterfaceIdiom == .pad {
-                    importCoordinator.dismissAllPresentations()
-                    selectedTab = .about
-                } else {
-                    selectedTab = .about
-                    openSettings()
-                }
+                importCoordinator.dismissAllPresentations()
+                selectedTab = .about
             default: break
             }
         } else if host == "continue" {

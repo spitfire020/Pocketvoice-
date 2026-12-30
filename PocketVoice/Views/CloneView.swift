@@ -54,11 +54,22 @@ struct CloneView: View {
     private static let previewKey = "clone-preview"
     private static let testPreviewKey = "clone-ready-test"
 
-    private let suggestedScript = """
-    The morning light came through the window as I made a cup of tea. \
-    Outside, the street was quiet, and somewhere in the distance a train \
-    was passing.
-    """
+    private var suggestedScript: String {
+        switch appState.engine.language {
+        case .english:
+            return "The morning light came through the window as I made a cup of tea. Outside, the street was quiet, and somewhere in the distance a train was passing."
+        case .french:
+            return "La lumière du matin entrait par la fenêtre pendant que je préparais une tasse de thé. Dehors, la rue était calme et un train passait au loin."
+        case .german:
+            return "Das Morgenlicht fiel durch das Fenster, während ich mir eine Tasse Tee zubereitete. Draußen war die Straße still, und in der Ferne fuhr ein Zug vorbei."
+        case .italian:
+            return "La luce del mattino entrava dalla finestra mentre preparavo una tazza di tè. Fuori la strada era silenziosa e in lontananza passava un treno."
+        case .portuguese:
+            return "A luz da manhã entrava pela janela enquanto eu preparava uma xícara de chá. Lá fora a rua estava tranquila, e ao longe um trem passava."
+        case .spanish:
+            return "La luz de la mañana entraba por la ventana mientras preparaba una taza de té. Afuera la calle estaba tranquila y a lo lejos pasaba un tren."
+        }
+    }
 
     private var effectiveWindowDuration: TimeInterval {
         guard let total = sampleDuration, total > 0 else { return targetWindowDuration }
@@ -504,6 +515,14 @@ struct CloneView: View {
                         Circle()
                             .strokeBorder(Theme.surfaceColor, lineWidth: 5)
                             .frame(width: 78, height: 78)
+                        if recorder.isRecording {
+                            Circle()
+                                .trim(from: 0, to: CGFloat(min(1, max(0, recorder.elapsed / AudioRecorder.maxDuration))))
+                                .stroke(Theme.recordColor, style: StrokeStyle(lineWidth: 3.5, lineCap: .round))
+                                .rotationEffect(.degrees(-90))
+                                .frame(width: 86, height: 86)
+                                .animation(.linear(duration: 0.1), value: recorder.elapsed)
+                        }
                         Circle()
                             .fill(Theme.recordColor)
                             .frame(width: 68, height: 68)
@@ -654,6 +673,7 @@ struct CloneView: View {
                 recoveryBanner(candidate: bestCandidate)
             }
 
+            let canAdvanceFromTrim = durationIsUsable && (quality?.isUsable ?? false) && !isAnalysing && !isFindingCleanest && !isExtractingImport
             Button {
                 withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) {
                     wizardStep = 2
@@ -665,14 +685,20 @@ struct CloneView: View {
                     Image(systemName: "arrow.right")
                         .font(.subheadline.weight(.bold))
                 }
-                .foregroundStyle(Theme.backgroundColor)
+                .foregroundStyle(canAdvanceFromTrim ? Theme.backgroundColor : Theme.textSecondary)
                 .frame(maxWidth: .infinity, minHeight: 52)
-                .background(Theme.textPrimary, in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
+                .background(canAdvanceFromTrim ? Theme.textPrimary : Theme.elevatedColor, in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
             }
             .buttonStyle(PressableButtonStyle())
-            .disabled(!durationIsUsable || isAnalysing || isFindingCleanest || isExtractingImport)
-            .opacity((!durationIsUsable || isAnalysing) ? 0.5 : 1)
+            .disabled(!canAdvanceFromTrim)
             .padding(.top, 8)
+
+            if quality?.isUsable == false && !isAnalysing && !isFindingCleanest {
+                Text("Adjust the window, tap Pick clearest, or Replace the sample before continuing.")
+                    .font(.caption)
+                    .foregroundStyle(Theme.danger)
+                    .frame(maxWidth: .infinity, alignment: .center)
+            }
         }
     }
 
