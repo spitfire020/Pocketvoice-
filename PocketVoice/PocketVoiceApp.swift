@@ -894,20 +894,27 @@ final class AppState {
             let rawTitle = defaults.string(forKey: Self.sharedTitleKey)
             let rawSourceURL = defaults.string(forKey: Self.sharedSourceURLKey)
             guard rawText != nil || rawURL != nil else { continue }
-            defaults.removeObject(forKey: Self.sharedTextKey)
-            defaults.removeObject(forKey: Self.sharedURLKey)
-            defaults.removeObject(forKey: Self.sharedTitleKey)
-            defaults.removeObject(forKey: Self.sharedSourceURLKey)
+            func clearInboxKeys() {
+                defaults.removeObject(forKey: Self.sharedTextKey)
+                defaults.removeObject(forKey: Self.sharedURLKey)
+                defaults.removeObject(forKey: Self.sharedTitleKey)
+                defaults.removeObject(forKey: Self.sharedSourceURLKey)
+            }
             if let rawText, !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 let cleanTitle = (rawTitle?.isEmpty == false) ? rawTitle : nil
                 let cleanSourceURL = (rawSourceURL?.isEmpty == false) ? rawSourceURL : nil
-                importCoordinator.acceptSharedText(rawText, title: cleanTitle, sourceURL: cleanSourceURL)
+                if importCoordinator.acceptSharedText(rawText, title: cleanTitle, sourceURL: cleanSourceURL) {
+                    clearInboxKeys()
+                }
                 return
             }
             if let rawURL, !rawURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                clearInboxKeys()
                 importCoordinator.extractURL(rawURL, shared: true)
                 return
             }
+            // Empty/whitespace-only payload: discard so it cannot block future shares.
+            clearInboxKeys()
         }
     }
 
@@ -1671,9 +1678,10 @@ final class AppState {
                     continue
                 }
 
+                let snapshotText = text
                 offlineQueue.markRunning(job.id)
-                let checkpointID = GenerationStorage.checkpointIdentity(clipID: clip.id, chapterIndex: chapterIndex, text: text)
-                let checkpointInfo = engine.preparedCheckpointInfo(for: text, voice: voice)
+                let checkpointID = GenerationStorage.checkpointIdentity(clipID: clip.id, chapterIndex: chapterIndex, text: snapshotText)
+                let checkpointInfo = engine.preparedCheckpointInfo(for: snapshotText, voice: voice)
                 let isResuming = GenerationCheckpointStore().hasResumableProgress(
                     identity: checkpointID,
                     textHash: checkpointInfo.textHash,
@@ -1685,7 +1693,7 @@ final class AppState {
                 do {
                     var capturedTimings: [ParagraphTiming]?
                     let synthesis = try await engine.synthesizeLong(
-                        text: text,
+                        text: snapshotText,
                         voice: voice,
                         progress: { _, _ in },
                         onDetailedProgress: { [weak self] progress in
@@ -1700,6 +1708,17 @@ final class AppState {
                         if !synthesis.fromCache {
                             try? FileManager.default.removeItem(at: synthesis.url)
                         }
+                    }
+                    guard libraryStore.clip(withID: job.clipID) != nil else {
+                        engine.discardCheckpoint(identity: checkpointID)
+                        offlineQueue.markCompleted(job.id)
+                        continue
+                    }
+                    let currentChapterText = try? libraryStore.chapterText(clipID: job.clipID, chapterIndex: chapterIndex)
+                    guard currentChapterText == snapshotText else {
+                        engine.discardCheckpoint(identity: checkpointID)
+                        offlineQueue.yieldRunningJobToPending(job.id)
+                        continue
                     }
                     _ = try await libraryStore.saveChapterAudioAsM4AAsync(
                         wavFileURL: synthesis.url,
@@ -1729,9 +1748,10 @@ final class AppState {
                     offlineQueue.markCompleted(job.id)
                     continue
                 }
+                let snapshotText = clip.text
                 offlineQueue.markRunning(job.id)
-                let checkpointID = GenerationStorage.checkpointIdentity(clipID: clip.id, chapterIndex: nil, text: clip.text)
-                let checkpointInfo = engine.preparedCheckpointInfo(for: clip.text, voice: voice)
+                let checkpointID = GenerationStorage.checkpointIdentity(clipID: clip.id, chapterIndex: nil, text: snapshotText)
+                let checkpointInfo = engine.preparedCheckpointInfo(for: snapshotText, voice: voice)
                 let isResuming = GenerationCheckpointStore().hasResumableProgress(
                     identity: checkpointID,
                     textHash: checkpointInfo.textHash,
@@ -1742,7 +1762,7 @@ final class AppState {
                 do {
                     var capturedTimings: [ParagraphTiming]?
                     let synthesis = try await engine.synthesizeLong(
-                        text: clip.text,
+                        text: snapshotText,
                         voice: voice,
                         progress: { _, _ in },
                         onDetailedProgress: { [weak self] progress in
@@ -1758,18 +1778,37 @@ final class AppState {
                             try? FileManager.default.removeItem(at: synthesis.url)
                         }
                     }
+                    guard let latestClip = libraryStore.clip(withID: job.clipID) else {
+                        engine.discardCheckpoint(identity: checkpointID)
+                        offlineQueue.markCompleted(job.id)
+                        continue
+                    }
+                    guard latestClip.text == snapshotText else {
+                        engine.discardCheckpoint(identity: checkpointID)
+                        offlineQueue.yieldRunningJobToPending(job.id)
+                        continue
+                    }
                     let restored = try await libraryStore.restoreDownloadAsync(
-                        clip,
+                        latestClip,
                         wavFileURL: synthesis.url,
                         voice: voice,
                         paragraphTimings: capturedTimings
                     )
                     if restored {
                         engine.discardCheckpoint(identity: checkpointID)
-                        try? await convertClipToM4A(clip)
+                        try? await convertClipToM4A(latestClip)
+                        offlineQueue.markCompleted(job.id)
+                        completedAny = true
+                    } else if libraryStore.clip(withID: job.clipID) == nil {
+                        engine.discardCheckpoint(identity: checkpointID)
+                        offlineQueue.markCompleted(job.id)
+                    } else {
+                        offlineQueue.markFailedOrRetry(
+                            job.id,
+                            error: libraryStore.errorMessage ?? "Could not save offline audio.",
+                            retryable: true
+                        )
                     }
-                    offlineQueue.markCompleted(job.id)
-                    completedAny = true
                 } catch is CancellationError {
                     offlineQueue.yieldRunningJobToPending(job.id)
                     if isForegroundSynthesisBusy && !offlineQueue.isPaused {
@@ -1903,8 +1942,23 @@ struct PocketVoiceApp: App {
                     task.setTaskCompleted(success: false)
                     return
                 }
+                final class ExpirationFlag: @unchecked Sendable {
+                    private let lock = NSLock()
+                    private var value = false
+                    func mark() { lock.lock(); value = true; lock.unlock() }
+                    func isSet() -> Bool { lock.lock(); defer { lock.unlock() }; return value }
+                }
+                let expired = ExpirationFlag()
+                processingTask.expirationHandler = {
+                    expired.mark()
+                }
                 Task { @MainActor in
-                    guard let state = AppState.shared else {
+                    var attempts = 0
+                    while AppState.shared == nil && !expired.isSet() && attempts < 40 {
+                        try? await Task.sleep(nanoseconds: 50_000_000)
+                        attempts += 1
+                    }
+                    guard !expired.isSet(), let state = AppState.shared else {
                         processingTask.setTaskCompleted(success: false)
                         return
                     }
