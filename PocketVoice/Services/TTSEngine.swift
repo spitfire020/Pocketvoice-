@@ -140,6 +140,8 @@ final class TTSEngine {
     /// E5RT (unordered_map::at); actor isolation does not prevent
     /// re-entrancy at suspension points, so queue explicitly.
     @ObservationIgnored private var inferenceTail: Task<Void, Never>?
+    @ObservationIgnored private var pendingStreamCleanupTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingStreamCleanupID: UUID?
     @ObservationIgnored private(set) var activeForegroundWaiters: Int = 0
     @ObservationIgnored private var activeBackgroundCancel: (id: UUID, cancel: () -> Void)?
     @ObservationIgnored var onForegroundIdle: (() -> Void)?
@@ -556,6 +558,18 @@ final class TTSEngine {
         }
     }
 
+    private func awaitPendingStreamCleanup(maxWaitSeconds: Double = 4.0) async {
+        guard let cleanup = pendingStreamCleanupTask else { return }
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { await cleanup.value }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(maxWaitSeconds * 1_000_000_000))
+            }
+            await group.next()
+            group.cancelAll()
+        }
+    }
+
     func withInferenceGate<T>(
         isBackgroundJob: Bool = false,
         _ operation: @escaping () async throws -> T
@@ -577,6 +591,7 @@ final class TTSEngine {
         let bgID = isBackgroundJob ? UUID() : nil
         let task = Task { @MainActor in
             await previous?.value
+            await self.awaitPendingStreamCleanup()
             try Task.checkCancellation()
             return try await operation()
         }
@@ -696,6 +711,17 @@ final class TTSEngine {
         GenerationStorage.textHash(prepareSpokenText(raw, normalize: normalize))
     }
 
+    func preparedCheckpointInfo(for raw: String, normalize: Bool = true) -> (textHash: String, chunkTotal: Int) {
+        let trimmed = prepareSpokenText(raw, normalize: normalize)
+        let split = SpeechTextNormalizer.paragraphs(from: trimmed)
+        let count = max(1, split.isEmpty ? 1 : split.count)
+        return (GenerationStorage.textHash(trimmed), count)
+    }
+
+    nonisolated static func isSpeakableParagraph(_ text: String) -> Bool {
+        text.unicodeScalars.contains { CharacterSet.alphanumerics.contains($0) }
+    }
+
     static func effectiveTemperature(
         for expressiveness: Expressiveness,
         language: SpeechLanguage,
@@ -790,7 +816,7 @@ final class TTSEngine {
         discardCheckpointOnSuccess: Bool = true
     ) async throws -> (url: URL, fromCache: Bool) {
         let trimmed = prepareSpokenText(text, normalize: normalizeText)
-        guard !trimmed.isEmpty else { throw EngineError.emptyText }
+        guard !trimmed.isEmpty, Self.isSpeakableParagraph(trimmed) else { throw EngineError.emptyText }
         let requestedPrecision = precision
         let requestedLanguage = language
         let requestedExpressiveness = expressiveness
@@ -1035,35 +1061,41 @@ final class TTSEngine {
             let start = sampleCount
             let estimatedParagraphAudio = max(1.0, Double(paragraphs[index].count) / baseCPS)
             let inferenceStartedAt = Date()
+            let paragraphText = paragraphs[index]
             let paragraphSamples: [Float]
-            do {
-                paragraphSamples = try await synthesizeParagraphSamples(
-                    text: paragraphs[index],
-                    voice: paragraphVoice,
-                    manager: manager,
-                    temperature: paragraphTemp,
-                    estimatedAudioSeconds: estimatedParagraphAudio,
-                    resolvedClonedVoiceData: paragraphClonedData
-                )
-            } catch EngineError.timedOut {
-                try Task.checkCancellation()
-                if GenerationThermalPolicy.shouldPause(for: ProcessInfo.processInfo.thermalState) {
-                    throw EngineError.thermalPaused(
-                        "Your device is very warm. Progress is saved through paragraph \(index) of \(paragraphs.count) — let it cool down and tap Retry to resume."
+            if !Self.isSpeakableParagraph(paragraphText) {
+                paragraphSamples = [Float](repeating: 0, count: max(1, Int(0.35 * Double(sampleRate))))
+            } else {
+                do {
+                    paragraphSamples = try await synthesizeParagraphSamples(
+                        text: paragraphText,
+                        voice: paragraphVoice,
+                        manager: manager,
+                        temperature: paragraphTemp,
+                        estimatedAudioSeconds: estimatedParagraphAudio,
+                        resolvedClonedVoiceData: paragraphClonedData
                     )
+                } catch EngineError.timedOut {
+                    try Task.checkCancellation()
+                    if GenerationThermalPolicy.shouldPause(for: ProcessInfo.processInfo.thermalState) {
+                        throw EngineError.thermalPaused(
+                            "Your device is very warm. Progress is saved through paragraph \(index) of \(paragraphs.count) — let it cool down and tap Retry to resume."
+                        )
+                    }
+                    await awaitPendingStreamCleanup(maxWaitSeconds: 2.0)
+                    try await Task.sleep(nanoseconds: 500_000_000)
+                    try Task.checkCancellation()
+                    let retryStartedAt = Date()
+                    paragraphSamples = try await synthesizeParagraphSamples(
+                        text: paragraphText,
+                        voice: paragraphVoice,
+                        manager: manager,
+                        temperature: paragraphTemp,
+                        estimatedAudioSeconds: estimatedParagraphAudio,
+                        resolvedClonedVoiceData: paragraphClonedData
+                    )
+                    activeInferenceElapsedSeconds += max(0, Date().timeIntervalSince(retryStartedAt))
                 }
-                try await Task.sleep(nanoseconds: 500_000_000)
-                try Task.checkCancellation()
-                let retryStartedAt = Date()
-                paragraphSamples = try await synthesizeParagraphSamples(
-                    text: paragraphs[index],
-                    voice: paragraphVoice,
-                    manager: manager,
-                    temperature: paragraphTemp,
-                    estimatedAudioSeconds: estimatedParagraphAudio,
-                    resolvedClonedVoiceData: paragraphClonedData
-                )
-                activeInferenceElapsedSeconds += max(0, Date().timeIntervalSince(retryStartedAt))
             }
             activeInferenceElapsedSeconds += max(0, Date().timeIntervalSince(inferenceStartedAt))
             try Task.checkCancellation()
@@ -1206,7 +1238,14 @@ final class TTSEngine {
                         return
                     }
 
+                    let consumerID = UUID()
                     let consumerTask = Task { @MainActor in
+                        defer {
+                            if self.pendingStreamCleanupID == consumerID {
+                                self.pendingStreamCleanupTask = nil
+                                self.pendingStreamCleanupID = nil
+                            }
+                        }
                         var samples: [Float] = []
                         do {
                             let stream: AsyncThrowingStream<PocketTtsSynthesizer.AudioFrame, Error>
@@ -1271,6 +1310,8 @@ final class TTSEngine {
                             }
                         }
                     }
+                    self.pendingStreamCleanupID = consumerID
+                    self.pendingStreamCleanupTask = consumerTask
 
                     let watchdogTask = Task { @MainActor in
                         while !Task.isCancelled {

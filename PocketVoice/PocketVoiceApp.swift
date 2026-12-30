@@ -1188,13 +1188,11 @@ final class AppState {
         guard let chapters = clip.chapters, !chapters.isEmpty else {
             return (0, "This item does not have book chapters.")
         }
-        let allMissing = chapters
-            .filter { !$0.needsOCR && libraryStore.savedChapterAudioURL(clipID: clip.id, chapterIndex: $0.index) == nil }
-        guard !allMissing.isEmpty else {
+        let skipFM = includeFrontMatter.map { !$0 } ?? OfflineGenerationQueue.isSkipFrontMatterEnabled()
+        let missingChapters = libraryStore.missingOfflineChapters(for: clip, skipFrontMatter: skipFM)
+        guard !missingChapters.isEmpty else {
             return (0, nil)
         }
-        let skipFM = includeFrontMatter.map { !$0 } ?? OfflineGenerationQueue.isSkipFrontMatterEnabled()
-        let missingChapters = FrontMatterDetector.partition(chapters: allMissing, skipFrontMatter: skipFM).queueable
         if let freeBytes = TTSEngine.freeStorageBytes() {
             let requiredBytes = GenerationStorage.estimatedBatchQueueRequiredBytes(
                 itemCharacterCounts: missingChapters.map { max(0, $0.characterCount) }
@@ -1331,10 +1329,11 @@ final class AppState {
     }
 
     func pauseOfflineQueue(forBackground: Bool = false) {
+        let hadActiveOrBackoff = (queueTask != nil) || (queueBackoffTask != nil)
         queueBackoffTask?.cancel()
         queueBackoffTask = nil
         if forBackground {
-            guard queueTask != nil else { return }
+            guard hadActiveOrBackoff || offlineQueue.nextPendingJob() != nil else { return }
             queuePausedForBackground = true
             queueTask?.cancel()
             return
@@ -1354,9 +1353,17 @@ final class AppState {
     }
 
     func resumeOfflineQueueIfBackgroundPaused() {
-        guard queuePausedForBackground else { return }
         queuePausedForBackground = false
+        guard !offlineQueue.isPaused, offlineQueue.nextPendingJob() != nil else { return }
         startOfflineQueueIfNeeded()
+    }
+
+    func retryFailedOfflineJobs() {
+        let retried = offlineQueue.retryFailed()
+        if retried > 0 {
+            scheduleBackgroundGenerationIfNeeded()
+            startOfflineQueueIfNeeded()
+        }
     }
 
     func resumeDeferredOfflineQueueIfIdle() {
@@ -1430,7 +1437,7 @@ final class AppState {
             return
         }
         let request = BGProcessingTaskRequest(identifier: GenerationQueuePolicy.taskIdentifier)
-        request.requiresExternalPower = true
+        request.requiresExternalPower = false
         request.requiresNetworkConnectivity = false
         request.earliestBeginDate = Date(timeIntervalSinceNow: 60)
         try? scheduler.submit(request)
@@ -1472,6 +1479,39 @@ final class AppState {
             return preset
         }
         return resolveVoice(for: fallbackClip).voice
+    }
+
+    /// Classifies an offline generation error and updates the queue.
+    /// Returns `true` when the entire queue should pause and stop draining.
+    private func handleOfflineJobError(_ error: Error, job: GenerationQueueJob) -> Bool {
+        if let err = error as? TTSEngine.EngineError {
+            switch err {
+            case .thermalPaused(let msg), .insufficientStorage(let msg), .modelUnavailable(let msg):
+                offlineQueue.pauseAll(reason: msg)
+                return true
+            case .networkUnavailable:
+                offlineQueue.pauseAll(reason: err.localizedDescription)
+                return true
+            case .emptyText, .missingVoiceData, .cloneFailed:
+                offlineQueue.markFailedOrRetry(job.id, error: err.localizedDescription, retryable: false)
+                return false
+            case .timedOut, .emptyAudio, .generationFailed, .importFailed:
+                offlineQueue.markFailedOrRetry(
+                    job.id,
+                    error: err.localizedDescription,
+                    retryable: true,
+                    backoffSeconds: 10.0 * Double(max(1, job.attempts + 1))
+                )
+                return false
+            }
+        }
+        offlineQueue.markFailedOrRetry(
+            job.id,
+            error: TTSEngine.friendlyMessage(for: error),
+            retryable: true,
+            backoffSeconds: 10.0 * Double(max(1, job.attempts + 1))
+        )
+        return false
     }
 
     @discardableResult
@@ -1532,13 +1572,11 @@ final class AppState {
 
                 offlineQueue.markRunning(job.id)
                 let checkpointID = GenerationStorage.checkpointIdentity(clipID: clip.id, chapterIndex: chapterIndex, text: text)
-                let spoken = SpeechTextNormalizer.normalize(text)
-                let paragraphs = SpeechTextNormalizer.paragraphs(from: spoken)
-                let chunkTotal = max(1, paragraphs.isEmpty ? 1 : paragraphs.count)
+                let checkpointInfo = engine.preparedCheckpointInfo(for: text)
                 let isResuming = GenerationCheckpointStore().hasResumableProgress(
                     identity: checkpointID,
-                    textHash: engine.preparedTextHash(for: text),
-                    chunkTotal: chunkTotal
+                    textHash: checkpointInfo.textHash,
+                    chunkTotal: checkpointInfo.chunkTotal
                 )
                 libraryStore.beginDownload(clipID: clip.id, isResuming: isResuming)
                 defer { libraryStore.endDownload(clipID: clip.id) }
@@ -1579,15 +1617,11 @@ final class AppState {
                     }
                     interrupted = true
                     break
-                } catch let err as TTSEngine.EngineError {
-                    if case .thermalPaused(let msg) = err {
-                        offlineQueue.markPaused(job.id, reason: msg, preserveAttempt: true)
+                } catch {
+                    if handleOfflineJobError(error, job: job) {
                         interrupted = true
                         break
                     }
-                    offlineQueue.markFailedOrRetry(job.id, error: err.localizedDescription, retryable: true, backoffSeconds: 10.0 * Double(max(1, job.attempts + 1)))
-                } catch {
-                    offlineQueue.markFailedOrRetry(job.id, error: TTSEngine.friendlyMessage(for: error), retryable: true, backoffSeconds: 10.0 * Double(max(1, job.attempts + 1)))
                 }
             } else {
                 if clip.isDownloaded {
@@ -1596,13 +1630,11 @@ final class AppState {
                 }
                 offlineQueue.markRunning(job.id)
                 let checkpointID = GenerationStorage.checkpointIdentity(clipID: clip.id, chapterIndex: nil, text: clip.text)
-                let spoken = SpeechTextNormalizer.normalize(clip.text)
-                let paragraphs = SpeechTextNormalizer.paragraphs(from: spoken)
-                let chunkTotal = max(1, paragraphs.isEmpty ? 1 : paragraphs.count)
+                let checkpointInfo = engine.preparedCheckpointInfo(for: clip.text)
                 let isResuming = GenerationCheckpointStore().hasResumableProgress(
                     identity: checkpointID,
-                    textHash: engine.preparedTextHash(for: clip.text),
-                    chunkTotal: chunkTotal
+                    textHash: checkpointInfo.textHash,
+                    chunkTotal: checkpointInfo.chunkTotal
                 )
                 libraryStore.beginDownload(clipID: clip.id, isResuming: isResuming)
                 defer { libraryStore.endDownload(clipID: clip.id) }
@@ -1628,6 +1660,7 @@ final class AppState {
                     let restored = try await libraryStore.restoreDownloadAsync(
                         clip,
                         wavFileURL: synthesis.url,
+                        voice: voice,
                         paragraphTimings: capturedTimings
                     )
                     if restored {
@@ -1643,15 +1676,11 @@ final class AppState {
                     }
                     interrupted = true
                     break
-                } catch let err as TTSEngine.EngineError {
-                    if case .thermalPaused(let msg) = err {
-                        offlineQueue.markPaused(job.id, reason: msg, preserveAttempt: true)
+                } catch {
+                    if handleOfflineJobError(error, job: job) {
                         interrupted = true
                         break
                     }
-                    offlineQueue.markFailedOrRetry(job.id, error: err.localizedDescription, retryable: true, backoffSeconds: 10.0 * Double(max(1, job.attempts + 1)))
-                } catch {
-                    offlineQueue.markFailedOrRetry(job.id, error: TTSEngine.friendlyMessage(for: error), retryable: true, backoffSeconds: 10.0 * Double(max(1, job.attempts + 1)))
                 }
             }
         }
@@ -1823,6 +1852,7 @@ struct PocketVoiceApp: App {
                         if PlatformIntentInbox.consumeContinueListening() {
                             _ = appState.continueListening()
                         }
+                        appState.resumeOfflineQueueIfBackgroundPaused()
                         // Model load is deferred until Speak appears / Generate is
                         // tapped (requireManager), so Library-only launches are fast
                         // and don't hold the resident model in memory.

@@ -483,7 +483,9 @@ final class LiveReaderPlayer {
         pausedAt = nil
         flushListeningClock(keepRunning: false)
         let hadActiveSession = !sentences.isEmpty || audioEngine != nil || offlinePlayer != nil
+        let wasGenerating = generationTask != nil
         sessionToken += 1
+        generationID += 1
         generationTask?.cancel()
         generationTask = nil
         gapTask?.cancel()
@@ -537,6 +539,10 @@ final class LiveReaderPlayer {
             if deactivateSession {
                 try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             }
+        }
+        if wasGenerating {
+            BackgroundGeneration.shared.endKeepalive(key: "live-reader")
+            onGenerationIdle?()
         }
         onStop?()
     }
@@ -1004,6 +1010,7 @@ final class LiveReaderPlayer {
         }
         generatingIndex = nil
         BackgroundGeneration.shared.endKeepalive(key: "live-reader")
+        onGenerationIdle?()
     }
 
     private static let backgroundPauseNotice = "Unlock Pocket Reader to continue generating ahead."

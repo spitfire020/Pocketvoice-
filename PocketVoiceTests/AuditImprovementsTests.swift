@@ -756,4 +756,102 @@ final class AuditImprovementsTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: enCache.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: otherCache.path))
     }
+
+    // MARK: - 15. Offline generation reliability & front-matter parity
+
+    func testCheckpointHasResumableProgressDoesNotDeleteOnMismatch() throws {
+        let dir = try makeTempDir(prefix: "CheckpointNonDestructive")
+        let store = GenerationCheckpointStore(root: dir)
+        let identity = "clip-non-destructive"
+        let validHash = GenerationStorage.textHash("Paragraph one\n\nParagraph two\n\nParagraph three")
+        try store.prepare(identity: identity, textHash: validHash, chunkTotal: 3)
+        _ = try store.saveChunk(
+            identity: identity,
+            index: 0,
+            samples: [Float](repeating: 0.1, count: 480),
+            peak: 0.1,
+            voiceKey: "alba",
+            textHash: validHash,
+            chunkTotal: 3
+        )
+
+        XCTAssertFalse(store.hasResumableProgress(identity: identity, textHash: validHash, chunkTotal: 5))
+        XCTAssertFalse(store.hasResumableProgress(identity: identity, textHash: "wrong-hash", chunkTotal: 3))
+
+        let reloaded = try XCTUnwrap(store.loadValidManifest(identity: identity, textHash: validHash, chunkTotal: 3))
+        XCTAssertEqual(reloaded.chunks.count, 1)
+        XCTAssertEqual(reloaded.completedPrefixCount, 1)
+    }
+
+    func testTTSEngineSpeakableParagraphFilter() {
+        XCTAssertFalse(TTSEngine.isSpeakableParagraph("* * *"))
+        XCTAssertFalse(TTSEngine.isSpeakableParagraph("• • •"))
+        XCTAssertFalse(TTSEngine.isSpeakableParagraph("—"))
+        XCTAssertFalse(TTSEngine.isSpeakableParagraph("   ...   "))
+        XCTAssertTrue(TTSEngine.isSpeakableParagraph("Chapter 1"))
+        XCTAssertTrue(TTSEngine.isSpeakableParagraph("Hello!"))
+    }
+
+    @MainActor
+    func testOfflineQueueRetryFailedAndPauseAll() throws {
+        let dir = try makeTempDir(prefix: "QueueRetryPause")
+        let queue = OfflineGenerationQueue(queueURL: dir.appendingPathComponent("generation-queue.json"))
+        let voice = PresetVoices.defaultVoice
+        let clipA = UUID()
+        let clipB = UUID()
+
+        XCTAssertTrue(queue.enqueue(clipID: clipA, chapterIndex: nil, title: "A", voice: voice))
+        XCTAssertTrue(queue.enqueue(clipID: clipB, chapterIndex: nil, title: "B", voice: voice))
+        let idA = try XCTUnwrap(queue.jobs.first(where: { $0.clipID == clipA })?.id)
+        let idB = try XCTUnwrap(queue.jobs.first(where: { $0.clipID == clipB })?.id)
+
+        queue.markRunning(idA)
+        queue.pauseAll(reason: "Device is warm")
+        XCTAssertTrue(queue.isPaused)
+        XCTAssertEqual(queue.jobs.first(where: { $0.id == idA })?.status, .paused)
+        XCTAssertEqual(queue.jobs.first(where: { $0.id == idA })?.attempts, 0)
+        XCTAssertEqual(queue.jobs.first(where: { $0.id == idA })?.lastError, "Device is warm")
+        XCTAssertEqual(queue.jobs.first(where: { $0.id == idB })?.status, .paused)
+
+        queue.resumeAll()
+        XCTAssertFalse(queue.isPaused)
+        queue.markRunning(idA)
+        queue.markFailedOrRetry(idA, error: "Corrupted text", retryable: false)
+        XCTAssertEqual(queue.failedCount, 1)
+
+        XCTAssertEqual(queue.retryFailed(), 1)
+        XCTAssertEqual(queue.failedCount, 0)
+        let retried = try XCTUnwrap(queue.jobs.first(where: { $0.id == idA }))
+        XCTAssertEqual(retried.status, .pending)
+        XCTAssertEqual(retried.attempts, 0)
+        XCTAssertNil(retried.lastError)
+    }
+
+    @MainActor
+    func testLibraryStoreMissingOfflineChaptersRespectsSkipFrontMatterAndRevision() throws {
+        let dir = try makeTempDir(prefix: "BookMissingFM")
+        let store = LibraryStore(libraryRoot: dir)
+        let chapters = [
+            ImportedChapter(title: "Copyright", text: String(repeating: "c", count: 300)),
+            ImportedChapter(title: "Chapter 1", text: String(repeating: "a", count: 4_000)),
+        ]
+        let added = try store.addBook(
+            title: "Test Book",
+            sourceKind: .epub,
+            chapters: chapters,
+            voice: PresetVoices.defaultVoice
+        )
+        let book = added.clip
+
+        let wavURL = dir.appendingPathComponent("ch1.wav")
+        let header = Data(repeating: 0, count: 44)
+        try header.write(to: wavURL)
+        let beforeRev = store.chapterAudioRevision
+        try store.saveChapterAudio(wavFileURL: wavURL, clipID: book.id, chapterIndex: 1)
+        XCTAssertGreaterThan(store.chapterAudioRevision, beforeRev)
+
+        XCTAssertTrue(store.missingOfflineChapters(for: book, skipFrontMatter: true).isEmpty)
+        let withFM = store.missingOfflineChapters(for: book, skipFrontMatter: false)
+        XCTAssertEqual(withFM.map(\.title), ["Copyright"])
+    }
 }

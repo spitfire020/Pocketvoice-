@@ -480,6 +480,25 @@ final class OfflineGenerationQueue {
         if jobs.count != before { save() }
     }
 
+    @discardableResult
+    func retryFailed() -> Int {
+        let now = Date()
+        var count = 0
+        for idx in jobs.indices where jobs[idx].status == .failed {
+            jobs[idx].status = .pending
+            jobs[idx].attempts = 0
+            jobs[idx].lastError = nil
+            jobs[idx].nextAttemptAt = nil
+            jobs[idx].updatedAt = now
+            count += 1
+        }
+        if count > 0 {
+            isPaused = false
+            save()
+        }
+        return count
+    }
+
     func clearCompleted() {
         let before = jobs.count
         jobs.removeAll { $0.status == .completed }

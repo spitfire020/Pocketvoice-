@@ -148,7 +148,12 @@ final class GenerationCheckpointStore: @unchecked Sendable {
     /// Loads a matching checkpoint, dropping records whose files are missing
     /// or truncated. A text-hash or chunk-count mismatch wipes the directory
     /// so stale audio cannot be stitched into a different document.
-    func loadValidManifest(identity: String, textHash: String, chunkTotal: Int) -> GenerationCheckpointManifest? {
+    func loadValidManifest(
+        identity: String,
+        textHash: String,
+        chunkTotal: Int,
+        removeOnMismatch: Bool = true
+    ) -> GenerationCheckpointManifest? {
         ensureRoot()
         let url = manifestURL(for: identity)
         guard fileManager.fileExists(atPath: url.path),
@@ -157,7 +162,9 @@ final class GenerationCheckpointStore: @unchecked Sendable {
         else { return nil }
 
         if manifest.textHash != textHash || manifest.chunkTotal != chunkTotal {
-            remove(identity: identity)
+            if removeOnMismatch {
+                remove(identity: identity)
+            }
             return nil
         }
 
@@ -259,7 +266,12 @@ final class GenerationCheckpointStore: @unchecked Sendable {
     }
 
     func hasResumableProgress(identity: String, textHash: String, chunkTotal: Int) -> Bool {
-        guard let manifest = loadValidManifest(identity: identity, textHash: textHash, chunkTotal: chunkTotal) else {
+        guard let manifest = loadValidManifest(
+            identity: identity,
+            textHash: textHash,
+            chunkTotal: chunkTotal,
+            removeOnMismatch: false
+        ) else {
             return false
         }
         return manifest.completedPrefixCount > 0 && manifest.completedPrefixCount < chunkTotal

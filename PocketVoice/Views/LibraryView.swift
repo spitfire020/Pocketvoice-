@@ -118,9 +118,7 @@ struct LibraryView: View {
 
     private func missingChapterCount(for clip: LibraryClip) -> Int {
         if clip.isBook {
-            return clip.chapters?.filter {
-                !$0.needsOCR && appState.libraryStore.savedChapterAudioURL(clipID: clip.id, chapterIndex: $0.index) == nil
-            }.count ?? 0
+            return appState.libraryStore.missingOfflineChapters(for: clip, skipFrontMatter: skipFrontMatter).count
         }
         return clip.isDownloaded ? 0 : 1
     }
@@ -146,8 +144,8 @@ struct LibraryView: View {
         var itemCharCounts: [Int] = []
         for clip in targets {
             if clip.isBook {
-                let missingCounts = (clip.chapters ?? [])
-                    .filter { !$0.needsOCR && appState.libraryStore.savedChapterAudioURL(clipID: clip.id, chapterIndex: $0.index) == nil }
+                let missingCounts = appState.libraryStore
+                    .missingOfflineChapters(for: clip, skipFrontMatter: skipFrontMatter)
                     .map { max(0, $0.characterCount) }
                 itemCharCounts.append(contentsOf: missingCounts)
             } else {
@@ -1126,6 +1124,9 @@ struct LibraryView: View {
             }
             return nil
         }()
+        let pausedReason: String? = queue.isPaused
+            ? queue.jobs.first(where: { $0.status == .paused && $0.lastError != nil })?.lastError
+            : nil
         let etaText: String = {
             if let activeProgress {
                 if activeProgress.progress.fraction >= 0.96 { return "Finishing up…" }
@@ -1133,6 +1134,12 @@ struct LibraryView: View {
                 return "Estimating time…"
             }
             if queue.isPaused { return "Paused" }
+            if appState.engine.modelState == .preparing || appState.engine.modelState == .loading {
+                return appState.engine.downloadPhaseText.isEmpty ? "Preparing voice model…" : appState.engine.downloadPhaseText
+            }
+            if queue.nextBackoffDate() != nil {
+                return "Retrying soon…"
+            }
             return "Waiting…"
         }()
 
@@ -1179,21 +1186,38 @@ struct LibraryView: View {
                     .background(accent.opacity(0.14), in: Capsule())
                     .buttonStyle(PressableButtonStyle())
                 } else if queue.failedCount > 0 {
-                    Button("Clear failed") {
-                        appState.clearFailedOfflineJobs()
+                    HStack(spacing: 6) {
+                        Button("Retry") {
+                            appState.retryFailedOfflineJobs()
+                        }
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(Theme.accentText)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 30)
+                        .background(accent.opacity(0.14), in: Capsule())
+                        .buttonStyle(PressableButtonStyle())
+
+                        Button("Clear") {
+                            appState.clearFailedOfflineJobs()
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.danger)
+                        .buttonStyle(.plain)
                     }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Theme.danger)
-                    .buttonStyle(.plain)
                 }
             }
 
-            if activeProgress != nil || activeChapterTitle != nil || queue.failedCount > 0 {
+            if activeProgress != nil || activeChapterTitle != nil || pausedReason != nil || queue.failedCount > 0 {
                 Divider().overlay(Theme.hairline)
-                if let failed = queue.jobs.first(where: { $0.status == .failed }),
-                   activeProgress == nil,
-                   !queue.hasActiveOrPausedJobs,
-                   let err = failed.lastError {
+                if let pausedReason {
+                    Text(pausedReason)
+                        .font(.caption)
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(3)
+                } else if let failed = queue.jobs.first(where: { $0.status == .failed }),
+                          activeProgress == nil,
+                          !queue.hasActiveOrPausedJobs,
+                          let err = failed.lastError {
                     Text("\(failed.title): \(err)")
                         .font(.caption)
                         .foregroundStyle(Theme.danger)
@@ -1321,9 +1345,20 @@ struct LibraryView: View {
                             }
                             if queue.failedCount > 0 {
                                 Button {
+                                    appState.retryFailedOfflineJobs()
+                                } label: {
+                                    Text("Retry failed (\(queue.failedCount))")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(Theme.onAccent)
+                                        .frame(maxWidth: .infinity, minHeight: 42)
+                                        .background(accent, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
                                     appState.clearFailedOfflineJobs()
                                 } label: {
-                                    Text("Clear failed (\(queue.failedCount))")
+                                    Text("Clear (\(queue.failedCount))")
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundStyle(Theme.danger)
                                         .frame(maxWidth: .infinity, minHeight: 42)
@@ -1419,6 +1454,9 @@ struct LibraryView: View {
             }
             return "Generating…"
         case .pending:
+            if let next = job.nextAttemptAt, next > Date() {
+                return job.lastError.map { "Retrying soon · \($0)" } ?? "Retrying soon…"
+            }
             return "Queued"
         case .paused:
             return job.lastError ?? "Paused"
@@ -1709,8 +1747,13 @@ struct LibraryView: View {
     }
 
     private func offlineStudioRow(clip: LibraryClip, isReady: Bool, accent: Color) -> some View {
-        let missing = missingChapterCount(for: clip)
-        let speakableCount = clip.isBook ? (clip.chapters?.filter { !$0.needsOCR }.count ?? 0) : 1
+        let missingChapters = clip.isBook
+            ? appState.libraryStore.missingOfflineChapters(for: clip, skipFrontMatter: skipFrontMatter)
+            : []
+        let missing = clip.isBook ? missingChapters.count : (clip.isDownloaded ? 0 : 1)
+        let speakableCount = clip.isBook
+            ? appState.libraryStore.queueableChapters(for: clip, skipFrontMatter: skipFrontMatter).count
+            : 1
         let savedCount = max(0, speakableCount - missing)
         let isDownloading = downloadProgress?.clipID == clip.id
         let isQueued = appState.offlineQueue.hasActiveJob(forClipID: clip.id)
@@ -1723,7 +1766,7 @@ struct LibraryView: View {
                     : "\(sizeStr) · Offline"
             }
             let chars = clip.isBook
-                ? (clip.chapters?.filter { !$0.needsOCR && appState.libraryStore.savedChapterAudioURL(clipID: clip.id, chapterIndex: $0.index) == nil }.reduce(0) { $0 + max(0, $1.characterCount) } ?? 0)
+                ? missingChapters.reduce(0) { $0 + max(0, $1.characterCount) }
                 : clip.text.count
             let estMB = max(1, Int((Double(GenerationStorage.estimatedCompressedAudioBytes(characterCount: chars)) / 1_000_000.0).rounded()))
             if clip.isBook {
@@ -2541,9 +2584,7 @@ struct LibraryView: View {
             let wavChapters = appState.libraryStore.wavChapterAudioURLs(for: clip.id)
             let downloadedChapters = appState.libraryStore.downloadedChapterAudio(for: clip)
             let totalChapters = clip.chapters?.count ?? 0
-            let downloadableCount = (clip.chapters ?? []).filter {
-                !$0.needsOCR && appState.libraryStore.savedChapterAudioURL(clipID: clip.id, chapterIndex: $0.index) == nil
-            }.count
+            let downloadableCount = appState.libraryStore.missingOfflineChapters(for: clip, skipFrontMatter: skipFrontMatter).count
             if downloadableCount > 0 {
                 Button {
                     errorMessage = nil
@@ -2755,13 +2796,11 @@ struct LibraryView: View {
         regeneratingID = clip.id
         let resolved = resolveVoice(for: clip)
         let checkpointID = GenerationStorage.checkpointIdentity(clipID: clip.id, chapterIndex: nil, text: clip.text)
-        let spoken = SpeechTextNormalizer.normalize(clip.text)
-        let paragraphs = SpeechTextNormalizer.paragraphs(from: spoken)
-        let chunkTotal = max(1, paragraphs.isEmpty ? 1 : paragraphs.count)
+        let checkpointInfo = appState.engine.preparedCheckpointInfo(for: clip.text)
         let isResuming = GenerationCheckpointStore().hasResumableProgress(
             identity: checkpointID,
-            textHash: GenerationStorage.textHash(SpeechTextNormalizer.normalize(clip.text.trimmingCharacters(in: .whitespacesAndNewlines))),
-            chunkTotal: chunkTotal
+            textHash: checkpointInfo.textHash,
+            chunkTotal: checkpointInfo.chunkTotal
         )
         appState.libraryStore.beginDownload(clipID: clip.id, isResuming: isResuming)
         defer {
