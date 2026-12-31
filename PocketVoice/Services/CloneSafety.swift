@@ -85,10 +85,17 @@ enum CloneSafety {
         }
         if blockRMS.count >= 20 {
             let sorted = blockRMS.sorted()
-            let noise = sorted[max(0, sorted.count / 10 - 1)]
             let speech = sorted[min(sorted.count - 1, sorted.count * 9 / 10)]
-            if noise > 0.01, speech > 0, speech / noise < 2.5 {
-                issues.append("✕ Too much background noise — record in a quieter room, phone 20–30 cm away.")
+            // Only blocks clearly below speech level are pauses where a noise
+            // floor can be measured. A continuous clean recording has no such
+            // blocks: its quietest decile is still speech, and treating it as
+            // "noise" false-blocked clean samples (bestCleanWindow regression).
+            let pauseBlocks = blockRMS.filter { $0 < speech * 0.5 }.sorted()
+            if speech > 0, pauseBlocks.count >= max(5, blockRMS.count / 20) {
+                let noise = pauseBlocks[pauseBlocks.count / 2]
+                if noise > 0.01, speech / noise < 3.0 {
+                    issues.append("✕ Too much background noise — record in a quieter room, phone 20–30 cm away.")
+                }
             }
         }
         return QualityReport(duration: duration, peak: peak, rms: rms,
