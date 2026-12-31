@@ -246,4 +246,65 @@ final class RobustnessPhase2Tests: XCTestCase {
             // Expected.
         }
     }
+
+    // MARK: - Task C clone wizard logic (2026-12-31)
+
+    func testCloneVoiceNameNormalization() {
+        XCTAssertEqual(CloneWizardLogic.normalizedVoiceName("  Alex \n  Smith  "), "Alex Smith")
+        XCTAssertEqual(CloneWizardLogic.normalizedVoiceName("   \n  "), "")
+        XCTAssertEqual(CloneWizardLogic.normalizedVoiceName("A\u{0007}lex"), "Alex")
+        XCTAssertEqual(
+            CloneWizardLogic.normalizedVoiceName(String(repeating: "a", count: 100)).count,
+            CloneWizardLogic.maxVoiceNameCharacters
+        )
+    }
+
+    func testCloneWindowIdentityInvalidatesOnScrubOrResize() {
+        let url = URL(fileURLWithPath: "/tmp/sample.wav")
+        let identity = CloneWizardLogic.WindowIdentity(samplePath: url.path, start: 2, length: 10)
+        XCTAssertTrue(identity.matches(sampleURL: url, start: 2, length: 10))
+        XCTAssertFalse(identity.matches(sampleURL: url, start: 3, length: 10))
+        XCTAssertFalse(identity.matches(sampleURL: url, start: 2, length: 5))
+        XCTAssertFalse(identity.matches(
+            sampleURL: URL(fileURLWithPath: "/tmp/other.wav"), start: 2, length: 10
+        ))
+        XCTAssertFalse(identity.matches(sampleURL: nil, start: 2, length: 10))
+    }
+
+    func testCloneTrimClampingAndWindowLength() {
+        XCTAssertEqual(CloneWizardLogic.effectiveWindowDuration(target: 10, total: 4), 4)
+        XCTAssertEqual(CloneWizardLogic.effectiveWindowDuration(target: 10, total: nil), 10)
+        XCTAssertEqual(CloneWizardLogic.clampedTrimStart(99, total: 30, window: 10), 20)
+        XCTAssertEqual(CloneWizardLogic.clampedTrimStart(-5, total: 30, window: 10), 0)
+        XCTAssertEqual(CloneWizardLogic.clampedTrimStart(5, total: nil, window: 10), 0)
+    }
+
+    func testCloneImportExtensionSanitization() {
+        XCTAssertEqual(CloneWizardLogic.sanitizedImportExtension("MP3"), "mp3")
+        XCTAssertEqual(CloneWizardLogic.sanitizedImportExtension("mov"), "mov")
+        XCTAssertEqual(CloneWizardLogic.sanitizedImportExtension("exe"), "mov")
+        XCTAssertEqual(CloneWizardLogic.sanitizedImportExtension(""), "mov")
+        XCTAssertEqual(CloneWizardLogic.sanitizedImportExtension("../../etc"), "mov")
+    }
+
+    func testCloneCopyCappedEnforcesLimitDuringCopy() throws {
+        let dir = try makeTempDir(prefix: "CloneCopy")
+        let source = dir.appendingPathComponent("source.bin")
+        let destination = dir.appendingPathComponent("dest.bin")
+        try Data(repeating: 0x41, count: 2_048).write(to: source)
+
+        try CloneWizardLogic.copyCapped(from: source, to: destination, maxBytes: 4_096)
+        XCTAssertEqual(try Data(contentsOf: destination).count, 2_048)
+
+        let oversized = dir.appendingPathComponent("oversized.bin")
+        XCTAssertThrowsError(
+            try CloneWizardLogic.copyCapped(from: source, to: oversized, maxBytes: 1_024)
+        ) { error in
+            guard case CloneWizardLogic.CopyError.tooLarge = error else {
+                return XCTFail("expected tooLarge, got \(error)")
+            }
+        }
+        // Partial destination must not survive a rejected copy.
+        XCTAssertFalse(FileManager.default.fileExists(atPath: oversized.path))
+    }
 }
