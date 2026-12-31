@@ -128,11 +128,20 @@ final class TTSEngine {
     }
     private(set) var useCompatibilityComputeUnits: Bool
     private(set) var isBackgroundCPUMode = false
+    /// Owners of background CPU mode (BGProcessingTask queue drain,
+    /// LiveReader background refill). The mode is shared: one owner
+    /// finishing must not swap the GPU manager back under the other
+    /// owner's in-flight background generation.
+    @ObservationIgnored private var backgroundCPUModeOwners = BackgroundCPUModeOwners()
 
     @ObservationIgnored private var manager: PocketTtsManager?
     @ObservationIgnored private var prepareTask: Task<Void, Never>?
+    @ObservationIgnored private var prepareID = 0
+    /// True while a model switch has drained inference and is swapping
+    /// managers; new gate work waits instead of starting inference on
+    /// the old manager while a second manager is created.
+    @ObservationIgnored private var isSwitchingModel = false
     @ObservationIgnored private var idleUnloadTask: Task<Void, Never>?
-    @ObservationIgnored private var warmUpTask: Task<Void, Never>?
     @ObservationIgnored private var memoryWarningObserver: NSObjectProtocol?
     @ObservationIgnored private var switchGeneration = 0
     @ObservationIgnored private var activeOperations = 0
@@ -183,7 +192,6 @@ final class TTSEngine {
 
     deinit {
         idleUnloadTask?.cancel()
-        warmUpTask?.cancel()
         if let memoryWarningObserver {
             NotificationCenter.default.removeObserver(memoryWarningObserver)
         }
@@ -199,12 +207,34 @@ final class TTSEngine {
 
     func cancelPrepare() {
         switchGeneration += 1
+        // Never nil the task before termination is confirmed: a later
+        // prepare() must join the cancelling prepare instead of creating
+        // a second manager/download alongside it (dual-CoreML hazard).
         prepareTask?.cancel()
-        prepareTask = nil
         downloadProgress = nil
         downloadPhaseText = ""
         if modelState != .ready {
             modelState = .notPrepared
+        }
+    }
+
+    /// Waits for the inference tail with a bound, so a settings switch
+    /// during a long foreground generation fails cleanly (old settings
+    /// kept) instead of hanging the settings flow until it completes.
+    private func awaitInferenceTail(timeoutSeconds: Double = 10) async -> Bool {
+        guard let tail = inferenceTail else { return true }
+        return await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                await tail.value
+                return true
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(max(0.1, timeoutSeconds) * 1_000_000_000))
+                return false
+            }
+            let result = await group.next() ?? false
+            group.cancelAll()
+            return result
         }
     }
 
@@ -213,20 +243,26 @@ final class TTSEngine {
         guard enabled != useCompatibilityComputeUnits else { return }
         switchGeneration += 1
         let generation = switchGeneration
-        useCompatibilityComputeUnits = enabled
-        UserDefaults.standard.set(enabled, forKey: Self.compatDefaultsKey)
         if let prepareTask {
             prepareTask.cancel()
             await prepareTask.value
         }
         cancelAllBackgroundJobs()
-        await inferenceTail?.value
+        guard await awaitInferenceTail() else {
+            // Foreground generation still running: keep old settings.
+            return
+        }
         let drained = await awaitPendingStreamCleanup(maxWaitSeconds: 4.0)
         guard generation == switchGeneration else { return }
         guard drained else {
             modelState = .failed("The previous generation is still finishing on-device. Wait a moment and retry, or restart Pocket Reader.")
             return
         }
+        // Commit persisted state only after a successful drain.
+        useCompatibilityComputeUnits = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.compatDefaultsKey)
+        isSwitchingModel = true
+        defer { isSwitchingModel = false }
         manager = nil
         downloadProgress = nil
         downloadPhaseText = "Preparing download…"
@@ -243,20 +279,22 @@ final class TTSEngine {
         }
         switchGeneration += 1
         let generation = switchGeneration
-        precision = newPrecision
-        UserDefaults.standard.set(newPrecision.rawValue, forKey: Self.precisionDefaultsKey)
         if let prepareTask {
             prepareTask.cancel()
             await prepareTask.value
         }
         cancelAllBackgroundJobs()
-        await inferenceTail?.value
+        guard await awaitInferenceTail() else { return }
         let drained = await awaitPendingStreamCleanup(maxWaitSeconds: 4.0)
         guard generation == switchGeneration else { return }
         guard drained else {
             modelState = .failed("The previous generation is still finishing on-device. Wait a moment and retry, or restart Pocket Reader.")
             return
         }
+        precision = newPrecision
+        UserDefaults.standard.set(newPrecision.rawValue, forKey: Self.precisionDefaultsKey)
+        isSwitchingModel = true
+        defer { isSwitchingModel = false }
         manager = nil
         downloadProgress = nil
         downloadPhaseText = "Preparing download…"
@@ -278,7 +316,7 @@ final class TTSEngine {
             prepareTask.cancel()
             await prepareTask.value
         }
-        await inferenceTail?.value
+        guard await awaitInferenceTail() else { return false }
         let drained = await awaitPendingStreamCleanup(maxWaitSeconds: 4.0)
         guard generation == switchGeneration else { return false }
         guard drained else {
@@ -286,6 +324,8 @@ final class TTSEngine {
             modelState = .failed("The previous generation is still finishing on-device. Wait a moment and retry, or restart Pocket Reader.")
             return false
         }
+        isSwitchingModel = true
+        defer { isSwitchingModel = false }
         manager = nil
         downloadProgress = nil
         downloadPhaseText = "Preparing download…"
@@ -296,27 +336,76 @@ final class TTSEngine {
 
     /// Temporarily forces CPU-only compute units for `BGProcessingTask` runs
     /// without persisting the setting, avoiding background Metal GPU denials.
+    /// Legacy unnamed hold; production callers use the named-owner
+    /// API below so one owner can never release another's hold.
     func setBackgroundCPUMode(_ enabled: Bool) async {
-        guard enabled != isBackgroundCPUMode else { return }
+        if enabled {
+            await acquireBackgroundCPUMode(owner: "legacy")
+        } else {
+            await releaseBackgroundCPUMode(owner: "legacy")
+        }
+    }
+
+    func backgroundCPUModeIsHeld(by owner: String) -> Bool {
+        backgroundCPUModeOwners.holds(owner: owner)
+    }
+
+    /// Acquires this owner's hold on the CPU-only manager, swapping
+    /// managers only for the first hold overall. Returns whether
+    /// CPU mode is actually on afterwards (a swap that cannot drain
+    /// the inference tail rolls this owner's hold back and returns
+    /// false — the caller must not submit inference in background).
+    @discardableResult
+    func acquireBackgroundCPUMode(owner: String) async -> Bool {
+        let isFirstHold = backgroundCPUModeOwners.acquire(owner: owner)
+        guard isFirstHold, !isBackgroundCPUMode else {
+            return isBackgroundCPUMode
+        }
+        let swapped = await swapBackgroundCPUMode(to: true)
+        if !swapped {
+            backgroundCPUModeOwners.release(owner: owner)
+        }
+        return isBackgroundCPUMode
+    }
+
+    /// Releases only this owner's hold; swaps back to the fast
+    /// manager only when the last hold overall is dropped. A
+    /// release without a matching acquire is a no-op.
+    func releaseBackgroundCPUMode(owner: String) async {
+        guard backgroundCPUModeOwners.holds(owner: owner) else { return }
+        let wasLastHold = backgroundCPUModeOwners.release(owner: owner)
+        guard wasLastHold, isBackgroundCPUMode else { return }
+        let swapped = await swapBackgroundCPUMode(to: false)
+        if !swapped {
+            // Keep the hold so a later foreground resume can retry
+            // the swap instead of stranding CPU mode ownerless.
+            backgroundCPUModeOwners.acquire(owner: owner)
+        }
+    }
+
+    private func swapBackgroundCPUMode(to enabled: Bool) async -> Bool {
         switchGeneration += 1
         let generation = switchGeneration
-        isBackgroundCPUMode = enabled
         if let prepareTask {
             prepareTask.cancel()
             await prepareTask.value
         }
         cancelAllBackgroundJobs()
-        await inferenceTail?.value
+        guard await awaitInferenceTail() else { return false }
         let drained = await awaitPendingStreamCleanup(maxWaitSeconds: 4.0)
-        guard generation == switchGeneration else { return }
+        guard generation == switchGeneration else { return false }
         guard drained else {
             modelState = .failed("The previous generation is still finishing on-device. Wait a moment and retry, or restart Pocket Reader.")
-            return
+            return false
         }
+        isBackgroundCPUMode = enabled
+        isSwitchingModel = true
+        defer { isSwitchingModel = false }
         manager = nil
         downloadProgress = nil
         downloadPhaseText = "Preparing download…"
         modelState = .notPrepared
+        return true
     }
 
     private func cancelAllBackgroundJobs() {
@@ -345,6 +434,35 @@ final class TTSEngine {
         Self.isModelCached(for: precision, language: lang)
     }
 
+    /// A single marker file is not a usable pack: a partial/corrupt
+    /// download counted as cached, skipped storage preflight, and failed
+    /// initialize forever with no repair path. Completeness requires the
+    /// marker plus a plausible pack size/file count; incomplete packs go
+    /// through ensureModels again (repair/redownload) in prepare().
+    private static func isModelPackComplete(for precision: ModelPrecision, language: SpeechLanguage) -> Bool {
+        guard isModelCached(for: precision, language: language),
+              let rootPath = UserDefaults.standard.string(forKey: cacheRootKey(for: precision, language: language))
+        else { return false }
+        let root = URL(fileURLWithPath: rootPath)
+        guard let enumerator = FileManager.default.enumerator(
+            at: root, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey]
+        ) else { return false }
+        var fileCount = 0
+        var totalBytes: Int64 = 0
+        for case let fileURL as URL in enumerator {
+            let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            if values?.isRegularFile == true {
+                fileCount += 1
+                totalBytes += Int64(values?.fileSize ?? 0)
+            }
+        }
+        return fileCount >= 3 && totalBytes >= 200_000_000
+    }
+
+    var isModelPackCompleteOnDisk: Bool {
+        Self.isModelPackComplete(for: precision, language: language)
+    }
+
     private func refreshDownloadedLanguages() {
         var found: Set<SpeechLanguage> = []
         for lang in SpeechLanguage.allCases where Self.isModelCached(for: precision, language: lang) {
@@ -361,20 +479,22 @@ final class TTSEngine {
         }
         switchGeneration += 1
         let generation = switchGeneration
-        language = newLanguage
-        UserDefaults.standard.set(newLanguage.rawValue, forKey: SpeechLanguage.defaultsKey)
         if let prepareTask {
             prepareTask.cancel()
             await prepareTask.value
         }
         cancelAllBackgroundJobs()
-        await inferenceTail?.value
+        guard await awaitInferenceTail() else { return }
         let drained = await awaitPendingStreamCleanup(maxWaitSeconds: 4.0)
         guard generation == switchGeneration else { return }
         guard drained else {
             modelState = .failed("The previous generation is still finishing on-device. Wait a moment and retry, or restart Pocket Reader.")
             return
         }
+        language = newLanguage
+        UserDefaults.standard.set(newLanguage.rawValue, forKey: SpeechLanguage.defaultsKey)
+        isSwitchingModel = true
+        defer { isSwitchingModel = false }
         manager = nil
         downloadProgress = nil
         downloadPhaseText = "Preparing download…"
@@ -390,28 +510,99 @@ final class TTSEngine {
         await setLanguage(target, autoPrepare: true)
     }
 
-    /// Removes a downloaded non-English language pack from disk to reclaim storage.
+    /// Removes a downloaded language pack from disk to reclaim storage,
+    /// or to repair a corrupt pack (next prepare() redownloads it).
+    /// English may be deleted too; the resident manager is drained first.
     func deleteLanguage(_ target: SpeechLanguage) async {
-        guard target != .english else { return }
         let key = Self.cacheRootKey(for: precision, language: target)
         let storedPath = UserDefaults.standard.string(forKey: key)
-        if language == target {
+        if language == target, target != .english {
             await setLanguage(.english, autoPrepare: false)
+            // Abort if the switch/drain did not actually move off the
+            // pack being deleted.
+            guard language != target else { return }
         }
-        if let storedPath {
-            let url = URL(fileURLWithPath: storedPath)
-            // Safety check: only delete directories inside the app's Application Support / Caches model trees.
-            if url.path.contains("pocket-tts") || url.path.contains("FluidAudio") || url.path.contains("/Models/") {
-                try? FileManager.default.removeItem(at: url)
+        if language == target {
+            // Deleting the active (English) pack: drain inference and
+            // drop the resident manager before touching its files.
+            // Hold the model-switch gate through file deletion so a
+            // concurrent generation cannot re-prepare (and
+            // re-download/resurrect) the pack mid-delete.
+            switchGeneration += 1
+            if let prepareTask {
+                prepareTask.cancel()
+                await prepareTask.value
             }
+            cancelAllBackgroundJobs()
+            guard await awaitInferenceTail(),
+                  await awaitPendingStreamCleanup(maxWaitSeconds: 4.0) else {
+                return
+            }
+            manager = nil
+            modelState = .notPrepared
+            isSwitchingModel = true
+            defer { isSwitchingModel = false }
+            if let storedPath, Self.isSafeModelPackPath(storedPath) {
+                try? FileManager.default.removeItem(at: URL(fileURLWithPath: storedPath))
+            }
+            UserDefaults.standard.removeObject(forKey: key)
+            refreshDownloadedLanguages()
+            return
+        }
+        if let storedPath, Self.isSafeModelPackPath(storedPath) {
+            try? FileManager.default.removeItem(at: URL(fileURLWithPath: storedPath))
         }
         UserDefaults.standard.removeObject(forKey: key)
         refreshDownloadedLanguages()
     }
 
+    /// Canonical containment for pack deletion: the standardized,
+    /// symlink-resolved path must sit at least two levels below
+    /// Application Support or Caches and contain a model-tree component.
+    /// A stored path that merely *contains* "pocket-tts" (or uses `..`
+    /// to escape) must never delete outside the model tree.
+    static func isSafeModelPackPath(_ path: String) -> Bool {
+        let url = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath()
+        let components = url.pathComponents
+        let modelComponents: Set<String> = ["pocket-tts", "FluidAudio", "Models"]
+        guard components.contains(where: { modelComponents.contains($0) }) else {
+            return false
+        }
+        for searchPath in [FileManager.SearchPathDirectory.applicationSupportDirectory, .cachesDirectory] {
+            guard let root = FileManager.default.urls(for: searchPath, in: .userDomainMask).first else {
+                continue
+            }
+            let rootComponents = root.standardizedFileURL.resolvingSymlinksInPath().pathComponents
+            if components.count >= rootComponents.count + 2,
+               Array(components.prefix(rootComponents.count)) == rootComponents {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Downloads (first launch) and loads the active Pocket TTS language model.
     /// Safe to call repeatedly; concurrent calls await the same in-flight task.
     func prepare() async {
+        // Loading a GPU-eligible manager in the background can submit
+        // GPU work during initialize; only the CPU-only background
+        // manager may prepare there. Foreground resume re-prepares.
+        if (try? ensureInferenceAllowed()) == nil {
+            if modelState != .ready { modelState = .notPrepared }
+            return
+        }
+        // Join any in-flight (even cancelling) prepare first, then
+        // re-check: returning after awaiting a cancelled prepare left
+        // the model unprepared, while starting a second prepare beside
+        // it created dual managers.
+        for _ in 0..<3 {
+            if modelState == .ready { return }
+            if let prepareTask {
+                await prepareTask.value
+                continue
+            }
+            break
+        }
         if modelState == .ready { return }
         if inferencePoisoned || !pendingStreamCleanups.isEmpty {
             let drained = await awaitPendingStreamCleanup(maxWaitSeconds: 4.0)
@@ -422,6 +613,9 @@ final class TTSEngine {
         }
         if let prepareTask {
             await prepareTask.value
+            if modelState != .ready, self.prepareTask == nil {
+                await prepare()
+            }
             return
         }
         let generation = switchGeneration
@@ -434,19 +628,30 @@ final class TTSEngine {
         downloadProgress = nil
         downloadPhaseText = "Checking model files…"
 
+        prepareID += 1
+        let myPrepareID = prepareID
         let task = Task { @MainActor in
             defer {
-                if generation == self.switchGeneration {
+                if self.prepareID == myPrepareID {
                     self.prepareTask = nil
                 }
             }
             let throttle = DownloadProgressThrottle()
             do {
-                if !Self.isModelCached(for: selectedPrecision, language: selectedLanguage),
-                   let freeBytes = Self.freeStorageBytes() {
-                    let requiredBytes = Int64(selectedLanguage.approximateMB + 200) * 1_000_000
+                let packComplete = Self.isModelPackComplete(
+                    for: selectedPrecision, language: selectedLanguage)
+                if bgCPUMode, !packComplete {
+                    // Background self-heal must never download a ~550 MB
+                    // pack inside BGProcessingTask; only already-cached
+                    // packs may load in the background.
+                    throw EngineError.modelUnavailable(
+                        "The \(selectedPrecision.shortTitle) model pack is not downloaded yet. Open Pocket Reader on Wi-Fi to finish setup; background generation will resume afterwards."
+                    )
+                }
+                if !packComplete, let freeBytes = Self.freeStorageBytes() {
+                    let requiredBytes = Int64(selectedPrecision.approximateMB + 200) * 1_000_000
                     if freeBytes < requiredBytes {
-                        throw EngineError.insufficientStorage("Not enough free storage to download the \(selectedLanguage.displayName) pack (needs \(selectedLanguage.sizeLabel) plus headroom; \(freeBytes / 1_000_000) MB free). Free up space and try again.")
+                        throw EngineError.insufficientStorage("Not enough free storage to download the \(selectedLanguage.displayName) pack (needs \(selectedPrecision.title) plus headroom; \(freeBytes / 1_000_000) MB free). Free up space and try again.")
                     }
                 }
                 let computeUnits: PocketTtsComputeUnits = bgCPUMode
@@ -484,13 +689,21 @@ final class TTSEngine {
                     } catch is CancellationError {
                         throw CancellationError()
                     } catch {
-                        let nsError = error as NSError
-                        let isOutOfSpace = nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileWriteOutOfSpaceError
-                        let isClientHTTP = nsError.domain == NSURLErrorDomain && (400...499).contains(nsError.code)
-                        if attempt == 2 || isOutOfSpace || isClientHTTP { throw error }
+                        // NSURLError codes are negative; HTTP status is
+                        // not in that field. 404/auth/bad-response must
+                        // not retry 3x.
+                        if attempt == 2 || Self.isNonRetryableDownloadError(error) {
+                            throw error
+                        }
                         try await Task.sleep(nanoseconds: UInt64(attempt + 1) * 2_000_000_000)
                     }
                 }
+                // A cancel/switch/delete during the download must not
+                // resurrect the pack's cache-root key (deleteLanguage
+                // removes it; writing it back here made a deleted pack
+                // look downloaded again).
+                try Task.checkCancellation()
+                guard generation == self.switchGeneration else { throw CancellationError() }
                 if let languageRoot {
                     // Keep both precision packs: deleting the unused one
                     // (~217 MB) forced a re-download on every switch and
@@ -503,7 +716,17 @@ final class TTSEngine {
                 self.downloadProgress = nil
                 self.downloadPhaseText = "Getting voice ready…"
                 self.modelState = .loading
-                try await manager.initialize()
+                // The app may have backgrounded during the download:
+                // never initialize a GPU-eligible manager there.
+                try self.ensureInferenceAllowed()
+                // Watchdog + poison tracking: a hung initialize must not
+                // wedge every later prepare/switch forever.
+                try await self.runInferenceWithTimeout(
+                    seconds: 180,
+                    timeoutMessage: "The speech model stopped responding while loading. Restart Pocket Reader, or enable Compatibility mode in Settings."
+                ) {
+                    try await manager.initialize()
+                }
                 try Task.checkCancellation()
                 guard generation == self.switchGeneration else { throw CancellationError() }
                 self.manager = manager
@@ -549,42 +772,310 @@ final class TTSEngine {
         }
     }
 
+    /// Durable synthesis cache: every generated WAV (offline chapter,
+    /// live-lookahead sentence source, controlled/dialogue render, and
+    /// short preview alike) is saved here under Documents/Library so it
+    /// survives relaunch and replays instantly instead of regenerating.
+    /// It previously lived in Caches, which iOS may purge under storage
+    /// pressure — generated audio then silently vanished and the next
+    /// play (or offline retry) paid full synthesis again. The directory
+    /// is excluded from backup (regenerable, large); durability here
+    /// means on-device persistence, not iCloud. Bounded by
+    /// `maxCacheBytes` LRU eviction (see prune); audio the user
+    /// explicitly downloads is promoted by callers to Library chapter
+    /// files, which are never evicted by this cache.
     nonisolated static var synthesisCacheDirectory: URL {
+        AppDirectories.library
+            .appendingPathComponent("SynthesisCache", isDirectory: true)
+    }
+
+    /// Pre-fix cache location (purgeable). Entries are adopted into the
+    /// durable directory on first hit so upgrading does not orphan
+    /// already-generated audio.
+    nonisolated static var legacySynthesisCacheDirectory: URL {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("SynthesisCache", isDirectory: true)
     }
 
     nonisolated static func synthesisCacheBytes() -> Int64 {
-        let dir = synthesisCacheDirectory
-        guard let items = try? FileManager.default.contentsOfDirectory(
-            at: dir, includingPropertiesForKeys: [.fileSizeKey]
-        ) else { return 0 }
-        return items.reduce(0) { sum, item in
-            sum + Int64((try? item.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+        [synthesisCacheDirectory, legacySynthesisCacheDirectory].reduce(0) { sum, dir in
+            guard let items = try? FileManager.default.contentsOfDirectory(
+                at: dir, includingPropertiesForKeys: [.fileSizeKey]
+            ) else { return sum }
+            return sum + items.reduce(0) { inner, item in
+                inner + Int64((try? item.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+            }
         }
     }
 
-    nonisolated static func clearSynthesisCache() {
-        try? FileManager.default.removeItem(at: synthesisCacheDirectory)
+    nonisolated static func clearSynthesisCache(excluding protectedURLs: Set<URL> = []) {
+        clearSynthesisCache(
+            in: [synthesisCacheDirectory, legacySynthesisCacheDirectory],
+            excluding: protectedURLs)
     }
 
-    nonisolated private static func pruneSynthesisCacheIfNeeded() {
-        let dir = synthesisCacheDirectory
+    /// Clears cache directories except protected files and their
+    /// timings sidecars (deleting the sidecar of a kept WAV silently
+    /// dropped its paragraph timings). Protected files are the ones
+    /// currently playing / being generated / referenced by a view;
+    /// everything else goes, so Clear Cache still reclaims space
+    /// while audio is playing instead of skipping the whole cache.
+    nonisolated static func clearSynthesisCache(
+        in directories: [URL],
+        excluding protectedURLs: Set<URL> = []
+    ) {
+        var protectedPaths = Set(protectedURLs.map { $0.standardizedFileURL.path })
+        for url in protectedURLs where url.pathExtension.lowercased() == "wav" {
+            protectedPaths.insert(timingsCacheURL(for: url).standardizedFileURL.path)
+        }
+        for dir in directories {
+            if protectedPaths.isEmpty {
+                try? FileManager.default.removeItem(at: dir)
+                continue
+            }
+            guard let items = try? FileManager.default.contentsOfDirectory(
+                at: dir, includingPropertiesForKeys: nil
+            ) else { continue }
+            for item in items where !protectedPaths.contains(item.standardizedFileURL.path) {
+                try? FileManager.default.removeItem(at: item)
+            }
+        }
+    }
+
+    /// LRU eviction to `maxCacheBytes`: least-recently-used first
+    /// (cache hits touch modification date, so a chapter replayed
+    /// daily is not evicted for being old), timings sidecars removed
+    /// with their WAV, protected/active files never evicted, and the
+    /// newest entry is kept even if it alone exceeds the cap (a single
+    /// long chapter must not evict itself the moment it is saved).
+    nonisolated static func pruneSynthesisCache(
+        in directory: URL,
+        maxBytes: Int64,
+        excluding protectedURLs: Set<URL> = []
+    ) {
         guard let items = try? FileManager.default.contentsOfDirectory(
-            at: dir, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey]
+            at: directory, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey]
         ) else { return }
-        var entries: [(url: URL, size: Int64, date: Date)] = items.map { url in
-            let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-            return (url, Int64(vals?.fileSize ?? 0), vals?.contentModificationDate ?? .distantPast)
+        var entries: [(url: URL, size: Int64, date: Date)] = items
+            .filter { $0.pathExtension.lowercased() == "wav" }
+            .map { url in
+                let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+                let timingsSize = fileSize(at: timingsCacheURL(for: url))
+                return (url, Int64(vals?.fileSize ?? 0) + timingsSize,
+                        vals?.contentModificationDate ?? .distantPast)
+            }
+        // Orphan timings sidecars (WAV evicted/cleared by another
+        // path) are dead weight and must not outlive their audio;
+        // a later same-key render would otherwise inherit timings
+        // that do not describe it.
+        let wavPaths = Set(entries.map { $0.url.standardizedFileURL.path })
+        for item in items where item.lastPathComponent.hasSuffix(".timings.json") {
+            let wavPath = item.deletingPathExtension().deletingPathExtension()
+                .appendingPathExtension("wav").standardizedFileURL.path
+            if !wavPaths.contains(wavPath) {
+                try? FileManager.default.removeItem(at: item)
+            }
         }
         var total = entries.reduce(0) { $0 + $1.size }
-        guard total > maxCacheBytes else { return }
+        guard total > maxBytes else { return }
         entries.sort { $0.date < $1.date }
+        let protectedPaths = Set(protectedURLs.map { $0.standardizedFileURL.path })
+        let newestPath = entries.last?.url.standardizedFileURL.path
         for entry in entries {
-            guard total > maxCacheBytes else { break }
+            guard total > maxBytes else { break }
+            let path = entry.url.standardizedFileURL.path
+            guard !protectedPaths.contains(path), path != newestPath else { continue }
             try? FileManager.default.removeItem(at: entry.url)
+            try? FileManager.default.removeItem(at: timingsCacheURL(for: entry.url))
             total -= entry.size
         }
+    }
+
+    nonisolated private static func pruneSynthesisCacheIfNeeded(excluding protectedURLs: Set<URL> = []) {
+        pruneSynthesisCache(
+            in: synthesisCacheDirectory, maxBytes: maxCacheBytes,
+            excluding: protectedURLs)
+    }
+
+    /// Returns true when a valid cached WAV exists at `cacheURL`,
+    /// adopting a legacy Caches entry of the same name into the
+    /// durable directory first. Corrupt entries are removed so the
+    /// caller regenerates instead of replaying truncation. Hits touch
+    /// the file so LRU eviction is by last use, not creation.
+    nonisolated static func adoptAndValidateCachedWAV(at cacheURL: URL) -> Bool {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: cacheURL.path) {
+            let legacy = legacySynthesisCacheDirectory
+                .appendingPathComponent(cacheURL.lastPathComponent)
+            if fm.fileExists(atPath: legacy.path), isValidCachedWAV(at: legacy) {
+                try? fm.createDirectory(
+                    at: cacheURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true)
+                if (try? fm.moveItem(at: legacy, to: cacheURL)) == nil {
+                    try? fm.copyItem(at: legacy, to: cacheURL)
+                }
+                let legacyTimings = timingsCacheURL(for: legacy)
+                if fm.fileExists(atPath: legacyTimings.path) {
+                    try? fm.moveItem(at: legacyTimings, to: timingsCacheURL(for: cacheURL))
+                }
+            }
+        }
+        guard fm.fileExists(atPath: cacheURL.path) else { return false }
+        guard isValidCachedWAV(at: cacheURL) else {
+            try? fm.removeItem(at: cacheURL)
+            try? fm.removeItem(at: timingsCacheURL(for: cacheURL))
+            return false
+        }
+        try? fm.setAttributes(
+            [.modificationDate: Date()], ofItemAtPath: cacheURL.path)
+        return true
+    }
+
+    /// Atomically saves a generated WAV into the durable cache and
+    /// prunes to the storage bound. Returns false on any failure so
+    /// callers can keep their checkpoint/temp copy instead of
+    /// discarding the only remaining audio (the old best-effort
+    /// population silently swallowed failures and then deleted the
+    /// checkpoint, so a later save failure lost the whole chapter).
+    @discardableResult
+    nonisolated static func storeInSynthesisCache(
+        fileAt sourceURL: URL,
+        cacheURL: URL,
+        timings: [ParagraphTiming] = [],
+        excluding protectedURLs: Set<URL> = []
+    ) -> Bool {
+        let fm = FileManager.default
+        guard isValidCachedWAV(at: sourceURL) else { return false }
+        if sourceURL.standardizedFileURL.path == cacheURL.standardizedFileURL.path {
+            return true
+        }
+        let dir = cacheURL.deletingLastPathComponent()
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            AppDirectories.excludeFromBackup(dir)
+            let stagingURL = dir.appendingPathComponent(".\(UUID().uuidString).tmp")
+            defer { try? fm.removeItem(at: stagingURL) }
+            try fm.copyItem(at: sourceURL, to: stagingURL)
+            guard isValidCachedWAV(at: stagingURL) else { return false }
+            if fm.fileExists(atPath: cacheURL.path) {
+                _ = try fm.replaceItemAt(cacheURL, withItemAt: stagingURL)
+            } else {
+                try fm.moveItem(at: stagingURL, to: cacheURL)
+            }
+            if !timings.isEmpty {
+                saveTimings(timings, to: timingsCacheURL(for: cacheURL))
+            } else {
+                // A re-render under the same key with no timings
+                // (single paragraph) must not keep a stale sidecar
+                // describing a different render.
+                try? fm.removeItem(at: timingsCacheURL(for: cacheURL))
+            }
+            pruneSynthesisCacheIfNeeded(
+                excluding: protectedURLs.union([cacheURL]))
+            return fm.fileExists(atPath: cacheURL.path)
+        } catch {
+            return false
+        }
+    }
+
+    /// Data variant for short synthesis / previews, which previously
+    /// returned in-memory WAV data that was discarded after playback
+    /// and regenerated on every tap.
+    @discardableResult
+    nonisolated static func storeInSynthesisCache(
+        wavData: Data,
+        cacheURL: URL,
+        excluding protectedURLs: Set<URL> = []
+    ) -> Bool {
+        let fm = FileManager.default
+        let dir = cacheURL.deletingLastPathComponent()
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            AppDirectories.excludeFromBackup(dir)
+            let stagingURL = dir.appendingPathComponent(".\(UUID().uuidString).tmp")
+            defer { try? fm.removeItem(at: stagingURL) }
+            try wavData.write(to: stagingURL, options: .atomic)
+            guard isValidCachedWAV(at: stagingURL) else { return false }
+            if fm.fileExists(atPath: cacheURL.path) {
+                _ = try fm.replaceItemAt(cacheURL, withItemAt: stagingURL)
+            } else {
+                try fm.moveItem(at: stagingURL, to: cacheURL)
+            }
+            try? fm.removeItem(at: timingsCacheURL(for: cacheURL))
+            pruneSynthesisCacheIfNeeded(
+                excluding: protectedURLs.union([cacheURL]))
+            return fm.fileExists(atPath: cacheURL.path)
+        } catch {
+            return false
+        }
+    }
+
+    /// Cache URL for assembled renders whose identity is more than
+    /// (text, one voice) — controlled/dialogue output and mixed-voice
+    /// chapters. Callers supply complete key material (see
+    /// `voiceFingerprintKey`); the file lives in the same durable,
+    /// bounded cache as every other generated WAV.
+    nonisolated static func synthesisCacheURL(forKeyMaterial material: String) -> URL {
+        let digest = SHA256.hash(data: Data(material.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        let dir = synthesisCacheDirectory
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        AppDirectories.excludeFromBackup(dir)
+        return dir.appendingPathComponent("\(hex).wav")
+    }
+
+    /// Model/runtime identity baked into cache + checkpoint fingerprints.
+    static let modelVersionTag = "pocket-tts-fluid-0.18.8-v2"
+
+    /// Complete voice identity for cache keys: preset id, or for
+    /// cloned/designed voices the profile id, clone cache version,
+    /// designed recipe, and bounded content hashes of the voice-data
+    /// and reference files (same-size/same-mtime sample replacement
+    /// must not serve stale cached audio). A designed recipe is
+    /// included even if the profile also carries a preset id.
+    nonisolated static func voiceFingerprintKey(for voice: VoiceProfile) -> String {
+        if voice.isCloned || voice.designedRecipe != nil {
+            let parts = [voice.voiceDataFilename, voice.referenceFilename].compactMap { name -> String? in
+                guard let name, !name.isEmpty else { return nil }
+                let fileURL = AppDirectories.voices.appendingPathComponent(name)
+                let vals = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+                let size = vals?.fileSize ?? 0
+                if size > 0, size <= 8_000_000,
+                   let data = try? Data(contentsOf: fileURL) {
+                    let digest = SHA256.hash(data: data)
+                    let hex = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+                    return "\(name):\(size):\(hex)"
+                }
+                let mtime = Int(vals?.contentModificationDate?.timeIntervalSince1970 ?? 0)
+                return "\(name):\(size):\(mtime)"
+            }
+            return "\(voice.id.uuidString)|\(cloneCacheVersion)|\(voice.designedRecipe?.cacheKey ?? "")|\(parts.joined(separator: ","))"
+        }
+        return voice.presetID ?? voice.id.uuidString
+    }
+
+    /// Tag for user edits that change spoken output without changing
+    /// the input text or voice: pronunciation dictionary and voice
+    /// tunings. Empty when neither file exists, preserving legacy
+    /// cache keys for users who never edited them.
+    nonisolated static func spokenTextSettingsTag() -> String {
+        func tag(_ url: URL) -> String? {
+            guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
+            if data.count <= 4_000_000 {
+                let digest = SHA256.hash(data: data)
+                return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+            }
+            let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            return "\(vals?.fileSize ?? 0):\(Int(vals?.contentModificationDate?.timeIntervalSince1970 ?? 0))"
+        }
+        var parts: [String] = []
+        if let pron = tag(AppDirectories.documents.appendingPathComponent("pronunciations.json")) {
+            parts.append("pron=\(pron)")
+        }
+        if let tunings = tag(AppDirectories.voices.appendingPathComponent("voice_tunings.json")) {
+            parts.append("tunings=\(tunings)")
+        }
+        return parts.isEmpty ? "" : "|" + parts.joined(separator: "|")
     }
 
     nonisolated static func synthesisCacheURL(
@@ -593,26 +1084,22 @@ final class TTSEngine {
         precision: ModelPrecision,
         expressiveness: Expressiveness,
         normalized: Bool,
-        language: SpeechLanguage = .english
+        language: SpeechLanguage = .english,
+        compatibilityComputeUnits: Bool = false
     ) -> URL {
         let temperature = effectiveTemperature(for: expressiveness, language: language, isCloned: voice.isCloned)
         let tempTag = String(format: "%.2f", temperature)
-        let voiceKey: String
-        if voice.isCloned {
-            let parts = [voice.voiceDataFilename, voice.referenceFilename].compactMap { name -> String? in
-                guard let name, !name.isEmpty else { return nil }
-                let fileURL = AppDirectories.voices.appendingPathComponent(name)
-                let vals = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-                let size = vals?.fileSize ?? 0
-                let mtime = Int(vals?.contentModificationDate?.timeIntervalSince1970 ?? 0)
-                return "\(name):\(size):\(mtime)"
-            }
-            voiceKey = "\(voice.id.uuidString)|\(cloneCacheVersion)|\(voice.designedRecipe?.cacheKey ?? "")|\(parts.joined(separator: ","))"
-        } else {
-            voiceKey = voice.presetID ?? voice.id.uuidString
-        }
+        let voiceKey = voiceFingerprintKey(for: voice)
         let langPrefix = language == .english ? "" : "\(language.rawValue)|"
-        let digest = SHA256.hash(data: Data("\(langPrefix)\(precision.rawValue)|\(expressiveness.rawValue)|t\(tempTag)|\(normalized ? "n1" : "n0")|\(voiceKey)|\(text)".utf8))
+        let prosody = ReaderProsodySettings.preferred
+        // Pronunciation dictionary + voice tunings change the spoken
+        // text/voice but were missing from the cache key (they were
+        // only in the checkpoint fingerprint), so a cache hit could
+        // replay audio generated before the user's edit. Included
+        // only when the files exist and are non-empty, so users who
+        // never edited them keep their existing cache entries.
+        let pronTag = Self.spokenTextSettingsTag()
+        let digest = SHA256.hash(data: Data("\(modelVersionTag)|\(langPrefix)\(precision.rawValue)|compat=\(compatibilityComputeUnits)|pause=\(prosody.paragraphGapSeconds)|\(expressiveness.rawValue)|t\(tempTag)|\(normalized ? "n1" : "n0")\(pronTag)|\(voiceKey)|\(text)".utf8))
         let hex = digest.map { String(format: "%02x", $0) }.joined()
         let dir = synthesisCacheDirectory
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -627,32 +1114,48 @@ final class TTSEngine {
         guard totalSize > 44,
               let handle = try? FileHandle(forReadingFrom: url) else { return false }
         defer { try? handle.close() }
-        guard let header = try? handle.read(upToCount: 4096), header.count >= 44 else { return false }
+        guard let header = try? handle.read(upToCount: 12), header.count == 12 else {
+            return false
+        }
         let bytes = [UInt8](header)
         guard bytes[0] == 0x52, bytes[1] == 0x49, bytes[2] == 0x46, bytes[3] == 0x46, // "RIFF"
               bytes[8] == 0x57, bytes[9] == 0x41, bytes[10] == 0x56, bytes[11] == 0x45 // "WAVE"
         else { return false }
-        func readUInt32LE(at offset: Int) -> UInt32 {
-            UInt32(bytes[offset])
-                | (UInt32(bytes[offset + 1]) << 8)
-                | (UInt32(bytes[offset + 2]) << 16)
-                | (UInt32(bytes[offset + 3]) << 24)
+        func readUInt32LE(_ chunk: [UInt8], at offset: Int) -> UInt32 {
+            UInt32(chunk[offset])
+                | (UInt32(chunk[offset + 1]) << 8)
+                | (UInt32(chunk[offset + 2]) << 16)
+                | (UInt32(chunk[offset + 3]) << 24)
         }
-        let riffSize = Int64(readUInt32LE(at: 4))
+        let riffSize = Int64(readUInt32LE(bytes, at: 4))
         if riffSize > 0 && totalSize < riffSize + 8 {
             return false
         }
-        var offset = 12
-        while offset + 8 <= bytes.count {
-            let isData = bytes[offset] == 0x64 && bytes[offset + 1] == 0x61
-                && bytes[offset + 2] == 0x74 && bytes[offset + 3] == 0x61
-            let chunkSize = Int64(readUInt32LE(at: offset + 4))
-            if isData {
-                return chunkSize > 0 && totalSize >= Int64(offset + 8) + chunkSize
+        // Walk chunk headers by seeking, not by scanning a fixed
+        // header window: a disclosure LIST chunk (or any metadata)
+        // larger than the window pushed `data` past it and valid
+        // saved audio was rejected and deleted from the cache.
+        var offset: Int64 = 12
+        var iterations = 0
+        while offset + 8 <= totalSize, iterations < 1024 {
+            iterations += 1
+            do {
+                try handle.seek(toOffset: UInt64(offset))
+            } catch {
+                return false
             }
-            let step = Int64(offset) + 8 + chunkSize + (chunkSize & 1)
-            if step <= Int64(offset) || step > Int64(Int.max) { return false }
-            offset = Int(step)
+            guard let chunkHeader = try? handle.read(upToCount: 8),
+                  chunkHeader.count == 8 else { return false }
+            let chunkBytes = [UInt8](chunkHeader)
+            let chunkSize = Int64(readUInt32LE(chunkBytes, at: 4))
+            let isData = chunkBytes[0] == 0x64 && chunkBytes[1] == 0x61
+                && chunkBytes[2] == 0x74 && chunkBytes[3] == 0x61
+            if isData {
+                return chunkSize > 0 && totalSize >= offset + 8 + chunkSize
+            }
+            let step = offset + 8 + chunkSize + (chunkSize & 1)
+            guard step > offset, step <= totalSize else { return false }
+            offset = step
         }
         return false
     }
@@ -734,6 +1237,21 @@ final class TTSEngine {
         _ operation: @escaping () async throws -> T
     ) async throws -> T {
         try Task.checkCancellation()
+        // Wait out a model switch that has drained inference and is
+        // swapping managers, instead of starting on the old manager.
+        var switchWaitSeconds = 0.0
+        while isSwitchingModel, prepareTask == nil {
+            if switchWaitSeconds >= 30 {
+                throw EngineError.timedOut(
+                    "The speech model is still switching. Wait a moment and try again."
+                )
+            }
+            try await Task.sleep(nanoseconds: 100_000_000)
+            try Task.checkCancellation()
+            switchWaitSeconds += 0.1
+        }
+        activeOperations += 1
+        defer { activeOperations = max(0, activeOperations - 1) }
         if !isBackgroundJob {
             activeForegroundWaiters += 1
             cancelAllBackgroundJobs()
@@ -775,7 +1293,28 @@ final class TTSEngine {
         }
     }
 
+    /// Never submit GPU-eligible inference while inactive/backgrounded
+    /// unless the resident manager is the CPU-only background one.
+    /// Checked at every inference entry because a job that started in
+    /// the foreground crosses the boundary mid-flight (per-paragraph
+    /// in synthesizeLong via synthesizeParagraphSamples).
+    func ensureInferenceAllowed() throws {
+        #if canImport(UIKit)
+        let appIsActive = UIApplication.shared.applicationState == .active
+        #else
+        let appIsActive = true
+        #endif
+        guard BackgroundSynthesisPolicy.canSubmitInference(
+            appIsActive: appIsActive,
+            isBackgroundCPUMode: isBackgroundCPUMode
+        ) else {
+            throw EngineError.backgroundPaused(
+                BackgroundSynthesisPolicy.pausedMessage)
+        }
+    }
+
     private func requireManager() async throws -> PocketTtsManager {
+        try ensureInferenceAllowed()
         if let manager, isReady { return manager }
         await prepare()
         guard let manager, isReady else {
@@ -795,6 +1334,37 @@ final class TTSEngine {
         voicesDir: URL = AppDirectories.voices
     ) -> URL {
         voicesDir.appendingPathComponent("\(voiceID.uuidString)-voice-\(language.rawValue)-\(cloneCacheVersion).bin")
+    }
+
+    /// Versioned voice-data cache keyed by the actual sample/recipe, not
+    /// only voice ID: in-place reference replacement, restore/sync, or a
+    /// recipe change under the same ID must not serve stale conditioning.
+    nonisolated static func cachedVoiceDataURL(
+        for voice: VoiceProfile,
+        language: SpeechLanguage,
+        voicesDir: URL = AppDirectories.voices
+    ) -> URL {
+        var parts = [voice.id.uuidString, language.rawValue, cloneCacheVersion]
+        if let recipe = voice.designedRecipe {
+            parts.append(recipe.cacheKey)
+        }
+        for name in [voice.referenceFilename, voice.voiceDataFilename].compactMap({ $0 }) {
+            let fileURL = voicesDir.appendingPathComponent(name)
+            let vals = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let size = vals?.fileSize ?? 0
+            if size > 0, size <= 8_000_000, let data = try? Data(contentsOf: fileURL) {
+                let digest = SHA256.hash(data: data)
+                parts.append(digest.prefix(8).map { String(format: "%02x", $0) }.joined())
+            } else {
+                let mtime = Int(vals?.contentModificationDate?.timeIntervalSince1970 ?? 0)
+                parts.append("\(name):\(size):\(mtime)")
+            }
+        }
+        let digest = SHA256.hash(data: Data(parts.joined(separator: "|").utf8))
+        let hex = digest.prefix(12).map { String(format: "%02x", $0) }.joined()
+        return voicesDir.appendingPathComponent(
+            "\(voice.id.uuidString)-voice-\(language.rawValue)-\(cloneCacheVersion)-\(hex).bin"
+        )
     }
 
     nonisolated static func isValidClonedVoiceData(_ voiceData: PocketTtsVoiceData) -> Bool {
@@ -820,7 +1390,7 @@ final class TTSEngine {
     }
 
     private func resolveClonedVoiceData(for voice: VoiceProfile, using manager: PocketTtsManager) async throws -> PocketTtsVoiceData {
-        let versionedURL = Self.cachedVoiceDataURL(for: voice.id, language: language)
+        let versionedURL = Self.cachedVoiceDataURL(for: voice, language: language)
         if FileManager.default.fileExists(atPath: versionedURL.path) {
             if let loaded = try? await Task.detached(priority: .userInitiated, operation: {
                 try manager.loadClonedVoice(from: versionedURL)
@@ -843,7 +1413,16 @@ final class TTSEngine {
                         durationSeconds: 10
                     )
                 }.value
-                let fresh = try await manager.cloneVoice(from: tempURL)
+                // Same watchdog + poison tracking as the direct clone
+                // path: a hung Mimi encode inside the gate must not wedge
+                // all later synthesis.
+                try ensureInferenceAllowed()
+                let fresh = try await runInferenceWithTimeout(
+                    seconds: 60,
+                    timeoutMessage: "Voice encoding stopped responding after 60s. Try a shorter, clearer 5–10 second sample."
+                ) {
+                    try await manager.cloneVoice(from: tempURL)
+                }
                 guard Self.isValidClonedVoiceData(fresh) else {
                     throw EngineError.cloneFailed("Voice encoding produced invalid audio data. Try recording or uploading a clearer 5–10 second sample.")
                 }
@@ -887,6 +1466,41 @@ final class TTSEngine {
         return (GenerationStorage.textHash(trimmed), count)
     }
 
+    /// Full generation fingerprint for checkpoint identity: voice sample
+    /// content/recipe, precision, language, expressiveness, prosody,
+    /// pronunciation files, compatibility mode, and model version.
+    /// Resume under any different value invalidates the checkpoint
+    /// instead of stitching (and caching) wrong-voice/settings audio.
+    func generationFingerprint(
+        voice: VoiceProfile,
+        expressiveness: Expressiveness
+    ) -> String {
+        let cacheKey = Self.synthesisCacheURL(
+            text: "",
+            voice: voice,
+            precision: precision,
+            expressiveness: expressiveness,
+            normalized: true,
+            language: language,
+            compatibilityComputeUnits: useCompatibilityComputeUnits
+        ).lastPathComponent
+        func fileTag(_ url: URL) -> String {
+            guard let data = try? Data(contentsOf: url), data.count <= 4_000_000 else {
+                let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+                return "\(vals?.fileSize ?? 0):\(Int(vals?.contentModificationDate?.timeIntervalSince1970 ?? 0))"
+            }
+            let digest = SHA256.hash(data: data)
+            return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+        }
+        let pronunciationTag = fileTag(
+            AppDirectories.documents.appendingPathComponent("pronunciations.json"))
+        let tuningsTag = fileTag(
+            AppDirectories.voices.appendingPathComponent("voice_tunings.json"))
+        return GenerationStorage.textHash(
+            "\(cacheKey)|pron=\(pronunciationTag)|tunings=\(tuningsTag)"
+        )
+    }
+
     nonisolated static func isSpeakableParagraph(_ text: String) -> Bool {
         text.unicodeScalars.contains { CharacterSet.alphanumerics.contains($0) }
     }
@@ -909,30 +1523,61 @@ final class TTSEngine {
         return base
     }
 
-    /// Synthesizes short speech (e.g. voice previews) and returns WAV data (24 kHz mono).
+    /// Synthesizes short speech (voice previews, live-reader
+    /// sentences, pronunciation audition) and returns WAV data
+    /// (24 kHz mono). Read-through/write-through the durable
+    /// synthesis cache: previews are generated audio too, so they
+    /// are saved under the same fingerprint (prepared text, voice
+    /// incl. designed recipe/clone content, precision, language,
+    /// expressiveness, compatibility units, pronunciation/tunings)
+    /// and replay instantly — including with the model unloaded —
+    /// instead of regenerating on every tap. The short-render key
+    /// is namespaced apart from `synthesizeLong`, whose paragraph
+    /// pauses/fades make its WAV a different render of the same text.
     func synthesize(
         text: String,
         voice: VoiceProfile,
         normalizeText: Bool = true,
         expressivenessOverride: Expressiveness? = nil
     ) async throws -> Data {
-        try await withInferenceGate {
+        let trimmed = prepareSpokenText(text, normalize: normalizeText, voice: voice)
+        guard !trimmed.isEmpty else { throw EngineError.emptyText }
+        let baseCacheURL = Self.synthesisCacheURL(
+            text: trimmed,
+            voice: voice,
+            precision: precision,
+            expressiveness: expressivenessOverride ?? expressiveness,
+            normalized: normalizeText,
+            language: language,
+            compatibilityComputeUnits: useCompatibilityComputeUnits
+        )
+        let cacheURL = Self.synthesisCacheURL(
+            forKeyMaterial: "short-v1|\(baseCacheURL.lastPathComponent)")
+        if Self.adoptAndValidateCachedWAV(at: cacheURL),
+           let cached = try? Data(contentsOf: cacheURL), !cached.isEmpty {
+            return cached
+        }
+        let wav = try await withInferenceGate {
             try await self.synthesizeLocked(
-                text: text,
+                preparedText: trimmed,
                 voice: voice,
-                normalizeText: normalizeText,
                 expressivenessOverride: expressivenessOverride
             )
         }
+        // Disclosure (cloned voices) is already embedded by
+        // synthesizeLocked, so the cached copy carries provenance.
+        if !Self.storeInSynthesisCache(
+            wavData: wav, cacheURL: cacheURL, excluding: activeTempURLs) {
+            Self.logError("Could not save generated audio to the durable cache; it will regenerate next time.")
+        }
+        return wav
     }
 
     private func synthesizeLocked(
-        text: String,
+        preparedText trimmed: String,
         voice: VoiceProfile,
-        normalizeText: Bool = true,
         expressivenessOverride: Expressiveness? = nil
     ) async throws -> Data {
-        let trimmed = prepareSpokenText(text, normalize: normalizeText, voice: voice)
         guard !trimmed.isEmpty else { throw EngineError.emptyText }
         let manager = try await requireManager()
         try Task.checkCancellation()
@@ -950,6 +1595,9 @@ final class TTSEngine {
         switch voice.kind {
         case .preset:
             let presetID = voice.presetID ?? PresetVoices.defaultVoice.presetID ?? "alba"
+            // Recheck at submission: requireManager may have awaited
+            // a prepare that crossed into inactive/background.
+            try ensureInferenceAllowed()
             return try await runInferenceWithTimeout(
                 seconds: timeoutSeconds,
                 timeoutMessage: "Speech synthesis stopped responding after \(Int(timeoutSeconds))s. Try again or enable Compatibility mode in Settings."
@@ -958,12 +1606,16 @@ final class TTSEngine {
             }
         case .cloned:
             let voiceData = try await resolveClonedVoiceData(for: voice, using: manager)
-            return try await runInferenceWithTimeout(
+            try ensureInferenceAllowed()
+            let wav = try await runInferenceWithTimeout(
                 seconds: timeoutSeconds,
                 timeoutMessage: "Speech synthesis stopped responding after \(Int(timeoutSeconds))s. Try again or enable Compatibility mode in Settings."
             ) {
                 try await manager.synthesize(text: trimmed, voiceData: voiceData, temperature: temperature)
             }
+            // Disclosure at the source: every downstream save/share/
+            // fallback path inherits provenance.
+            return CloneSafety.addingDisclosure(to: wav, voiceName: voice.name)
         }
     }
 
@@ -974,8 +1626,9 @@ final class TTSEngine {
         onDetailedProgress: ((GenerationProgress) -> Void)?,
         onParagraphTimings: (([ParagraphTiming]) -> Void)?
     ) -> (url: URL, fromCache: Bool)? {
-        guard FileManager.default.fileExists(atPath: cacheURL.path) else { return nil }
-        if Self.isValidCachedWAV(at: cacheURL) {
+        // Adopts legacy Caches entries into the durable directory,
+        // removes corrupt entries, and touches LRU recency on hit.
+        if Self.adoptAndValidateCachedWAV(at: cacheURL) {
             if let cachedTimings = Self.loadTimings(from: Self.timingsCacheURL(for: cacheURL)) {
                 onParagraphTimings?(cachedTimings)
             }
@@ -985,7 +1638,11 @@ final class TTSEngine {
                 generatedAudioSeconds: 0, estimatedTotalAudioSeconds: 0,
                 elapsedSeconds: 0, etaSeconds: 0, speedRTFx: nil
             ))
-            GenerationCheckpointStore().remove(identity: checkpointID)
+            // Do not delete the checkpoint on a cache hit: a concurrent
+            // run may be mid-generation under the same identity. Stale
+            // checkpoints are fingerprint-invalidated on prepare and
+            // pruned by age.
+            _ = checkpointID
             return (cacheURL, true)
         } else {
             try? FileManager.default.removeItem(at: cacheURL)
@@ -1023,7 +1680,8 @@ final class TTSEngine {
             precision: precision,
             expressiveness: expressivenessOverride ?? expressiveness,
             normalized: normalizeText,
-            language: language
+            language: language,
+            compatibilityComputeUnits: useCompatibilityComputeUnits
         )
         let resolvedCheckpointID = checkpointID
             ?? GenerationStorage.checkpointIdentity(clipID: nil, chapterIndex: nil, text: trimmed)
@@ -1074,7 +1732,8 @@ final class TTSEngine {
             precision: requestedPrecision,
             expressiveness: requestedExpressiveness,
             normalized: normalizeText,
-            language: requestedLanguage
+            language: requestedLanguage,
+            compatibilityComputeUnits: useCompatibilityComputeUnits
         )
         let splitParagraphs = SpeechTextNormalizer.paragraphs(from: trimmed)
         let paragraphs = splitParagraphs.isEmpty ? [trimmed] : splitParagraphs
@@ -1102,7 +1761,8 @@ final class TTSEngine {
             precision: activePrecision,
             expressiveness: activeExpressiveness,
             normalized: normalizeText,
-            language: activeLanguage
+            language: activeLanguage,
+            compatibilityComputeUnits: useCompatibilityComputeUnits
         )
         if let hit = cachedResultIfValid(
             cacheURL: cacheURL,
@@ -1138,11 +1798,14 @@ final class TTSEngine {
         let estimatedTotalAudio = max(1.0, Double(trimmed.count) / baseCPS + Double(max(0, paragraphs.count - 1)) * 0.32)
         let chunkTotal = max(1, paragraphs.count)
 
+        let fingerprint = generationFingerprint(
+            voice: initialVoice, expressiveness: activeExpressiveness)
         let manifest = try await Task.detached(priority: .userInitiated) {
             try checkpointStore.prepare(
                 identity: resolvedCheckpointID,
                 textHash: textHash,
-                chunkTotal: chunkTotal
+                chunkTotal: chunkTotal,
+                fingerprint: fingerprint
             )
         }.value
         var completedRecords = Dictionary(uniqueKeysWithValues: manifest.chunks.map { ($0.index, $0) })
@@ -1161,6 +1824,7 @@ final class TTSEngine {
 
         let startedAt = Date()
         var newlySynthesizedAudioSeconds: Double = 0
+        var newlySynthesizedChars = 0
         var activeInferenceElapsedSeconds: Double = 0
         var lastProgressEmit = Date.distantPast
         var peak: Float = 0
@@ -1196,16 +1860,23 @@ final class TTSEngine {
             }
         }
 
-        func appendSamples(_ samples: [Float]) throws {
+        func appendSamples(_ samples: [Float]) async throws {
             guard !samples.isEmpty else { return }
-            for sample in samples where sample.isFinite {
-                let mag = abs(sample)
-                if mag > peak { peak = mag }
-            }
+            // Peak scan + file write off the main actor; only the
+            // bookkeeping and frame emission stay here.
+            let localPeak = try await Task.detached(priority: .userInitiated) {
+                var localPeak: Float = 0
+                for sample in samples where sample.isFinite {
+                    let mag = abs(sample)
+                    if mag > localPeak { localPeak = mag }
+                }
+                try samples.withUnsafeBufferPointer { (buffer: UnsafeBufferPointer<Float>) in
+                    try rawHandle.write(contentsOf: Data(buffer: buffer))
+                }
+                return localPeak
+            }.value
+            if localPeak > peak { peak = localPeak }
             sampleCount += samples.count
-            try samples.withUnsafeBufferPointer { (buffer: UnsafeBufferPointer<Float>) in
-                try rawHandle.write(contentsOf: Data(buffer: buffer))
-            }
             if streamEnabled {
                 Self.emitFrames(samples, onFrame: onFrame)
             }
@@ -1231,10 +1902,10 @@ final class TTSEngine {
                     throw EngineError.generationFailed("A saved generation chunk could not be read. Retry to rebuild from the last intact paragraph.")
                 }
                 if index > 0 {
-                    try appendSamples(silenceSamples)
+                    try await appendSamples(silenceSamples)
                 }
                 let start = sampleCount
-                try appendSamples(samples)
+                try await appendSamples(samples)
                 paragraphSampleBounds.append((index: index, startSample: start, endSample: sampleCount))
                 emitProgress(done: index + 1, force: true)
             }
@@ -1244,6 +1915,12 @@ final class TTSEngine {
         defer { GenerationGuard.shared.releaseKeepAwake(reason: "tts-long") }
 
         var mixedVoice = manifest.mixedVoice
+        // Ordered per-paragraph voice identity, including resumed
+        // chunks, so a mixed-voice render is cached under a key that
+        // describes the audio actually produced (see final cache save).
+        var paragraphVoiceKeys: [Int: String] = Dictionary(
+            uniqueKeysWithValues: manifest.chunks.map { ($0.index, $0.voiceKey) })
+        var clonedVoiceNameUsed: String? = initialVoice.isCloned ? initialVoice.name : nil
         var clonedVoiceCache: [UUID: PocketTtsVoiceData] = [:]
         for index in resumeIndex..<paragraphs.count {
             try Task.checkCancellation()
@@ -1264,9 +1941,13 @@ final class TTSEngine {
                 }
             }
             let paragraphVoice = voiceProvider?() ?? voice
+            if paragraphVoice.isCloned {
+                clonedVoiceNameUsed = paragraphVoice.name
+            }
             if GenerationStorage.voiceKey(for: paragraphVoice) != GenerationStorage.voiceKey(for: initialVoice) {
                 mixedVoice = true
             }
+            paragraphVoiceKeys[index] = Self.voiceFingerprintKey(for: paragraphVoice)
             let paragraphTemp = Self.effectiveTemperature(
                 for: activeExpressiveness,
                 language: activeLanguage,
@@ -1285,7 +1966,7 @@ final class TTSEngine {
                 paragraphClonedData = nil
             }
             if index > 0 {
-                try appendSamples(silenceSamples)
+                try await appendSamples(silenceSamples)
             }
             let start = sampleCount
             let estimatedParagraphAudio = max(1.0, Double(paragraphs[index].count) / baseCPS)
@@ -1335,6 +2016,7 @@ final class TTSEngine {
             try Task.checkCancellation()
             guard !paragraphSamples.isEmpty else { throw EngineError.emptyAudio }
             newlySynthesizedAudioSeconds += Double(paragraphSamples.count) / Double(sampleRate)
+            newlySynthesizedChars += paragraphs[index].count
             let paragraphPeak = GenerationAudioIO.peak(of: paragraphSamples)
             let voiceKey = GenerationStorage.voiceKey(for: paragraphVoice)
             let record = try await Task.detached(priority: .userInitiated) {
@@ -1345,11 +2027,12 @@ final class TTSEngine {
                     peak: paragraphPeak,
                     voiceKey: voiceKey,
                     textHash: textHash,
-                    chunkTotal: chunkTotal
+                    chunkTotal: chunkTotal,
+                    fingerprint: fingerprint
                 )
             }.value
             completedRecords[index] = record
-            try appendSamples(paragraphSamples)
+            try await appendSamples(paragraphSamples)
             paragraphSampleBounds.append((index: index, startSample: start, endSample: sampleCount))
             emitProgress(done: index + 1, force: true)
         }
@@ -1382,7 +2065,9 @@ final class TTSEngine {
             : (totalAudio / totalElapsed)
         if newlySynthesizedAudioSeconds > 0 && activeInferenceElapsedSeconds >= 0.05 {
             Self.recordCalibration(
-                charCount: trimmed.count,
+                // Only newly synthesised chars: whole-text chars against
+                // resumed-run audio skewed chars/sec calibration.
+                charCount: newlySynthesizedChars,
                 audioSeconds: newlySynthesizedAudioSeconds,
                 elapsedSeconds: activeInferenceElapsedSeconds,
                 precision: activePrecision
@@ -1399,7 +2084,32 @@ final class TTSEngine {
         let finalPeak = peak
         let finalSampleCount = sampleCount
         let timingsToCache = recordedTimings
-        let shouldCache = !mixedVoice && (voiceProvider == nil || GenerationStorage.voiceKey(for: voiceProvider?() ?? voice) == GenerationStorage.voiceKey(for: initialVoice))
+        // Every generated chapter is saved durably, including
+        // mixed-voice renders (voice changed mid-generation): those
+        // previously skipped the cache entirely, returned only a
+        // temp WAV that callers delete, and regenerated from scratch
+        // next time. A mixed render is keyed by its ordered
+        // per-paragraph voice sequence on top of the base fingerprint
+        // — never under the initial or final voice alone, which
+        // would mislabel the other paragraphs' audio. A later run
+        // whose voice is stable from the start uses the base key and
+        // regenerates once under that voice; the mixed copy remains
+        // saved (bounded LRU) rather than discarded.
+        let orderedVoiceKeys = (0..<paragraphs.count).map {
+            paragraphVoiceKeys[$0] ?? GenerationStorage.voiceKey(for: initialVoice)
+        }
+        let finalVoiceChanged = voiceProvider.map {
+            GenerationStorage.voiceKey(for: $0()) != GenerationStorage.voiceKey(for: initialVoice)
+        } ?? false
+        let durableCacheURL: URL
+        if mixedVoice || finalVoiceChanged {
+            durableCacheURL = Self.synthesisCacheURL(forKeyMaterial:
+                "mixed-v1|\(cacheURL.lastPathComponent)|\(orderedVoiceKeys.joined(separator: ">"))")
+        } else {
+            durableCacheURL = cacheURL
+        }
+        let protectedCacheURLs = activeTempURLs.union([durableCacheURL])
+        let disclosureVoiceName = clonedVoiceNameUsed
         let wavURL = try await Task.detached(priority: .userInitiated) {
             let outURL = try Self.wavFile(
                 fromRawFloatFile: rawURL,
@@ -1407,30 +2117,30 @@ final class TTSEngine {
                 peak: finalPeak,
                 sampleRate: sampleRate
             )
-            if shouldCache {
-                // Populate content-hash cache atomically (no RAM load), best-effort.
-                let stagingURL = cacheURL.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).tmp")
-                do {
-                    try FileManager.default.copyItem(at: outURL, to: stagingURL)
-                    if Self.fileSize(at: stagingURL) > 44 {
-                        if FileManager.default.fileExists(atPath: cacheURL.path) {
-                            _ = try FileManager.default.replaceItemAt(cacheURL, withItemAt: stagingURL)
-                        } else {
-                            try FileManager.default.moveItem(at: stagingURL, to: cacheURL)
-                        }
-                        if !timingsToCache.isEmpty {
-                            Self.saveTimings(timingsToCache, to: Self.timingsCacheURL(for: cacheURL))
-                        }
-                        Self.pruneSynthesisCacheIfNeeded()
-                    } else {
-                        try? FileManager.default.removeItem(at: stagingURL)
-                    }
-                } catch {
-                    try? FileManager.default.removeItem(at: stagingURL)
-                }
+            // Disclose before cache population so cache hits, chapter
+            // WAV fallbacks, and mixed-voice results all carry
+            // provenance even when a later caller checks only the
+            // final/current voice.
+            if let disclosureVoiceName {
+                CloneSafety.addingDisclosure(toFileAt: outURL, voiceName: disclosureVoiceName)
             }
-            if discardCheckpointOnSuccess {
-                checkpointStore.remove(identity: resolvedCheckpointID)
+            let cachedDurably = Self.storeInSynthesisCache(
+                fileAt: outURL,
+                cacheURL: durableCacheURL,
+                timings: timingsToCache,
+                excluding: protectedCacheURLs)
+            if cachedDurably {
+                if discardCheckpointOnSuccess {
+                    checkpointStore.remove(identity: resolvedCheckpointID)
+                }
+            } else {
+                // Never discard the checkpoint when the durable copy
+                // failed: it is the only remaining record of the
+                // generated paragraphs, and a retry restitches from
+                // it without re-synthesis. The temp WAV returned to
+                // the caller is still valid for immediate promotion
+                // (e.g. offline chapter M4A save).
+                Self.logError("Could not save generated audio to the durable cache; keeping generation checkpoint for instant retry.")
             }
             return outURL
         }.value
@@ -1451,6 +2161,10 @@ final class TTSEngine {
         estimatedAudioSeconds: Double,
         resolvedClonedVoiceData: PocketTtsVoiceData? = nil
     ) async throws -> [Float] {
+        // Per-paragraph boundary: a long chapter that started in the
+        // foreground must stop submitting GPU work once backgrounded;
+        // completed paragraphs are checkpointed and resume later.
+        try ensureInferenceAllowed()
         let firstFrameLimit = GenerationThermalPolicy.watchdogTimeoutSeconds(estimatedAudioSeconds: estimatedAudioSeconds)
         let stallLimit = GenerationThermalPolicy.stalledStreamSeconds
         let watchdogBox = StallClock()
@@ -1483,6 +2197,7 @@ final class TTSEngine {
                             switch voice.kind {
                             case .preset:
                                 let presetID = voice.presetID ?? PresetVoices.defaultVoice.presetID ?? "alba"
+                                try self.ensureInferenceAllowed()
                                 stream = try await manager.synthesizeStreaming(
                                     text: text,
                                     voice: presetID,
@@ -1503,6 +2218,7 @@ final class TTSEngine {
                                     voiceData = loaded
                                 }
                                 try Task.checkCancellation()
+                                try self.ensureInferenceAllowed()
                                 stream = try await manager.synthesizeStreaming(
                                     text: text,
                                     voiceData: voiceData,
@@ -1588,10 +2304,48 @@ final class TTSEngine {
         if nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileWriteOutOfSpaceError {
             return "Not enough free storage for the speech model. Free up space and try again."
         }
-        if ModelLevelFailure.isModelLevel(error) {
-            return "The on-device speech model failed to compute (\(ModelLevelFailure.diagnosticDescription(for: error))). Pocket Reader will retry with a fresh model, Compatibility mode, then Compact int8."
+        if BackgroundSynthesisPolicy.isBackgroundGPUError(error) {
+            return BackgroundSynthesisPolicy.pausedMessage
         }
-        return "\(error.localizedDescription) Please try again; if it keeps happening, enable Compatibility mode in Settings."
+        if ModelLevelFailure.isModelLevel(error) {
+            // Diagnostic chain goes to the log, never the error card:
+            // the raw E5RT dump filled the reader and told the user
+            // nothing actionable.
+            Self.logError(ModelLevelFailure.diagnosticDescription(for: error))
+            return "The speech model hit a problem. Pocket Reader will retry with a fresh model, then Compatibility mode, then Compact int8. Your generated audio is saved."
+        }
+        return "Something went wrong generating speech. Please try again; if it keeps happening, enable Compatibility mode in Settings."
+    }
+
+    static func isNonRetryableDownloadError(_ error: Error) -> Bool {
+        var current: NSError? = error as NSError
+        var depth = 0
+        while let nsError = current, depth < 5 {
+            if nsError.domain == NSCocoaErrorDomain,
+               nsError.code == NSFileWriteOutOfSpaceError {
+                return true
+            }
+            if nsError.domain == NSURLErrorDomain,
+               [NSURLErrorBadURL, NSURLErrorUnsupportedURL,
+                NSURLErrorUserAuthenticationRequired,
+                NSURLErrorUserCancelledAuthentication,
+                NSURLErrorBadServerResponse,
+                NSURLErrorFileDoesNotExist].contains(nsError.code) {
+                return true
+            }
+            for value in nsError.userInfo.values {
+                if let status = value as? Int, (400...499).contains(status) {
+                    return true
+                }
+                if let response = value as? HTTPURLResponse,
+                   (400...499).contains(response.statusCode) {
+                    return true
+                }
+            }
+            current = nsError.userInfo[NSUnderlyingErrorKey] as? NSError
+            depth += 1
+        }
+        return false
     }
 
     static func freeStorageBytes() -> Int64? {
@@ -1601,9 +2355,9 @@ final class TTSEngine {
             .volumeAvailableCapacityForImportantUsage
     }
 
-    private static let logger = Logger(subsystem: "com.vignesh.pocketvoice", category: "TTSEngine")
+    nonisolated private static let logger = Logger(subsystem: "com.vignesh.pocketvoice", category: "TTSEngine")
 
-    static func logError(_ message: String) {
+    nonisolated static func logError(_ message: String) {
         logger.error("\(message, privacy: .private)")
         var log = UserDefaults.standard.stringArray(forKey: "recentErrors") ?? []
         log.append("\(Date().formatted(date: .abbreviated, time: .shortened)): \(message)")
@@ -1706,6 +2460,11 @@ final class TTSEngine {
             writtenSamples += floatCount
             try writer.write(contentsOf: Data(pcm))
         }
+        guard writtenSamples == sampleCount else {
+            // Header must never declare more samples than were written
+            // (truncated raw file).
+            throw EngineError.generationFailed("Generated audio was truncated before it could be saved. Please retry.")
+        }
         try writer.close()
         succeeded = true
         return wavURL
@@ -1730,6 +2489,7 @@ final class TTSEngine {
                 scheduleIdleUnload()
             }
         }
+        try ensureInferenceAllowed()
         let voiceData = try await runInferenceWithTimeout(
             seconds: 60.0,
             timeoutMessage: "Voice cloning stopped responding after 60s. Try a shorter, clearer 5–10 second sample."
@@ -1756,6 +2516,7 @@ final class TTSEngine {
         case thermalPaused(String)
         case cloneFailed(String)
         case importFailed(String)
+        case backgroundPaused(String)
 
         var errorDescription: String? {
             switch self {
@@ -1781,6 +2542,8 @@ final class TTSEngine {
                 return "Import failed: \(message)"
             case .modelUnavailable(let message):
                 return "The on-device model isn't ready: \(message)"
+            case .backgroundPaused(let message):
+                return message
             }
         }
     }
@@ -1811,6 +2574,8 @@ extension TTSEngine.EngineError {
             return "Try a different file or link."
         case .modelUnavailable:
             return "Retry the model download on Wi-Fi, or enable Compatibility mode in Settings."
+        case .backgroundPaused:
+            return "Return to Pocket Reader to resume generation; saved audio keeps playing meanwhile."
         }
     }
 }
@@ -1837,7 +2602,7 @@ private final class DownloadProgressThrottle: @unchecked Sendable {
             if total > 0 {
                 label = "Downloading model (\(min(completed, total))/\(total))…"
             } else {
-                label = "Downloading the English model…"
+                label = "Downloading the speech model…"
             }
         case .compiling(let modelName):
             label = "Preparing \(modelName)…"

@@ -1,7 +1,6 @@
 import AVFoundation
 import CoreMedia
 import Foundation
-import os
 
 /// Optional mastering preset applied when saving/polishing generated speech.
 enum VoicePolishPreset: String, CaseIterable, Identifiable {
@@ -26,12 +25,35 @@ enum VoicePolishPreset: String, CaseIterable, Identifiable {
 /// Post-processing for generated speech: silence trimming, optional broadcast
 /// warmth/leveling polish, loudness normalisation, and M4A/AAC export.
 enum AudioProcessing {
+    /// True when two URLs name the same file, including via symlink or
+    /// hardlink (standardized-path comparison misses both).
+    static func isSameFile(_ lhs: URL, _ rhs: URL) -> Bool {
+        if lhs.standardizedFileURL.resolvingSymlinksInPath()
+            == rhs.standardizedFileURL.resolvingSymlinksInPath() {
+            return true
+        }
+        let lhsID = (try? lhs.resourceValues(forKeys: [.fileResourceIdentifierKey]))?
+            .fileResourceIdentifier
+        let rhsID = (try? rhs.resourceValues(forKeys: [.fileResourceIdentifierKey]))?
+            .fileResourceIdentifier
+        if let lhsID, let rhsID {
+            return lhsID.isEqual(rhsID)
+        }
+        return false
+    }
+
     /// Trims leading/trailing silence, applies optional voice polish DSP, and
     /// peak-normalises to -1 dBFS. Handles 16-bit PCM WAV; others pass through.
     static func processedWAV(_ wavData: Data, polish: VoicePolishPreset = VoicePolishPreset.preferred) -> Data {
-        guard let parsed = parsePCM16(wavData) else { return wavData }
+        // Whole-file copies multiply peak memory; very large WAVs pass
+        // through unpolished rather than risking jetsam.
+        guard wavData.count <= 100_000_000,
+              let parsed = parsePCM16(wavData) else { return wavData }
         let rawSamples = parsed.samples
-        let threshold: Int16 = 328 // ~ -40 dBFS
+        // Relative silence threshold: an absolute -40 dBFS gate cut
+        // quiet speech entirely.
+        let peakSample = rawSamples.reduce(0) { max($0, abs(Int($1))) }
+        let threshold = Int16(min(328, max(16, peakSample / 100)))
         var lo = 0, hi = rawSamples.count
         while lo < hi, abs(Int(rawSamples[lo])) <= Int(threshold) { lo += 1 }
         while hi > lo, abs(Int(rawSamples[hi - 1])) <= Int(threshold) { hi -= 1 }
@@ -160,7 +182,7 @@ enum AudioProcessing {
         to destination: URL,
         disclosureVoiceName: String? = nil
     ) async throws {
-        guard source.standardizedFileURL != destination.standardizedFileURL else {
+        guard !isSameFile(source, destination) else {
             throw NSError(domain: "PocketVoice", code: 2,
                           userInfo: [NSLocalizedDescriptionKey: "Export destination must be different from the source file."])
         }
@@ -207,6 +229,7 @@ enum AudioProcessing {
         title: String,
         author: String? = nil,
         artworkData: Data? = nil,
+        disclosureVoiceName: String? = nil,
         to destination: URL
     ) async throws {
         guard !chapters.isEmpty else {
@@ -233,9 +256,22 @@ enum AudioProcessing {
         for chapter in chapters {
             let asset = AVURLAsset(url: chapter.url)
             let tracks = try await asset.loadTracks(withMediaType: .audio)
-            guard let sourceTrack = tracks.first else { continue }
+            // Never silently skip a chapter and report success.
+            guard let sourceTrack = tracks.first else {
+                throw NSError(
+                    domain: "PocketVoice",
+                    code: 20,
+                    userInfo: [NSLocalizedDescriptionKey: "Chapter \"\(chapter.title)\" has no readable audio track; audiobook export cancelled."]
+                )
+            }
             let duration = try await asset.load(.duration)
-            guard duration.isNumeric && duration > .zero else { continue }
+            guard duration.isNumeric && duration > .zero else {
+                throw NSError(
+                    domain: "PocketVoice",
+                    code: 21,
+                    userInfo: [NSLocalizedDescriptionKey: "Chapter \"\(chapter.title)\" has no readable duration; audiobook export cancelled."]
+                )
+            }
             let range = CMTimeRange(start: .zero, duration: duration)
             try compTrack.insertTimeRange(range, of: sourceTrack, at: cursor)
             let cleanTitle = chapter.title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -255,8 +291,7 @@ enum AudioProcessing {
             )
         }
 
-        let destStd = destination.standardizedFileURL
-        guard !chapters.contains(where: { $0.url.standardizedFileURL == destStd }) else {
+        guard !chapters.contains(where: { isSameFile($0.url, destination) }) else {
             throw NSError(
                 domain: "PocketVoice",
                 code: 17,
@@ -264,9 +299,29 @@ enum AudioProcessing {
             )
         }
 
-        let staging = destination.deletingLastPathComponent()
-            .appendingPathComponent(".\(UUID().uuidString).tmp.m4a")
-        try? FileManager.default.removeItem(at: staging)
+        // Destination/staging root (CI run 287: the combined .m4b
+        // "doesn't exist" after export): never stage as a hidden file
+        // directly in the destination's parent. Callers pass a
+        // destination in the shared temporaryDirectory root, where a
+        // hidden staging file can vanish between finishWriting and the
+        // move (tmp-root cleanup / other writers), surfacing only as a
+        // bare NSCocoa "file doesn't exist" with no paths. Stage inside
+        // a dedicated, owned subdirectory of the destination parent
+        // (same volume, so the final move/replace stays atomic), with a
+        // plain non-hidden filename, and always remove that directory.
+        let destinationParent = destination.deletingLastPathComponent()
+        try FileManager.default.createDirectory(
+            at: destinationParent,
+            withIntermediateDirectories: true
+        )
+        let stagingDirectory = destinationParent
+            .appendingPathComponent(".pocketvoice-m4b-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: stagingDirectory,
+            withIntermediateDirectories: false
+        )
+        defer { try? FileManager.default.removeItem(at: stagingDirectory) }
+        let staging = stagingDirectory.appendingPathComponent("staging.m4a")
 
         let reader = try AVAssetReader(asset: composition)
         let readerSettings: [String: Any] = [
@@ -309,7 +364,19 @@ enum AudioProcessing {
 
         // Common container metadata (title, author, encoding tool, optional cover).
         var containerMeta: [AVMetadataItem] = []
+        // Chapter/container language, in the three forms AVFoundation
+        // uses in three different places — do not conflate them:
+        //  * metadata items: Locale + BCP 47 extendedLanguageTag ("en")
+        //  * the chapter *track* (AVAssetWriterInput.languageCode):
+        //    ISO 639-2/T ("eng"). Setting "en" there throws an
+        //    NSException (invalid language code) and kills the export;
+        //    setting nothing leaves the track language undetermined,
+        //    so availableChapterLocales is empty and the chapters are
+        //    undiscoverable (CI testExportM4B...).
+        let metadataLocale = Locale(identifier: "en")
         let titleItem = AVMutableMetadataItem()
+        titleItem.locale = metadataLocale
+        titleItem.extendedLanguageTag = "en"
         titleItem.identifier = .commonIdentifierTitle
         titleItem.value = title as NSString
         titleItem.dataType = kCMMetadataBaseDataType_UTF8 as String
@@ -317,6 +384,8 @@ enum AudioProcessing {
 
         if let author = author?.trimmingCharacters(in: .whitespacesAndNewlines), !author.isEmpty {
             let artistItem = AVMutableMetadataItem()
+            artistItem.locale = metadataLocale
+            artistItem.extendedLanguageTag = "en"
             artistItem.identifier = .commonIdentifierArtist
             artistItem.value = author as NSString
             artistItem.dataType = kCMMetadataBaseDataType_UTF8 as String
@@ -329,6 +398,21 @@ enum AudioProcessing {
         software.dataType = kCMMetadataBaseDataType_UTF8 as String
         containerMeta.append(software)
 
+        // Synthetic-voice disclosure, like M4A: cloned-voice audiobooks
+        // must not lose provenance. All Pocket Reader audio is synthetic,
+        // so disclosure is unconditional; the clone name is included
+        // when the caller provides it.
+        let disclosure = AVMutableMetadataItem()
+        disclosure.identifier = .commonIdentifierDescription
+        if let voiceName = disclosureVoiceName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !voiceName.isEmpty {
+            disclosure.value = "Synthetic speech generated by Pocket Reader using cloned voice '\(voiceName)'" as NSString
+        } else {
+            disclosure.value = "Synthetic speech generated by Pocket Reader" as NSString
+        }
+        disclosure.dataType = kCMMetadataBaseDataType_UTF8 as String
+        containerMeta.append(disclosure)
+
         if let artworkData, !artworkData.isEmpty {
             let artItem = AVMutableMetadataItem()
             artItem.identifier = .commonIdentifierArtwork
@@ -339,31 +423,34 @@ enum AudioProcessing {
         }
         writer.metadata = containerMeta
 
-        // QuickTime timed chapter track linked via `.chapterList`.
-        let chapterGroups: [AVTimedMetadataGroup] = chapterRanges.map { entry in
-            let item = AVMutableMetadataItem()
-            item.identifier = .commonIdentifierTitle
-            item.value = entry.title as NSString
-            item.dataType = kCMMetadataBaseDataType_UTF8 as String
-            return AVTimedMetadataGroup(items: [item], timeRange: CMTimeRange(start: entry.start, duration: entry.duration))
+        // M4B chapters are a QuickTime TEXT track referenced via
+        // chapterList, not timed metadata (mebx). Timed-metadata input
+        // made the writer fail/delete staging on CI simulator.
+        var chapterFormatDesc: CMFormatDescription?
+        let fmtStatus = CMFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault,
+            mediaType: kCMMediaType_Text,
+            mediaSubType: kCMTextFormatType_QTText,
+            extensions: nil,
+            formatDescriptionOut: &chapterFormatDesc
+        )
+        guard fmtStatus == noErr, let formatDesc = chapterFormatDesc else {
+            throw NSError(domain: "PocketVoice", code: 20, userInfo: [NSLocalizedDescriptionKey: "Could not describe chapter text track."])
         }
-        var metadataInput: AVAssetWriterInput?
-        var metadataAdaptor: AVAssetWriterInputMetadataAdaptor?
-        if let firstGroup = chapterGroups.first,
-           let formatDesc = firstGroup.copyFormatDescription() {
-            let metaIn = AVAssetWriterInput(mediaType: .metadata, outputSettings: nil, sourceFormatHint: formatDesc)
-            metaIn.expectsMediaDataInRealTime = false
-            if writer.canAdd(metaIn) {
-                let adaptor = AVAssetWriterInputMetadataAdaptor(assetWriterInput: metaIn)
-                writer.add(metaIn)
-                let assocType = AVAssetTrack.AssociationType.chapterList.rawValue
-                if audioInput.canAddTrackAssociation(withTrackOf: metaIn, type: assocType) {
-                    audioInput.addTrackAssociation(withTrackOf: metaIn, type: assocType)
-                }
-                metadataInput = metaIn
-                metadataAdaptor = adaptor
-            }
+        let metadataInput = AVAssetWriterInput(mediaType: .text, outputSettings: nil, sourceFormatHint: formatDesc)
+        metadataInput.languageCode = "eng"
+        metadataInput.expectsMediaDataInRealTime = false
+        metadataInput.marksOutputTrackAsEnabled = false
+        metadataInput.mediaDataLocation = .beforeMainMediaDataNotInterleaved
+        guard writer.canAdd(metadataInput) else {
+            throw NSError(domain: "PocketVoice", code: 21, userInfo: [NSLocalizedDescriptionKey: "Could not add chapter track to audiobook export."])
         }
+        writer.add(metadataInput)
+        let assocType = AVAssetTrack.AssociationType.chapterList.rawValue
+        guard audioInput.canAddTrackAssociation(withTrackOf: metadataInput, type: assocType) else {
+            throw NSError(domain: "PocketVoice", code: 22, userInfo: [NSLocalizedDescriptionKey: "Could not link chapter track to audiobook audio."])
+        }
+        audioInput.addTrackAssociation(withTrackOf: metadataInput, type: assocType)
 
         guard writer.startWriting() else {
             try? FileManager.default.removeItem(at: staging)
@@ -393,30 +480,48 @@ enum AudioProcessing {
             }
         }
 
-        if let metadataInput, let metadataAdaptor {
-            let logger = Logger(subsystem: "com.vignesh.pocketvoice", category: "AudioProcessing")
-            var droppedMarkers = 0
-            for group in chapterGroups {
+        for entry in chapterRanges {
+            try Task.checkCancellation()
+            let deadline = Date().addingTimeInterval(10)
+            while !metadataInput.isReadyForMoreMediaData {
+                guard writer.status != .failed, Date() < deadline else {
+                    throw writer.error ?? NSError(domain: "PocketVoice", code: 23, userInfo: [NSLocalizedDescriptionKey: "Chapter track was not ready during audiobook export."])
+                }
+                try await Task.sleep(nanoseconds: 5_000_000)
                 try Task.checkCancellation()
-                var spin = 0
-                while !metadataInput.isReadyForMoreMediaData && spin < 200 {
-                    try? await Task.sleep(nanoseconds: 5_000_000)
-                    try Task.checkCancellation()
-                    spin += 1
-                }
-                if !metadataAdaptor.append(group) {
-                    droppedMarkers += 1
-                    if writer.status == .failed {
-                        logger.error("M4B chapter metadata append failed because writer failed: \(writer.error?.localizedDescription ?? "unknown", privacy: .private)")
-                        break
-                    }
-                }
             }
-            if droppedMarkers > 0 {
-                logger.error("M4B export skipped \(droppedMarkers, privacy: .public) chapter marker(s)")
+            // QuickTime text sample: UInt16 BE length + UTF-8 bytes.
+            let titleBytes = Array(entry.title.utf8.prefix(65_535))
+            var payload = Data()
+            payload.append(UInt8((titleBytes.count >> 8) & 0xFF))
+            payload.append(UInt8(titleBytes.count & 0xFF))
+            payload.append(contentsOf: titleBytes)
+            var blockBuffer: CMBlockBuffer?
+            var status = CMBlockBufferCreateWithMemoryBlock(
+                allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: payload.count,
+                blockAllocator: kCFAllocatorDefault, customBlockSource: nil, offsetToData: 0,
+                dataLength: payload.count, flags: 0, blockBufferOut: &blockBuffer)
+            guard status == noErr, let blockBuffer else {
+                throw NSError(domain: "PocketVoice", code: 24, userInfo: [NSLocalizedDescriptionKey: "Could not allocate chapter marker."])
             }
-            metadataInput.markAsFinished()
+            status = payload.withUnsafeBytes { raw in
+                CMBlockBufferReplaceDataBytes(with: raw.baseAddress!, blockBuffer: blockBuffer, offsetIntoDestination: 0, dataLength: payload.count)
+            }
+            guard status == noErr else {
+                throw NSError(domain: "PocketVoice", code: 24, userInfo: [NSLocalizedDescriptionKey: "Could not write chapter marker bytes."])
+            }
+            var timing = CMSampleTimingInfo(duration: entry.duration, presentationTimeStamp: entry.start, decodeTimeStamp: .invalid)
+            var sampleSize = payload.count
+            var sampleBuffer: CMSampleBuffer?
+            status = CMSampleBufferCreateReady(
+                allocator: kCFAllocatorDefault, dataBuffer: blockBuffer, formatDescription: formatDesc,
+                sampleCount: 1, sampleTimingEntryCount: 1, sampleTimingArray: &timing,
+                sampleSizeEntryCount: 1, sampleSizeArray: &sampleSize, sampleBufferOut: &sampleBuffer)
+            guard status == noErr, let sampleBuffer, metadataInput.append(sampleBuffer) else {
+                throw writer.error ?? NSError(domain: "PocketVoice", code: 24, userInfo: [NSLocalizedDescriptionKey: "Could not write chapter markers during audiobook export."])
+            }
         }
+        metadataInput.markAsFinished()
 
         final class TransferState: @unchecked Sendable {
             private let lock = NSLock()
@@ -523,7 +628,11 @@ enum AudioProcessing {
                 }
             }
             try Task.checkCancellation()
+            metadataInput.markAsFinished()
             await writer.finishWriting()
+            // finishWriting is not cancellation-responsive; honour a
+            // cancellation that landed during it instead of committing.
+            try Task.checkCancellation()
             guard writer.status == .completed else {
                 throw writer.error ?? NSError(
                     domain: "PocketVoice",
@@ -532,10 +641,39 @@ enum AudioProcessing {
                 )
             }
             let fm = FileManager.default
-            if fm.fileExists(atPath: destination.path) {
-                _ = try fm.replaceItemAt(destination, withItemAt: staging)
-            } else {
-                try fm.moveItem(at: staging, to: destination)
+            let stagingSize = (try? fm.attributesOfItem(atPath: staging.path)[.size] as? NSNumber)?.int64Value ?? 0
+            guard stagingSize > 0 else {
+                throw NSError(
+                    domain: "PocketVoice",
+                    code: 25,
+                    userInfo: [NSLocalizedDescriptionKey: "Audiobook export produced no file."]
+                )
+            }
+            do {
+                if fm.fileExists(atPath: destination.path) {
+                    _ = try fm.replaceItemAt(destination, withItemAt: staging)
+                } else {
+                    try fm.moveItem(at: staging, to: destination)
+                }
+            } catch {
+                // Name both paths: a bare "file doesn't exist" here is
+                // undiagnosable (CI run 287).
+                throw NSError(
+                    domain: "PocketVoice",
+                    code: 27,
+                    userInfo: [NSLocalizedDescriptionKey:
+                        "Audiobook export could not publish \(destination.path) from staging \(staging.path) (staging exists: \(fm.fileExists(atPath: staging.path))): \(error.localizedDescription)"]
+                )
+            }
+            // Never report success without the destination on disk.
+            let destinationSize = (try? fm.attributesOfItem(atPath: destination.path)[.size] as? NSNumber)?.int64Value ?? 0
+            guard destinationSize > 0 else {
+                throw NSError(
+                    domain: "PocketVoice",
+                    code: 26,
+                    userInfo: [NSLocalizedDescriptionKey:
+                        "Audiobook export finished but destination \(destination.path) is missing or empty."]
+                )
             }
             exportCompleted = true
         } catch {
@@ -576,15 +714,21 @@ enum AudioProcessing {
             guard nextOffset > offset else { break }
             offset = nextOffset
         }
-        guard format == 1, bits == 16, channels == 1, sampleRate > 0, let pcm else { return nil }
+        guard format == 1, bits == 16, (1...2).contains(channels),
+              (8_000...192_000).contains(sampleRate), let pcm else { return nil }
+        // Stereo mixes down to mono instead of passing through unpolished.
+        let frameCount = pcm.count / (2 * channels)
         var samples: [Int16] = []
-        samples.reserveCapacity(pcm.count / 2)
-        var i = 0
-        while i + 1 < pcm.count {
-            samples.append(Int16(bitPattern: UInt16(pcm[i]) | UInt16(pcm[i + 1]) << 8))
-            i += 2
+        samples.reserveCapacity(frameCount)
+        for frame in 0..<frameCount {
+            var sum = 0
+            for channel in 0..<channels {
+                let i = (frame * channels + channel) * 2
+                sum += Int(Int16(bitPattern: UInt16(pcm[i]) | UInt16(pcm[i + 1]) << 8))
+            }
+            samples.append(Int16(clamping: sum / channels))
         }
-        return Parsed(samples: samples, sampleRate: sampleRate, channels: channels)
+        return Parsed(samples: samples, sampleRate: sampleRate, channels: 1)
     }
 
     private static func makeWAV(samples: [Int16], sampleRate: Int, channels: Int) -> Data {

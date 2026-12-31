@@ -93,7 +93,29 @@ enum SpeechMarkup {
             }
             appendMarkupSegments(line, voiceIndex: voiceIndex, into: &segments)
         }
-        return segments
+        return Self.clampingTotalPause(segments)
+    }
+
+    /// Total `[pause]` silence budget for one parse. Per-tag caps alone let
+    /// imported text with thousands of tags allocate/write unbounded
+    /// silence (jetsam / disk fill); the budget scales with actual speech
+    /// and is hard-capped, so pause-only markup stays tiny.
+    static func maxTotalPauseSeconds(speechCharacterCount: Int) -> Double {
+        min(600, max(30, Double(max(0, speechCharacterCount)) / 20.0))
+    }
+
+    static func clampingTotalPause(_ segments: [SpeechSegment]) -> [SpeechSegment] {
+        let speechChars = segments.reduce(0) { sum, segment in
+            if case .speech(let text, _, _) = segment { return sum + text.count }
+            return sum
+        }
+        var remaining = maxTotalPauseSeconds(speechCharacterCount: speechChars)
+        return segments.compactMap { segment in
+            guard case .pause(let seconds) = segment else { return segment }
+            let allowed = min(seconds, remaining)
+            remaining -= allowed
+            return allowed > 0.001 ? .pause(seconds: allowed) : nil
+        }
     }
 
     /// "Alba: hello" / "A: hello" → label + remainder. Labels are short and
@@ -104,9 +126,11 @@ enum SpeechMarkup {
         let rest = String(line[line.index(after: colon)...])
             .trimmingCharacters(in: .whitespaces)
         let lowerLabel = label.lowercased()
+        let nonSpeakerPrefixes = ["chapter", "part", "section", "appendix", "figure", "table", "example", "warning", "caution", "note", "ps", "p.s", "http", "https", "ftp", "mailto"]
         guard !label.isEmpty, label.count <= 24, !rest.isEmpty,
               !rest.hasPrefix("//"),
-              !["http", "https", "ftp", "mailto"].contains(lowerLabel),
+              !nonSpeakerPrefixes.contains(where: { lowerLabel == $0 || lowerLabel.hasPrefix($0 + " ") }),
+              label.first?.isUppercase == true,
               label.rangeOfCharacter(from: .letters) != nil,
               label.rangeOfCharacter(from: CharacterSet(charactersIn: ".!?;,()[]{}\"'/")) == nil,
               label.split(separator: " ").count <= 3
@@ -198,16 +222,23 @@ enum VoiceAudioProcessor {
             guard nextOffset > offset else { break }
             offset = nextOffset
         }
-        guard audioFormat == 1, bitsPerSample == 16, channels >= 1, sampleRate > 0, let pcmRange else {
+        guard audioFormat == 1, bitsPerSample == 16,
+              (1...8).contains(channels), (8_000...192_000).contains(sampleRate),
+              let pcmRange else {
             return nil
         }
         let frameCount = pcmRange.count / (2 * channels)
         var samples: [Float] = []
         samples.reserveCapacity(frameCount)
         for frame in 0..<frameCount {
-            let index = pcmRange.lowerBound + frame * 2 * channels
-            let value = Int16(bitPattern: readUInt16(data, at: index))
-            samples.append(Float(value) / 32_767)
+            // Mix all channels down; left-only decoding silently lost the
+            // right channel of stereo controlled/reader input.
+            var sum: Float = 0
+            for channel in 0..<channels {
+                let index = pcmRange.lowerBound + (frame * channels + channel) * 2
+                sum += Float(Int16(bitPattern: readUInt16(data, at: index))) / 32_767
+            }
+            samples.append(sum / Float(channels))
         }
         return (samples, sampleRate)
     }
@@ -264,6 +295,9 @@ enum VoiceAudioProcessor {
     /// AVAudioEngine offline rendering + AVAudioUnitTimePitch, falling back to
     /// pure-Swift OLA/resampling if offline setup fails.
     static func apply(_ controls: VoiceControls, to samples: [Float], sampleRate: Int = 24_000) -> [Float] {
+        var controls = controls
+        controls.speed = controls.speed.isFinite ? min(2.0, max(0.5, controls.speed)) : 1
+        controls.pitchSemitones = controls.pitchSemitones.isFinite ? min(6, max(-6, controls.pitchSemitones)) : 0
         guard !controls.isDefault, !samples.isEmpty else { return samples }
         if sampleRate > 0, let rendered = renderTimePitch(samples: samples, sampleRate: sampleRate, controls: controls) {
             return rendered
@@ -369,7 +403,8 @@ enum VoiceAudioProcessor {
 
     /// factor > 1 = shorter/faster (and higher pitched).
     static func resample(_ samples: [Float], factor: Double) -> [Float] {
-        guard factor > 0, samples.count > 1 else { return samples }
+        guard factor.isFinite, factor > 0, samples.count > 1 else { return samples }
+        let factor = min(4.0, max(0.25, factor))
         let outputCount = max(1, Int(Double(samples.count) / factor))
         var output: [Float] = []
         output.reserveCapacity(outputCount)
@@ -386,7 +421,8 @@ enum VoiceAudioProcessor {
     /// Pitch shift keeping duration: resample by the pitch ratio, then
     /// overlap-add time-stretch back. Fallback when offline AVAudioEngine fails.
     static func pitchShift(_ samples: [Float], semitones: Double) -> [Float] {
-        let ratio = pow(2.0, semitones / 12.0)
+        guard semitones.isFinite else { return samples }
+        let ratio = pow(2.0, min(12, max(-12, semitones)) / 12.0)
         guard ratio != 1, samples.count > 2048 else {
             return samples
         }
@@ -397,7 +433,8 @@ enum VoiceAudioProcessor {
 
     /// factor > 1 = longer output.
     static func timeStretch(_ samples: [Float], factor: Double) -> [Float] {
-        guard factor > 0, samples.count > 1024 else { return samples }
+        guard factor.isFinite, factor > 0, samples.count > 1024 else { return samples }
+        let factor = min(4.0, max(0.25, factor))
         let window = samples.count > 2048 ? 1024 : 512
         let synthesisHop = window / 4
         let analysisHop = Double(synthesisHop) / factor
@@ -450,6 +487,27 @@ extension TTSEngine {
         progress: @escaping (Int, Int) -> Void,
         onDetailedProgress: ((GenerationProgress) -> Void)? = nil
     ) async throws -> (url: URL, fromCache: Bool) {
+        // Durable read-through cache for the assembled render.
+        // Segments were already cached individually, but the final
+        // controlled/dialogue WAV (speed/pitch/pauses applied) was
+        // temp-only and deleted by callers, so replaying the same
+        // Speak text regenerated and re-rendered everything. Key:
+        // raw text (markup included), every voice fingerprint in
+        // order, controls, dialogue mode, precision/language/
+        // expressiveness/compatibility, pronunciation/tunings, and
+        // model version.
+        let voiceKeys = voices.map { Self.voiceFingerprintKey(for: $0) }
+        let controlledCacheURL = Self.synthesisCacheURL(forKeyMaterial:
+            "controlled-v1|\(Self.modelVersionTag)|\(language.rawValue)|\(precision.rawValue)|compat=\(useCompatibilityComputeUnits)|exp=\(expressiveness.rawValue)|dialogue=\(dialogue)|speed=\(controls.speed)|pitch=\(controls.pitchSemitones)\(Self.spokenTextSettingsTag())|voices=\(voiceKeys.joined(separator: ">"))|\(text)")
+        if Self.adoptAndValidateCachedWAV(at: controlledCacheURL) {
+            progress(1, 1)
+            onDetailedProgress?(GenerationProgress(
+                fraction: 1, chunkDone: 1, chunkTotal: 1,
+                generatedAudioSeconds: 0, estimatedTotalAudioSeconds: 0,
+                elapsedSeconds: 0, etaSeconds: 0, speedRTFx: nil
+            ))
+            return (controlledCacheURL, true)
+        }
         let segments = SpeechMarkup.parse(text, dialogue: dialogue)
         let speechCount = segments.filter {
             if case .speech = $0 { return true }
@@ -457,6 +515,23 @@ extension TTSEngine {
         }.count
         guard speechCount > 0, !voices.isEmpty else {
             throw EngineError.emptyText
+        }
+        // Duration/storage preflight: pause silence is budget-capped in
+        // SpeechMarkup.parse, and the estimated output must fit on disk
+        // before synthesis starts writing it.
+        let totalPauseSeconds = segments.reduce(0.0) { sum, segment in
+            if case .pause(let seconds) = segment { return sum + seconds }
+            return sum
+        }
+        let speechChars = segments.reduce(0) { sum, segment in
+            if case .speech(let t, _, _) = segment { return sum + t.count }
+            return sum
+        }
+        let estimatedBytes = Int64((Double(speechChars) / 14.0 + totalPauseSeconds) * 48_000) + 50_000_000
+        if let freeBytes = Self.freeStorageBytes(), freeBytes < estimatedBytes {
+            throw EngineError.insufficientStorage(
+                "Not enough free storage to generate this audio (needs about \(estimatedBytes / 1_000_000) MB free including safety headroom; \(freeBytes / 1_000_000) MB available). Free up space and try again."
+            )
         }
 
         let rawURL = FileManager.default.temporaryDirectory
@@ -538,6 +613,14 @@ extension TTSEngine {
                 }
 
                 let voice = voices[min(voiceIndex, voices.count - 1)]
+                // Per-voice checkpoint identity: identical segment text in
+                // different dialogue voices must never reuse another
+                // voice's checkpointed chunks.
+                let segmentCheckpointID = "controlled-" + String(
+                    GenerationStorage.textHash(
+                        "\(voice.presetID ?? voice.id.uuidString)|\(segmentText)"
+                    ).prefix(24)
+                )
                 let synthesis = try await synthesizeLong(
                     text: segmentText,
                     voice: voice,
@@ -546,7 +629,8 @@ extension TTSEngine {
                             progress(current, total)
                         }
                     },
-                    onDetailedProgress: speechCount == 1 ? onDetailedProgress : nil
+                    onDetailedProgress: speechCount == 1 ? onDetailedProgress : nil,
+                    checkpointID: segmentCheckpointID
                 )
                 defer {
                     if !synthesis.fromCache {
@@ -637,6 +721,17 @@ extension TTSEngine {
                 prefix: "controlled"
             )
         }.value
+        if let clonedVoice = voices.first(where: { $0.isCloned }) {
+            CloneSafety.addingDisclosure(toFileAt: outURL, voiceName: clonedVoice.name)
+        }
+        // Save the assembled render durably (after disclosure) for
+        // instant replay; the temp copy is still returned because
+        // callers delete non-cache results after promotion.
+        if !Self.storeInSynthesisCache(
+            fileAt: outURL, cacheURL: controlledCacheURL,
+            excluding: activeTempURLs) {
+            Self.logError("Could not save controlled render to the durable cache; it will regenerate next time.")
+        }
         return (outURL, false)
     }
 }

@@ -45,7 +45,9 @@ final class BGTaskCompletionGate: @unchecked Sendable {
 ///
 /// When enabled it bypasses onboarding, clears any last-document resume (the
 /// app must land on Home; the reader is opened explicitly via
-/// `pocketvoice://screenshot/reader`), seeds listening stats, and — only if
+/// `--pocketvoice-screenshot-route=reader`; never `simctl openurl`, which
+/// shows the system "Open in Pocket Reader?" prompt over every capture),
+/// seeds listening stats, and — only if
 /// the library is missing/empty — writes seeded clips/collection/chapter
 /// text. It never overwrites a non-empty library, so accidentally passing
 /// the flag on a real device cannot destroy user data. Seeded clips are
@@ -55,6 +57,28 @@ final class BGTaskCompletionGate: @unchecked Sendable {
 enum ScreenshotSeed {
     static let launchArgument = "--pocketvoice-screenshot-seed"
     static let environmentKey = "POCKETVOICE_SCREENSHOT_SEED"
+    /// Route selected at launch, e.g. `--pocketvoice-screenshot-route=library`
+    /// or `POCKETVOICE_SCREENSHOT_ROUTE=library`. Launch-time routing avoids
+    /// `simctl openurl`, whose system confirmation prompt overlays the app
+    /// and never delivers the deep link in CI (identical Home screenshots).
+    static let routeArgumentPrefix = "--pocketvoice-screenshot-route="
+    static let routeEnvironmentKey = "POCKETVOICE_SCREENSHOT_ROUTE"
+
+    static var requestedRoute: String? {
+        requestedRoute(arguments: ProcessInfo.processInfo.arguments,
+                       environment: ProcessInfo.processInfo.environment)
+    }
+
+    static func requestedRoute(arguments: [String], environment: [String: String]) -> String? {
+        if let arg = arguments.first(where: { $0.hasPrefix(routeArgumentPrefix) }) {
+            let value = String(arg.dropFirst(routeArgumentPrefix.count))
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !value.isEmpty { return value }
+        }
+        let env = environment[routeEnvironmentKey]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return (env?.isEmpty == false) ? env : nil
+    }
 
     static var isEnabled: Bool {
         isEnabled(
@@ -186,6 +210,17 @@ enum ScreenshotSeed {
     ) -> Bool {
         guard enabled ?? isEnabled else { return false }
 
+        // A real (non-seed) or undecodable library is never touched:
+        // no seed overwrite, no stats/onboarding/last-document changes.
+        // Only a missing/empty library, or one already containing
+        // exactly the seed clips, may be (re)seeded.
+        switch libraryState(libraryRoot: libraryRoot) {
+        case .realOrCorrupt:
+            return false
+        case .missingOrEmpty, .seeded:
+            break
+        }
+
         // Onboarding bypass + land on Home (no last-document auto-resume).
         // Keys mirror AppState's last-document keys in this file.
         defaults.set(true, forKey: "hasSeenOnboarding")
@@ -194,10 +229,23 @@ enum ScreenshotSeed {
                     "lastReaderResumePending"] {
             defaults.removeObject(forKey: key)
         }
+        // The durable resume envelope must not resurrect a session
+        // the seed just cleared. Only the real Documents file is
+        // touched on a real run; test roots clear their own copy.
+        let resumeURL = libraryRoot == AppDirectories.library
+            ? AppDirectories.readerResumeState
+            : libraryRoot.appendingPathComponent("reader-resume-state.json")
+        for url in [resumeURL,
+                    URL(fileURLWithPath: resumeURL.path + ".bak"),
+                    URL(fileURLWithPath: resumeURL.path + ".schema.json")] {
+            try? FileManager.default.removeItem(at: url)
+        }
 
         // Listening stats: a 5-day streak ending today (relative to `now`,
         // so Stats never shows an empty/expired streak in screenshots).
         let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
         formatter.dateFormat = "yyyy-MM-dd"
         var days: [String] = []
         var seconds: [String: Double] = [:]
@@ -220,16 +268,34 @@ enum ScreenshotSeed {
         return LibraryStore()
     }
 
+    enum LibraryState {
+        case missingOrEmpty
+        case seeded
+        case realOrCorrupt
+    }
+
+    static func libraryState(libraryRoot: URL) -> LibraryState {
+        let clipsURL = libraryRoot.appendingPathComponent("clips.json")
+        guard let data = try? Data(contentsOf: clipsURL), !data.isEmpty else {
+            return .missingOrEmpty
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let existing = try? decoder.decode([LibraryClip].self, from: data) else {
+            // Corrupt/future-schema: the resilient store would preserve
+            // or recover this file; the seed must not overwrite it.
+            return .realOrCorrupt
+        }
+        if existing.isEmpty { return .missingOrEmpty }
+        let seedIDs: Set<UUID> = [bookClipID, articleClipID, noteClipID]
+        return existing.allSatisfy { seedIDs.contains($0.id) } ? .seeded : .realOrCorrupt
+    }
+
     private static func seedLibraryIfEmpty(libraryRoot: URL) {
         let fm = FileManager.default
         let clipsURL = libraryRoot.appendingPathComponent("clips.json")
-        if let data = try? Data(contentsOf: clipsURL), !data.isEmpty {
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .iso8601
-            if let existing = try? decoder.decode([LibraryClip].self, from: data),
-               !existing.isEmpty {
-                return // Never overwrite a real library.
-            }
+        guard libraryState(libraryRoot: libraryRoot) == .missingOrEmpty else {
+            return // Never overwrite a real, seeded, or corrupt library.
         }
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
@@ -281,10 +347,20 @@ final class AppState {
     let libraryStore = ScreenshotSeed.makeLibraryStore()
     let player = AudioPlayer()
     let liveStream = LiveStreamPlayer()
+    /// Durable resume envelope (last session / per-book / global
+    /// voice). Authoritative over the legacy last-reader
+    /// UserDefaults keys, which are still mirrored for compatibility.
+    let readerResumeStore = ReaderResumeStore()
     let pronunciationStore = PronunciationStore()
     let importCoordinator = ImportCoordinator()
     let offlineQueue = OfflineGenerationQueue()
     @ObservationIgnored private var queueTask: Task<Void, Never>?
+    /// BGProcessingTask drain handle. Delete/cancel/voice-delete/
+    /// user-pause must cancel this drain too, not only the
+    /// foreground queueTask: a BG drain that ignored cancellation
+    /// kept generating (CPU) for a job the user had deleted, and
+    /// only the save-time identity guard prevented resurrection.
+    @ObservationIgnored private var backgroundQueueTask: Task<Void, Never>?
     @ObservationIgnored private var queueBackoffTask: Task<Void, Never>?
     @ObservationIgnored private var queueTaskID = 0
     @ObservationIgnored private var queueRunID = 0
@@ -292,8 +368,15 @@ final class AppState {
     /// drives the staged self-heal circuit breaker. Reset on any success.
     @ObservationIgnored private var consecutiveModelFailures = 0
     @ObservationIgnored private var queuePausedForBackground = false
+    /// Language to restore after a queue drain switched the engine for
+    /// a foreign-language job but foreground synthesis was busy at
+    /// drain end. Without this the engine stayed on the queue job's
+    /// language for later previews/reader sentences.
+    @ObservationIgnored private var pendingLanguageRestore: SpeechLanguage?
     @ObservationIgnored private var sharedInboxURLInFlight: String?
     @ObservationIgnored private var pendingOpenTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingOpenClipID: UUID?
+    @ObservationIgnored private var promoteInFlightClipIDs: Set<UUID> = []
     var isProcessingOfflineQueue = false
 
     var selectedTab: AppTab = .home {
@@ -374,7 +457,13 @@ final class AppState {
                         chapterIndex: Int? = nil,
                         resumeSentence: Int = 0,
                         resumePaused: Bool = false,
+                        resumeOffsetSeconds: Double = 0,
+                        resumeCharacterOffset: Int = 0,
                         onSave: @escaping (URL) -> Void) {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            importCoordinator.errorMessage = "That document has no readable text."
+            return
+        }
         liveReaderText = text
         liveReaderTitle = title
         liveReaderClipID = clipID
@@ -383,8 +472,15 @@ final class AppState {
         onSaveLiveReader = onSave
         liveReaderResumeSentence = max(0, resumeSentence)
         liveReaderResumePaused = resumePaused
-        persistLastDocument(sentence: max(0, resumeSentence))
-        recordListeningDay()
+        liveReaderResumeOffsetSeconds = resumeOffsetSeconds.isFinite
+            ? min(3_600, max(0, resumeOffsetSeconds)) : 0
+        liveReaderResumeCharacterOffset = max(0, resumeCharacterOffset)
+        persistLastDocument(
+            sentence: max(0, resumeSentence),
+            offsetSeconds: liveReaderResumeOffsetSeconds,
+            characterOffset: liveReaderResumeCharacterOffset
+        )
+        // Listening days are recorded on actual playback, not on open.
         presentLiveReader = true
     }
 
@@ -395,43 +491,85 @@ final class AppState {
             openLibraryClip(clip, sentence: sentence)
             return
         }
-        let targetIndex = min(max(0, chapter ?? clip.currentChapterIndex ?? 0), chapters.count - 1)
-        let chapterMeta = chapters[targetIndex]
+        // Per-book durable state (survives force-close even when the
+        // throttled clips.json progress save had not landed) supplies
+        // chapter/sentence/offset/voice when the caller did not pick
+        // an explicit position.
+        let bookState = readerResumeStore.state(forBook: clip.id)
+        let useSavedPosition = chapter == nil && sentence == nil
+        // Chapter `index` is identity, not array position.
+        let requestedIndex = chapter
+            ?? (useSavedPosition ? bookState?.chapterIndex : nil)
+            ?? clip.currentChapterIndex
+        let chapterMeta = requestedIndex.flatMap { idx in chapters.first(where: { $0.index == idx }) }
+            ?? chapters[0]
+        let targetIndex = chapterMeta.index
         let loadedText = (try? libraryStore.chapterText(clipID: clip.id, chapterIndex: targetIndex)) ?? ""
+        guard !loadedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            importCoordinator.errorMessage = "That chapter has no readable text yet."
+            return
+        }
         let resolved = resolveVoice(for: clip)
         let resolvedRate = resolveRate(for: clip)
-        let second = PresetVoices.all.first { $0.presetID != resolved.voice.presetID }
-            ?? PresetVoices.defaultVoice
+        let settings = readerSettings(
+            from: bookState,
+            fallbackVoice: resolved.voice,
+            fallbackRate: resolvedRate
+        )
+        let savedPositionMatches = useSavedPosition
+            && bookState?.chapterIndex == targetIndex
         let performOpen = { @MainActor [weak self] in
             guard let self else { return }
             self.openLiveReader(
                 text: loadedText,
                 title: clip.displayTitle,
-                settings: LiveReaderSettings(
-                    voice: resolved.voice,
-                    secondVoice: second,
-                    controls: VoiceControls(speed: Double(resolvedRate), pitchSemitones: 0),
-                    expressiveness: self.engine.expressiveness,
-                    dialogue: false
-                ),
+                settings: settings,
                 clipID: clip.id,
                 chapterIndex: targetIndex,
-                resumeSentence: max(0, sentence ?? chapterMeta.lastSentence),
+                resumeSentence: max(0, sentence
+                    ?? (savedPositionMatches ? bookState?.sentenceIndex : nil)
+                    ?? chapterMeta.lastSentence),
                 resumePaused: !autoplay,
+                resumeOffsetSeconds: savedPositionMatches
+                    ? (bookState?.sentenceOffsetSeconds ?? 0) : 0,
+                resumeCharacterOffset: savedPositionMatches
+                    ? (bookState?.characterOffset ?? 0) : 0,
                 onSave: { [weak self] fileURL in
                     Task { @MainActor [weak self] in
                         defer { try? FileManager.default.removeItem(at: fileURL) }
                         guard let self else { return }
-                        let activeIndex = self.liveReaderChapterIndex ?? targetIndex
+                        // The assembled file is for the chapter that
+                        // was opened, not wherever the reader has
+                        // navigated since; saving under the live
+                        // index mislabelled another chapter's audio.
+                        // Deleted/edited since open: do not resurrect.
+                        guard self.libraryStore.clip(withID: clip.id) != nil,
+                              (try? self.libraryStore.chapterText(
+                                  clipID: clip.id, chapterIndex: targetIndex)) == loadedText
+                        else { return }
                         do {
                             _ = try await self.libraryStore.saveChapterAudioAsM4AAsync(
                                 wavFileURL: fileURL,
                                 clipID: clip.id,
-                                chapterIndex: activeIndex,
-                                disclosureVoiceName: resolved.voice.isCloned ? resolved.voice.name : nil
+                                chapterIndex: targetIndex,
+                                // Per-book resume settings voice is the
+                                // voice actually used, not the resolved
+                                // fallback it may have overridden.
+                                disclosureVoiceName: settings.voice.isCloned ? settings.voice.name : nil
                             )
-                            self.markOfflineQueueSatisfied(clipID: clip.id, chapterIndex: activeIndex)
-                            self.importCoordinator.notice = "Saved offline audio for Chapter \(activeIndex + 1)."
+                            // Deleted/edited during the save itself:
+                            // prune the just-saved audio rather than
+                            // resurrecting it for the new text.
+                            guard self.libraryStore.clip(withID: clip.id) != nil,
+                                  (try? self.libraryStore.chapterText(
+                                      clipID: clip.id, chapterIndex: targetIndex)) == loadedText
+                            else {
+                                self.libraryStore.removeChapterAudio(
+                                    clipID: clip.id, chapterIndex: targetIndex)
+                                return
+                            }
+                            self.markOfflineQueueSatisfied(clipID: clip.id, chapterIndex: targetIndex)
+                            self.importCoordinator.notice = "Saved offline audio for Chapter \(targetIndex >= Int.max ? targetIndex : targetIndex + 1)."
                         } catch {
                             self.importCoordinator.errorMessage = "Couldn't save chapter audio: \(error.localizedDescription)"
                         }
@@ -443,11 +581,13 @@ final class AppState {
            let targetLang = SpeechLanguage(rawValue: rawLang),
            targetLang != engine.language,
            engine.isLanguageCached(targetLang) {
+            pendingOpenClipID = clip.id
             pendingOpenTask = Task { @MainActor [weak self] in
                 guard let self else { return }
                 await self.engine.setLanguage(targetLang, autoPrepare: false)
                 guard !Task.isCancelled else { return }
                 self.pendingOpenTask = nil
+                self.pendingOpenClipID = nil
                 performOpen()
             }
             return
@@ -459,6 +599,12 @@ final class AppState {
 
     var liveReaderResumeSentence = 0
     var liveReaderResumePaused = false
+    /// Intra-sentence / character offset for the resumed session.
+    /// The reader view (PR #105) seeks to these after configuring;
+    /// storage persists them so a force-close mid-sentence resumes
+    /// mid-sentence, not at its start.
+    var liveReaderResumeOffsetSeconds: Double = 0
+    var liveReaderResumeCharacterOffset = 0
     @ObservationIgnored var didHandleLaunchDeepLink = false
     static let lastDocClipIDKey = "lastReaderClipID"
     static let lastDocChapterKey = "lastReaderChapter"
@@ -468,7 +614,101 @@ final class AppState {
     static let lastDocVoiceKey = "lastReaderVoiceKey"
     private static let resumePendingKey = "lastReaderResumePending"
 
-    func persistLastDocument(sentence: Int, defaults: UserDefaults = .standard) {
+    /// Voice actually used by the current reader session (not the
+    /// globally selected voice, which may differ for library clips).
+    private var sessionVoiceKey: String {
+        liveReaderSettings.map { VoiceStore.favouriteKey(for: $0.voice) } ?? selectedVoiceKey
+    }
+
+    /// Settings actually in use by the live session (reader may have
+    /// changed voice/speed since open), falling back to open-time.
+    private var activeReaderSettings: LiveReaderSettings? {
+        liveReader.settings ?? liveReaderSettings
+    }
+
+    private static func boundedTextFingerprint(_ text: String) -> String {
+        if text.count <= 2_000_000 {
+            return GenerationStorage.textHash(text)
+        }
+        return GenerationStorage.textHash(
+            "\(text.count)\u{1}\(text.prefix(8_192))\u{1}\(text.suffix(8_192))"
+        )
+    }
+
+    /// Full durable snapshot of the current session. This is the
+    /// storage hook the reader calls on sentence/offset/settings
+    /// changes; existing `persistLastDocument(sentence:)` callers
+    /// keep working and now also persist offset/settings defaults.
+    func currentResumeState(
+        sentence: Int,
+        offsetSeconds: Double = 0,
+        characterOffset: Int = 0
+    ) -> ReaderResumeState {
+        let settings = activeReaderSettings
+        let existing = readerResumeStore.lastSession
+        let sameSession = existing?.clipID == liveReaderClipID
+            && existing?.chapterIndex == liveReaderChapterIndex
+        return ReaderResumeState(
+            sessionID: sameSession ? (existing?.sessionID ?? UUID()) : UUID(),
+            clipID: liveReaderClipID,
+            chapterIndex: liveReaderChapterIndex,
+            title: liveReaderTitle,
+            sentenceIndex: sentence,
+            sentenceOffsetSeconds: offsetSeconds,
+            characterOffset: characterOffset,
+            voiceKey: settings.map { VoiceStore.favouriteKey(for: $0.voice) } ?? sessionVoiceKey,
+            secondVoiceKey: settings.map { VoiceStore.favouriteKey(for: $0.secondVoice) },
+            speed: settings?.controls.speed,
+            pitchSemitones: settings?.controls.pitchSemitones,
+            expressivenessRaw: settings?.expressiveness.rawValue,
+            dialogue: settings?.dialogue ?? false,
+            languageRaw: liveReaderClipID
+                .flatMap { libraryStore.clip(withID: $0)?.preferredLanguageRaw }
+                ?? engine.language.rawValue,
+            textFingerprint: liveReaderText.isEmpty
+                ? nil : Self.boundedTextFingerprint(liveReaderText),
+            isPaused: !liveReader.isPlaying
+        )
+    }
+
+    /// Rebuilds reader settings from a saved state, falling back
+    /// per-field (voice -> per-book/global resolution by caller,
+    /// speed -> resolved rate, expressiveness -> engine) when a
+    /// saved voice was deleted or a field was never recorded.
+    func readerSettings(
+        from state: ReaderResumeState?,
+        fallbackVoice: VoiceProfile,
+        fallbackRate: Float
+    ) -> LiveReaderSettings {
+        let voice = state?.voiceKey.flatMap { voice(forKey: $0) } ?? fallbackVoice
+        let second = state?.secondVoiceKey.flatMap { voice(forKey: $0) }
+            ?? PresetVoices.all.first { $0.presetID != voice.presetID }
+            ?? PresetVoices.defaultVoice
+        return LiveReaderSettings(
+            voice: voice,
+            secondVoice: second,
+            controls: VoiceControls(
+                speed: state?.speed ?? Double(fallbackRate),
+                pitchSemitones: state?.pitchSemitones ?? 0
+            ),
+            expressiveness: state?.expressivenessRaw
+                .flatMap { TTSEngine.Expressiveness(rawValue: $0) }
+                ?? engine.expressiveness,
+            dialogue: state?.dialogue ?? false
+        )
+    }
+
+    func persistLastDocument(
+        sentence: Int,
+        offsetSeconds: Double = 0,
+        characterOffset: Int = 0,
+        defaults: UserDefaults = .standard
+    ) {
+        let clampedSentence = min(1_000_000, max(0, sentence))
+        liveReaderResumeSentence = clampedSentence
+        liveReaderResumeOffsetSeconds = offsetSeconds.isFinite
+            ? min(3_600, max(0, offsetSeconds)) : 0
+        liveReaderResumeCharacterOffset = max(0, characterOffset)
         if let clipID = liveReaderClipID {
             defaults.set(clipID.uuidString, forKey: Self.lastDocClipIDKey)
             if let chapterIndex = liveReaderChapterIndex {
@@ -477,18 +717,51 @@ final class AppState {
                 defaults.removeObject(forKey: Self.lastDocChapterKey)
             }
             defaults.removeObject(forKey: Self.lastDocTextKey)
+            try? FileManager.default.removeItem(at: AppDirectories.lastReaderText)
             defaults.set(liveReaderTitle, forKey: Self.lastDocTitleKey)
-            defaults.set(max(0, sentence), forKey: Self.lastDocSentenceKey)
-            defaults.set(selectedVoiceKey, forKey: Self.lastDocVoiceKey)
-            return
+            defaults.set(clampedSentence, forKey: Self.lastDocSentenceKey)
+            defaults.set(sessionVoiceKey, forKey: Self.lastDocVoiceKey)
+        } else {
+            guard !liveReaderText.isEmpty else { return }
+            defaults.removeObject(forKey: Self.lastDocClipIDKey)
+            defaults.removeObject(forKey: Self.lastDocChapterKey)
+            // Ad-hoc text lives in a file, not the defaults plist.
+            defaults.removeObject(forKey: Self.lastDocTextKey)
+            try? Data(liveReaderText.utf8).write(to: AppDirectories.lastReaderText, options: .atomic)
+            defaults.set(liveReaderTitle, forKey: Self.lastDocTitleKey)
+            defaults.set(clampedSentence, forKey: Self.lastDocSentenceKey)
+            defaults.set(sessionVoiceKey, forKey: Self.lastDocVoiceKey)
         }
-        guard !liveReaderText.isEmpty else { return }
-        defaults.removeObject(forKey: Self.lastDocClipIDKey)
-        defaults.removeObject(forKey: Self.lastDocChapterKey)
-        defaults.set(liveReaderText, forKey: Self.lastDocTextKey)
-        defaults.set(liveReaderTitle, forKey: Self.lastDocTitleKey)
-        defaults.set(max(0, sentence), forKey: Self.lastDocSentenceKey)
-        defaults.set(selectedVoiceKey, forKey: Self.lastDocVoiceKey)
+        // Authoritative durable write: one atomic envelope with
+        // session + per-book state. Only for the real defaults;
+        // suite-defaults callers (tests) must not touch real state.
+        // A failed write rolls back inside the store and surfaces
+        // via `readerResumeStore.lastSaveError`; legacy keys above
+        // remain as the fallback resume path.
+        if defaults === UserDefaults.standard {
+            readerResumeStore.recordSession(currentResumeState(
+                sentence: clampedSentence,
+                offsetSeconds: liveReaderResumeOffsetSeconds,
+                characterOffset: liveReaderResumeCharacterOffset
+            ))
+        }
+    }
+
+    /// Ad-hoc last-reader text from its file, migrating any legacy
+    /// UserDefaults copy out of the plist on first read.
+    private func loadLastReaderText(defaults: UserDefaults) -> String? {
+        if let data = try? Data(contentsOf: AppDirectories.lastReaderText),
+           let text = String(data: data, encoding: .utf8),
+           !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return text
+        }
+        guard let legacy = defaults.string(forKey: Self.lastDocTextKey),
+              !legacy.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        try? Data(legacy.utf8).write(to: AppDirectories.lastReaderText, options: .atomic)
+        defaults.removeObject(forKey: Self.lastDocTextKey)
+        return legacy
     }
 
     func markResumeAppeared() {
@@ -498,8 +771,13 @@ final class AppState {
     func clearLastDocument(defaults: UserDefaults = .standard) {
         for key in [Self.lastDocClipIDKey, Self.lastDocChapterKey,
                     Self.lastDocTextKey, Self.lastDocTitleKey,
-                    Self.lastDocSentenceKey, Self.lastDocVoiceKey] {
+                    Self.lastDocSentenceKey, Self.lastDocVoiceKey,
+                    Self.resumePendingKey] {
             defaults.removeObject(forKey: key)
+        }
+        try? FileManager.default.removeItem(at: AppDirectories.lastReaderText)
+        if defaults === UserDefaults.standard {
+            readerResumeStore.clearLastSession()
         }
     }
 
@@ -508,21 +786,35 @@ final class AppState {
     }
 
     func lastDocumentSummary(defaults: UserDefaults) -> (title: String, sentence: Int)? {
+        // Durable envelope first (real defaults only): it survives a
+        // force-close that lost the legacy keys' flush.
+        if defaults === UserDefaults.standard,
+           let state = readerResumeStore.lastSession {
+            if let clipID = state.clipID {
+                guard let clip = libraryStore.clip(withID: clipID) else { return nil }
+                return (clip.displayTitle, state.sentenceIndex)
+            }
+            guard loadLastReaderText(defaults: defaults) != nil else { return nil }
+            return (state.title.isEmpty ? "Reading" : state.title, state.sentenceIndex)
+        }
         if let idString = defaults.string(forKey: Self.lastDocClipIDKey),
            let uuid = UUID(uuidString: idString) {
+            // Getter must not mutate defaults; stale keys are cleared
+            // by resume/delete paths, not by reading a summary.
             guard let clip = libraryStore.clips.first(where: { $0.id == uuid }) else {
-                clearLastDocument(defaults: defaults)
                 return nil
             }
             return (clip.displayTitle, defaults.integer(forKey: Self.lastDocSentenceKey))
         }
-        guard let text = defaults.string(forKey: Self.lastDocTextKey),
-              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        guard loadLastReaderText(defaults: defaults) != nil else { return nil }
         return (defaults.string(forKey: Self.lastDocTitleKey) ?? "Reading",
                 defaults.integer(forKey: Self.lastDocSentenceKey))
     }
 
     var lastDocumentClip: LibraryClip? {
+        if let clipID = readerResumeStore.lastSession?.clipID {
+            return libraryStore.clip(withID: clipID)
+        }
         guard let idString = UserDefaults.standard.string(forKey: Self.lastDocClipIDKey),
               let uuid = UUID(uuidString: idString) else {
             return nil
@@ -546,8 +838,8 @@ final class AppState {
     /// saved sentence — the book opens where you left it. Returns true
     /// when a document was resumed.
     @discardableResult
-    func resumeLastDocumentIfNeeded(autoplay: Bool = false, defaults: UserDefaults = .standard) -> Bool {
-        if !autoplay {
+    func resumeLastDocumentIfNeeded(autoplay: Bool = false, force: Bool = false, defaults: UserDefaults = .standard) -> Bool {
+        if !autoplay && !force {
             consumeSharedInbox()
             guard !didHandleLaunchDeepLink,
                   !importCoordinator.didHandleImportOnLaunch,
@@ -566,33 +858,56 @@ final class AppState {
         }
         guard !hasLiveReaderSession else { return false }
 
-        if let idString = defaults.string(forKey: Self.lastDocClipIDKey),
-           let uuid = UUID(uuidString: idString) {
+        // Durable envelope is authoritative when present and readable;
+        // legacy keys are the fallback for pre-envelope installs and
+        // for a corrupt envelope (preserved, never overwritten here).
+        var durable: ReaderResumeState?
+        if defaults === UserDefaults.standard, readerResumeStore.reload() {
+            durable = readerResumeStore.lastSession
+        }
+        let legacyClipID = defaults.string(forKey: Self.lastDocClipIDKey)
+            .flatMap { UUID(uuidString: $0) }
+        let savedClipID = durable != nil ? durable?.clipID : legacyClipID
+
+        if let uuid = savedClipID {
             guard let clip = libraryStore.clips.first(where: { $0.id == uuid }) else {
+                if defaults === UserDefaults.standard {
+                    readerResumeStore.clearBook(uuid)
+                }
                 clearLastDocument(defaults: defaults)
                 return false
             }
-            defaults.set(true, forKey: Self.resumePendingKey)
-            let sentence = defaults.integer(forKey: Self.lastDocSentenceKey)
-            if let voiceKey = defaults.string(forKey: Self.lastDocVoiceKey) {
-                selectedVoiceKey = voiceKey
-            }
+            let sentence = durable?.sentenceIndex
+                ?? min(1_000_000, max(0, defaults.integer(forKey: Self.lastDocSentenceKey)))
+            // Resume must not overwrite the user's current voice
+            // selection. Saved session/per-book voice+settings win;
+            // per-book resolution is the fallback.
             let resolved = resolveVoice(for: clip)
             let resolvedRate = resolveRate(for: clip)
-            let second = PresetVoices.all.first { $0.presetID != resolved.voice.presetID }
-                ?? PresetVoices.defaultVoice
-            let settings = LiveReaderSettings(
-                voice: resolved.voice,
-                secondVoice: second,
-                controls: VoiceControls(speed: Double(resolvedRate), pitchSemitones: 0),
-                expressiveness: engine.expressiveness,
-                dialogue: false
+            let savedState = durable ?? (defaults === UserDefaults.standard
+                ? readerResumeStore.state(forBook: clip.id) : nil)
+            let settings = readerSettings(
+                from: savedState,
+                fallbackVoice: resolved.voice,
+                fallbackRate: resolvedRate
             )
             if let chapters = clip.chapters, !chapters.isEmpty {
-                let savedChapter = defaults.object(forKey: Self.lastDocChapterKey) as? Int
-                    ?? clip.currentChapterIndex ?? 0
-                let clampedChapter = min(max(0, savedChapter), chapters.count - 1)
+                let savedChapter = durable?.chapterIndex
+                    ?? defaults.object(forKey: Self.lastDocChapterKey) as? Int
+                    ?? clip.currentChapterIndex
+                let chapterMeta = savedChapter.flatMap { idx in chapters.first(where: { $0.index == idx }) }
+                    ?? chapters[0]
+                let clampedChapter = chapterMeta.index
                 let text = (try? libraryStore.chapterText(clipID: clip.id, chapterIndex: clampedChapter)) ?? ""
+                guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    importCoordinator.errorMessage = "That chapter has no readable text yet."
+                    return false
+                }
+                // Text changed under the saved index (re-import/OCR):
+                // keep the sentence, drop the intra-sentence offset.
+                let fingerprintMatches = durable?.textFingerprint == nil
+                    || durable?.textFingerprint == Self.boundedTextFingerprint(text)
+                defaults.set(true, forKey: Self.resumePendingKey)
                 liveReaderText = text
                 liveReaderTitle = clip.displayTitle
                 liveReaderClipID = clip.id
@@ -600,10 +915,20 @@ final class AppState {
                 liveReaderSettings = settings
                 onSaveLiveReader = nil
                 liveReaderResumeSentence = max(0, sentence)
+                liveReaderResumeOffsetSeconds = fingerprintMatches
+                    ? (durable?.sentenceOffsetSeconds ?? 0) : 0
+                liveReaderResumeCharacterOffset = fingerprintMatches
+                    ? (durable?.characterOffset ?? 0) : 0
                 liveReaderResumePaused = !autoplay
                 presentLiveReader = true
                 return true
             } else {
+                guard !clip.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return false
+                }
+                let fingerprintMatches = durable?.textFingerprint == nil
+                    || durable?.textFingerprint == Self.boundedTextFingerprint(clip.text)
+                defaults.set(true, forKey: Self.resumePendingKey)
                 liveReaderText = clip.text
                 liveReaderTitle = clip.displayTitle
                 liveReaderClipID = clip.id
@@ -611,35 +936,44 @@ final class AppState {
                 liveReaderSettings = settings
                 onSaveLiveReader = nil
                 liveReaderResumeSentence = max(0, sentence)
+                liveReaderResumeOffsetSeconds = fingerprintMatches
+                    ? (durable?.sentenceOffsetSeconds ?? 0) : 0
+                liveReaderResumeCharacterOffset = fingerprintMatches
+                    ? (durable?.characterOffset ?? 0) : 0
                 liveReaderResumePaused = !autoplay
                 presentLiveReader = true
                 return true
             }
         }
 
-        guard let text = defaults.string(forKey: Self.lastDocTextKey),
-              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        guard let text = loadLastReaderText(defaults: defaults) else { return false }
         defaults.set(true, forKey: Self.resumePendingKey)
-        let title = defaults.string(forKey: Self.lastDocTitleKey) ?? "Reading"
-        let sentence = defaults.integer(forKey: Self.lastDocSentenceKey)
-        if let voiceKey = defaults.string(forKey: Self.lastDocVoiceKey) {
-            selectedVoiceKey = voiceKey
-        }
-        let second = PresetVoices.all.first { $0.presetID != selectedVoice.presetID }
-            ?? PresetVoices.defaultVoice
+        let title = durable?.title.isEmpty == false
+            ? (durable?.title ?? "Reading")
+            : (defaults.string(forKey: Self.lastDocTitleKey) ?? "Reading")
+        let sentence = durable?.sentenceIndex
+            ?? min(1_000_000, max(0, defaults.integer(forKey: Self.lastDocSentenceKey)))
+        // Session voice/settings from the saved state, without
+        // mutating the global selection.
+        let legacyVoice = defaults.string(forKey: Self.lastDocVoiceKey)
+            .flatMap { voice(forKey: $0) } ?? selectedVoice
+        let fingerprintMatches = durable?.textFingerprint == nil
+            || durable?.textFingerprint == Self.boundedTextFingerprint(text)
         liveReaderText = text
         liveReaderTitle = title
         liveReaderClipID = nil
         liveReaderChapterIndex = nil
-        liveReaderSettings = LiveReaderSettings(
-            voice: selectedVoice,
-            secondVoice: second,
-            controls: VoiceControls(speed: 1.0, pitchSemitones: 0),
-            expressiveness: engine.expressiveness,
-            dialogue: false
+        liveReaderSettings = readerSettings(
+            from: durable,
+            fallbackVoice: legacyVoice,
+            fallbackRate: 1.0
         )
         onSaveLiveReader = nil
         liveReaderResumeSentence = max(0, sentence)
+        liveReaderResumeOffsetSeconds = fingerprintMatches
+            ? (durable?.sentenceOffsetSeconds ?? 0) : 0
+        liveReaderResumeCharacterOffset = fingerprintMatches
+            ? (durable?.characterOffset ?? 0) : 0
         liveReaderResumePaused = !autoplay
         presentLiveReader = true
         return true
@@ -655,6 +989,10 @@ final class AppState {
         Task { @MainActor in
             defer { try? FileManager.default.removeItem(at: fileURL) }
             if let clipID, let chapterIndex {
+                guard libraryStore.clip(withID: clipID) != nil,
+                      (try? libraryStore.chapterText(
+                          clipID: clipID, chapterIndex: chapterIndex)) == text
+                else { return }
                 if (try? await libraryStore.saveChapterAudioAsM4AAsync(
                     wavFileURL: fileURL,
                     clipID: clipID,
@@ -664,7 +1002,8 @@ final class AppState {
                     markOfflineQueueSatisfied(clipID: clipID, chapterIndex: chapterIndex)
                 }
             } else if let clipID {
-                if let saved = try? await libraryStore.attachAudioAsync(to: clipID, wavFileURL: fileURL, voice: voice) {
+                guard libraryStore.clip(withID: clipID)?.text == text else { return }
+                if let saved = try? await libraryStore.attachAudioAsync(to: clipID, wavFileURL: fileURL, voice: voice, expectedText: text) {
                     markOfflineQueueSatisfied(clipID: clipID, chapterIndex: nil)
                     if player.playingKey != saved.id.uuidString {
                         try? await convertClipToM4A(saved)
@@ -689,14 +1028,38 @@ final class AppState {
         guard liveReader.allGenerated else { return }
         guard let clipID = liveReaderClipID,
               let clip = libraryStore.clip(withID: clipID) else { return }
+        // Repeated onAllGenerated must not spawn duplicate promotes.
+        guard !promoteInFlightClipIDs.contains(clipID) else { return }
         let voice = liveReader.settings?.voice ?? selectedVoice
+        // Both snapshots must still match before promoting: the
+        // player's session text (what was actually assembled) and
+        // AppState's reader text (pinned as expectedText on attach).
+        let snapshotText = liveReaderText
+        let sessionText = liveReader.sessionText
         if clip.isBook, let chapterIndex = liveReaderChapterIndex {
             if libraryStore.savedChapterAudioURL(clipID: clipID, chapterIndex: chapterIndex) != nil {
                 return
             }
+            // A running queue job for this chapter will save its
+            // own audio; promoting concurrently overwrote each
+            // other's chapter file with different voices. Check
+            // before marking in-flight, or the early return would
+            // leak the in-flight mark and block later promotes.
+            if let running = offlineQueue.runningJob,
+               running.clipID == clipID, running.chapterIndex == chapterIndex {
+                return
+            }
+            promoteInFlightClipIDs.insert(clipID)
             Task { @MainActor in
+                defer { promoteInFlightClipIDs.remove(clipID) }
                 guard let fileURL = await liveReader.assembledWAVFileURLAsync() else { return }
                 defer { try? FileManager.default.removeItem(at: fileURL) }
+                guard libraryStore.clip(withID: clipID) != nil,
+                      libraryStore.savedChapterAudioURL(
+                          clipID: clipID, chapterIndex: chapterIndex) == nil,
+                      (try? libraryStore.chapterText(
+                          clipID: clipID, chapterIndex: chapterIndex)) == sessionText
+                else { return }
                 if (try? await libraryStore.saveChapterAudioAsM4AAsync(
                     wavFileURL: fileURL,
                     clipID: clipID,
@@ -709,11 +1072,21 @@ final class AppState {
             return
         }
         guard !clip.isDownloaded else { return }
+        // Same running-job / in-flight ordering as the book path.
+        if let running = offlineQueue.runningJob,
+           running.clipID == clipID, running.chapterIndex == nil {
+            return
+        }
+        promoteInFlightClipIDs.insert(clipID)
         Task { @MainActor in
+            defer { promoteInFlightClipIDs.remove(clipID) }
             guard let fileURL = await liveReader.assembledWAVFileURLAsync() else { return }
             defer { try? FileManager.default.removeItem(at: fileURL) }
+            guard let current = libraryStore.clip(withID: clipID),
+                  !current.isDownloaded, current.text == sessionText
+            else { return }
             if let saved = try? await libraryStore.attachAudioAsync(
-                to: clipID, wavFileURL: fileURL, voice: voice
+                to: clipID, wavFileURL: fileURL, voice: voice, expectedText: snapshotText
             ) {
                 markOfflineQueueSatisfied(clipID: clipID, chapterIndex: nil)
                 if player.playingKey != saved.id.uuidString {
@@ -745,20 +1118,27 @@ final class AppState {
 
     /// Opens a Library clip in LiveReaderView. Shared by Library taps,
     /// Home taps, Play all, CarPlay, and ImportCoordinator.
-    func openLibraryClip(_ clip: LibraryClip, sentence: Int? = nil) {
+    func openLibraryClip(_ clip: LibraryClip, sentence: Int? = nil, autoplay: Bool = true) {
         guard !libraryStore.convertingIDs.contains(clip.id) else { return }
         if clip.isBook {
-            openLibraryBook(clip, sentence: sentence)
+            openLibraryBook(clip, sentence: sentence, autoplay: autoplay)
             return
         }
         pendingOpenTask?.cancel()
         pendingOpenTask = nil
         let resolved = resolveVoice(for: clip)
         let resolvedRate = resolveRate(for: clip)
-        let second = PresetVoices.all.first { $0.presetID != resolved.voice.presetID }
-            ?? PresetVoices.defaultVoice
+        let bookState = readerResumeStore.state(forBook: clip.id)
+        let settings = readerSettings(
+            from: bookState,
+            fallbackVoice: resolved.voice,
+            fallbackRate: resolvedRate
+        )
         let resumeSentence: Int = {
             if let sentence { return max(0, sentence) }
+            if let bookState, bookState.sentenceIndex > 0 {
+                return bookState.sentenceIndex
+            }
             guard clip.lastPosition > 0, let duration = clip.durationSeconds, duration > 0 else { return 0 }
             let sentences = LiveReaderPlayer.sentences(for: clip.text)
             return LiveReaderPlayer.sentenceIndex(
@@ -772,26 +1152,29 @@ final class AppState {
             self.openLiveReader(
                 text: clip.text,
                 title: clip.displayTitle,
-                settings: LiveReaderSettings(
-                    voice: resolved.voice,
-                    secondVoice: second,
-                    controls: VoiceControls(speed: Double(resolvedRate), pitchSemitones: 0),
-                    expressiveness: self.engine.expressiveness,
-                    dialogue: false
-                ),
+                settings: settings,
                 clipID: clip.id,
                 resumeSentence: resumeSentence,
-                resumePaused: false,
+                resumePaused: !autoplay,
+                resumeOffsetSeconds: sentence == nil
+                    ? (bookState?.sentenceOffsetSeconds ?? 0) : 0,
+                resumeCharacterOffset: sentence == nil
+                    ? (bookState?.characterOffset ?? 0) : 0,
                 onSave: { [weak self] fileURL in
                     Task { @MainActor [weak self] in
                         defer { try? FileManager.default.removeItem(at: fileURL) }
-                        guard let self else { return }
+                        guard let self,
+                              self.libraryStore.clip(withID: clip.id)?.text == clip.text
+                        else { return }
                         do {
                             try await self.libraryStore.attachAudioAsync(
                                 to: clip.id,
                                 wavFileURL: fileURL,
-                                voice: resolved.voice
+                                voice: resolved.voice,
+                                expectedText: clip.text
                             )
+                            guard self.libraryStore.clip(withID: clip.id)?.text == clip.text
+                            else { return }
                             self.markOfflineQueueSatisfied(clipID: clip.id, chapterIndex: nil)
                             self.importCoordinator.notice = "Saved offline audio for “\(clip.displayTitle)”."
                         } catch {
@@ -805,11 +1188,13 @@ final class AppState {
            let targetLang = SpeechLanguage(rawValue: rawLang),
            targetLang != engine.language,
            engine.isLanguageCached(targetLang) {
+            pendingOpenClipID = clip.id
             pendingOpenTask = Task { @MainActor [weak self] in
                 guard let self else { return }
                 await self.engine.setLanguage(targetLang, autoPrepare: false)
                 guard !Task.isCancelled else { return }
                 self.pendingOpenTask = nil
+                self.pendingOpenClipID = nil
                 performOpen()
             }
             return
@@ -984,6 +1369,10 @@ final class AppState {
     private static let listeningSecondsKey = "listeningSecondsByDay"
     private static let dayFormatter: DateFormatter = {
         let formatter = DateFormatter()
+        // Pin locale/calendar: streak keys must not shift under
+        // non-Gregorian device calendars.
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
         formatter.dateFormat = "yyyy-MM-dd"
         return formatter
     }()
@@ -1100,6 +1489,21 @@ final class AppState {
         listeningDays = Set(UserDefaults.standard.stringArray(forKey: Self.listeningDaysKey) ?? [])
         listeningSecondsByDay = UserDefaults.standard.dictionary(forKey: Self.listeningSecondsKey) as? [String: Double] ?? [:]
 
+        // A deleted clone's key must not dangle: pronunciation/tuning
+        // would key off a dead UUID while UI falls back to Alba.
+        if voice(forKey: selectedVoiceKey) == nil {
+            selectedVoiceKey = PresetVoices.defaultVoice.presetID ?? "alba"
+            UserDefaults.standard.set(selectedVoiceKey, forKey: Self.selectedVoiceDefaultsKey)
+        }
+        // Global last voice from the durable envelope wins over the
+        // defaults mirror: a force-close right after selecting a
+        // voice may have lost the UserDefaults flush, never the
+        // atomic envelope write.
+        if let durableVoiceKey = readerResumeStore.globalLastVoiceKey,
+           voice(forKey: durableVoiceKey) != nil {
+            selectedVoiceKey = durableVoiceKey
+            UserDefaults.standard.set(selectedVoiceKey, forKey: Self.selectedVoiceDefaultsKey)
+        }
         let initialTuning = voiceStore.tuning(for: selectedVoice)
         player.playbackRate = initialTuning.pace
         if let exp = TTSEngine.Expressiveness(rawValue: initialTuning.stylePresetRaw) {
@@ -1108,7 +1512,8 @@ final class AppState {
 
         engine.pronunciationTransform = { [weak self] raw in
             guard let self else { return raw }
-            let perVoice = self.voiceStore.applyVoicePronunciations(to: raw, voiceKey: self.selectedVoiceKey)
+            let key = VoiceStore.favouriteKey(for: self.selectedVoice)
+            let perVoice = self.voiceStore.applyVoicePronunciations(to: raw, voiceKey: key)
             return self.pronunciationStore.apply(to: perVoice)
         }
         engine.voicePronunciationTransform = { [weak self] raw, voice in
@@ -1118,7 +1523,19 @@ final class AppState {
             return self.pronunciationStore.apply(to: perVoice)
         }
         engine.onForegroundIdle = { [weak self] in
-            self?.resumeDeferredOfflineQueueIfIdle()
+            guard let self else { return }
+            if let restore = self.pendingLanguageRestore,
+               self.engine.language != restore,
+               !self.isForegroundSynthesisBusy {
+                self.pendingLanguageRestore = nil
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    await self.engine.setLanguage(restore, autoPrepare: false)
+                    self.resumeDeferredOfflineQueueIfIdle()
+                }
+            } else {
+                self.resumeDeferredOfflineQueueIfIdle()
+            }
         }
         // Every reader stop path (mini-player, Stop and close, clip
         // playback taking over, a fresh session replacing the old one)
@@ -1241,6 +1658,15 @@ final class AppState {
         }
         importCoordinator.appState = self
         Self.shared = self
+        // CI screenshots: apply the seed route synchronously, before the
+        // first frame. Applying it later from the scene's `.task` raced
+        // the capture loop's capture-until-stable polling: on a slow
+        // runner two identical pre-route (Home) frames could be accepted
+        // as "stable" for a routed tab, failing the distinctness/OCR
+        // assertions intermittently (run 287; green on 284/285). The
+        // scene `.task` call remains as an idempotent no-op. No-op
+        // unless the screenshot seed is explicitly enabled.
+        applyScreenshotRouteIfRequested()
     }
 
     deinit {
@@ -1258,11 +1684,95 @@ final class AppState {
         }
     }
 
+    /// External (deep-link/clipboard) import awaiting user confirmation.
+    /// Any app or website can invoke a deep link or write the clipboard
+    /// type, so fetch/import never happens without an explicit tap.
+    struct PendingExternalImport: Identifiable {
+        enum Kind {
+            case extract(url: String)
+            case speak(text: String, title: String?, sourceURL: String?)
+        }
+        let id = UUID()
+        let kind: Kind
+        var message: String {
+            switch kind {
+            case .extract(let url):
+                return "Another app asked Pocket Reader to fetch and read:\n\(url)"
+            case .speak(let text, let title, _):
+                let label = title ?? String(text.prefix(80))
+                return "Another app asked Pocket Reader to import:\n\(label)"
+            }
+        }
+    }
+
+    var pendingExternalImport: PendingExternalImport?
+    @ObservationIgnored private var pendingClipboardChangeCount: Int?
+
+    func requestExternalImport(_ kind: PendingExternalImport.Kind) {
+        switch kind {
+        case .extract(let url):
+            pendingExtractURL = url
+            pendingSpeakText = nil
+        case .speak(let text, let title, let sourceURL):
+            pendingSpeakText = text
+            pendingSpeakTitle = title
+            pendingSpeakSourceURL = sourceURL
+            pendingExtractURL = nil
+        }
+        pendingExternalImport = PendingExternalImport(kind: kind)
+    }
+
+    private func clearPendingExternalFields() {
+        pendingExtractURL = nil
+        pendingSpeakText = nil
+        pendingSpeakTitle = nil
+        pendingSpeakSourceURL = nil
+    }
+
+    func confirmPendingExternalImport() {
+        guard let pending = pendingExternalImport else { return }
+        pendingExternalImport = nil
+        clearPendingExternalFields()
+        markPendingClipboardSeen()
+        // Single confirmation gate (104x108 reconciliation): record
+        // this exact payload as confirmed so the importer staging
+        // gate in PR #104 executes it instead of asking again.
+        // Standalone #108: coordinator ignores the gate, this alert
+        // remains the one confirmation.
+        switch pending.kind {
+        case .extract(let url):
+            ExternalImportConfirmationGate.markConfirmed(url: url, text: nil)
+            importCoordinator.extractURL(url, shared: true)
+        case .speak(let text, let title, let sourceURL):
+            ExternalImportConfirmationGate.markConfirmed(url: nil, text: text)
+            importCoordinator.acceptSharedText(text, title: title, sourceURL: sourceURL)
+        }
+    }
+
+    func cancelPendingExternalImport() {
+        pendingExternalImport = nil
+        clearPendingExternalFields()
+        markPendingClipboardSeen()
+    }
+
+    private func markPendingClipboardSeen() {
+        if let count = pendingClipboardChangeCount {
+            UserDefaults.standard.set(count, forKey: "lastClipboardChangeCount")
+            pendingClipboardChangeCount = nil
+        }
+    }
+
+    private static let sharedReceivedAtKey = "pendingShareReceivedAt"
+    private static let sharedInboxTTL: TimeInterval = 7 * 86_400
+    private static let sharedInboxMaxTextCharacters = 2_000_000
+    private static let sharedInboxMaxURLCharacters = 8_192
+
     func consumeSharedInbox() {
         var sources: [UserDefaults] = [.standard]
         if let groupDefaults = AppGroupResolver.defaults {
             sources.insert(groupDefaults, at: 0)
         }
+        var handledSignatures: Set<String> = []
         for defaults in sources {
             let rawText = defaults.string(forKey: Self.sharedTextKey)
             let rawURL = defaults.string(forKey: Self.sharedURLKey)
@@ -1274,30 +1784,66 @@ final class AppState {
                 defaults.removeObject(forKey: Self.sharedURLKey)
                 defaults.removeObject(forKey: Self.sharedTitleKey)
                 defaults.removeObject(forKey: Self.sharedSourceURLKey)
+                defaults.removeObject(forKey: Self.sharedReceivedAtKey)
             }
+            // TTL: stamp first sight (writers predate the key), expire
+            // after a week so payloads cannot sit in defaults forever.
+            let receivedAt = defaults.object(forKey: Self.sharedReceivedAtKey) as? Date
+            if let receivedAt {
+                if Date().timeIntervalSince(receivedAt) > Self.sharedInboxTTL {
+                    clearInboxKeys()
+                    continue
+                }
+            } else {
+                defaults.set(Date(), forKey: Self.sharedReceivedAtKey)
+            }
+            let signature = (rawText ?? "") + "\u{1}" + (rawURL ?? "")
+            if handledSignatures.contains(signature) {
+                clearInboxKeys()
+                continue
+            }
+            var handled = false
             if let rawText, !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if rawText.count > Self.sharedInboxMaxTextCharacters {
+                    clearInboxKeys()
+                    continue
+                }
                 let cleanTitle = (rawTitle?.isEmpty == false) ? rawTitle : nil
                 let cleanSourceURL = (rawSourceURL?.isEmpty == false) ? rawSourceURL : nil
                 if importCoordinator.acceptSharedText(rawText, title: cleanTitle, sourceURL: cleanSourceURL) {
                     clearInboxKeys()
+                    handled = true
                 }
-                return
+                // Rejected text must not head-of-line block the URL
+                // payload or the other defaults source.
             }
-            if let rawURL, !rawURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if !handled, let rawURL, !rawURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if rawURL.count > Self.sharedInboxMaxURLCharacters {
+                    clearInboxKeys()
+                    continue
+                }
                 // Keep the inbox payload until extraction reaches a
                 // terminal outcome; clearing first loses the share if the
                 // process dies mid-extraction. Guard re-entry so repeated
                 // activations don't restart the same extraction.
-                guard sharedInboxURLInFlight != rawURL else { return }
-                sharedInboxURLInFlight = rawURL
-                importCoordinator.extractURL(rawURL, shared: true) { [weak self] in
-                    self?.sharedInboxURLInFlight = nil
-                    clearInboxKeys()
+                if sharedInboxURLInFlight != rawURL {
+                    sharedInboxURLInFlight = rawURL
+                    importCoordinator.extractURL(rawURL, shared: true) { [weak self] in
+                        self?.sharedInboxURLInFlight = nil
+                        clearInboxKeys()
+                    }
+                    handled = true
                 }
-                return
             }
-            // Empty/whitespace-only payload: discard so it cannot block future shares.
-            clearInboxKeys()
+            if handled {
+                handledSignatures.insert(signature)
+                continue
+            }
+            if (rawText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                && (rawURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+                // Empty/whitespace-only payload: discard so it cannot block future shares.
+                clearInboxKeys()
+            }
         }
     }
 
@@ -1392,22 +1938,27 @@ final class AppState {
                 }
                 return
             }
-            defaults.set(changeCount, forKey: "lastClipboardChangeCount")
             pendingClipboardURLChangeCount = nil
             let raw = pasteboard.data(forPasteboardType: ClipboardSharePayload.pasteboardType)
                 .flatMap { String(data: $0, encoding: .utf8) }
                 ?? pasteboard.string
             guard let raw,
-                  case .valid(let payload) = ClipboardSharePayload.parse(raw) else {
-                // Expired or malformed share: drop it silently; the
-                // user can share again from Safari.
+                  case .valid(let payload) = ClipboardSharePayload.parse(raw),
+                  payload.expiresAt != nil else {
+                // Expired, malformed, or legacy no-expiry share: any app
+                // can write this pasteboard type, so only a fresh,
+                // expiring payload is importable. Mark seen and drop.
+                defaults.set(changeCount, forKey: "lastClipboardChangeCount")
                 return
             }
+            // Mark seen only after the user confirms/cancels, so a
+            // rejected or interrupted import is not silently lost.
+            pendingClipboardChangeCount = changeCount
             let trimmed = payload.body.trimmingCharacters(in: .whitespacesAndNewlines)
             if payload.isURLBody {
-                importCoordinator.extractURL(trimmed, shared: true)
+                requestExternalImport(.extract(url: trimmed))
             } else {
-                importCoordinator.acceptSharedText(trimmed, title: payload.title, sourceURL: payload.sourceURL)
+                requestExternalImport(.speak(text: trimmed, title: payload.title, sourceURL: payload.sourceURL))
             }
         }
     }
@@ -1421,6 +1972,21 @@ final class AppState {
         let lastSeen = defaults.integer(forKey: "lastClipboardChangeCount")
         guard pasteboard.changeCount != lastSeen else { return false }
         return pasteboard.contains(pasteboardTypes: [ClipboardSharePayload.pasteboardType])
+    }
+
+    /// CI screenshots: apply `--pocketvoice-screenshot-route=<tab>` at
+    /// launch instead of `simctl openurl` (system prompt blocks delivery).
+    /// Seed-gated and once-only; reuses the deep-link route table.
+    /// Called synchronously from `init` so the first rendered frame is
+    /// already the routed screen (see init); the scene `.task` re-call
+    /// is a no-op.
+    @ObservationIgnored private var didApplyScreenshotRoute = false
+    func applyScreenshotRouteIfRequested() {
+        guard !didApplyScreenshotRoute, ScreenshotSeed.isEnabled,
+              let route = ScreenshotSeed.requestedRoute,
+              let url = URL(string: "pocketvoice://screenshot/\(route)") else { return }
+        didApplyScreenshotRoute = true
+        handleIncomingURL(url)
     }
 
     func handleIncomingURL(_ url: URL) {
@@ -1468,13 +2034,14 @@ final class AppState {
             default: break
             }
         } else if host == "continue" {
-            continueListening()
+            // External invocation opens paused; playback needs a tap.
+            continueListening(autoplay: false)
         } else if host == "play" {
             if !liveReader.isPlaying { presentLiveReader = false }
             if let idString = components.queryItems?.first(where: { $0.name == "id" })?.value,
                let uuid = UUID(uuidString: idString),
                let clip = libraryStore.clips.first(where: { $0.id == uuid }) {
-                openLibraryClip(clip)
+                openLibraryClip(clip, autoplay: false)
             } else {
                 selectedTab = .home
             }
@@ -1489,7 +2056,8 @@ final class AppState {
         } else if host == "extract",
                   let raw = components.queryItems?.first(where: { $0.name == "url" })?.value {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return }
+            guard !trimmed.isEmpty,
+                  trimmed.count <= Self.sharedInboxMaxURLCharacters else { return }
             if !liveReader.isPlaying { presentLiveReader = false }
             if hasPendingClipboardSharePayload() {
                 consumeClipboardShare()
@@ -1498,7 +2066,7 @@ final class AppState {
                       targetScheme == "http" || targetScheme == "https",
                       target.host?.isEmpty == false {
                 let sanitized = NetworkSecurity.strippingCredentials(from: target).absoluteString
-                importCoordinator.extractURL(sanitized, shared: true)
+                requestExternalImport(.extract(url: sanitized))
             }
         } else if host == "speak" {
             if !liveReader.isPlaying { presentLiveReader = false }
@@ -1507,7 +2075,10 @@ final class AppState {
                 consumeClipboardShare()
             } else if let raw = components.queryItems?.first(where: { $0.name == "text" })?.value,
                       !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                importCoordinator.acceptSharedText(raw, title: nil, sourceURL: nil)
+                requestExternalImport(.speak(
+                    text: String(raw.prefix(Self.sharedInboxMaxTextCharacters)),
+                    title: nil, sourceURL: nil
+                ))
             } else {
                 selectedTab = .library
                 importCoordinator.request(.write)
@@ -1516,17 +2087,17 @@ final class AppState {
     }
 
     @discardableResult
-    func continueListening() -> Bool {
+    func continueListening(autoplay: Bool = true) -> Bool {
         if hasLiveReaderSession {
             presentLiveReader = true
-            if !liveReader.isPlaying { liveReader.resume() }
+            if autoplay && !liveReader.isPlaying { liveReader.resume() }
             return true
         }
-        if resumeLastDocumentIfNeeded(autoplay: true) {
+        if resumeLastDocumentIfNeeded(autoplay: autoplay, force: true) {
             return true
         }
         if let clip = CoverArt.homeContinueClip(from: libraryStore.clips) {
-            openLibraryClip(clip)
+            openLibraryClip(clip, autoplay: autoplay)
             return true
         }
         selectedTab = .library
@@ -1586,6 +2157,17 @@ final class AppState {
         presentLiveReader = true
     }
 
+    func voice(forKey key: String) -> VoiceProfile? {
+        if let preset = PresetVoices.all.first(where: { $0.presetID == key }) {
+            return preset
+        }
+        if let uuid = UUID(uuidString: key),
+           let cloned = voiceStore.clonedVoices.first(where: { $0.id == uuid }) {
+            return cloned
+        }
+        return nil
+    }
+
     var selectedVoice: VoiceProfile {
         if let preset = PresetVoices.all.first(where: { $0.presetID == selectedVoiceKey }) {
             return preset
@@ -1598,7 +2180,8 @@ final class AppState {
     }
 
     func select(_ voice: VoiceProfile) {
-        selectedVoiceKey = voice.presetID ?? voice.id.uuidString
+        selectedVoiceKey = VoiceStore.favouriteKey(for: voice)
+        readerResumeStore.recordGlobalVoice(key: selectedVoiceKey)
         let tuning = voiceStore.tuning(for: voice)
         player.playbackRate = tuning.pace
         if let exp = TTSEngine.Expressiveness(rawValue: tuning.stylePresetRaw) {
@@ -1607,10 +2190,7 @@ final class AppState {
     }
 
     func isSelected(_ voice: VoiceProfile) -> Bool {
-        if let presetID = voice.presetID {
-            return presetID == selectedVoiceKey
-        }
-        return voice.id.uuidString == selectedVoiceKey
+        VoiceStore.favouriteKey(for: voice) == selectedVoiceKey
     }
 
     func markOfflineQueueSatisfied(clipID: UUID, chapterIndex: Int?) {
@@ -1627,6 +2207,7 @@ final class AppState {
         offlineQueue.removeJobs(forClipID: clipID)
         if wasRunning {
             queueTask?.cancel()
+            backgroundQueueTask?.cancel()
             scheduleBackgroundGenerationIfNeeded()
             if !offlineQueue.isPaused, offlineQueue.nextPendingJob() != nil {
                 Task { @MainActor [weak self] in
@@ -1638,13 +2219,78 @@ final class AppState {
         }
     }
 
-    func handleDeletedClonedVoice(_ voiceID: UUID) {
-        if offlineQueue.runningJob?.voiceID == voiceID {
+    /// Cancels one queued job, including the running one. Removing a
+    /// running job without cancelling the drain let generation finish
+    /// and save audio the user had just cancelled; the drain also
+    /// re-checks job existence before saving, so even a synthesis
+    /// that ignores cancellation cannot resurrect deleted audio.
+    /// Library queue-row hook: call this instead of
+    /// `offlineQueue.removeJob(id:)` directly.
+    func cancelOfflineJob(id: UUID) {
+        let wasRunning = offlineQueue.runningJob?.id == id
+        offlineQueue.removeJob(id: id)
+        if wasRunning {
             queueTask?.cancel()
+            backgroundQueueTask?.cancel()
+        }
+        scheduleBackgroundGenerationIfNeeded()
+        if wasRunning, !offlineQueue.isPaused,
+           offlineQueue.nextPendingJob() != nil {
+            Task { @MainActor [weak self] in
+                self?.startOfflineQueueIfNeeded()
+            }
         }
     }
 
+    /// Clears the durable synthesis cache except files currently
+    /// playing, generating, or referenced by a view (and their
+    /// timings sidecars). Settings hook: call this instead of
+    /// `TTSEngine.clearSynthesisCache()` with no protected set, which
+    /// either deleted the playing file or (with the all-or-nothing
+    /// guard in About) cleared nothing while reporting success.
+    func clearSynthesisCache() {
+        TTSEngine.clearSynthesisCache(excluding: protectedTempURLs)
+    }
+
+    func handleDeletedClonedVoice(_ voiceID: UUID) {
+        let wasRunning = offlineQueue.runningJob?.voiceID == voiceID
+        // Every job for the deleted voice goes, running included:
+        // leaving them queued silently regenerated chapters in a
+        // fallback voice the user never chose, and a cancelled
+        // running job would yield to pending and later resolve to
+        // that fallback.
+        offlineQueue.removeJobs(forVoiceID: voiceID)
+        if wasRunning {
+            queueTask?.cancel()
+            backgroundQueueTask?.cancel()
+            if !offlineQueue.isPaused, offlineQueue.nextPendingJob() != nil {
+                Task { @MainActor [weak self] in
+                    self?.startOfflineQueueIfNeeded()
+                }
+            }
+        }
+        // A deleted selected voice must not stay selected (or stay
+        // recorded as the durable global voice): fall back openly.
+        if selectedVoiceKey == voiceID.uuidString {
+            select(PresetVoices.defaultVoice)
+        }
+        scheduleBackgroundGenerationIfNeeded()
+    }
+
     func deleteClip(_ clip: LibraryClip) {
+        let stored = libraryStore.clip(withID: clip.id) ?? clip
+        // I8+I9: commit the library delete first. If it rolls back
+        // (save failure / corrupt-load refusal), playback, queue,
+        // resume and annotations must remain exactly as they were;
+        // pruning first would destroy them for a clip that still
+        // exists. Everything below is synchronous, so no playback
+        // or drain can interleave between delete and prune.
+        guard libraryStore.delete(clip) else {
+            if libraryStore.errorMessage == nil {
+                libraryStore.errorMessage = "That item could not be deleted, so nothing was changed."
+            }
+            return
+        }
         let key = clip.id.uuidString
         player.removeFromQueue(key: key)
         if player.playingKey == key {
@@ -1656,12 +2302,37 @@ final class AppState {
             liveReaderClipID = nil
             liveReaderChapterIndex = nil
         }
+        if pendingOpenClipID == clip.id {
+            pendingOpenTask?.cancel()
+            pendingOpenTask = nil
+            pendingOpenClipID = nil
+        }
+        readerQueue.removeAll { $0 == clip.id }
+        if lastDocumentClip?.id == clip.id {
+            clearLastDocument()
+        }
+        readerResumeStore.clearBook(clip.id)
+        // Prune annotations under both the UUID and legacy hash keys.
+        let bookmarkStore = ReaderBookmarkStore()
+        let highlightStore = ReaderHighlightStore()
+        for documentID in [ReaderBookmarkStore.documentID(for: stored),
+                           ReaderBookmarkStore.legacyDocumentID(for: stored)] {
+            bookmarkStore.removeAll(documentID: documentID)
+            highlightStore.removeAll(documentID: documentID)
+        }
         lastSavedPositions.removeValue(forKey: clip.id)
         cancelOfflineJobs(forClipID: clip.id)
-        libraryStore.delete(clip)
     }
 
     func deleteClipDownload(_ clip: LibraryClip) {
+        // Same ordering as deleteClip: only stop playback / cancel
+        // jobs once the download delete actually committed.
+        guard libraryStore.deleteDownload(clip) else {
+            if libraryStore.errorMessage == nil {
+                libraryStore.errorMessage = "That download could not be deleted, so nothing was changed."
+            }
+            return
+        }
         let key = clip.id.uuidString
         player.removeFromQueue(key: key)
         if player.playingKey == key {
@@ -1673,7 +2344,6 @@ final class AppState {
         }
         lastSavedPositions.removeValue(forKey: clip.id)
         cancelOfflineJobs(forClipID: clip.id)
-        libraryStore.deleteDownload(clip)
     }
 
     // MARK: - Offline Generation Queue & BGProcessingTask
@@ -1711,6 +2381,10 @@ final class AppState {
         if added > 0 {
             scheduleBackgroundGenerationIfNeeded()
             startOfflineQueueIfNeeded()
+            return (added, nil)
+        }
+        if let saveError = offlineQueue.lastSaveError {
+            return (0, saveError)
         }
         return (added, nil)
     }
@@ -1789,6 +2463,9 @@ final class AppState {
             startOfflineQueueIfNeeded()
             return (1, nil)
         }
+        if let saveError = offlineQueue.lastSaveError {
+            return (0, saveError)
+        }
         return (0, nil)
     }
 
@@ -1810,7 +2487,8 @@ final class AppState {
             }
         }
         let label = chapter.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let jobTitle = label.isEmpty ? "\(clip.displayTitle) — Ch \(chapter.index + 1)" : "\(clip.displayTitle) — \(label)"
+        let chapterNumber = chapter.index >= Int.max ? chapter.index : chapter.index + 1
+        let jobTitle = label.isEmpty ? "\(clip.displayTitle) — Ch \(chapterNumber)" : "\(clip.displayTitle) — \(label)"
         let resolved = resolveVoice(for: clip)
         let added = offlineQueue.enqueue(
             clipID: clip.id,
@@ -1822,6 +2500,10 @@ final class AppState {
         if added {
             scheduleBackgroundGenerationIfNeeded()
             startOfflineQueueIfNeeded()
+            return (added, nil)
+        }
+        if let saveError = offlineQueue.lastSaveError {
+            return (false, saveError)
         }
         return (added, nil)
     }
@@ -1839,6 +2521,7 @@ final class AppState {
         queueDeferredForForeground = false
         queuePausedForBackground = false
         queueTask?.cancel()
+        backgroundQueueTask?.cancel()
         offlineQueue.pauseAll()
         scheduleBackgroundGenerationIfNeeded()
     }
@@ -1909,6 +2592,21 @@ final class AppState {
                 self.queueTask = nil
             }
             self.scheduleBackgroundGenerationIfNeeded()
+            // A foreground generation cancels the running queue job at
+            // the inference gate; if that foreground work finished
+            // before the drain's cancellation handler ran, nothing
+            // restarted the queue and pending jobs stranded until the
+            // next enqueue/foreground. Restart here when work is
+            // ready and nothing legitimately blocks it (user pause,
+            // background pause, foreground busy, backoff-only).
+            if !self.offlineQueue.isPaused,
+               !self.queuePausedForBackground,
+               !self.isProcessingOfflineQueue,
+               !self.isForegroundSynthesisBusy,
+               self.offlineQueue.nextPendingJob(respectBackoff: true) != nil {
+                self.startOfflineQueueIfNeeded()
+                return
+            }
             if !self.offlineQueue.isPaused, let wakeup = self.offlineQueue.nextBackoffDate() {
                 let delay = max(0.5, wakeup.timeIntervalSinceNow)
                 self.queueBackoffTask?.cancel()
@@ -1947,11 +2645,19 @@ final class AppState {
         let completionGate = gate ?? BGTaskCompletionGate { success in
             task.setTaskCompleted(success: success)
         }
+        guard backgroundQueueTask == nil else {
+            // A BG drain is already running; a second one would
+            // double-acquire CPU mode and race the first drain.
+            scheduleBackgroundGenerationIfNeeded()
+            completionGate.complete(success: false)
+            return
+        }
         let bgTask = Task { @MainActor [weak self] in
             guard let self else {
                 completionGate.complete(success: false)
                 return
             }
+            defer { self.backgroundQueueTask = nil }
             let hasCachedJob = self.offlineQueue.hasPendingJobWithCachedLanguage(
                 { self.engine.isLanguageCached($0) },
                 fallbackLanguage: self.engine.language
@@ -1961,12 +2667,48 @@ final class AppState {
                 completionGate.complete(success: true)
                 return
             }
-            await self.engine.setBackgroundCPUMode(true)
+            // A foreground drain (or reader refill swap) already owns
+            // generation; a second drain returns immediately and its
+            // CPU-mode toggle would swap managers under the first.
+            guard !self.isProcessingOfflineQueue else {
+                self.scheduleBackgroundGenerationIfNeeded()
+                completionGate.complete(success: false)
+                return
+            }
+            // Serious/critical thermal: do not start CPU synthesis in
+            // the background. The queue is not paused (no user action
+            // needed); reschedule and let the system retry when cool.
+            let thermal = ProcessInfo.processInfo.thermalState
+            guard thermal != .serious, thermal != .critical else {
+                self.scheduleBackgroundGenerationIfNeeded()
+                completionGate.complete(success: false)
+                return
+            }
+            let acquired = await self.engine.acquireBackgroundCPUMode(
+                owner: "offline-queue")
+            guard acquired, self.engine.isBackgroundCPUMode else {
+                // Swap could not drain (foreground inference tail):
+                // never drain on the GPU manager from the background.
+                // Drop any hold we took so CPU mode is not pinned
+                // by a drain that never started.
+                await self.engine.releaseBackgroundCPUMode(owner: "offline-queue")
+                self.scheduleBackgroundGenerationIfNeeded()
+                completionGate.complete(success: false)
+                return
+            }
             let finishedAll = await self.drainOfflineQueue(notifyOnCompletion: true)
-            await self.engine.setBackgroundCPUMode(false)
+            await self.engine.releaseBackgroundCPUMode(owner: "offline-queue")
             self.scheduleBackgroundGenerationIfNeeded()
+            if UIApplication.shared.applicationState == .active {
+                // Foreground returned during the BG drain; a
+                // foreground start attempt during it no-oped on
+                // isProcessingOfflineQueue, so restart here or
+                // pending jobs strand until the next enqueue.
+                self.startOfflineQueueIfNeeded()
+            }
             completionGate.complete(success: finishedAll)
         }
+        backgroundQueueTask = bgTask
         task.expirationHandler = {
             bgTask.cancel()
             // Complete promptly: a drain stuck in CoreML may never observe
@@ -1999,6 +2741,14 @@ final class AppState {
     /// replaces the old behaviour where one poisoned manager failed every
     /// queued chapter three times ("90 failed", 2026-12-30).
     private func handleOfflineJobError(_ error: Error, job: GenerationQueueJob) async -> Bool {
+        if BackgroundSynthesisPolicy.isBackgroundGPUError(error) {
+            // App backgrounded mid-job: yield without consuming an
+            // attempt and stop draining; foreground resume (or the
+            // CPU-only BGProcessingTask) picks the same job up.
+            offlineQueue.yieldRunningJobToPending(job.id)
+            queuePausedForBackground = true
+            return true
+        }
         if ModelLevelFailure.isModelLevel(error) {
             consecutiveModelFailures += 1
             let diagnostic = ModelLevelFailure.diagnosticDescription(for: error)
@@ -2023,7 +2773,7 @@ final class AppState {
                 return false
             case .pauseQueue:
                 offlineQueue.pauseAll(
-                    reason: "Speech model keeps failing on-device (\(diagnostic)). Queue paused so chapters are not marked failed — restart Pocket Reader, then Resume."
+                    reason: "Speech model keeps failing on-device. Queue paused so chapters are not marked failed — restart Pocket Reader, then Resume."
                 )
                 return true
             }
@@ -2039,6 +2789,10 @@ final class AppState {
             case .emptyText, .missingVoiceData, .cloneFailed:
                 offlineQueue.markFailedOrRetry(job.id, error: err.localizedDescription, retryable: false)
                 return false
+            case .backgroundPaused:
+                offlineQueue.yieldRunningJobToPending(job.id)
+                queuePausedForBackground = true
+                return true
             case .timedOut, .emptyAudio, .generationFailed, .importFailed:
                 offlineQueue.markFailedOrRetry(
                     job.id,
@@ -2078,6 +2832,27 @@ final class AppState {
         // download progress stuck and temp WAVs accumulating on disk.
         var activeDownloadClipID: UUID?
         var tempSynthesisURLs: [URL] = []
+        // Text edited mid-generation yields the job for regeneration;
+        // cap consecutive yields per job in one drain so continuous
+        // editing cannot starve the queue in a regenerate loop
+        // (attempts are refunded on yield, so it would never fail).
+        // Past the cap the job backs off and retries automatically
+        // rather than pausing for a manual resume.
+        var textEditYields: [UUID: Int] = [:]
+        func yieldForTextEdit(_ job: GenerationQueueJob, checkpointID: String) {
+            let yields = (textEditYields[job.id] ?? 0) + 1
+            textEditYields[job.id] = yields
+            engine.discardCheckpoint(identity: checkpointID)
+            if yields > 3 {
+                offlineQueue.markFailedOrRetry(
+                    job.id,
+                    error: "Text kept changing while generating; will retry shortly.",
+                    retryable: true,
+                    backoffSeconds: 60)
+            } else {
+                offlineQueue.yieldRunningJobToPending(job.id)
+            }
+        }
         func cleanupPreviousJob() {
             if let activeDownloadClipID {
                 libraryStore.endDownload(clipID: activeDownloadClipID)
@@ -2092,6 +2867,16 @@ final class AppState {
 
         while !Task.isCancelled, let job = offlineQueue.nextPendingJob(respectBackoff: true) {
             cleanupPreviousJob()
+            if engine.isBackgroundCPUMode,
+               UIApplication.shared.applicationState != .active,
+               !BackgroundSynthesisPolicy.canContinueBackgroundQueue(
+                   thermalState: ProcessInfo.processInfo.thermalState) {
+                // Device heated up mid-drain: stop starting new
+                // CPU chapters, reschedule for a cooler BG window.
+                // Job stays pending, attempt untouched.
+                interrupted = true
+                break
+            }
             if isForegroundSynthesisBusy {
                 queueDeferredForForeground = true
                 interrupted = true
@@ -2101,7 +2886,25 @@ final class AppState {
                 offlineQueue.markCompleted(job.id)
                 continue
             }
+            // A queued cloned voice that no longer exists must not
+            // silently regenerate in a fallback voice (delete path
+            // removes these jobs; a restored/resurrected queue can
+            // still contain them).
+            if let voiceID = job.voiceID,
+               !voiceStore.clonedVoices.contains(where: { $0.id == voiceID }) {
+                offlineQueue.markFailedOrRetry(
+                    job.id,
+                    error: "The voice for this download was deleted. Queue it again with a current voice.",
+                    retryable: false
+                )
+                continue
+            }
             let voice = resolveQueuedVoice(for: job, fallbackClip: clip)
+            // Consume the enqueue-time expressiveness snapshot so a
+            // later settings change does not silently change queued
+            // chapters (fingerprint/cache key follow the snapshot).
+            let jobExpressiveness = job.expressivenessRaw
+                .flatMap(TTSEngine.Expressiveness.init(rawValue:))
 
             if let rawLang = job.languageRaw ?? clip.preferredLanguageRaw,
                let targetLang = SpeechLanguage(rawValue: rawLang),
@@ -2117,6 +2920,14 @@ final class AppState {
                 queueSwitchedLanguageTo = targetLang
                 await engine.setLanguage(targetLang, autoPrepare: false)
             }
+            // Deleted/cancelled/paused while switching language:
+            // never synthesize for a job that no longer exists or
+            // through a pause that landed during the switch.
+            guard offlineQueue.containsJob(id: job.id) else { continue }
+            if offlineQueue.isPaused {
+                interrupted = true
+                break
+            }
 
             if let chapterIndex = job.chapterIndex {
                 if libraryStore.savedChapterAudioURL(clipID: clip.id, chapterIndex: chapterIndex) != nil {
@@ -2127,20 +2938,26 @@ final class AppState {
                       !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     offlineQueue.markFailedOrRetry(
                         job.id,
-                        error: "Chapter \(chapterIndex + 1) has no readable text.",
+                        error: "Chapter \(chapterIndex >= Int.max ? chapterIndex : chapterIndex + 1) has no readable text.",
                         retryable: false
                     )
                     continue
                 }
 
                 let snapshotText = text
-                offlineQueue.markRunning(job.id)
+                guard offlineQueue.markRunning(job.id) else {
+                    interrupted = true
+                    break
+                }
                 let checkpointID = GenerationStorage.checkpointIdentity(clipID: clip.id, chapterIndex: chapterIndex, text: snapshotText)
                 let checkpointInfo = engine.preparedCheckpointInfo(for: snapshotText, voice: voice)
                 let isResuming = GenerationCheckpointStore().hasResumableProgress(
                     identity: checkpointID,
                     textHash: checkpointInfo.textHash,
-                    chunkTotal: checkpointInfo.chunkTotal
+                    chunkTotal: checkpointInfo.chunkTotal,
+                    fingerprint: engine.generationFingerprint(
+                        voice: voice,
+                        expressiveness: jobExpressiveness ?? engine.expressiveness)
                 )
                 libraryStore.beginDownload(clipID: clip.id, isResuming: isResuming)
                 activeDownloadClipID = clip.id
@@ -2157,7 +2974,8 @@ final class AppState {
                         onParagraphTimings: { capturedTimings = $0 },
                         checkpointID: checkpointID,
                         discardCheckpointOnSuccess: false,
-                        isBackgroundJob: true
+                        isBackgroundJob: true,
+                        expressivenessOverride: jobExpressiveness
                     )
                     if !synthesis.fromCache {
                         tempSynthesisURLs.append(synthesis.url)
@@ -2167,10 +2985,27 @@ final class AppState {
                         offlineQueue.markCompleted(job.id)
                         continue
                     }
+                    // Job removed while generating (delete download,
+                    // cancel job, deleted voice): synthesis may ignore
+                    // cancellation and complete anyway — never save
+                    // audio the user just deleted/cancelled.
+                    guard offlineQueue.containsJob(id: job.id) else {
+                        engine.discardCheckpoint(identity: checkpointID)
+                        continue
+                    }
+                    if offlineQueue.isPaused {
+                        // User/breaker pause landed while synthesis
+                        // ignored cancellation and finished. Do not
+                        // save or complete through the pause: the
+                        // audio is in the durable synthesis cache and
+                        // checkpoint, so resume completes instantly
+                        // from cache.
+                        interrupted = true
+                        break
+                    }
                     let currentChapterText = try? libraryStore.chapterText(clipID: job.clipID, chapterIndex: chapterIndex)
                     guard currentChapterText == snapshotText else {
-                        engine.discardCheckpoint(identity: checkpointID)
-                        offlineQueue.yieldRunningJobToPending(job.id)
+                        yieldForTextEdit(job, checkpointID: checkpointID)
                         continue
                     }
                     _ = try await libraryStore.saveChapterAudioAsM4AAsync(
@@ -2184,8 +3019,15 @@ final class AppState {
                     // old text must not be marked complete for the new text.
                     guard (try? libraryStore.chapterText(clipID: job.clipID, chapterIndex: chapterIndex)) == snapshotText else {
                         libraryStore.removeChapterAudio(clipID: clip.id, chapterIndex: chapterIndex)
+                        yieldForTextEdit(job, checkpointID: checkpointID)
+                        continue
+                    }
+                    // Deleted/cancelled during the M4A save itself.
+                    guard offlineQueue.containsJob(id: job.id) else {
+                        libraryStore.removeChapterAudio(clipID: clip.id, chapterIndex: chapterIndex)
                         engine.discardCheckpoint(identity: checkpointID)
-                        offlineQueue.yieldRunningJobToPending(job.id)
+                        // Job is gone: do not yield/pause a removed
+                        // job back into existence.
                         continue
                     }
                     engine.discardCheckpoint(identity: checkpointID)
@@ -2211,13 +3053,19 @@ final class AppState {
                     continue
                 }
                 let snapshotText = clip.text
-                offlineQueue.markRunning(job.id)
+                guard offlineQueue.markRunning(job.id) else {
+                    interrupted = true
+                    break
+                }
                 let checkpointID = GenerationStorage.checkpointIdentity(clipID: clip.id, chapterIndex: nil, text: snapshotText)
                 let checkpointInfo = engine.preparedCheckpointInfo(for: snapshotText, voice: voice)
                 let isResuming = GenerationCheckpointStore().hasResumableProgress(
                     identity: checkpointID,
                     textHash: checkpointInfo.textHash,
-                    chunkTotal: checkpointInfo.chunkTotal
+                    chunkTotal: checkpointInfo.chunkTotal,
+                    fingerprint: engine.generationFingerprint(
+                        voice: voice,
+                        expressiveness: jobExpressiveness ?? engine.expressiveness)
                 )
                 libraryStore.beginDownload(clipID: clip.id, isResuming: isResuming)
                 activeDownloadClipID = clip.id
@@ -2233,7 +3081,8 @@ final class AppState {
                         onParagraphTimings: { capturedTimings = $0 },
                         checkpointID: checkpointID,
                         discardCheckpointOnSuccess: false,
-                        isBackgroundJob: true
+                        isBackgroundJob: true,
+                        expressivenessOverride: jobExpressiveness
                     )
                     if !synthesis.fromCache {
                         tempSynthesisURLs.append(synthesis.url)
@@ -2243,25 +3092,38 @@ final class AppState {
                         offlineQueue.markCompleted(job.id)
                         continue
                     }
-                    guard latestClip.text == snapshotText else {
+                    guard offlineQueue.containsJob(id: job.id) else {
                         engine.discardCheckpoint(identity: checkpointID)
-                        offlineQueue.yieldRunningJobToPending(job.id)
+                        continue
+                    }
+                    if offlineQueue.isPaused {
+                        interrupted = true
+                        break
+                    }
+                    guard latestClip.text == snapshotText else {
+                        yieldForTextEdit(job, checkpointID: checkpointID)
                         continue
                     }
                     let restored = try await libraryStore.restoreDownloadAsync(
                         latestClip,
                         wavFileURL: synthesis.url,
                         voice: voice,
-                        paragraphTimings: capturedTimings
+                        paragraphTimings: capturedTimings,
+                        expectedText: snapshotText
                     )
-                    if restored, libraryStore.clip(withID: job.clipID)?.text != snapshotText {
+                    if restored, !offlineQueue.containsJob(id: job.id) {
+                        // Deleted/cancelled during the save commit.
+                        if let staleClip = libraryStore.clip(withID: job.clipID) {
+                            libraryStore.deleteDownload(staleClip)
+                        }
+                        engine.discardCheckpoint(identity: checkpointID)
+                    } else if restored, libraryStore.clip(withID: job.clipID)?.text != snapshotText {
                         // Edited during the save commit: drop the stale
                         // audio and requeue for the new text.
                         if let staleClip = libraryStore.clip(withID: job.clipID) {
                             libraryStore.deleteDownload(staleClip)
                         }
-                        engine.discardCheckpoint(identity: checkpointID)
-                        offlineQueue.yieldRunningJobToPending(job.id)
+                        yieldForTextEdit(job, checkpointID: checkpointID)
                     } else if restored {
                         engine.discardCheckpoint(identity: checkpointID)
                         try? await convertClipToM4A(latestClip)
@@ -2296,9 +3158,15 @@ final class AppState {
 
         if let switched = queueSwitchedLanguageTo,
            engine.language == switched,
-           engine.language != priorLanguage,
-           !isForegroundSynthesisBusy {
-            await engine.setLanguage(priorLanguage, autoPrepare: false)
+           engine.language != priorLanguage {
+            if isForegroundSynthesisBusy {
+                // Restore on foreground idle (engine.onForegroundIdle)
+                // instead of leaving the engine on the queue job's
+                // language for later previews/reader sentences.
+                pendingLanguageRestore = priorLanguage
+            } else {
+                await engine.setLanguage(priorLanguage, autoPrepare: false)
+            }
         }
         if interrupted {
             return false
@@ -2364,6 +3232,13 @@ final class AppState {
 @main
 struct PocketVoiceApp: App {
     init() {
+        if ScreenshotSeed.isEnabled {
+            // CI screenshots must photograph settled screens, never a
+            // presentation/tab transition frame that happened to repeat
+            // for two captures. Seed launches only; normal launches
+            // keep every animation.
+            UIView.setAnimationsEnabled(false)
+        }
         // New York navigation titles on the Paper Reader canvas.
         // Dynamic colours keep light/dark identical in layout.
         let appearance = UINavigationBarAppearance()
@@ -2424,6 +3299,13 @@ struct PocketVoiceApp: App {
                         attempts += 1
                     }
                     guard !gate.isCompleted, let state = AppState.shared else {
+                        // AppState never appeared: reschedule instead of
+                        // silently dropping the queued generation.
+                        let request = BGProcessingTaskRequest(identifier: GenerationQueuePolicy.taskIdentifier)
+                        request.requiresExternalPower = false
+                        request.requiresNetworkConnectivity = false
+                        request.earliestBeginDate = Date(timeIntervalSinceNow: 300)
+                        try? BGTaskScheduler.shared.submit(request)
                         gate.complete(success: false)
                         return
                     }
@@ -2431,8 +3313,12 @@ struct PocketVoiceApp: App {
                 }
             }
         }
+        // AppState (and its real stores) must not be constructed under
+        // unit tests: the @State initialiser previously ran before the
+        // isRunningUnitTests branch in body.
+        _appState = State(initialValue: Self.isRunningUnitTests ? nil : AppState())
     }
-    @State private var appState = AppState()
+    @State private var appState: AppState?
     @Environment(\.scenePhase) private var scenePhase
 
     private static var isRunningUnitTests: Bool {
@@ -2441,13 +3327,23 @@ struct PocketVoiceApp: App {
 
     var body: some Scene {
         WindowGroup {
-            if Self.isRunningUnitTests {
-                Color.clear
-            } else {
+            if let appState {
                 ContentView()
                     .environment(appState)
                     .onOpenURL { url in
                         appState.handleIncomingURL(url)
+                    }
+                    .alert(
+                        "Import shared content?",
+                        isPresented: Binding(
+                            get: { appState.pendingExternalImport != nil },
+                            set: { if !$0 { appState.cancelPendingExternalImport() } }
+                        )
+                    ) {
+                        Button("Import") { appState.confirmPendingExternalImport() }
+                        Button("Cancel", role: .cancel) { appState.cancelPendingExternalImport() }
+                    } message: {
+                        Text(appState.pendingExternalImport?.message ?? "")
                     }
                     .onChange(of: scenePhase) { _, phase in
                         if phase == .active {
@@ -2459,17 +3355,39 @@ struct PocketVoiceApp: App {
                         } else if phase == .background {
                             appState.player.setUIUpdatesPaused(true)
                             appState.player.persistCurrentPosition()
+                            // Synchronous durable resume snapshot before
+                            // suspension: a force-close from the app
+                            // switcher must reopen at this sentence with
+                            // this voice/settings.
+                            if appState.hasLiveReaderSession {
+                                appState.persistLastDocument(
+                                    sentence: appState.liveReader.currentIndex,
+                                    offsetSeconds: appState.liveReaderResumeOffsetSeconds,
+                                    characterOffset: appState.liveReaderResumeCharacterOffset
+                                )
+                            }
                             appState.libraryStore.flushPendingSave()
                             appState.liveReader.pauseGenerationIfNotPlaying()
                             appState.pauseOfflineQueue(forBackground: true)
                             appState.scheduleBackgroundGenerationIfNeeded()
                             GenerationGuard.shared.releaseAllKeepAwake()
                         } else if phase == .inactive {
+                            // GPU submission is already unsafe while
+                            // transitioning out; pause synthesis now,
+                            // saved audio keeps playing. .active resumes.
+                            // The offline queue drain is synthesis too:
+                            // it previously kept submitting GPU work
+                            // through inactive until .background.
+                            // Transient interruptions (calls, Control
+                            // Centre) must not flush the library save
+                            // every time; .background flushes it.
+                            appState.liveReader.pauseGenerationIfNotPlaying()
+                            appState.pauseOfflineQueue(forBackground: true)
                             appState.player.persistCurrentPosition()
-                            appState.libraryStore.flushPendingSave()
                         }
                     }
                     .task {
+                        appState.applyScreenshotRouteIfRequested()
                         appState.consumeSharedInbox()
                         appState.consumeClipboardShare()
                         if PlatformIntentInbox.consumeContinueListening() {
@@ -2480,6 +3398,8 @@ struct PocketVoiceApp: App {
                         // tapped (requireManager), so Library-only launches are fast
                         // and don't hold the resident model in memory.
                     }
+            } else {
+                Color.clear
             }
         }
     }

@@ -200,15 +200,24 @@ final class ShareViewController: UIViewController {
 
     @objc private func copyFallback() {
         if let fallbackCopyValue {
-            if fallbackCopyValue.hasPrefix(ClipboardSharePayload.marker) {
-                // Re-copy as a fresh, expiring, local-only share payload
-                // so the app's gated clipboard check recognises it.
-                ClipboardSharePayload.writeEncodedToPasteboard(
-                    fallbackCopyValue,
-                    expiresAt: Date().addingTimeInterval(ClipboardSharePayload.timeToLive)
-                )
+            if fallbackCopyValue.hasPrefix(ClipboardSharePayload.marker),
+               case .valid(var payload) = ClipboardSharePayload.parse(fallbackCopyValue) {
+                // Re-encode so header expiry and pasteboard expiry agree.
+                payload.expiresAt = Date().addingTimeInterval(
+                    ClipboardSharePayload.timeToLive)
+                ClipboardSharePayload.writeToPasteboard(payload)
+            } else if fallbackCopyValue.hasPrefix(ClipboardSharePayload.marker) {
+                statusLabel.text = "That share has expired — share it again."
+                return
             } else {
-                UIPasteboard.general.string = fallbackCopyValue
+                UIPasteboard.general.setItems(
+                    [[UTType.plainText.identifier: fallbackCopyValue]],
+                    options: [
+                        .localOnly: true,
+                        .expirationDate: Date().addingTimeInterval(
+                            ClipboardSharePayload.timeToLive),
+                    ]
+                )
             }
         }
         statusLabel.text = "Copied! Open Pocket Reader to listen."
@@ -332,9 +341,14 @@ final class ShareViewController: UIViewController {
                   let results = dict[NSExtensionJavaScriptPreprocessingResultsKey] as? NSDictionary else {
                 continue
             }
-            let text = (results["text"] as? String) ?? ""
-            let rawTitle = (results["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let rawURL = (results["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let text = String(((results["text"] as? String) ?? "")
+                .prefix(Self.maxStoredCharacters))
+            let rawTitle = (results["title"] as? String)
+                .map { String($0.prefix(500)) }?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawURL = (results["url"] as? String)
+                .map { String($0.prefix(4_096)) }?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             return (text, (rawTitle?.isEmpty == false) ? rawTitle : nil, (rawURL?.isEmpty == false) ? rawURL : nil)
         }
         return nil
@@ -372,15 +386,25 @@ final class ShareViewController: UIViewController {
         for provider in providers {
             for identifier in identifiers where provider.hasItemConformingToTypeIdentifier(identifier) {
                 if let item = await loadItem(from: provider, identifier: identifier),
-                   let html = Self.htmlString(fromLoadedItem: item),
-                   let text = Self.text(fromHTML: html) {
-                    return text
+                   let html = Self.htmlString(fromLoadedItem: item) {
+                    // Parse off the main actor: regex passes over a
+                    // hostile page must not hang/jetsam the extension UI.
+                    let capped = String(html.prefix(Self.maxAttachmentBytes))
+                    if let text = await Task.detached(priority: .userInitiated) {
+                        Self.text(fromHTML: capped)
+                    }.value {
+                        return text
+                    }
                 }
                 if let data = await loadData(from: provider, identifier: identifier),
                    data.count <= Self.maxAttachmentBytes,
-                   let html = Self.htmlString(fromData: data),
-                   let text = Self.text(fromHTML: html) {
-                    return text
+                   let html = Self.htmlString(fromData: data) {
+                    let capped = String(html.prefix(Self.maxAttachmentBytes))
+                    if let text = await Task.detached(priority: .userInitiated) {
+                        Self.text(fromHTML: capped)
+                    }.value {
+                        return text
+                    }
                 }
             }
         }
@@ -435,8 +459,12 @@ final class ShareViewController: UIViewController {
     }
 
     private static func text(fromLoadedItem item: NSSecureCoding) -> String? {
-        if let string = item as? String { return string }
-        if let attributed = item as? NSAttributedString { return attributed.string }
+        if let string = item as? String {
+            return String(string.prefix(maxStoredCharacters))
+        }
+        if let attributed = item as? NSAttributedString {
+            return String(attributed.string.prefix(maxStoredCharacters))
+        }
         if let data = item as? Data, data.count <= maxAttachmentBytes {
             return String(data: data, encoding: .utf8)
         }
@@ -448,8 +476,12 @@ final class ShareViewController: UIViewController {
     }
 
     private static func htmlString(fromLoadedItem item: NSSecureCoding) -> String? {
-        if let string = item as? String { return string }
-        if let attributed = item as? NSAttributedString { return attributed.string }
+        if let string = item as? String {
+            return String(string.prefix(maxAttachmentBytes))
+        }
+        if let attributed = item as? NSAttributedString {
+            return String(attributed.string.prefix(maxAttachmentBytes))
+        }
         if let data = item as? Data, data.count <= maxAttachmentBytes {
             return htmlString(fromData: data)
         }
@@ -516,7 +548,9 @@ final class ShareViewController: UIViewController {
             return html
         }
         for key in ["HTML", "html", "WebResourceData", "webpage"] {
-            if let string = dictionary[key] as? String, string.contains("<") { return string }
+            if let string = dictionary[key] as? String, string.contains("<") {
+                return String(string.prefix(maxAttachmentBytes))
+            }
             if let data = dictionary[key] as? Data, let string = htmlString(fromData: data) { return string }
         }
         return nil
@@ -532,7 +566,7 @@ final class ShareViewController: UIViewController {
             return htmlString(fromData: data, encodingName: encodingName)
         }
         if let string = resource["WebResourceData"] as? String, string.contains("<") {
-            return string
+            return String(string.prefix(maxAttachmentBytes))
         }
         return nil
     }
@@ -541,7 +575,7 @@ final class ShareViewController: UIViewController {
     // full readability pass for URL shares)
 
     static func text(fromHTML html: String) -> String? {
-        var scope = html
+        var scope = String(html.prefix(maxAttachmentBytes))
         for tag in ["article", "main"] {
             if let inner = firstInnerHTML(tag: tag, in: scope), inner.count > 200 {
                 scope = inner
@@ -550,9 +584,17 @@ final class ShareViewController: UIViewController {
         }
         var working = replacing(#"<!--[\s\S]*?-->"#, in: scope, with: " ")
         for tag in ["script", "style", "noscript", "svg", "nav", "header", "footer",
-                    "aside", "form", "button", "select", "textarea", "dialog", "figure"] {
+                    "aside", "form", "button", "select", "textarea", "dialog", "figure",
+                    "template"] {
             working = replacing(#"<\s*"# + tag + #"\b[^>]*>[\s\S]*?</\s*"# + tag + #"\s*>"#,
                                 in: working, with: "\n\n")
+        }
+        for _ in 0..<4 {
+            let next = replacing(
+                #"<(div|section|article|span|p|li|ul|ol|table|aside|figure|blockquote|h[1-6])\b[^>]*(?:\bhidden\b(?!\s*=\s*["']false)|aria-hidden\s*=\s*["']true["']|style\s*=\s*["'][^"']*(?:display\s*:\s*none|visibility\s*:\s*hidden)[^"']*["'])[^>]*>[\s\S]*?</\1\s*>"#,
+                in: working, with: "\n\n")
+            if next == working { break }
+            working = next
         }
         working = replacing(#"(?i)<h1\b[^>]*>"#, in: working, with: "\n\n# ")
         working = replacing(#"(?i)<h2\b[^>]*>"#, in: working, with: "\n\n## ")
@@ -640,26 +682,29 @@ final class ShareViewController: UIViewController {
             "lsquo": "'", "rdquo": "\"", "ldquo": "\"",
             "mdash": "—", "ndash": "–", "hellip": "…",
         ]
-        var result = string
-        let matches = regex.matches(in: result, range: NSRange(result.startIndex..., in: result))
-        for match in matches.reversed() {
-            guard let fullRange = Range(match.range, in: result) else { continue }
+        var result = ""
+        result.reserveCapacity(string.count)
+        var cursor = string.startIndex
+        for match in regex.matches(in: string, range: NSRange(string.startIndex..., in: string)) {
+            guard let fullRange = Range(match.range, in: string) else { continue }
             var replacement: String?
-            if let nameRange = Range(match.range(at: 1), in: result) {
-                replacement = named[String(result[nameRange]).lowercased()]
-            } else if let decRange = Range(match.range(at: 2), in: result),
-                      let value = UInt32(result[decRange]),
+            if let nameRange = Range(match.range(at: 1), in: string) {
+                replacement = named[String(string[nameRange]).lowercased()]
+            } else if let decRange = Range(match.range(at: 2), in: string),
+                      let value = UInt32(string[decRange]),
                       let scalar = UnicodeScalar(value) {
                 replacement = String(scalar)
-            } else if let hexRange = Range(match.range(at: 3), in: result),
-                      let value = UInt32(result[hexRange], radix: 16),
+            } else if let hexRange = Range(match.range(at: 3), in: string),
+                      let value = UInt32(string[hexRange], radix: 16),
                       let scalar = UnicodeScalar(value) {
                 replacement = String(scalar)
             }
-            if let replacement {
-                result.replaceSubrange(fullRange, with: replacement)
-            }
+            guard let replacement else { continue }
+            result += string[cursor..<fullRange.lowerBound]
+            result += replacement
+            cursor = fullRange.upperBound
         }
+        result += string[cursor...]
         return result
     }
 
@@ -671,21 +716,32 @@ final class ShareViewController: UIViewController {
             self?.updatePreviewMeta(title: title, sourceURL: sourceURL ?? urlString, text: text)
         }
         let storedText = text.map { String($0.prefix(Self.maxStoredCharacters)) }
+        let cleanTitle = title.map { String($0.prefix(500)) }
+        let cleanSourceURL = ClipboardSharePayload
+            .sanitizedStoredURLString(sourceURL)
+        let cleanURL = ClipboardSharePayload.sanitizedStoredURLString(urlString)
         var storedInAppGroup = false
         var didAutoCopy = false
         if let defaults = AppGroupResolver.defaults {
+            // Queue by ID with TTL (primary); legacy single-slot keys
+            // kept for the current app consumer, de-duplicated on drain.
+            SharedInboxQueue.append(
+                SharedInboxRecord(
+                    text: storedText, url: storedText == nil ? cleanURL : nil,
+                    title: cleanTitle, sourceURL: cleanSourceURL),
+                to: defaults)
             if let storedText {
                 defaults.set(storedText, forKey: Self.pendingTextKey)
-                defaults.set(title, forKey: Self.pendingTitleKey)
-                defaults.set(sourceURL, forKey: Self.pendingSourceURLKey)
+                defaults.set(cleanTitle, forKey: Self.pendingTitleKey)
+                defaults.set(cleanSourceURL, forKey: Self.pendingSourceURLKey)
                 defaults.removeObject(forKey: Self.pendingURLKey)
                 // The clipboard payload below is the reliable handoff
                 // (the App Group may not be provisioned under free
                 // signing); the auto-copy preference is honoured as
                 // its plain-text representation instead of a separate
                 // copy the payload would overwrite.
-            } else if let urlString {
-                defaults.set(urlString, forKey: Self.pendingURLKey)
+            } else if let cleanURL {
+                defaults.set(cleanURL, forKey: Self.pendingURLKey)
                 defaults.removeObject(forKey: Self.pendingTextKey)
                 defaults.removeObject(forKey: Self.pendingTitleKey)
                 defaults.removeObject(forKey: Self.pendingSourceURLKey)
@@ -704,25 +760,36 @@ final class ShareViewController: UIViewController {
         // The payload is only the fallback when no inbox exists;
         // auto-copy plain text (below) is not a payload, so it cannot
         // trigger a second import.
-        if storedInAppGroup, let storedText,
-           AppGroupResolver.defaults?.bool(forKey: Self.autoCopyKey) == true {
-            UIPasteboard.general.string = storedText
+        let autoCopyEnabled = (AppGroupResolver.defaults
+            ?? UserDefaults.standard).bool(forKey: Self.autoCopyKey)
+        if storedInAppGroup, let storedText, autoCopyEnabled {
+            // Local-only + expiring: plain `string =` synced article
+            // text to other devices via Universal Clipboard.
+            UIPasteboard.general.setItems(
+                [[UTType.plainText.identifier: storedText]],
+                options: [
+                    .localOnly: true,
+                    .expirationDate: Date().addingTimeInterval(
+                        ClipboardSharePayload.timeToLive),
+                ]
+            )
             didAutoCopy = true
         } else if !storedInAppGroup, let storedText {
+            let expiry = Date().addingTimeInterval(ClipboardSharePayload.timeToLive)
             let payload = ClipboardSharePayload(
-                title: title, sourceURL: sourceURL, body: storedText, expiresAt: nil
+                title: cleanTitle, sourceURL: cleanSourceURL,
+                body: storedText, expiresAt: expiry
             )
-            let autoCopyPlainText = AppGroupResolver.defaults?
-                .bool(forKey: Self.autoCopyKey) == true
             ClipboardSharePayload.writeToPasteboard(
                 payload,
-                plainTextOverride: autoCopyPlainText ? storedText : nil
+                plainTextOverride: autoCopyEnabled ? storedText : nil
             )
             payloadString = payload.encodedString()
             didAutoCopy = true
-        } else if !storedInAppGroup, let urlString {
+        } else if !storedInAppGroup, let cleanURL {
+            let expiry = Date().addingTimeInterval(ClipboardSharePayload.timeToLive)
             let payload = ClipboardSharePayload(
-                title: nil, sourceURL: nil, body: urlString, expiresAt: nil
+                title: nil, sourceURL: nil, body: cleanURL, expiresAt: expiry
             )
             ClipboardSharePayload.writeToPasteboard(payload)
             payloadString = payload.encodedString()
@@ -730,7 +797,7 @@ final class ShareViewController: UIViewController {
         }
         // Manual re-copy must restore the payload, not plain text, or
         // it would overwrite the handoff the app is waiting for.
-        fallbackCopyValue = payloadString ?? storedText ?? urlString
+        fallbackCopyValue = payloadString ?? storedText ?? cleanURL
         if didAutoCopy {
             copyButton.setTitle("Copied to clipboard", for: .normal)
         } else {
@@ -791,49 +858,7 @@ final class ShareViewController: UIViewController {
             }
         }
 
-        if tryResponderChainOpen(url, completion: { [weak self] opened in
-            if opened {
-                handleResult(true)
-            } else {
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    self.extensionContext?.open(url, completionHandler: handleResult)
-                }
-            }
-        }) {
-            return
-        }
         extensionContext?.open(url, completionHandler: handleResult)
-    }
-
-    /// Walks the UIResponder chain to invoke `openURL:options:completionHandler:` on
-    /// UIApplication without referencing extension-unavailable `UIApplication.shared`.
-    /// Returns `true` when the selector was dispatched and `completion` will run.
-    private func tryResponderChainOpen(_ url: URL, completion: @escaping (Bool) -> Void) -> Bool {
-        let selector = NSSelectorFromString("openURL:options:completionHandler:")
-        typealias OpenURLFunc = @convention(c) (
-            AnyObject,
-            Selector,
-            NSURL,
-            NSDictionary,
-            (@convention(block) (Bool) -> Void)?
-        ) -> Void
-
-        var responder: UIResponder? = self
-        while let current = responder {
-            if current.responds(to: selector),
-               NSStringFromClass(type(of: current)).contains("Application") {
-                let imp = current.method(for: selector)
-                let openFunc = unsafeBitCast(imp, to: OpenURLFunc.self)
-                let block: @convention(block) (Bool) -> Void = { success in
-                    completion(success)
-                }
-                openFunc(current, selector, url as NSURL, NSDictionary(), block)
-                return true
-            }
-            responder = current.next
-        }
-        return false
     }
 
     private func postLaunchNotificationIfAuthorized(title: String?, completion: @escaping (Bool) -> Void) {
@@ -847,11 +872,9 @@ final class ShareViewController: UIViewController {
             }
             let content = UNMutableNotificationContent()
             content.title = "Ready to read in Pocket Reader"
-            if let title, !title.isEmpty {
-                content.body = title
-            } else {
-                content.body = "Tap to open Pocket Reader with the copied page text."
-            }
+            // No page title on the lock screen.
+            _ = title
+            content.body = "Tap to open Pocket Reader with the shared page."
             let request = UNNotificationRequest(
                 identifier: "pocketvoice-share-\(UUID().uuidString)",
                 content: content,

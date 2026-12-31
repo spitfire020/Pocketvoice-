@@ -318,7 +318,11 @@ final class UIUXOverhaulTests: XCTestCase {
     func testContinueDeepLinkResumesOrOpensLibrary() {
         let appState = AppState()
         appState.handleIncomingURL(PaperPalette.continueDeepLink)
+        // AppState has no injected-root seam yet (Area 6 P1-1 exception,
+        // app-code owned), so the exact landing depends on the real
+        // container; pin every landing it must NOT produce.
         XCTAssertTrue(appState.presentLiveReader || appState.selectedTab == .library || appState.selectedTab == .home)
+        XCTAssertFalse([AppTab.voices, .clone, .stats, .about].contains(appState.selectedTab))
     }
 
     func testFencedCodeBlocksBecomeCodeKind() {
@@ -344,6 +348,14 @@ final class UIUXOverhaulTests: XCTestCase {
     // MARK: - App Intent
 
     func testContinueListeningIntentStoresAndConsumesFlag() {
+        let previous = UserDefaults.standard.object(forKey: PlatformIntentInbox.continueListeningKey)
+        defer {
+            if let previous {
+                UserDefaults.standard.set(previous, forKey: PlatformIntentInbox.continueListeningKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: PlatformIntentInbox.continueListeningKey)
+            }
+        }
         UserDefaults.standard.removeObject(forKey: PlatformIntentInbox.continueListeningKey)
         PlatformIntentInbox.storeContinueListening()
         XCTAssertTrue(PlatformIntentInbox.consumeContinueListening())
@@ -351,16 +363,50 @@ final class UIUXOverhaulTests: XCTestCase {
         XCTAssertTrue(ContinueListeningIntent.openAppWhenRun)
     }
 
-    func testWaveformAmplitudesFromSilentBufferAreBounded() {
-        let samples = Array(repeating: Float(0), count: 2400)
-        // Empty / missing files still return a stable bar count.
+    func testWaveformAmplitudesFromSilentBufferAreBounded() throws {
+        // Missing files still return a stable bar count.
         let missing = LiveReaderPlayer.waveformAmplitudes(
             from: URL(fileURLWithPath: "/tmp/does-not-exist-\(UUID().uuidString).wav"),
             barCount: 16
         )
         XCTAssertEqual(missing.count, 16)
         XCTAssertTrue(missing.allSatisfy { $0 >= 0 && $0 <= 1 })
-        _ = samples
+
+        // Real file (Area 6 P2-2: the old test built samples then
+        // discarded them): first half silence, second half loud tone.
+        // Amplitudes must be bounded and the loud half must read louder.
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("waveform-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: url) }
+        var samples: [Int16] = Array(repeating: 0, count: 12_000)
+        samples += (0..<12_000).map { idx in
+            Int16(sin(2.0 * Double.pi * 440.0 * Double(idx) / 24_000.0) * 20_000.0)
+        }
+        try Self.makePCM16WAV(samples: samples).write(to: url)
+        let amplitudes = LiveReaderPlayer.waveformAmplitudes(from: url, barCount: 16)
+        XCTAssertEqual(amplitudes.count, 16)
+        XCTAssertTrue(amplitudes.allSatisfy { $0 >= 0 && $0 <= 1 })
+        let quiet = amplitudes.prefix(4).max() ?? 1
+        let loud = amplitudes.suffix(4).max() ?? 0
+        XCTAssertGreaterThan(loud, quiet, "loud half must produce taller bars than silence")
+    }
+
+    private static func makePCM16WAV(samples: [Int16], sampleRate: Int = 24_000) -> Data {
+        var data = Data()
+        func appendU16(_ v: UInt16) {
+            data.append(UInt8(v & 0xFF)); data.append(UInt8((v >> 8) & 0xFF))
+        }
+        func appendU32(_ v: UInt32) {
+            for shift in [0, 8, 16, 24] { data.append(UInt8((v >> shift) & 0xFF)) }
+        }
+        let dataSize = UInt32(samples.count * 2)
+        data.append(Data("RIFF".utf8)); appendU32(36 + dataSize)
+        data.append(Data("WAVEfmt ".utf8)); appendU32(16); appendU16(1); appendU16(1)
+        appendU32(UInt32(sampleRate)); appendU32(UInt32(sampleRate * 2))
+        appendU16(2); appendU16(16)
+        data.append(Data("data".utf8)); appendU32(dataSize)
+        for s in samples { appendU16(UInt16(bitPattern: s)) }
+        return data
     }
 
     // MARK: - Helpers
@@ -501,6 +547,21 @@ final class ScreenshotSeedTests: XCTestCase {
             arguments: ["PocketVoice"], environment: [ScreenshotSeed.environmentKey: "0"]))
     }
 
+    func testScreenshotRouteFromLaunchArgumentOrEnvironment() {
+        // Launch-arg routing replaces simctl openurl (system prompt).
+        XCTAssertEqual(ScreenshotSeed.requestedRoute(
+            arguments: ["PocketVoice", "--pocketvoice-screenshot-route=Library"],
+            environment: [:]), "library")
+        XCTAssertEqual(ScreenshotSeed.requestedRoute(
+            arguments: ["PocketVoice"],
+            environment: [ScreenshotSeed.routeEnvironmentKey: "reader"]), "reader")
+        XCTAssertNil(ScreenshotSeed.requestedRoute(
+            arguments: ["PocketVoice", "--pocketvoice-screenshot-route="],
+            environment: [:]))
+        XCTAssertNil(ScreenshotSeed.requestedRoute(
+            arguments: ["PocketVoice"], environment: [:]))
+    }
+
     func testDisabledSeedWritesNothing() {
         XCTAssertFalse(ScreenshotSeed.applyIfRequested(
             enabled: false, defaults: defaults, libraryRoot: tempRoot))
@@ -567,5 +628,45 @@ final class ScreenshotSeedTests: XCTestCase {
         XCTAssertGreaterThan(
             BottomChromeLayout.contentInset(hasActiveAudio: true, keyboardVisible: false),
             BottomChromeLayout.contentInset(hasActiveAudio: false, keyboardVisible: false))
+    }
+}
+
+/// Area 6 P2-8/P1-3 config regressions: the shipped Info.plist contract.
+/// Bundle.main is the host app in this unit-test target. These pin the
+/// declarations CI/docs claim (Live Activities, background modes, BG
+/// identifier, URL schemes) so a config edit cannot silently drop one.
+/// Deliberately NOT asserted: CFBundleDocumentTypes (no file-URL handler
+/// in app code yet — declaring open-in without a handler would be a
+/// broken promise), iCloud/CarPlay entitlements (product decisions,
+/// see docs/QUALITY_SYSTEM.md section 3).
+final class ConfigRegressionTests: XCTestCase {
+    private var info: [String: Any] { Bundle.main.infoDictionary ?? [:] }
+
+    func testLiveActivitiesDeclaredWithFrequentUpdates() {
+        XCTAssertEqual(info["NSSupportsLiveActivities"] as? Bool, true)
+        XCTAssertEqual(info["NSSupportsLiveActivitiesFrequentUpdates"] as? Bool, true)
+    }
+
+    func testBackgroundModesAndBGIdentifier() {
+        let modes = info["UIBackgroundModes"] as? [String] ?? []
+        XCTAssertTrue(modes.contains("audio"), "background playback mode missing: \(modes)")
+        XCTAssertTrue(modes.contains("processing"), "BG processing mode missing: \(modes)")
+        let identifiers = info["BGTaskSchedulerPermittedIdentifiers"] as? [String] ?? []
+        XCTAssertEqual(identifiers, ["com.vignesh.pocketvoice.generation"])
+    }
+
+    func testURLSchemesAndDisplayName() {
+        XCTAssertEqual(info["CFBundleDisplayName"] as? String, "Pocket Reader")
+        let types = info["CFBundleURLTypes"] as? [[String: Any]] ?? []
+        let schemes = types.flatMap { $0["CFBundleURLSchemes"] as? [String] ?? [] }
+        XCTAssertEqual(Set(schemes), ["pocketvoice", "pocketreader"])
+    }
+
+    func testPermissionStringsPresentAndOnDevice() {
+        for key in ["NSCameraUsageDescription", "NSMicrophoneUsageDescription"] {
+            let value = info[key] as? String ?? ""
+            XCTAssertTrue(value.contains("never leave your phone"),
+                          "\(key) must keep the on-device promise: \(value)")
+        }
     }
 }

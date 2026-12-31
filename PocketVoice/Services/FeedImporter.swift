@@ -47,10 +47,10 @@ enum SubtitleParser {
     }
 
     private static let leadingTimestampRegex = try? NSRegularExpression(
-        pattern: #"^\s*[\[\(]?\s*(\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?)\s*[\]\)]?\s*[-–—:]?\s+"#
+        pattern: #"^\s*[\[\(]?\s*(\d{1,4}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?)\s*[\]\)]?\s*[-–—:]?\s+"#
     )
     private static let firstTimestampRegex = try? NSRegularExpression(
-        pattern: #"\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?"#
+        pattern: #"\d{1,4}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?"#
     )
     private static let assOverrideRegex = try? NSRegularExpression(
         pattern: #"\{\\[^}]*\}"#, options: [.caseInsensitive]
@@ -68,7 +68,7 @@ enum SubtitleParser {
         let cueLines = normalized.components(separatedBy: "\n")
             .filter { $0.contains("-->") && parseTimestampRange($0) != nil }
             .count
-        if cueLines >= 2 { return .srt }
+        if cueLines >= 1 { return .srt }
         // Timestamped plain transcript: several lines that start with a
         // bracketed or bare timestamp.
         let stampedLines = normalized.components(separatedBy: "\n")
@@ -140,14 +140,15 @@ enum SubtitleParser {
             segments.append(Segment(text: cleaned, end: cue.end, paragraphBreakBefore: paragraphBreak))
         }
 
-        var paragraphs: [String] = []
+        var paragraphParts: [[String]] = []
         for segment in segments {
-            if segment.paragraphBreakBefore || paragraphs.isEmpty {
-                paragraphs.append(segment.text)
+            if segment.paragraphBreakBefore || paragraphParts.isEmpty {
+                paragraphParts.append([segment.text])
             } else {
-                paragraphs[paragraphs.count - 1] += " " + segment.text
+                paragraphParts[paragraphParts.count - 1].append(segment.text)
             }
         }
+        let paragraphs = paragraphParts.map { $0.joined(separator: " ") }
         let text = paragraphs
             .map { $0.split(whereSeparator: { $0 == " " || $0 == "\t" }).joined(separator: " ") }
             .joined(separator: "\n\n")
@@ -233,7 +234,7 @@ enum SubtitleParser {
             // A line that is only a timestamp (or a cue number) carries
             // no speech.
             if parseTimestampRange(trimmed) != nil { continue }
-            if trimmed.allSatisfy({ $0.isNumber }) && cues.count > 0 { continue }
+            if trimmed.allSatisfy({ $0.isNumber }) { continue }
             var text = trimmed
             var start: Double?
             if let stamp = leadingTimestamp(in: trimmed) {
@@ -300,11 +301,16 @@ enum SubtitleParser {
         guard (2...3).contains(parts.count) else { return nil }
         var seconds = 0.0
         for (index, part) in parts.enumerated() {
-            guard let value = Double(part) else { return nil }
+            guard let value = Double(part), value >= 0 else { return nil }
+            // Minutes/seconds components must be < 60 (hours may exceed
+            // 99 in long transcripts); fractional part only on seconds.
+            if index > 0 || parts.count == 2 {
+                guard value < 60 else { return nil }
+            }
             let power = parts.count - 1 - index
             seconds += value * pow(60.0, Double(power))
         }
-        return seconds
+        return seconds.isFinite ? seconds : nil
     }
 
     private static func cleanCueText(_ raw: String) -> String {
@@ -370,8 +376,17 @@ enum FeedTextCleaner {
     /// HTML fragment (show notes, HTML transcripts) to readable plain
     /// text with paragraph breaks preserved.
     static func plainText(fromHTML html: String) -> String {
-        var working = html
+        var working = String(html.prefix(2_000_000))
         working = replacing(scriptStyleRegex, in: working, with: " ")
+        for _ in 0..<4 {
+            let next = working.replacingOccurrences(
+                of: #"<(div|section|article|span|p|li|ul|ol|table|aside|figure|blockquote|h[1-6])\b[^>]*(?:\bhidden\b(?!\s*=\s*["']false)|aria-hidden\s*=\s*["']true["']|style\s*=\s*["'][^"']*(?:display\s*:\s*none|visibility\s*:\s*hidden)[^"']*["'])[^>]*>[\s\S]*?</\1\s*>"#,
+                with: " ",
+                options: [.regularExpression, .caseInsensitive]
+            )
+            if next == working { break }
+            working = next
+        }
         working = replacing(brTagRegex, in: working, with: "\n")
         working = replacing(blockCloseRegex, in: working, with: "\n\n")
         working = replacing(liOpenRegex, in: working, with: "\n• ")
@@ -404,26 +419,30 @@ enum FeedTextCleaner {
             "rdquo": "\"", "ldquo": "\"", "mdash": "—", "ndash": "–",
             "hellip": "…", "copy": "©", "reg": "®", "trade": "™",
         ]
-        var result = string
-        let matches = entityRegex?.matches(in: result, range: NSRange(result.startIndex..., in: result)) ?? []
-        for match in matches.reversed() {
-            guard let fullRange = Range(match.range, in: result) else { continue }
+        var result = ""
+        result.reserveCapacity(string.count)
+        var cursor = string.startIndex
+        for match in entityRegex?.matches(
+            in: string, range: NSRange(string.startIndex..., in: string)) ?? [] {
+            guard let fullRange = Range(match.range, in: string) else { continue }
             var replacement: String?
-            if let nameRange = Range(match.range(at: 1), in: result) {
-                replacement = named[String(result[nameRange]).lowercased()]
-            } else if let decRange = Range(match.range(at: 2), in: result),
-                      let value = UInt32(result[decRange]),
+            if let nameRange = Range(match.range(at: 1), in: string) {
+                replacement = named[String(string[nameRange]).lowercased()]
+            } else if let decRange = Range(match.range(at: 2), in: string),
+                      let value = UInt32(string[decRange]),
                       let scalar = UnicodeScalar(value) {
                 replacement = String(scalar)
-            } else if let hexRange = Range(match.range(at: 3), in: result),
-                      let value = UInt32(result[hexRange], radix: 16),
+            } else if let hexRange = Range(match.range(at: 3), in: string),
+                      let value = UInt32(string[hexRange], radix: 16),
                       let scalar = UnicodeScalar(value) {
                 replacement = String(scalar)
             }
-            if let replacement {
-                result.replaceSubrange(fullRange, with: replacement)
-            }
+            guard let replacement else { continue }
+            result += string[cursor..<fullRange.lowerBound]
+            result += replacement
+            cursor = fullRange.upperBound
         }
+        result += string[cursor...]
         return result
     }
 
@@ -662,7 +681,12 @@ struct FeedImporter {
             }
         }
         let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
-        return components?.queryItems?.first(where: { $0.name == "id" })?.value
+        guard let raw = components?.queryItems?.first(where: { $0.name == "id" })?.value,
+              !raw.isEmpty, raw.count <= 20,
+              raw.allSatisfy({ $0.isASCII && $0.isNumber }) else {
+            return nil
+        }
+        return raw
     }
 
     // MARK: Loading feeds
@@ -724,9 +748,20 @@ struct FeedImporter {
     // MARK: Apple Podcasts → RSS
 
     func resolveApplePodcastsFeedURL(_ url: URL) async throws -> URL {
-        guard let podcastID = Self.applePodcastID(from: url),
-              let lookupURL = URL(string: "https://itunes.apple.com/lookup?id=\(podcastID)&entity=podcast")
-        else { throw FeedImportError.appleLookupFailed }
+        guard let podcastID = Self.applePodcastID(from: url) else {
+            throw FeedImportError.appleLookupFailed
+        }
+        var lookupComponents = URLComponents()
+        lookupComponents.scheme = "https"
+        lookupComponents.host = "itunes.apple.com"
+        lookupComponents.path = "/lookup"
+        lookupComponents.queryItems = [
+            URLQueryItem(name: "id", value: podcastID),
+            URLQueryItem(name: "entity", value: "podcast"),
+        ]
+        guard let lookupURL = lookupComponents.url else {
+            throw FeedImportError.appleLookupFailed
+        }
         let data: Data
         do {
             data = try await fetcher(lookupURL)
@@ -747,8 +782,9 @@ struct FeedImporter {
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let results = object["results"] as? [[String: Any]] else { return nil }
         for result in results {
-            if let feed = result["feedUrl"] as? String, let url = URL(string: feed) {
-                return url
+            if let feed = result["feedUrl"] as? String, let url = URL(string: feed),
+               let safe = NetworkSecurity.sanitizedHTTPSURL(url) {
+                return safe
             }
         }
         return nil
@@ -779,9 +815,17 @@ struct FeedImporter {
         return value
     }
 
+    static func rankedTranscripts(
+        from links: [FeedTranscriptLink]
+    ) -> [FeedTranscriptLink] {
+        links.filter { $0.format != nil }
+            .sorted { score($0) > score($1) }
+    }
+
     func importEpisode(_ episode: FeedEpisode, from feed: PodcastFeed) async throws -> ImportedText {
-        if let link = Self.selectTranscript(from: episode.transcripts),
-           let format = link.format {
+        var lastTranscriptError: Error?
+        for link in Self.rankedTranscripts(from: episode.transcripts) {
+            guard let format = link.format else { continue }
             do {
                 let data = try await fetcher(link.url)
                 guard let raw = Self.decodeText(data) else {
@@ -803,17 +847,21 @@ struct FeedImporter {
             } catch let error as URLError where error.code == .cancelled {
                 throw CancellationError()
             } catch let error as FeedImportError where error == .tooLarge {
-                throw error
+                lastTranscriptError = error
+                continue
             } catch {
-                // A broken transcript link must not lose the episode:
-                // fall through to show notes with a warning.
-                if episode.hasShowNotes {
-                    return Self.makeImportedText(
-                        episode: episode, feed: feed, transcript: nil, transcriptLink: nil,
-                        extraWarnings: ["The episode transcript couldn't be downloaded, so Pocket Reader imported the show notes instead."])
-                }
-                throw error
+                // Try the next transcript link before show notes.
+                lastTranscriptError = error
+                continue
             }
+        }
+        if lastTranscriptError != nil, episode.hasShowNotes {
+            return Self.makeImportedText(
+                episode: episode, feed: feed, transcript: nil, transcriptLink: nil,
+                extraWarnings: ["The episode transcript couldn't be downloaded, so Pocket Reader imported the show notes instead."])
+        }
+        if let lastTranscriptError, !episode.hasShowNotes {
+            throw lastTranscriptError
         }
         guard episode.hasShowNotes else { throw FeedImportError.noTextAvailable }
         return Self.makeImportedText(episode: episode, feed: feed, transcript: nil, transcriptLink: nil)
@@ -849,9 +897,11 @@ struct FeedImporter {
             warnings.append("This episode also publishes chapter markers, which aren't included in the text.")
         }
         return ImportedText(
-            title: episode.title,
+            title: String(episode.title.prefix(500)),
             text: text,
-            sourceURL: episode.link ?? episode.enclosureURL ?? feed.feedURL,
+            sourceURL: (episode.link ?? episode.enclosureURL ?? feed.feedURL)
+                .flatMap { NetworkSecurity.sanitizedStoredURL($0) }
+                ?? NetworkSecurity.sanitizedStoredURL(feed.feedURL),
             warnings: warnings
         )
     }
@@ -869,64 +919,31 @@ struct FeedImporter {
     // MARK: Live fetching (HTTPS only, capped, timed out)
 
     static func liveFetch(_ url: URL) async throws -> Data {
-        let stripped = NetworkSecurity.strippingCredentials(from: url)
-        guard let scheme = stripped.scheme?.lowercased(), scheme == "https" else {
-            throw FeedImportError.insecureURL
-        }
-        guard let host = stripped.host?.lowercased(), !isBlockedHost(host) else {
-            throw FeedImportError.invalidURL
-        }
-        if await NetworkSecurity.resolvesToBlockedAddressAsync(host) {
-            throw FeedImportError.invalidURL
-        }
-        var request = URLRequest(url: stripped, timeoutInterval: 20)
-        request.setValue("PocketVoice/1.0 (iOS; podcast feed import)", forHTTPHeaderField: "User-Agent")
-        request.setValue(
-            "application/rss+xml, application/atom+xml, application/xml, text/xml, "
-                + "text/vtt, application/x-subrip, text/plain, application/json",
-            forHTTPHeaderField: "Accept"
-        )
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 20
-        config.timeoutIntervalForResource = 45
-        let session = URLSession(
-            configuration: config, delegate: FeedRedirectGuard(), delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
+        // Shared bounded loader: chunked (not per-byte), redirect
+        // re-validation, SSRF fail-closed, cancellation-safe.
         do {
-            let (bytes, response) = try await session.bytes(for: request)
-            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                throw FeedImportError.httpStatus(http.statusCode)
+            let (data, _) = try await NetworkSecurity.fetchBoundedHTTPS(
+                from: url,
+                maxBytes: maxResponseBytes,
+                requestTimeout: 20,
+                resourceTimeout: 45,
+                headers: [
+                    "User-Agent": "PocketVoice/1.0 (iOS; podcast feed import)",
+                    "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml, "
+                        + "text/vtt, application/x-subrip, text/plain, application/json",
+                ]
+            )
+            return data
+        } catch let error as NetworkSecurity.BoundedFetchError {
+            switch error {
+            case .invalidURL: throw FeedImportError.invalidURL
+            case .insecureURL: throw FeedImportError.insecureURL
+            case .httpStatus(let code): throw FeedImportError.httpStatus(code)
+            case .disallowedMIME: throw FeedImportError.notFeed
+            case .tooLarge: throw FeedImportError.tooLarge
+            case .cancelled: throw CancellationError()
+            case .network(let message): throw FeedImportError.network(message)
             }
-            if response.expectedContentLength > Int64(maxResponseBytes) {
-                throw FeedImportError.tooLarge
-            }
-            var buffer = Data()
-            var chunk: [UInt8] = []
-            chunk.reserveCapacity(16_384)
-            for try await byte in bytes {
-                try Task.checkCancellation()
-                chunk.append(byte)
-                if chunk.count == 16_384 {
-                    guard buffer.count + chunk.count <= maxResponseBytes else {
-                        throw FeedImportError.tooLarge
-                    }
-                    buffer.append(contentsOf: chunk)
-                    chunk.removeAll(keepingCapacity: true)
-                }
-            }
-            guard buffer.count + chunk.count <= maxResponseBytes else {
-                throw FeedImportError.tooLarge
-            }
-            buffer.append(contentsOf: chunk)
-            return buffer
-        } catch let error as FeedImportError {
-            throw error
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch let error as URLError where error.code == .cancelled {
-            throw CancellationError()
-        } catch {
-            throw FeedImportError.network(error.localizedDescription)
         }
     }
 
@@ -948,6 +965,8 @@ private final class FeedDateParser {
     private let formatters: [DateFormatter] = [
         "EEE, dd MMM yyyy HH:mm:ss Z",
         "EEE, dd MMM yyyy HH:mm:ss zzz",
+        "EEE, dd MMM yy HH:mm:ss Z",
+        "dd MMM yy HH:mm:ss Z",
         "EEE, dd MMM yyyy HH:mm Z",
         "dd MMM yyyy HH:mm:ss Z",
         "yyyy-MM-dd'T'HH:mm:ssZ",
@@ -962,7 +981,18 @@ private final class FeedDateParser {
     }
 
     func parse(_ raw: String) -> Date? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Named zones DateFormatter handles unreliably.
+        let namedZones = [
+            " GMT": " +0000", " UTC": " +0000", " UT": " +0000",
+            " EST": " -0500", " EDT": " -0400", " CST": " -0600",
+            " CDT": " -0500", " MST": " -0700", " MDT": " -0600",
+            " PST": " -0800", " PDT": " -0700",
+        ]
+        for (suffix, replacement) in namedZones where trimmed.hasSuffix(suffix) {
+            trimmed = String(trimmed.dropLast(suffix.count)) + replacement
+            break
+        }
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         if let date = iso.date(from: trimmed) { return date }
         iso.formatOptions = [.withInternetDateTime]
@@ -1018,7 +1048,7 @@ private final class FeedXMLDelegate: NSObject, XMLParserDelegate {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
               !trimmed.isEmpty,
               let resolved = URL(string: trimmed, relativeTo: baseURL)?.absoluteURL else { return nil }
-        return NetworkSecurity.strippingCredentials(from: resolved)
+        return ClipboardSharePayload.sanitizedStoredURL(resolved)
     }
 
     func parser(
@@ -1030,6 +1060,10 @@ private final class FeedXMLDelegate: NSObject, XMLParserDelegate {
     ) {
         let name = elementName.lowercased()
         let parent = elementStack.last
+        if elementStack.count >= 64 {
+            parser.abortParsing()
+            return
+        }
         elementStack.append(name)
         textStack.append("")
 
@@ -1070,7 +1104,8 @@ private final class FeedXMLDelegate: NSObject, XMLParserDelegate {
                 currentEnclosureURL = url
             }
         case "podcast:transcript":
-            if inItem, let url = resolveURL(attributeDict["url"]) {
+            if inItem, currentTranscripts.count < 20,
+               let url = resolveURL(attributeDict["url"]) {
                 currentTranscripts.append(FeedTranscriptLink(
                     url: url,
                     type: attributeDict["type"],
@@ -1103,11 +1138,15 @@ private final class FeedXMLDelegate: NSObject, XMLParserDelegate {
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
         if xhtmlDepth > 0 {
-            xhtmlBuffer += string
+            if xhtmlBuffer.count < 2_000_000 {
+                xhtmlBuffer += String(string.prefix(2_000_000))
+            }
             return
         }
         guard !textStack.isEmpty else { return }
-        textStack[textStack.count - 1] += string
+        if textStack[textStack.count - 1].count < 2_000_000 {
+            textStack[textStack.count - 1] += String(string.prefix(2_000_000))
+        }
     }
 
     func parser(_ parser: XMLParser, foundCDATA CDATABlock: Data) {
@@ -1117,7 +1156,9 @@ private final class FeedXMLDelegate: NSObject, XMLParserDelegate {
             return
         }
         guard !textStack.isEmpty else { return }
-        textStack[textStack.count - 1] += string
+        if textStack[textStack.count - 1].count < 2_000_000 {
+            textStack[textStack.count - 1] += String(string.prefix(2_000_000))
+        }
     }
 
     func parser(
@@ -1151,6 +1192,10 @@ private final class FeedXMLDelegate: NSObject, XMLParserDelegate {
         if name == "item" || name == "entry" {
             finishEpisode()
             inItem = false
+            if episodes.count >= FeedImporter.maxEpisodes {
+                didTruncateEpisodes = true
+                parser.abortParsing()
+            }
             return
         }
         guard !text.isEmpty else { return }
@@ -1167,7 +1212,9 @@ private final class FeedXMLDelegate: NSObject, XMLParserDelegate {
             if channelFields[name] == nil { channelFields[name] = text }
             switch name {
             case "title":
-                if channelTitle == nil { channelTitle = FeedTextCleaner.decodeEntities(text) }
+                if channelTitle == nil {
+                    channelTitle = String(FeedTextCleaner.decodeEntities(text).prefix(500))
+                }
             case "itunes:author", "author", "managingeditor":
                 if channelAuthor == nil { channelAuthor = FeedTextCleaner.decodeEntities(text) }
             case "description", "subtitle", "itunes:summary":
@@ -1189,7 +1236,9 @@ private final class FeedXMLDelegate: NSObject, XMLParserDelegate {
             didTruncateEpisodes = true
             return
         }
-        let title = current["title"].map(FeedTextCleaner.decodeEntities) ?? "Untitled episode"
+        let title = String(
+            (current["title"].map(FeedTextCleaner.decodeEntities)
+                ?? "Untitled episode").prefix(500))
         let notesHTML = current["content:encoded"] ?? current["content"]
             ?? current["description"] ?? current["summary"]
             ?? current["itunes:summary"] ?? current["itunes:subtitle"] ?? ""
@@ -1197,11 +1246,17 @@ private final class FeedXMLDelegate: NSObject, XMLParserDelegate {
             ?? current["updated"] ?? current["dc:date"] ?? current["date"]
         let guid = current["guid"] ?? current["id"]
             ?? currentLink?.absoluteString ?? title
+        var episodeID = guid + "|" + (dateRaw ?? "")
+        if episodes.contains(where: { $0.id == episodeID }) {
+            episodeID += "|\(episodes.count)"
+        }
         episodes.append(FeedEpisode(
-            id: guid + "|" + (dateRaw ?? ""),
+            id: episodeID,
             title: title,
             publishedAt: dateRaw.flatMap(dateParser.parse),
-            showNotes: FeedTextCleaner.plainText(fromHTML: notesHTML),
+            showNotes: String(FeedTextCleaner.plainText(
+                fromHTML: String(notesHTML.prefix(2_000_000)))
+                .prefix(2_000_000)),
             link: currentLink,
             enclosureURL: currentEnclosureURL,
             duration: current["itunes:duration"],

@@ -419,7 +419,7 @@ struct NowPlayingBar: View {
 
     private enum Source { case reader, clip, live }
     private var source: Source {
-        if appState.hasLiveReaderSession && appState.liveReader.isPlaying { return .reader }
+        if appState.hasLiveReaderSession && appState.liveReader.isPlaybackRequested { return .reader }
         if appState.player.playingKey != nil && appState.player.isPlaying { return .clip }
         if appState.liveStream.isActive && !appState.liveStream.isPaused { return .live }
         if appState.hasLiveReaderSession { return .reader }
@@ -428,7 +428,7 @@ struct NowPlayingBar: View {
     }
     private var isPlaying: Bool {
         switch source {
-        case .reader: return appState.liveReader.isPlaying
+        case .reader: return appState.liveReader.showsPauseAffordance
         case .clip: return appState.player.isPlaying
         case .live: return !appState.liveStream.isPaused
         }
@@ -444,7 +444,9 @@ struct NowPlayingBar: View {
         switch source {
         case .reader:
             let reader = appState.liveReader
-            let state = reader.isBuffering ? "Generating" : (reader.isPlaying ? "Reading" : "Paused")
+            let state = reader.isFinished ? "Finished"
+                : reader.isBuffering && reader.isPlaybackRequested ? "Buffering"
+                : (reader.showsPauseAffordance ? "Reading" : "Paused")
             return "\(state) · Sentence \(reader.currentIndex + 1) of \(reader.sentences.count)"
         case .clip:
             let duration = appState.player.duration
@@ -1037,7 +1039,7 @@ struct HomeView: View {
                 title: title,
                 subtitle: byline,
                 progress: reader.playedFraction,
-                isPlaying: reader.isPlaying,
+                isPlaying: reader.showsPauseAffordance,
                 coverClip: activeClip,
                 onTogglePlayback: {
                     appState.liveReader.togglePlayPause()

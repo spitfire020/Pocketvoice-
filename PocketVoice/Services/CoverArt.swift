@@ -11,6 +11,25 @@ enum CoverArt {
     static let maxCoverBytes = 4_000_000
     static let maxImageDownloadBytes = 3_500_000
     private static let maxCachedThumbnailPixels = 600
+    static let maxCoverPixels = 40_000_000
+
+    /// Header-only dimension check: a small file can declare a
+    /// 30k×30k bitmap and jetsam on full decode. Never `UIImage(data:)`
+    /// untrusted cover bytes without this.
+    static func isDecodableCoverImage(_ data: Data) -> Bool {
+        guard !data.isEmpty, data.count <= maxCoverBytes,
+              let source = CGImageSourceCreateWithData(
+                data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil)
+                as? [CFString: Any],
+              let width = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+              let height = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+              width > 0, height > 0 else {
+            return false
+        }
+        let (pixels, overflow) = width.multipliedReportingOverflow(by: height)
+        return !overflow && pixels <= maxCoverPixels
+    }
 
     struct Metadata: Equatable, Sendable {
         var author: String?
@@ -107,7 +126,9 @@ enum CoverArt {
         if isMarkedMissing(path) { return nil }
         guard FileManager.default.fileExists(atPath: path),
               let data = try? Data(contentsOf: url, options: [.mappedIfSafe]),
-              let image = downsampledImage(from: data, maxPixelSize: maxCachedThumbnailPixels) ?? UIImage(data: data) else {
+              data.count <= maxCoverBytes,
+              isDecodableCoverImage(data),
+              let image = downsampledImage(from: data, maxPixelSize: maxCachedThumbnailPixels) else {
             markMissing(path)
             return nil
         }
@@ -142,7 +163,7 @@ enum CoverArt {
         clipID: UUID,
         under libraryRoot: URL = AppDirectories.library
     ) throws -> String {
-        guard !data.isEmpty, data.count <= maxCoverBytes else {
+        guard isDecodableCoverImage(data) else {
             throw NSError(
                 domain: "PocketVoice",
                 code: 40,
@@ -204,7 +225,7 @@ enum CoverArt {
             maxBytes: maxImageDownloadBytes,
             timeout: 12,
             userAgent: "PocketReader/1.0"
-        ), UIImage(data: data) != nil else {
+        ), isDecodableCoverImage(data) else {
             return nil
         }
         return data
@@ -213,6 +234,11 @@ enum CoverArt {
     // MARK: - EPUB metadata
 
     static func epubMetadata(from url: URL) -> Metadata {
+        var isDirectory: ObjCBool = false
+        if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
+           isDirectory.boolValue {
+            return epubDirectoryMetadata(from: url)
+        }
         do {
             let archive = try CoverZipArchive.open(url: url, maxBytes: DocumentImporter.maxEPUBBytes)
             defer { archive.close() }
@@ -232,13 +258,13 @@ enum CoverArt {
             if let coverHref {
                 let resolved = resolveEPUBPath(coverHref, relativeTo: opfPath)
                 coverData = try? archive.readEntry(named: resolved, maxOutputBytes: maxCoverBytes)
-                if let extracted = coverData, UIImage(data: extracted) == nil {
+                if let extracted = coverData, !isDecodableCoverImage(extracted) {
                     // Some EPUBs wrap the cover in XHTML; pull the first image href.
                     if let html = String(data: extracted, encoding: .utf8),
                        let nested = firstImageHref(in: html) {
                         let nestedPath = resolveEPUBPath(nested, relativeTo: resolved)
                         let nestedData = try? archive.readEntry(named: nestedPath, maxOutputBytes: maxCoverBytes)
-                        if let nestedData, UIImage(data: nestedData) != nil {
+                        if let nestedData, isDecodableCoverImage(nestedData) {
                             return Metadata(
                                 author: cleanedAuthor(author),
                                 coverImageURL: nil,
@@ -257,6 +283,37 @@ enum CoverArt {
         } catch {
             return Metadata()
         }
+    }
+
+    private static func epubDirectoryMetadata(from root: URL) -> Metadata {
+        let rootPath = root.resolvingSymlinksInPath().standardizedFileURL.path
+        func containedData(_ relative: String, maxBytes: Int) -> Data? {
+            let decoded = relative.removingPercentEncoding ?? relative
+            let candidate = root.appendingPathComponent(decoded)
+                .resolvingSymlinksInPath().standardizedFileURL
+            guard candidate.path.hasPrefix(rootPath + "/"),
+                  let data = try? Data(contentsOf: candidate, options: [.mappedIfSafe]),
+                  data.count <= maxBytes else { return nil }
+            return data
+        }
+        guard let container = containedData("META-INF/container.xml", maxBytes: 64_000),
+              let containerXML = String(data: container, encoding: .utf8),
+              let opfPath = opfPath(fromContainerXML: containerXML),
+              let opfData = containedData(opfPath, maxBytes: 1_000_000),
+              let opf = String(data: opfData, encoding: .utf8)
+        else { return Metadata() }
+        let author = firstXMLTag("dc:creator", in: opf) ?? firstXMLTag("creator", in: opf)
+        var coverData: Data?
+        if let href = epubCoverHref(in: opf) {
+            let resolved = resolveEPUBPath(href, relativeTo: opfPath)
+            if let data = containedData(resolved, maxBytes: maxCoverBytes),
+               isDecodableCoverImage(data) {
+                coverData = data
+            }
+        }
+        return Metadata(
+            author: cleanedAuthor(author), coverImageURL: nil,
+            coverImageData: coverData)
     }
 
     // MARK: - Continue shelf / Home
@@ -343,8 +400,14 @@ enum CoverArt {
     static func resolveURL(_ raw: String, against base: URL) -> URL? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        if let absolute = URL(string: trimmed), absolute.scheme != nil { return absolute }
-        return URL(string: trimmed, relativeTo: base)?.absoluteURL
+        let resolved: URL?
+        if let absolute = URL(string: trimmed), absolute.scheme != nil {
+            resolved = absolute
+        } else {
+            resolved = URL(string: trimmed, relativeTo: base)?.absoluteURL
+        }
+        guard let resolved else { return nil }
+        return NetworkSecurity.sanitizedHTTPSURL(resolved)
     }
 
     static func opfPath(fromContainerXML xml: String) -> String? {
@@ -352,7 +415,8 @@ enum CoverArt {
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
               let match = regex.firstMatch(in: xml, range: NSRange(xml.startIndex..., in: xml)),
               let range = Range(match.range(at: 1), in: xml) else { return nil }
-        return String(xml[range])
+        let raw = String(xml[range])
+        return raw.removingPercentEncoding ?? raw
     }
 
     static func firstXMLTag(_ tag: String, in xml: String) -> String? {
@@ -421,7 +485,8 @@ enum CoverArt {
     }
 
     static func resolveEPUBPath(_ href: String, relativeTo baseFile: String) -> String {
-        let cleaned = href.split(separator: "#").first.map(String.init) ?? href
+        let noFragment = href.split(separator: "#").first.map(String.init) ?? href
+        let cleaned = noFragment.removingPercentEncoding ?? noFragment
         if cleaned.hasPrefix("/") { return String(cleaned.dropFirst()) }
         let baseDir = (baseFile as NSString).deletingLastPathComponent
         if baseDir.isEmpty || baseDir == "." { return cleaned }
@@ -490,22 +555,49 @@ private final class CoverZipArchive {
         try handle.seek(toOffset: entry.localHeaderOffset)
         let header = try handle.read(upToCount: 30) ?? Data()
         guard header.count == 30, header.coverU32(at: 0) == 0x0403_4B50,
+              let localFlags = header.coverU16(at: 6), (localFlags & 0x0001) == 0,
+              let localMethod = header.coverU16(at: 8), localMethod == entry.method,
               let nameLen = header.coverU16(at: 26).map(Int.init),
               let extraLen = header.coverU16(at: 28).map(Int.init) else {
             throw DocumentImporter.ImportError.unreadable("corrupt EPUB local header")
         }
+        // Bound the compressed read before allocating: a forged
+        // central directory must not pull the whole archive (or a
+        // ZIP64 sentinel size) into RAM for a ≤4 MB cover.
+        let maxCompressed = min(maxOutputBytes + 1_048_576, 8_000_000)
+        guard entry.compressedSize <= UInt64(maxCompressed),
+              entry.uncompressedSize <= UInt64(maxOutputBytes) else {
+            throw DocumentImporter.ImportError.unreadable("EPUB entry too large")
+        }
         try handle.seek(toOffset: entry.localHeaderOffset + 30 + UInt64(nameLen + extraLen))
-        let compressed = try handle.read(upToCount: Int(entry.compressedSize)) ?? Data()
+        var compressed = Data()
+        while compressed.count < Int(entry.compressedSize),
+              let chunk = try handle.read(
+                upToCount: Int(entry.compressedSize) - compressed.count),
+              !chunk.isEmpty {
+            compressed.append(chunk)
+        }
+        guard compressed.count == Int(entry.compressedSize) else {
+            throw DocumentImporter.ImportError.unreadable("corrupt EPUB entry")
+        }
+        let output: Data
         if entry.method == 0 {
             guard compressed.count <= maxOutputBytes else {
                 throw DocumentImporter.ImportError.unreadable("EPUB entry too large")
             }
-            return compressed
-        }
-        guard entry.method == 8 else {
+            output = compressed
+        } else if entry.method == 8 {
+            output = try CoverZipParser.inflate(
+                compressed, expectedSize: Int(entry.uncompressedSize),
+                maxOutputBytes: maxOutputBytes)
+        } else {
             throw DocumentImporter.ImportError.unreadable("unsupported EPUB compression")
         }
-        return try CoverZipParser.inflate(compressed, expectedSize: Int(entry.uncompressedSize), maxOutputBytes: maxOutputBytes)
+        guard CoverZipParser.crc32(output) == entry.crc32 else {
+            throw DocumentImporter.ImportError.unreadable(
+                "corrupt EPUB entry (checksum mismatch)")
+        }
+        return output
     }
 
     func close() {
@@ -519,6 +611,7 @@ private struct CoverZipEntry {
     var compressedSize: UInt64
     var uncompressedSize: UInt64
     var localHeaderOffset: UInt64
+    var crc32: UInt32 = 0
 }
 
 private enum CoverZipParser {
@@ -530,12 +623,19 @@ private enum CoverZipParser {
         var idx = data.count - 22
         let minIdx = max(0, data.count - 65_557)
         while idx >= minIdx {
-            if data.coverU32(at: idx) == 0x0605_4B50 { eocd = idx; break }
+            if data.coverU32(at: idx) == 0x0605_4B50,
+               let commentLen = data.coverU16(at: idx + 20).map(Int.init),
+               idx + 22 + commentLen == data.count {
+                eocd = idx
+                break
+            }
             idx -= 1
         }
         guard let eocd,
               let count = data.coverU16(at: eocd + 10).map(Int.init),
+              count <= 50_000,
               let cdSize = data.coverU32(at: eocd + 12).map(Int.init),
+              cdSize <= 16_000_000,
               let cdOffset = data.coverU32(at: eocd + 16).map(Int.init),
               cdOffset + cdSize <= data.count else {
             throw DocumentImporter.ImportError.unreadable("not a valid EPUB/ZIP file")
@@ -544,13 +644,21 @@ private enum CoverZipParser {
         var offset = cdOffset
         for _ in 0..<count {
             guard data.coverU32(at: offset) == 0x0201_4B50,
+                  let flags = data.coverU16(at: offset + 8), (flags & 0x0001) == 0,
                   let method = data.coverU16(at: offset + 10),
-                  let compressed = data.coverU32(at: offset + 20).map(UInt64.init),
-                  let uncompressed = data.coverU32(at: offset + 24).map(UInt64.init),
+                  let crc = data.coverU32(at: offset + 16),
+                  let compressedRaw = data.coverU32(at: offset + 20),
+                  compressedRaw != 0xFFFF_FFFF,
+                  let uncompressedRaw = data.coverU32(at: offset + 24),
+                  uncompressedRaw != 0xFFFF_FFFF,
+                  let compressed = Optional(UInt64(compressedRaw)),
+                  let uncompressed = Optional(UInt64(uncompressedRaw)),
                   let nameLen = data.coverU16(at: offset + 28).map(Int.init),
                   let extraLen = data.coverU16(at: offset + 30).map(Int.init),
                   let commentLen = data.coverU16(at: offset + 32).map(Int.init),
-                  let local = data.coverU32(at: offset + 42).map(UInt64.init),
+                  let localRaw = data.coverU32(at: offset + 42),
+                  localRaw != 0xFFFF_FFFF,
+                  let local = Optional(UInt64(localRaw)),
                   offset + 46 + nameLen + extraLen + commentLen <= data.count else {
                 throw DocumentImporter.ImportError.unreadable("corrupt EPUB directory")
             }
@@ -563,11 +671,23 @@ private enum CoverZipParser {
                 method: method,
                 compressedSize: compressed,
                 uncompressedSize: uncompressed,
-                localHeaderOffset: local
+                localHeaderOffset: local,
+                crc32: crc
             ))
             offset += 46 + nameLen + extraLen + commentLen
         }
         return entries
+    }
+
+    static func crc32(_ data: Data) -> UInt32 {
+        var crc: UInt32 = 0xFFFF_FFFF
+        for byte in data {
+            crc ^= UInt32(byte)
+            for _ in 0..<8 {
+                crc = (crc >> 1) ^ (0xEDB8_8320 & (0 &- (crc & 1)))
+            }
+        }
+        return crc ^ 0xFFFF_FFFF
     }
 
     static func inflate(_ data: Data, expectedSize: Int, maxOutputBytes: Int) throws -> Data {

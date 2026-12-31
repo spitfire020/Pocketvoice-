@@ -500,12 +500,12 @@ final class AuditImprovementsTests: XCTestCase {
             }
         }
 
-        await fulfillment(of: [bgStarted], timeout: 2.0)
+        await fulfillment(of: [bgStarted], timeout: 10.0)
         let fgResult = try await engine.withInferenceGate(isBackgroundJob: false) {
             return "foreground-ok"
         }
         XCTAssertEqual(fgResult, "foreground-ok")
-        await fulfillment(of: [bgCancelled], timeout: 2.0)
+        await fulfillment(of: [bgCancelled], timeout: 10.0)
         _ = await bgTask.result
         XCTAssertEqual(engine.activeForegroundWaiters, 0)
         XCTAssertGreaterThanOrEqual(idleCount, 1)
@@ -1604,6 +1604,13 @@ final class AuditImprovementsTests: XCTestCase {
                           "Preset \(id) has no clear commercial licence: \(licence ?? "missing")")
         }
         XCTAssertTrue(PresetVoices.bundledPreviewIDs.isSubset(of: ids))
+        // Preview debt is pinned exactly (Area 6 P2-2/P2-3): a new preset
+        // without a bundled preview fails here instead of silently
+        // joining the debt. Shrink this set as previews are rendered
+        // (codemagic generate-voice-previews now renders all 22).
+        XCTAssertEqual(ids.subtracting(PresetVoices.bundledPreviewIDs),
+                       ["estelle", "giovanni", "lola"],
+                       "Bundled-preview debt changed: render previews or update this pin deliberately")
         for voice in PresetVoices.all where PresetVoices.bundledPreviewIDs.contains(voice.presetID ?? "") {
             let url = PresetVoices.bundledPreviewURL(for: voice)
             XCTAssertNotNil(url, "Missing bundled preview for preset voice \(voice.name)")

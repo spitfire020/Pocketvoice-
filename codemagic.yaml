@@ -10,11 +10,26 @@
 # against (FluidAudio exact pin + committed Package.resolved).
 #
 # `unit-tests` additionally triggers on pull requests targeting main.
-# That needs the Codemagic GitHub webhook enabled for pull_request events;
-# if it is not, PR gating still happens via GitHub Actions
-# (docs/ci/build-ios.yml) and this workflow remains manually runnable.
+# That needs the Codemagic GitHub webhook enabled for pull_request events
+# (Area 6 P1-5: unverified as a system — no Codemagic status checks on
+# PR91-102 heads; verify webhook + one PR status check end-to-end and
+# record the run link in the PR). If it is not enabled, PR gating still
+# happens via GitHub Actions (docs/ci/build-ios.yml, required checks
+# unit-tests + screenshots) and this workflow remains manually runnable.
+# Xcode is pinned 26.4 here; GitHub macos-26 floats its default Xcode
+# and prints xcodebuild -version — do not claim identical toolchains.
+# Codec-test quarantine (Area 6 P1-4): no skip-by-name list. The test
+# script exports TEST_RUNNER_POCKETVOICE_HEADLESS_CODEC_SKIP=1 and the
+# 4 AVAsset codec tests XCTSkipIf that env var (quarantined 2026-12-31,
+# review by 2027-01-31). GitHub Actions does not set it, so they run
+# there: one signal, rename-safe.
 definitions:
   scripts:
+    - &config-checks
+      name: Config invariants (Area 6 prevention gate)
+      script: |
+        set -euo pipefail
+        python3 scripts/ci/check_config.py
     - &resolve-swift-packages
       name: Resolve Swift packages
       script: |
@@ -38,30 +53,15 @@ definitions:
       name: Run PocketVoiceTests on iPhone Simulator
       script: |
         set -euo pipefail
-        SIM_INFO=$(xcrun simctl list devices available 'iPhone' -j | python3 -c "
-        import json, sys
-        data = json.load(sys.stdin)
-        candidates = []
-        for rt, devs in data.get('devices', {}).items():
-            if 'iOS' not in rt: continue
-            for d in devs:
-                name = d.get('name', '')
-                if d.get('isAvailable') and 'iPhone' in name:
-                    standard = ('Duo' not in name and 'Fold' not in name and 'SE' not in name and 'Air' not in name)
-                    candidates.append((standard, rt, 'Pro' not in name, name, d['udid']))
-        candidates.sort(reverse=True)
-        if candidates:
-            c = candidates[0]
-            print(f'{c[4]}|{c[3]}|{c[1]}')
-        ")
-        SIM_ID="${SIM_INFO%%|*}"
-        echo "Selected Simulator: $SIM_INFO"
+        SIM_ID=$(xcrun simctl list devices available 'iPhone' -j | python3 scripts/ci/pick_simulator.py pro)
+        echo "Selected Simulator UDID: $SIM_ID"
         test -n "$SIM_ID"
         xcrun simctl boot "$SIM_ID" || true
         xcrun simctl bootstatus "$SIM_ID" -b
-        # Skip 4 AVAsset audio-codec tests that hit headless VM CoreAudio HAL
-        # errors (2003332927 / 268451843) on Codemagic; they remain enabled
-        # in PocketVoiceTests for local Xcode and device runs.
+        # Headless CoreAudio HAL quarantine via env, not skip-by-name
+        # (see header). TEST_RUNNER_ prefix passes the variable into
+        # the test runner process with the prefix stripped.
+        export TEST_RUNNER_POCKETVOICE_HEADLESS_CODEC_SKIP=1
         xcodebuild \
           -project PocketVoice.xcodeproj \
           -scheme PocketVoice \
@@ -75,12 +75,10 @@ definitions:
           -test-timeouts-enabled YES \
           -default-test-execution-time-allowance 60 \
           -maximum-test-execution-time-allowance 120 \
-          -skip-testing:PocketVoiceTests/AudioProcessingTests/testCloneSafetyExtractMono24kWAVAndSliceWAV \
-          -skip-testing:PocketVoiceTests/AudioProcessingTests/testExportM4APreservesCloneDisclosureMetadata \
-          -skip-testing:PocketVoiceTests/AudioProcessingTests/testExportM4AWithTmpM4AStagingSuffix \
-          -skip-testing:PocketVoiceTests/AudioProcessingTests/testExportM4BCombinesChaptersAndMetadata \
+          -enableCodeCoverage YES \
           ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
           test
+        python3 scripts/ci/assert_test_results.py build-tests/TestResults.xcresult
 
 workflows:
   ios-unsigned-ipa:
@@ -103,6 +101,7 @@ workflows:
     scripts:
       # Gate: identical anchored scripts as the unit-tests workflow.
       # If either fails, Codemagic stops and no IPA is built or published.
+      - *config-checks
       - *resolve-swift-packages
       - *run-unit-tests
       - name: Build unsigned iOS app (tested package resolution)
@@ -118,19 +117,24 @@ workflows:
             -disableAutomaticPackageResolution \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY=""
-      - name: Package unsigned IPA
+            CODE_SIGN_IDENTITY="" \
+            CURRENT_PROJECT_VERSION="${CM_BUILD_NUMBER:-1}"
+      - name: Package unsigned IPA (stamped name, extensions asserted)
         script: |
           set -euo pipefail
-          rm -rf Payload PocketVoice-unsigned.ipa
+          APP_PATH=build/Build/Products/Release-iphoneos/PocketVoice.app
+          test -d "$APP_PATH/PlugIns/PocketVoiceShare.appex"
+          test -d "$APP_PATH/PlugIns/PocketVoiceWidgets.appex"
+          IPA="PocketVoice-unsigned-${CM_COMMIT:0:7}-b${CM_BUILD_NUMBER:-1}.ipa"
+          rm -rf Payload "$IPA"
           mkdir Payload
-          cp -R build/Build/Products/Release-iphoneos/PocketVoice.app Payload/
-          zip -r PocketVoice-unsigned.ipa Payload
+          cp -R "$APP_PATH" Payload/
+          zip -r "$IPA" Payload
           rm -rf Payload
-          ls -lh PocketVoice-unsigned.ipa
-          shasum -a 256 PocketVoice-unsigned.ipa
+          ls -lh "$IPA"
+          shasum -a 256 "$IPA"
     artifacts:
-      - PocketVoice-unsigned.ipa
+      - PocketVoice-unsigned-*.ipa
       - build-tests/TestResults.xcresult
       - /tmp/xcodebuild_logs/*.log
 
@@ -141,7 +145,7 @@ workflows:
     environment:
       xcode: "26.4"
     scripts:
-      - name: Synthesize 19 preset voice previews to AAC M4A
+      - name: Synthesize 22 preset voice previews to AAC M4A
         script: |
           set -euo pipefail
           OUT_DIR="$(pwd)/voice-previews"
@@ -177,6 +181,7 @@ workflows:
               "charles", "eponine", "eve", "fantine", "george",
               "jane", "javert", "marius", "mary", "michael",
               "paul", "peter_yearsley", "stuart_bell", "vera",
+              "estelle", "giovanni", "lola",
           ]
           let outDir = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
           let manager = PocketTtsManager(
@@ -219,7 +224,7 @@ workflows:
   unit-tests:
     name: PocketVoice Unit Tests (Simulator)
     instance_type: mac_mini_m2
-    max_build_duration: 20
+    max_build_duration: 30
     environment:
       xcode: "26.4"
     cache:
@@ -236,6 +241,7 @@ workflows:
           source: false
       cancel_previous_builds: true
     scripts:
+      - *config-checks
       - *resolve-swift-packages
       - *run-unit-tests
     artifacts:

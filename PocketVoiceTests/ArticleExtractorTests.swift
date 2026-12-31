@@ -507,4 +507,52 @@ final class ArticleExtractorTests: XCTestCase {
         XCTAssertFalse(article.text.contains("## \n"), article.text)
         XCTAssertFalse(article.text.hasPrefix("## "), article.text)
     }
+
+    // MARK: - Area 5 adversarial
+
+    func testHiddenPaywallTextIsNotExtracted() throws {
+        let hidden = paragraph("hiddensecret", repeats: 6)
+        let html = page(
+            title: "Story",
+            body: """
+            <article>
+              \(paragraph("visible"))
+              <div style="display:none">\(hidden)</div>
+              <div aria-hidden="true">\(paragraph("ariahidden", repeats: 6))</div>
+              <template>\(paragraph("templated", repeats: 6))</template>
+            </article>
+            """
+        )
+        let article = try ArticleExtractor.parse(html: html, sourceURL: sourceURL)
+        XCTAssertTrue(article.text.contains("visible"))
+        XCTAssertFalse(article.text.contains("hiddensecret"))
+        XCTAssertFalse(article.text.contains("ariahidden"))
+        XCTAssertFalse(article.text.contains("templated"))
+    }
+
+    func testBlockedHostsFailClosedRanges() {
+        for host in ["intranet", "router.lan", "nas.home.arpa", "db.corp",
+                     "192.0.2.1", "198.51.100.1", "203.0.113.1",
+                     "2001:db8::1", "2001::1", "3fff::1", "5f00::1",
+                     "host_name.example.com"] {
+            XCTAssertTrue(NetworkSecurity.isBlockedHost(host), host)
+        }
+        XCTAssertFalse(NetworkSecurity.isBlockedHost("example.com"))
+        XCTAssertFalse(NetworkSecurity.isBlockedHost("8.8.8.8"))
+    }
+
+    func testNon443PortRejected() {
+        XCTAssertNil(ArticleExtractor.validatedURL(
+            from: "https://example.com:8443/story"))
+        XCTAssertNotNil(ArticleExtractor.validatedURL(
+            from: "https://example.com:443/story"))
+        XCTAssertNil(NetworkSecurity.sanitizedHTTPSURL(
+            URL(string: "https://example.com:22/")!))
+    }
+
+    func testUnresolvableHostFailsClosed() {
+        XCTAssertTrue(NetworkSecurity.resolvesToBlockedAddress(
+            "nonexistent.invalid.example.com"))
+    }
+
 }
