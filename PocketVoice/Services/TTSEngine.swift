@@ -607,7 +607,7 @@ final class TTSEngine {
                 let mtime = Int(vals?.contentModificationDate?.timeIntervalSince1970 ?? 0)
                 return "\(name):\(size):\(mtime)"
             }
-            voiceKey = "\(voice.id.uuidString)|\(cloneCacheVersion)|\(parts.joined(separator: ","))"
+            voiceKey = "\(voice.id.uuidString)|\(cloneCacheVersion)|\(voice.designedRecipe?.cacheKey ?? "")|\(parts.joined(separator: ","))"
         } else {
             voiceKey = voice.presetID ?? voice.id.uuidString
         }

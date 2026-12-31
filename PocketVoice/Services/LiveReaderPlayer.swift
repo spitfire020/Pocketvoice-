@@ -21,7 +21,7 @@ struct LiveReaderSettings: Equatable {
     func cacheFingerprint(engine: TTSEngine?) -> String {
         func voiceKey(_ voice: VoiceProfile) -> String {
             voice.presetID
-                ?? "\(voice.id.uuidString)|\(voice.referenceFilename ?? "")|\(voice.voiceDataFilename ?? "")"
+                ?? "\(voice.id.uuidString)|\(voice.referenceFilename ?? "")|\(voice.voiceDataFilename ?? "")|\(voice.designedRecipe?.cacheKey ?? "")"
         }
         let parts = [
             voiceKey(voice),

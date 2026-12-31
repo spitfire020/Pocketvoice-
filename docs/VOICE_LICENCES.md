@@ -74,3 +74,15 @@ bundled here:
 Until a download-pack mechanism exists, the shipped set is every
 commercially clear voice already present in the FluidAudio English pack:
 22 of 27, with the 5 above excluded on licence grounds.
+
+## Designed voices (Voice Studio)
+
+Designed voices are created on-device: a licence-clean preset seed speaks a
+fixed passage, the reference is pitch/pace/EQ transformed, then encoded
+through the normal clone pipeline. No cloud-TTS-derived audio is used.
+Each saved voice stores its recipe (seed, licence, parameters) in
+`voices.json`. Seeds: caro_davy (CC0), paul (CC BY 4.0), charles (CC BY 4.0),
+jane (CC BY 4.0), mary (CC BY 4.0), marius (CC0), anna (CC BY 4.0),
+eve (CC BY 4.0). Excluded voices above are never seeds; a unit test pins
+this. Pocket conditioning-frame/KV blending is not exposed as a supported
+FluidAudio API, so designed voices are DSP variants, not embedding blends.
