@@ -24,8 +24,8 @@ final class ShareViewController: UIViewController {
     private static let pendingSourceURLKey = "pendingShareSpeakSourceURL"
     private static let autoCopyKey = "autoCopySharedText"
     /// Deep-link payloads stay short: full text travels via the App Group.
-    private static let maxStoredCharacters = 2_000_000
-    private static let maxAttachmentBytes = 12_000_000
+    private nonisolated static let maxStoredCharacters = 2_000_000
+    private nonisolated static let maxAttachmentBytes = 12_000_000
 
     private let cardView = UIView()
     private let badgeImageView = UIImageView()
@@ -574,7 +574,7 @@ final class ShareViewController: UIViewController {
     // MARK: - HTML to text (lightweight; app-side ArticleExtractor is the
     // full readability pass for URL shares)
 
-    static func text(fromHTML html: String) -> String? {
+    nonisolated static func text(fromHTML html: String) -> String? {
         var scope = String(html.prefix(maxAttachmentBytes))
         for tag in ["article", "main"] {
             if let inner = firstInnerHTML(tag: tag, in: scope), inner.count > 200 {
@@ -620,7 +620,7 @@ final class ShareViewController: UIViewController {
         return text.isEmpty ? nil : text
     }
 
-    private static func isBoilerplateLine(_ line: String) -> Bool {
+    private nonisolated static func isBoilerplateLine(_ line: String) -> Bool {
         guard line.count < 120 else { return false }
         let lower = line.lowercased()
         let markers = ["cookie", "accept all", "privacy policy", "terms of use",
@@ -632,7 +632,7 @@ final class ShareViewController: UIViewController {
 
     /// Balanced-tag extraction: a non-greedy regex stops at the first
     /// nested `</article>`/`</main>`, truncating wrapped articles.
-    private static func firstInnerHTML(tag: String, in html: String) -> String? {
+    private nonisolated static func firstInnerHTML(tag: String, in html: String) -> String? {
         guard let openRegex = try? NSRegularExpression(
             pattern: #"<\s*"# + tag + #"\b[^>]*>"#, options: [.caseInsensitive]),
               let tagRegex = try? NSRegularExpression(
@@ -664,7 +664,7 @@ final class ShareViewController: UIViewController {
         return nil
     }
 
-    private static func replacing(_ pattern: String, in string: String, with template: String) -> String {
+    private nonisolated static func replacing(_ pattern: String, in string: String, with template: String) -> String {
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
             return string
         }
@@ -672,7 +672,7 @@ final class ShareViewController: UIViewController {
             in: string, range: NSRange(string.startIndex..., in: string), withTemplate: template)
     }
 
-    private static func decodeEntities(_ string: String) -> String {
+    private nonisolated static func decodeEntities(_ string: String) -> String {
         guard let regex = try? NSRegularExpression(pattern: #"&(?:([a-zA-Z]+)|#(\d+)|#x([0-9a-fA-F]+));"#) else {
             return string
         }
