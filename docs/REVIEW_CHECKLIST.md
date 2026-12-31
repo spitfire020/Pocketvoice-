@@ -7,8 +7,11 @@ Background and gates: [`QUALITY_SYSTEM.md`](QUALITY_SYSTEM.md).
 ## Every PR
 
 - [ ] One surface, files listed up front, no other open PR touches them (§5).
-- [ ] Required checks green on the *current* head: `build`, `unit-tests`,
-      `screenshots`. Not pending, not "green before the last push".
+- [ ] Required checks green on the *current* head: `unit-tests` and
+      `screenshots` (the only required PR checks; `build` is skipped on
+      PRs by design and must not be required). Not pending, not "green
+      before the last push". Screenshot artifact actually viewed,
+      light and dark.
 - [ ] Bug fix ⇒ regression test (or named manual/device check + why).
 - [ ] No drive-by edits outside the surface; diff is readable end to end.
 - [ ] Status stated as a §2 state with evidence; deviations/exceptions named.
@@ -134,8 +137,12 @@ cream `#F5EFE6` / amber `#F59E0B` / highlight `#92400E`.
 
 ## Release/IPA
 
-- [ ] IPA built from the merged commit; size/name reported; delivered as an
-      attachment, not a login-and-fetch link.
+- [ ] IPA built from the merged commit after `unit-tests` + `screenshots`
+      passed; stamped name (`PocketVoice-unsigned-<sha>-b<n>.ipa`), size
+      and SHA-256 reported; delivered as an attachment, not a
+      login-and-fetch link. Unsigned = no entitlements: App Group +
+      share/widget App IDs are recreated (or lost) at sideload re-sign;
+      free Apple ID = 3 App IDs, 7-day expiry.
 - [ ] Device-only list stated (install, int8 model load, mic clone, share
       sheet/App Group, background/lock screen, camera OCR, CarPlay) with what
       is confirmed vs still outstanding.

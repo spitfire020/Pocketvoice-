@@ -41,6 +41,12 @@ narrators in their language packs; they are included in the English pack and
 speak English text with their native accent. Their bundled previews are not
 yet rendered — the voice picker synthesises the preview on first tap
 (`PresetVoices.bundledPreviewIDs` tracks which presets have bundled previews).
+Area 6: the Codemagic `generate-voice-previews` workflow now renders all
+22 presets (estelle/giovanni/lola added); the debt closes only when that
+run's M4As are committed and `bundledPreviewIDs` grows — a unit test pins
+the missing set to exactly {estelle, giovanni, lola} until then. Designed
+(Voice Studio) voices have no bundled previews either; rendering those
+needs a seed+DSP render decision, still owed.
 
 ## Excluded upstream voices (never ship)
 

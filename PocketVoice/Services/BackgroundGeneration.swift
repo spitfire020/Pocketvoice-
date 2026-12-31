@@ -1067,6 +1067,24 @@ final class OfflineGenerationQueue {
         return ok ? removed : 0
     }
 
+    func containsJob(id: UUID) -> Bool {
+        jobs.contains { $0.id == id }
+    }
+
+    /// Removes every job queued for a voice (pending, paused, failed
+    /// and the running one). Used when a cloned voice is deleted:
+    /// queued chapters must not silently regenerate in a fallback
+    /// voice, and the drain's job-existence guard stops the running
+    /// job's audio being saved after removal.
+    @discardableResult
+    func removeJobs(forVoiceID voiceID: UUID) -> Int {
+        let before = jobs.count
+        jobs.removeAll { $0.voiceID == voiceID }
+        let removed = before - jobs.count
+        if removed > 0 { save() }
+        return removed
+    }
+
     func removeJob(id: UUID) {
         performMutation { jobs.removeAll { $0.id == id } }
     }
