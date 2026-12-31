@@ -623,3 +623,145 @@ final class Area1CoreStorageTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: file), future)
     }
 }
+
+// MARK: - Cross-action state machine invariants (Task D, 2026-12-31)
+//
+// No new store: these pin precedence between the existing owners
+// (OfflineGenerationQueue here; LiveReaderPlayer intent/buffering in
+// PR #105; TTSEngine/background generation in PR #106; LibraryStore /
+// AppState delete+import in this PR). Precedence encoded below:
+// global pause > enqueue; delete > queued work; terminal
+// (completed/failed) > pause/resume; explicit resume/retry is the
+// only action that clears a global pause; persisted state ==
+// in-memory state after every transition (relaunch-safe).
+@MainActor
+final class CrossActionStateMachineTests: XCTestCase {
+
+    private func makeQueue(_ prefix: String) throws -> (OfflineGenerationQueue, URL) {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("generation-queue.json")
+        return (OfflineGenerationQueue(queueURL: url), url)
+    }
+
+    private func enqueue(_ queue: OfflineGenerationQueue, clipID: UUID = UUID(),
+                         chapter: Int? = nil) -> Bool {
+        queue.enqueue(clipID: clipID, chapterIndex: chapter, title: "T",
+                      voice: PresetVoices.defaultVoice)
+    }
+
+    // Pause (user / circuit breaker / background) outranks enqueue:
+    // adding work must never silently resume everything paused.
+    // Aligns this PR with PR #106 P1-9; previously enqueue cleared
+    // isPaused here, so merge order decided user-visible behaviour.
+    func testEnqueueWhilePausedWaitsPausedAndKeepsGlobalPause() throws {
+        let (queue, url) = try makeQueue("CrossPauseEnqueue")
+        XCTAssertTrue(enqueue(queue))
+        queue.pauseAll(reason: "breaker")
+        XCTAssertTrue(queue.isPaused)
+
+        let clipID = UUID()
+        XCTAssertTrue(enqueue(queue, clipID: clipID))
+        XCTAssertTrue(queue.isPaused, "enqueue cleared the global pause")
+        XCTAssertEqual(queue.jobs.first { $0.clipID == clipID }?.status, .paused)
+        XCTAssertNil(queue.nextPendingJob(), "paused queue must not drain")
+
+        let added = queue.enqueueBookChapters(
+            clipID: UUID(), bookTitle: "B",
+            chapters: [(index: 0, title: "One"), (index: 1, title: "Two")],
+            voice: PresetVoices.defaultVoice)
+        XCTAssertEqual(added, 2)
+        XCTAssertTrue(queue.isPaused)
+        XCTAssertTrue(queue.jobs.allSatisfy { $0.status == .paused })
+
+        // Relaunch: persisted pause + paused jobs survive verbatim.
+        let reloaded = OfflineGenerationQueue(queueURL: url)
+        XCTAssertTrue(reloaded.isPaused)
+        XCTAssertEqual(reloaded.jobs.count, queue.jobs.count)
+        XCTAssertTrue(reloaded.jobs.allSatisfy { $0.status == .paused })
+
+        // Only explicit resume releases the pause.
+        queue.resumeAll()
+        XCTAssertFalse(queue.isPaused)
+        XCTAssertTrue(queue.jobs.allSatisfy { $0.status == .pending })
+        XCTAssertNotNil(queue.nextPendingJob())
+    }
+
+    // Background yield after pauseAll must not decrement attempts
+    // twice: pauseAll already refunded the running attempt, and
+    // yield on a non-running job is a no-op.
+    func testPauseThenYieldRefundsAttemptExactlyOnce() throws {
+        let (queue, _) = try makeQueue("CrossYield")
+        XCTAssertTrue(enqueue(queue))
+        let id = try XCTUnwrap(queue.jobs.first?.id)
+        queue.markRunning(id)
+        XCTAssertEqual(queue.jobs.first?.attempts, 1)
+
+        queue.pauseAll()
+        XCTAssertEqual(queue.jobs.first?.status, .paused)
+        XCTAssertEqual(queue.jobs.first?.attempts, 0)
+
+        queue.yieldRunningJobToPending(id)
+        XCTAssertEqual(queue.jobs.first?.status, .paused)
+        XCTAssertEqual(queue.jobs.first?.attempts, 0, "attempt refunded twice")
+    }
+
+    // Yield without a global pause returns running -> pending with
+    // the attempt refunded (background GPU error is not a failure).
+    func testYieldRunningRefundsAttemptAndReturnsPending() throws {
+        let (queue, _) = try makeQueue("CrossYieldPending")
+        XCTAssertTrue(enqueue(queue))
+        let id = try XCTUnwrap(queue.jobs.first?.id)
+        queue.markRunning(id)
+        queue.yieldRunningJobToPending(id)
+        XCTAssertEqual(queue.jobs.first?.status, .pending)
+        XCTAssertEqual(queue.jobs.first?.attempts, 0)
+        XCTAssertNil(queue.jobs.first?.lastError)
+    }
+
+    // Terminal states outrank pause/resume/markRunning; delete
+    // outranks queued work for that clip only.
+    func testTerminalStatesAndDeleteWinOverQueueActions() throws {
+        let (queue, _) = try makeQueue("CrossTerminal")
+        let keepClip = UUID()
+        let dropClip = UUID()
+        XCTAssertTrue(enqueue(queue, clipID: keepClip, chapter: 0))
+        XCTAssertTrue(enqueue(queue, clipID: dropClip, chapter: 0))
+        XCTAssertTrue(enqueue(queue, clipID: dropClip, chapter: 1))
+        let keepID = try XCTUnwrap(queue.jobs.first { $0.clipID == keepClip }?.id)
+
+        queue.markRunning(keepID)
+        queue.markCompleted(keepID)
+        queue.pauseAll()
+        queue.resumeAll()
+        queue.markRunning(keepID)
+        XCTAssertEqual(queue.jobs.first { $0.id == keepID }?.status, .completed,
+                       "completed job was resurrected by pause/resume/run")
+
+        queue.removeJobs(forClipID: dropClip)
+        XCTAssertEqual(queue.jobs.map(\.clipID), [keepClip],
+                       "delete must prune every queued job for the clip")
+    }
+
+    // Explicit retry is the one enqueue-like action allowed to
+    // clear a global pause (user intent), unlike plain enqueue.
+    func testExplicitRetryFailedClearsPauseButEnqueueDoesNot() throws {
+        let (queue, _) = try makeQueue("CrossRetry")
+        XCTAssertTrue(enqueue(queue))
+        let id = try XCTUnwrap(queue.jobs.first?.id)
+        queue.markRunning(id)
+        queue.markFailedOrRetry(id, error: "boom", retryable: false)
+        XCTAssertEqual(queue.jobs.first?.status, .failed)
+
+        queue.pauseAll()
+        XCTAssertTrue(enqueue(queue, clipID: UUID()))
+        XCTAssertTrue(queue.isPaused)
+
+        XCTAssertEqual(queue.retryFailed(), 1)
+        XCTAssertFalse(queue.isPaused)
+        XCTAssertEqual(queue.jobs.first { $0.id == id }?.status, .pending)
+        XCTAssertEqual(queue.jobs.first { $0.id == id }?.attempts, 0)
+    }
+}

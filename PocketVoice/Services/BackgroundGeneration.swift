@@ -491,7 +491,11 @@ final class OfflineGenerationQueue {
             languageRaw: languageRaw
         )
         if added {
-            isPaused = false
+            // Cross-action precedence (Task D, aligned with PR #106):
+            // a global pause (user / circuit breaker / background)
+            // outranks enqueue. Enqueue never clears the pause; the
+            // new job waits as .paused (see upsertJob) until an
+            // explicit resumeAll()/retryFailed().
             if !save() {
                 jobs = previousJobs
                 isPaused = previousPaused
@@ -531,7 +535,7 @@ final class OfflineGenerationQueue {
             }
         }
         if added > 0 {
-            isPaused = false
+            // Same precedence as enqueue: pause outranks enqueue.
             if !save() {
                 jobs = previousJobs
                 isPaused = previousPaused
@@ -811,7 +815,7 @@ final class OfflineGenerationQueue {
                 jobs[idx].voiceID = voice.isCloned ? voice.id : nil
                 jobs[idx].voiceName = voice.name
                 jobs[idx].languageRaw = languageRaw
-                jobs[idx].status = .pending
+                jobs[idx].status = isPaused ? .paused : .pending
                 jobs[idx].attempts = 0
                 jobs[idx].lastError = nil
                 jobs[idx].nextAttemptAt = nil
@@ -828,7 +832,7 @@ final class OfflineGenerationQueue {
             voiceID: voice.isCloned ? voice.id : nil,
             voiceName: voice.name,
             languageRaw: languageRaw,
-            status: .pending,
+            status: isPaused ? .paused : .pending,
             attempts: 0,
             lastError: nil,
             nextAttemptAt: nil,
