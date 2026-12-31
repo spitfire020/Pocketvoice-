@@ -135,10 +135,13 @@ final class Area1CoreStorageTests: XCTestCase {
         ---
         Body
         """
-        guard case .valid(let payload) = ClipboardSharePayload.parse(duplicate, now: now) else {
-            return XCTFail("expected valid payload")
-        }
-        XCTAssertEqual(payload.title, "First")
+        // Duplicate headers are ambiguous: rejected outright
+        // (stricter PR #104 rule, aligned here pre-merge).
+        XCTAssertEqual(ClipboardSharePayload.parse(duplicate, now: now), .expired)
+        let unknown = "PocketVoiceShare:v1\nX-Forged: 1\nExpires: \(Int(now.timeIntervalSince1970) + 600)\n---\nBody"
+        XCTAssertEqual(ClipboardSharePayload.parse(unknown, now: now), .expired)
+        let markerPrefix = "PocketVoiceShare:v1evil\nExpires: \(Int(now.timeIntervalSince1970) + 600)\n---\nBody"
+        XCTAssertEqual(ClipboardSharePayload.parse(markerPrefix, now: now), .notSharePayload)
     }
 
     // P1 #5: queue persistence failure rolls back and reports failure.
@@ -763,5 +766,301 @@ final class CrossActionStateMachineTests: XCTestCase {
         XCTAssertFalse(queue.isPaused)
         XCTAssertEqual(queue.jobs.first { $0.id == id }?.status, .pending)
         XCTAssertEqual(queue.jobs.first { $0.id == id }?.attempts, 0)
+    }
+}
+
+/// Critical verify 2026-12-31 (storage/import/trust, PR #104+#108):
+/// invariants I5, I8-I10, I12 and missed-action rows. Each test
+/// names the invariant it pins; see
+/// docs/audits/2026-12-31-storage-import-trust-verify.md.
+@MainActor
+final class StorageImportTrustVerifyTests: XCTestCase {
+
+    private func makeTempDir(_ prefix: String) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        return dir
+    }
+
+    // I5: markRunning itself enforces not-paused + at most one
+    // running, even if a caller skips nextPendingJob.
+    func testMarkRunningEnforcesPauseAndSingleRunning() throws {
+        let dir = try makeTempDir("I5MarkRunning")
+        let queue = OfflineGenerationQueue(
+            queueURL: dir.appendingPathComponent("generation-queue.json"))
+        XCTAssertTrue(queue.enqueue(clipID: UUID(), chapterIndex: 0,
+                                    title: "A", voice: PresetVoices.defaultVoice))
+        XCTAssertTrue(queue.enqueue(clipID: UUID(), chapterIndex: 0,
+                                    title: "B", voice: PresetVoices.defaultVoice))
+        let first = try XCTUnwrap(queue.jobs.first?.id)
+        let second = try XCTUnwrap(queue.jobs.last?.id)
+        queue.markRunning(first)
+        queue.markRunning(second)
+        XCTAssertEqual(queue.jobs.filter { $0.status == .running }.count, 1)
+        XCTAssertEqual(queue.jobs.first { $0.id == second }?.status, .pending)
+
+        queue.pauseAll()
+        queue.resumeAll()
+        queue.pauseAll()
+        // Paused jobs are .paused, so also craft the pending-while-
+        // paused state via retry: retry clears pause, pause again
+        // leaves .paused; direct markRunning must still refuse.
+        queue.markRunning(first)
+        XCTAssertEqual(queue.jobs.filter { $0.status == .running }.count, 0)
+    }
+
+    // I5/D: explicit retry resumes paused jobs alongside failures
+    // (PR #106 semantics); nothing is stranded .paused unpaused.
+    func testRetryFailedResumesPausedJobsToo() throws {
+        let dir = try makeTempDir("I5RetryPaused")
+        let queue = OfflineGenerationQueue(
+            queueURL: dir.appendingPathComponent("generation-queue.json"))
+        XCTAssertTrue(queue.enqueue(clipID: UUID(), chapterIndex: nil,
+                                    title: "Fail", voice: PresetVoices.defaultVoice))
+        XCTAssertTrue(queue.enqueue(clipID: UUID(), chapterIndex: nil,
+                                    title: "Wait", voice: PresetVoices.defaultVoice))
+        let failID = try XCTUnwrap(queue.jobs.first?.id)
+        queue.markRunning(failID)
+        queue.markFailedOrRetry(failID, error: "boom", retryable: false)
+        queue.pauseAll()
+        XCTAssertEqual(queue.retryFailed(), 1)
+        XCTAssertFalse(queue.isPaused)
+        XCTAssertTrue(queue.jobs.allSatisfy { $0.status == .pending },
+                      "paused job stranded after retry cleared the pause")
+        XCTAssertNotNil(queue.nextPendingJob())
+    }
+
+    // I10: corrupt schema sidecar = unknown version, queue refuses.
+    func testQueueCorruptSchemaSidecarPreserved() throws {
+        let dir = try makeTempDir("I10QueueSchema")
+        let queueURL = dir.appendingPathComponent("generation-queue.json")
+        try Data("[]".utf8).write(to: queueURL)
+        try Data("{bad".utf8).write(
+            to: URL(fileURLWithPath: queueURL.path + ".schema.json"))
+        let queue = OfflineGenerationQueue(queueURL: queueURL)
+        XCTAssertFalse(queue.enqueue(clipID: UUID(), chapterIndex: nil,
+                                     title: "T", voice: PresetVoices.defaultVoice))
+        XCTAssertEqual(try String(contentsOf: queueURL, encoding: .utf8), "[]")
+    }
+
+    // I9/I10: a store whose load failed refuses overwrite and rolls
+    // the mutation back, for library, voices and pronunciations.
+    func testLoadFailedStoresRefuseOverwrite() throws {
+        let dir = try makeTempDir("I10LoadFailed")
+        let clipsURL = dir.appendingPathComponent("clips.json")
+        try Data("{corrupt".utf8).write(to: clipsURL)
+        let library = LibraryStore(libraryRoot: dir)
+        XCTAssertNil(library.addOrFindText(
+            text: "New clip.", voice: PresetVoices.defaultVoice))
+        XCTAssertTrue(library.clips.isEmpty)
+        XCTAssertEqual(try String(contentsOf: clipsURL, encoding: .utf8), "{corrupt")
+
+        let voicesDir = try makeTempDir("I10Voices")
+        let voicesURL = voicesDir.appendingPathComponent("voices.json")
+        try Data("{corrupt".utf8).write(to: voicesURL)
+        let voices = VoiceStore(voicesDirectory: voicesDir)
+        let clone = VoiceProfile(
+            id: UUID(), name: "Clone", kind: .cloned, presetID: nil,
+            referenceFilename: "ref.wav", voiceDataFilename: nil,
+            createdAt: Date())
+        voices.add(clone)
+        XCTAssertTrue(voices.clonedVoices.isEmpty, "add must roll back")
+        XCTAssertEqual(try String(contentsOf: voicesURL, encoding: .utf8), "{corrupt")
+        XCTAssertFalse(voices.delete(clone))
+
+        let pronURL = dir.appendingPathComponent("pronunciations.json")
+        try Data("{corrupt".utf8).write(to: pronURL)
+        let pronunciations = PronunciationStore(fileURL: pronURL)
+        pronunciations.add(word: "Kyutai", spoken: "Q-tie")
+        XCTAssertTrue(pronunciations.entries.isEmpty)
+        XCTAssertEqual(try String(contentsOf: pronURL, encoding: .utf8), "{corrupt")
+    }
+
+    // I10: future envelope without a sidecar is preserved by save,
+    // and explicit bookmark recovery refuses to delete it.
+    func testFutureEnvelopePreservedWithoutSidecar() throws {
+        let dir = try makeTempDir("I10FutureEnvelope")
+        let url = dir.appendingPathComponent("reader-bookmarks.json")
+        let future = #"{"schemaVersion":99,"bookmarks":{}}"#
+        try Data(future.utf8).write(to: url)
+        let store = ReaderBookmarkStore(fileURL: url)
+        XCTAssertTrue(store.hasLoadError)
+        store.recoverFromCorruptFile()
+        XCTAssertTrue(store.hasLoadError)
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), future)
+        XCTAssertThrowsError(
+            try ResilientJSONStore.save(
+                [String: [ReaderBookmark]](), to: url))
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), future)
+    }
+
+    // I10: future SpeakDraft that cannot decode is preserved by
+    // load, write and clear alike.
+    func testFutureSpeakDraftPreserved() throws {
+        let dir = try makeTempDir("I10Draft")
+        let store = SpeakDraftStore(directory: dir, debounceSeconds: .infinity)
+        let file = dir.appendingPathComponent("speak-draft.json")
+        let future = #"{"schemaVersion":99,"text":{"nested":true}}"#
+        try Data(future.utf8).write(to: file)
+        XCTAssertNil(store.load())
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), future)
+        store.flush(SpeakDraft(text: "New", urlText: "", updatedAt: Date()))
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), future)
+        store.clear()
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), future)
+    }
+
+    // I8/resume: recordPosition for a new clip must not inherit
+    // another clip's voice/settings/fingerprint from lastSession.
+    func testResumePositionDoesNotInheritOtherClip() throws {
+        let dir = try makeTempDir("ResumeContamination")
+        let file = dir.appendingPathComponent("reader-resume-state.json")
+        let store = ReaderResumeStore(fileURL: file)
+        let clipA = UUID()
+        let clipB = UUID()
+        XCTAssertTrue(store.recordSession(ReaderResumeState(
+            clipID: clipA, title: "A", sentenceIndex: 5,
+            voiceKey: "alba", textFingerprint: "hash-a")))
+        XCTAssertTrue(store.recordPosition(
+            clipID: clipB, chapterIndex: nil, sentenceIndex: 2))
+        let stateB = try XCTUnwrap(store.state(forBook: clipB))
+        XCTAssertNil(stateB.voiceKey)
+        XCTAssertNil(stateB.textFingerprint)
+        XCTAssertEqual(stateB.sentenceIndex, 2)
+        // Delete prunes per-book, per-session and last-session.
+        XCTAssertTrue(store.recordSession(ReaderResumeState(
+            clipID: clipA, title: "A", sentenceIndex: 6,
+            sessionKey: "session-a")))
+        XCTAssertTrue(store.clearBook(clipA))
+        XCTAssertNil(store.state(forBook: clipA))
+        XCTAssertNil(store.state(forSessionKey: "session-a"))
+        XCTAssertNil(store.lastSession)
+    }
+
+    // Duplicate-resume reconciliation: canonical store round-trips
+    // the PR #105 fields (sessionKey/count/finished/rate/global).
+    func testResumeCanonicalStoreHoldsReaderFields() throws {
+        let dir = try makeTempDir("ResumeCanonical")
+        let file = dir.appendingPathComponent("reader-resume-state.json")
+        let store = ReaderResumeStore(fileURL: file)
+        XCTAssertTrue(store.recordSession(ReaderResumeState(
+            clipID: nil, title: "Ad hoc", sentenceIndex: 9,
+            sessionKey: "adhoc-1", sentenceCount: 40,
+            isFinished: false, playbackRate: 1.25)))
+        XCTAssertTrue(store.recordGlobalSettings(ReaderResumeGlobalSettings(
+            voiceKey: "alba", secondVoiceKey: "marius", speed: 1.5,
+            pitchSemitones: -2, expressivenessRaw: "natural",
+            dialogue: true, playbackRate: 1.25)))
+        let reloaded = ReaderResumeStore(fileURL: file)
+        let state = try XCTUnwrap(reloaded.state(forSessionKey: "adhoc-1"))
+        XCTAssertEqual(state.sentenceCount, 40)
+        XCTAssertEqual(state.playbackRate, 1.25)
+        XCTAssertEqual(reloaded.globalSettings?.secondVoiceKey, "marius")
+        XCTAssertEqual(reloaded.globalLastVoiceKey, "alba")
+        // Legacy envelope without the new keys still loads.
+        let legacy = #"{"schemaVersion":1,"perBook":{}}"#
+        try Data(legacy.utf8).write(to: file)
+        try? FileManager.default.removeItem(
+            at: ResilientJSONStore.backupURL(for: file))
+        let legacyStore = ReaderResumeStore(fileURL: file)
+        XCTAssertFalse(legacyStore.loadFailed)
+    }
+
+    // I12: one-shot confirmation gate (double-confirm reconcile).
+    func testExternalConfirmationGateOneShotAndExpiry() {
+        ExternalImportConfirmationGate.resetForTesting()
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        ExternalImportConfirmationGate.markConfirmed(
+            url: "https://example.com/a", text: nil, now: now)
+        XCTAssertFalse(ExternalImportConfirmationGate.consume(
+            url: "https://example.com/other", text: nil, now: now))
+        XCTAssertTrue(ExternalImportConfirmationGate.consume(
+            url: " https://example.com/a ", text: nil, now: now))
+        XCTAssertFalse(ExternalImportConfirmationGate.consume(
+            url: "https://example.com/a", text: nil, now: now),
+            "gate must be one-shot")
+        ExternalImportConfirmationGate.markConfirmed(
+            url: nil, text: "Shared body", now: now)
+        XCTAssertFalse(ExternalImportConfirmationGate.consume(
+            url: nil, text: "Shared body",
+            now: now.addingTimeInterval(121)), "gate must expire")
+        ExternalImportConfirmationGate.resetForTesting()
+    }
+
+    // I12: concurrent duplicate book imports produce one clip.
+    func testConcurrentDuplicateBookImportOneClip() async throws {
+        let dir = try makeTempDir("I12ConcurrentBook")
+        let store = LibraryStore(libraryRoot: dir)
+        let chapters = (0..<8).map {
+            ImportedChapter(
+                title: "Chapter \($0 + 1)",
+                text: String(repeating: "Sentence \($0). ", count: 200))
+        }
+        async let first = store.addBookAsync(
+            title: "Same Book", sourceURL: "https://example.com/book",
+            sourceKind: .epub, chapters: chapters,
+            voice: PresetVoices.defaultVoice)
+        async let second = store.addBookAsync(
+            title: "Same Book", sourceURL: "https://example.com/book",
+            sourceKind: .epub, chapters: chapters,
+            voice: PresetVoices.defaultVoice)
+        let (a, b) = try await (first, second)
+        XCTAssertEqual(a.clip.id, b.clip.id)
+        XCTAssertEqual(store.clips.count, 1)
+        XCTAssertNotEqual(a.isNew, b.isNew)
+    }
+
+    // I8: deleteDownload reports unknown clips and deletes nothing.
+    func testDeleteDownloadUnknownClip() throws {
+        let dir = try makeTempDir("I8DeleteDownload")
+        let store = LibraryStore(libraryRoot: dir)
+        let added = try XCTUnwrap(store.addOrFindText(
+            text: "Keep.", voice: PresetVoices.defaultVoice)?.clip)
+        var stale = added
+        stale.id = UUID()
+        XCTAssertFalse(store.deleteDownload(stale))
+        XCTAssertEqual(store.clips.count, 1)
+    }
+
+    // iCloud copyTree: same-size edited chapter copies, symlinks
+    // are not followed, destination is replaced atomically.
+    func testICloudCopyTreeSameSizeEditAndSymlink() throws {
+        let dir = try makeTempDir("ICloudCopy")
+        let library = dir.appendingPathComponent("Library", isDirectory: true)
+        let remote = dir.appendingPathComponent("Remote", isDirectory: true)
+        let chapterDir = library.appendingPathComponent(
+            "books/book1/chapters", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: chapterDir, withIntermediateDirectories: true)
+        let chapter = chapterDir.appendingPathComponent("0.txt")
+        try Data("aaaa".utf8).write(to: chapter)
+        XCTAssertEqual(try ICloudBookSync.backupBooks(
+            from: library, to: remote), 1)
+        // Same size, same mtime, different bytes: must still copy.
+        let dest = remote.appendingPathComponent(
+            "LibraryBooks/book1/chapters/0.txt")
+        let mtime = try XCTUnwrap(
+            chapter.resourceValues(forKeys: [.contentModificationDateKey])
+                .contentModificationDate)
+        try Data("bbbb".utf8).write(to: chapter)
+        try FileManager.default.setAttributes(
+            [.modificationDate: mtime], ofItemAtPath: chapter.path)
+        try FileManager.default.setAttributes(
+            [.modificationDate: mtime], ofItemAtPath: dest.path)
+        XCTAssertEqual(try ICloudBookSync.backupBooks(
+            from: library, to: remote), 1)
+        XCTAssertEqual(try String(contentsOf: dest, encoding: .utf8), "bbbb")
+        // Symlink in the source tree is skipped, not followed.
+        let outside = dir.appendingPathComponent("outside.txt")
+        try Data("secret".utf8).write(to: outside)
+        try FileManager.default.createSymbolicLink(
+            at: chapterDir.appendingPathComponent("link.txt"),
+            withDestinationURL: outside)
+        _ = try ICloudBookSync.backupBooks(from: library, to: remote)
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: remote.appendingPathComponent(
+                "LibraryBooks/book1/chapters/link.txt").path))
     }
 }

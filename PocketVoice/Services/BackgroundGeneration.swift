@@ -601,7 +601,12 @@ final class OfflineGenerationQueue {
 
     func markRunning(_ id: UUID) {
         performMutation {
-            guard let idx = jobs.firstIndex(where: { $0.id == id }),
+            // I5: drain implies not paused and at most one running
+            // job, enforced here at the transition, not only by
+            // callers checking nextPendingJob first.
+            guard !isPaused,
+                  !jobs.contains(where: { $0.status == .running }),
+                  let idx = jobs.firstIndex(where: { $0.id == id }),
                   jobs[idx].status == .pending else { return }
             jobs[idx].status = .running
             jobs[idx].attempts = min(100, jobs[idx].attempts + 1)
@@ -746,7 +751,20 @@ final class OfflineGenerationQueue {
                 jobs[idx].updatedAt = now
                 count += 1
             }
-            if count > 0 { isPaused = false }
+            if count > 0 {
+                // Explicit retry is an explicit resume (PR #106
+                // semantics): clearing the global pause while leaving
+                // .paused jobs behind would strand them, since drain
+                // only takes .pending and the UI would show Pause,
+                // not Resume. Paused jobs resume alongside.
+                for idx in jobs.indices where jobs[idx].status == .paused {
+                    jobs[idx].status = .pending
+                    jobs[idx].lastError = nil
+                    jobs[idx].nextAttemptAt = nil
+                    jobs[idx].updatedAt = now
+                }
+                isPaused = false
+            }
         }
         return ok ? count : 0
     }
@@ -757,6 +775,21 @@ final class OfflineGenerationQueue {
 
     func removeJobs(forClipID clipID: UUID) {
         performMutation { jobs.removeAll { $0.clipID == clipID } }
+    }
+
+    /// Removes jobs in any status matching the predicate (e.g. every
+    /// job for a deleted voice, including a running one whose drain
+    /// was cancelled: leaving it would let a later drain silently
+    /// fall back to a different voice).
+    @discardableResult
+    func removeJobs(where predicate: (GenerationQueueJob) -> Bool) -> Int {
+        var removed = 0
+        let ok = performMutation {
+            let before = jobs.count
+            jobs.removeAll(where: predicate)
+            removed = before - jobs.count
+        }
+        return ok ? removed : 0
     }
 
     func removeJob(id: UUID) {
@@ -846,12 +879,21 @@ final class OfflineGenerationQueue {
         let fm = FileManager.default
         // Unknown future schema: preserve everything, never recover an
         // older .bak over it or overwrite it from this build.
-        if let schemaData = try? Data(contentsOf: schemaURL),
-           let schema = try? JSONDecoder().decode([String: Int].self, from: schemaData),
-           let version = schema["schemaVersion"], version > Self.schemaVersion {
-            loadFailed = true
-            lastRecoveryNotice = "Saved offline queue was written by a newer version; existing queue files were preserved."
-            return
+        if let schemaData = try? Data(contentsOf: schemaURL) {
+            // A present-but-unreadable schema sidecar means the
+            // version is unknown, not legacy: preserve and refuse
+            // rather than overwrite a possibly-newer queue (I10).
+            guard let schema = try? JSONDecoder().decode([String: Int].self, from: schemaData),
+                  let version = schema["schemaVersion"] else {
+                loadFailed = true
+                lastRecoveryNotice = "Saved offline queue version could not be read; existing queue files were preserved."
+                return
+            }
+            if version > Self.schemaVersion {
+                loadFailed = true
+                lastRecoveryNotice = "Saved offline queue was written by a newer version; existing queue files were preserved."
+                return
+            }
         }
         let loadedState: QueueState? = {
             guard let stateData = try? Data(contentsOf: stateURL) else { return nil }

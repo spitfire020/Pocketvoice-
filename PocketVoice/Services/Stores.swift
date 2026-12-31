@@ -199,9 +199,13 @@ final class VoiceStore {
         removeCachedVoiceDataFiles(for: voiceID)
     }
 
-    func delete(_ voice: VoiceProfile) {
+    /// Returns false when nothing was deleted (not cloned / not
+    /// stored / save rolled back) so callers must not prune queue
+    /// jobs or selection for a voice that still exists.
+    @discardableResult
+    func delete(_ voice: VoiceProfile) -> Bool {
         guard voice.isCloned,
-              let index = clonedVoices.firstIndex(where: { $0.id == voice.id }) else { return }
+              let index = clonedVoices.firstIndex(where: { $0.id == voice.id }) else { return false }
         let removed = clonedVoices[index]
         let key = Self.favouriteKey(for: removed)
         let legacyKey = Self.legacyFavouriteKey(for: removed)
@@ -213,14 +217,14 @@ final class VoiceStore {
         tunings.removeValue(forKey: legacyKey)
         guard saveTunings() else {
             tunings = previousTunings
-            return
+            return false
         }
         clonedVoices.remove(at: index)
         guard save() else {
             clonedVoices.insert(removed, at: min(index, clonedVoices.count))
             tunings = previousTunings
             _ = saveTunings()
-            return
+            return false
         }
         for filename in [removed.referenceFilename, removed.voiceDataFilename].compactMap({ $0 }) {
             LibraryStore.removeContainedFile(filename: filename, under: voicesDirectory)
@@ -236,6 +240,7 @@ final class VoiceStore {
                 forKey: Self.favouritesDefaultsKey
             )
         }
+        return true
     }
 
     private func removeCachedVoiceDataFiles(for voiceID: UUID) {
@@ -316,11 +321,12 @@ final class VoiceStore {
     @discardableResult
     private func saveTunings() -> Bool {
         if tuningsLoadFailed {
-            guard backupCorruptFile(at: tuningsURL) else {
-                errorMessage = "Could not back up corrupted voice settings; save aborted."
-                return false
-            }
-            tuningsLoadFailed = false
+            // I10: corrupt/future file is preserved and overwrite
+            // refused; mutators roll back. (Previously this backed
+            // up then overwrote the primary with in-memory state,
+            // silently discarding the unreadable file's contents.)
+            errorMessage = "Voice settings could not be loaded, so changes can't be saved safely. The existing file was preserved."
+            return false
         }
         do {
             try ResilientJSONStore.save(tunings, to: tuningsURL, prettyPrinted: true)
@@ -334,11 +340,8 @@ final class VoiceStore {
     @discardableResult
     private func save() -> Bool {
         if loadFailed {
-            guard backupCorruptFile(at: metadataURL) else {
-                errorMessage = "Could not back up corrupted voices metadata; save aborted."
-                return false
-            }
-            loadFailed = false
+            errorMessage = "Saved voices could not be loaded, so changes can't be saved safely. The existing file was preserved."
+            return false
         }
         do {
             try ResilientJSONStore.save(clonedVoices, to: metadataURL, prettyPrinted: true)
@@ -380,6 +383,12 @@ final class LibraryStore {
     @ObservationIgnored private var pendingSaveTask: Task<Void, Never>?
     @ObservationIgnored private var hasPendingSave = false
     @ObservationIgnored private var inFlightBookImportKeys: Set<String> = []
+    /// Outcome of the most recent in-flight import per key, so a
+    /// concurrent duplicate waiting on it can tell "imported then
+    /// deleted" (must not resurrect, HxI) from "leader failed"
+    /// (waiter may retry as leader). Cleared when a new leader for
+    /// the key starts.
+    @ObservationIgnored private var bookImportOutcomes: [String: UUID?] = [:]
     @ObservationIgnored private var inFlightAttachClipIDs: Set<UUID> = []
     @ObservationIgnored private var chapterSearchCache: [String: (modified: Date, size: Int, text: String)] = [:]
     @ObservationIgnored private var chapterSearchCacheChars = 0
@@ -1703,8 +1712,12 @@ final class LibraryStore {
 
     /// Deletes only the downloaded audio, keeping the clip (and its text)
     /// in the library so it can be regenerated for offline listening later.
-    func deleteDownload(_ clip: LibraryClip) {
-        guard let stored = clips.first(where: { $0.id == clip.id }) else { return }
+    /// Returns false when nothing was deleted (unknown clip, or the
+    /// metadata update rolled back) so callers do not stop playback
+    /// or cancel queue jobs for a download that still exists.
+    @discardableResult
+    func deleteDownload(_ clip: LibraryClip) -> Bool {
+        guard let stored = clips.first(where: { $0.id == clip.id }) else { return false }
         if stored.isBook {
             try? FileManager.default.removeItem(
                 at: AppDirectories.bookAudioDirectory(for: stored.id, under: libraryRoot)
@@ -1714,14 +1727,15 @@ final class LibraryStore {
             bookAudioBytes.removeValue(forKey: stored.id)
             chapterAudioRevision &+= 1
             recomputeDownloadedBytes()
-            return
+            return true
         }
         let ok = update(stored.id) { $0.isDownloaded = false; $0.lastPosition = 0; $0.paragraphTimings = nil }
-        guard ok else { return }
+        guard ok else { return false }
         Self.removeContainedFile(filename: stored.filename, under: libraryRoot)
         GenerationCheckpointStore().removeAll(clipID: stored.id)
         fileSizes.removeValue(forKey: stored.id)
         recomputeDownloadedBytes()
+        return true
     }
 
     /// Async variant of `addBook` that writes external chapter files and
@@ -1768,6 +1782,20 @@ final class LibraryStore {
                 try Task.checkCancellation()
                 try await Task.sleep(nanoseconds: 50_000_000)
             }
+            if let outcome = bookImportOutcomes[importKey],
+               let importedID = outcome {
+                // Leader imported it. Return that clip, or fail if
+                // it was deleted meanwhile: re-importing here would
+                // resurrect a clip the user just deleted (HxI).
+                guard let existing = clips.first(where: { $0.id == importedID }) else {
+                    throw NSError(
+                        domain: "PocketVoice", code: 22,
+                        userInfo: [NSLocalizedDescriptionKey: "That book was deleted while it was importing, so it was not added again."]
+                    )
+                }
+                return (existing, false)
+            }
+            // Leader failed/cancelled: retry as the new leader.
             return try await addBookAsync(
                 title: title, sourceURL: sourceURL, sourceKind: sourceKind,
                 chapters: chapters, voice: voice, sourcePDFURL: sourcePDFURL,
@@ -1775,6 +1803,7 @@ final class LibraryStore {
             )
         }
         inFlightBookImportKeys.insert(importKey)
+        bookImportOutcomes.removeValue(forKey: importKey)
         defer { inFlightBookImportKeys.remove(importKey) }
 
         if let existing = clips.first(where: {
@@ -1788,6 +1817,7 @@ final class LibraryStore {
                 preview: bookPreview
             )
         }) {
+            bookImportOutcomes[importKey] = existing.id
             return (existing, false)
         }
 
@@ -1863,8 +1893,10 @@ final class LibraryStore {
                     userInfo: [NSLocalizedDescriptionKey: errorMessage ?? "Could not save book metadata."]
                 )
             }
+            bookImportOutcomes[importKey] = clipID
             return (clip, true)
         } catch {
+            bookImportOutcomes[importKey] = .some(nil)
             try? fm.removeItem(at: stagedBookDir)
             throw error
         }
@@ -2592,11 +2624,9 @@ final class LibraryStore {
         pendingSaveTask = nil
         hasPendingSave = false
         if loadFailed {
-            guard backupCorruptFile(at: metadataURL) else {
-                errorMessage = "Could not back up corrupted library metadata; save aborted."
-                return
-            }
-            loadFailed = false
+            // I10 refuse-overwrite (see VoiceStore.save).
+            errorMessage = "Your library could not be loaded, so changes can't be saved safely. The existing file was preserved."
+            return
         }
         let snapshot = clips
         let dest = metadataURL
@@ -2622,11 +2652,8 @@ final class LibraryStore {
         pendingSaveTask = nil
         hasPendingSave = false
         if loadFailed {
-            guard backupCorruptFile(at: metadataURL) else {
-                errorMessage = "Could not back up corrupted library metadata; save aborted."
-                return false
-            }
-            loadFailed = false
+            errorMessage = "Your library could not be loaded, so changes can't be saved safely. The existing file was preserved."
+            return false
         }
         let snapshot = clips
         let dest = metadataURL
@@ -2682,6 +2709,24 @@ enum ResilientJSONStore {
         return decoded["schemaVersion"]
     }
 
+    /// True when the file must be preserved untouched by this build:
+    /// a future schema sidecar, a present-but-unreadable sidecar
+    /// (version unknown, not legacy), or a future envelope payload
+    /// even when its sidecar is missing/corrupt. I10.
+    nonisolated static func isPreservedFutureSchema(at url: URL) -> Bool {
+        if FileManager.default.fileExists(atPath: schemaURL(for: url).path) {
+            guard let version = declaredSchemaVersion(for: url) else { return true }
+            if version > schemaVersion { return true }
+        }
+        if let data = try? Data(contentsOf: url),
+           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let version = object["schemaVersion"] as? Int,
+           version > schemaVersion {
+            return true
+        }
+        return false
+    }
+
     nonisolated static func load<T: Decodable>(from url: URL, label: String) -> LoadResult<T> {
         let fm = FileManager.default
         let bakURL = backupURL(for: url)
@@ -2689,7 +2734,7 @@ enum ResilientJSONStore {
         let backupExists = fm.fileExists(atPath: bakURL.path)
         guard primaryExists || backupExists else { return .missing }
 
-        if let version = declaredSchemaVersion(for: url), version > schemaVersion {
+        if isPreservedFutureSchema(at: url) {
             return .failed("\(label.capitalized) was written by a newer version of Pocket Reader and was preserved unchanged.")
         }
 
@@ -2728,7 +2773,7 @@ enum ResilientJSONStore {
     }
 
     nonisolated static func save<T: Codable>(_ value: T, to url: URL, prettyPrinted: Bool = false) throws {
-        if let version = declaredSchemaVersion(for: url), version > schemaVersion {
+        if isPreservedFutureSchema(at: url) {
             throw NSError(
                 domain: "PocketVoice", code: 30,
                 userInfo: [NSLocalizedDescriptionKey: "This file was written by a newer version and was preserved unchanged."]
@@ -2952,11 +2997,8 @@ final class PronunciationStore {
     @discardableResult
     private func save() -> Bool {
         if loadFailed {
-            guard backupCorruptFile(at: url) else {
-                errorMessage = "Could not back up corrupted pronunciations; save aborted."
-                return false
-            }
-            loadFailed = false
+            errorMessage = "Pronunciations could not be loaded, so changes can't be saved safely. The existing file was preserved."
+            return false
         }
         do {
             try ResilientJSONStore.save(entries, to: url, prettyPrinted: true)
@@ -3088,22 +3130,34 @@ enum ICloudBookSync {
         try fm.createDirectory(at: destRoot, withIntermediateDirectories: true)
         guard let enumerator = fm.enumerator(
             at: sourceRoot,
-            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey],
             options: [.skipsHiddenFiles]
         ) else {
             return 0
         }
         let basePath = sourceRoot.standardizedFileURL.path
+        let destBasePath = destRoot.standardizedFileURL.path
         var copied = 0
         for case let fileURL as URL in enumerator {
-            let values = try fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey])
-            guard values.isRegularFile == true else { continue }
+            let values = try fileURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey])
+            // Never follow symlinks out of the source tree, and
+            // never write through one in the destination tree: a
+            // restored/backup tree is not fully trusted input.
+            guard values.isRegularFile == true,
+                  values.isSymbolicLink != true else { continue }
             let fullPath = fileURL.standardizedFileURL.path
-            guard fullPath.hasPrefix(basePath) else { continue }
+            guard fullPath.hasPrefix(basePath + "/") else { continue }
             let relPath = String(fullPath.dropFirst(basePath.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            guard !relPath.isEmpty else { continue }
+            guard !relPath.isEmpty,
+                  !relPath.split(separator: "/").contains("..") else { continue }
             let destURL = destRoot.appendingPathComponent(relPath)
+            guard destURL.standardizedFileURL.path.hasPrefix(destBasePath + "/") else {
+                continue
+            }
             try fm.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if (try? destURL.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == true {
+                try fm.removeItem(at: destURL)
+            }
             if fm.fileExists(atPath: destURL.path) {
                 let destValues = try? destURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
                 let sameSize = destValues?.fileSize == values.fileSize
@@ -3115,8 +3169,18 @@ enum ICloudBookSync {
                 // Skip only when the destination is at least as new;
                 // a same-size but newer source must still copy, or
                 // edited chapter text never reaches the backup.
+                // Same size + same mtime can still differ (mtime
+                // granularity), so compare bytes before skipping.
                 if sameSize && destNewerOrEqual {
-                    continue
+                    if (try? Data(contentsOf: fileURL))
+                        == (try? Data(contentsOf: destURL)) {
+                        continue
+                    }
+                    if let srcDate = values.contentModificationDate,
+                       let dstDate = destValues?.contentModificationDate,
+                       dstDate > srcDate {
+                        continue
+                    }
                 }
                 if !sameSize && destNewerOrEqual,
                    let srcDate = values.contentModificationDate,
@@ -3124,9 +3188,22 @@ enum ICloudBookSync {
                    dstDate > srcDate {
                     continue
                 }
-                try fm.removeItem(at: destURL)
             }
-            try fm.copyItem(at: fileURL, to: destURL)
+            // Stage then replace: remove-then-copy loses the
+            // destination if the process dies between the two.
+            let staged = destURL.deletingLastPathComponent()
+                .appendingPathComponent(".\(UUID().uuidString).tmp")
+            do {
+                try fm.copyItem(at: fileURL, to: staged)
+                if fm.fileExists(atPath: destURL.path) {
+                    _ = try fm.replaceItemAt(destURL, withItemAt: staged)
+                } else {
+                    try fm.moveItem(at: staged, to: destURL)
+                }
+            } catch {
+                try? fm.removeItem(at: staged)
+                throw error
+            }
             copied += 1
         }
         return copied

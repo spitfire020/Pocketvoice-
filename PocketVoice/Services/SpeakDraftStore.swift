@@ -80,6 +80,10 @@ final class SpeakDraftStore {
     }
 
     func load() -> SpeakDraft? {
+        // Future schema that this build cannot even decode must be
+        // preserved, not quarantined as corrupt (I10). Peek at the
+        // version before attempting a full decode.
+        if Self.peekSchemaVersion(at: fileURL) ?? 1 > 1 { return nil }
         if let draft = Self.decodeDraft(at: fileURL) {
             // Future schema: preserve exactly as-is.
             guard draft.schemaVersion <= 1 else { return nil }
@@ -93,10 +97,21 @@ final class SpeakDraftStore {
             try? FileManager.default.removeItem(at: corrupt)
             try? FileManager.default.moveItem(at: fileURL, to: corrupt)
         }
-        guard let backup = Self.decodeDraft(at: backupURL), !backup.isEmpty else {
+        guard Self.peekSchemaVersion(at: backupURL) ?? 1 <= 1,
+              let backup = Self.decodeDraft(at: backupURL),
+              backup.schemaVersion <= 1, !backup.isEmpty else {
             return nil
         }
         return backup
+    }
+
+    /// Schema version from the raw JSON envelope, readable even
+    /// when a future draft's other fields no longer decode here.
+    private nonisolated static func peekSchemaVersion(at url: URL) -> Int? {
+        guard let data = try? Data(contentsOf: url),
+              let object = try? JSONSerialization.jsonObject(with: data)
+                as? [String: Any] else { return nil }
+        return object["schemaVersion"] as? Int
     }
 
     private nonisolated static func decodeDraft(at url: URL) -> SpeakDraft? {
@@ -130,12 +145,16 @@ final class SpeakDraftStore {
     func clear() {
         pendingTask?.cancel()
         pendingTask = nil
+        // Never delete a future-schema draft from an older build.
+        guard Self.peekSchemaVersion(at: fileURL) ?? 1 <= 1 else { return }
         try? FileManager.default.removeItem(at: fileURL)
         try? FileManager.default.removeItem(at: backupURL)
     }
 
     private nonisolated static func write(_ draft: SpeakDraft, to url: URL) {
-        // Never overwrite a future-schema draft with an older shape.
+        // Never overwrite a future-schema draft with an older shape,
+        // including one this build cannot decode at all.
+        if peekSchemaVersion(at: url) ?? 1 > 1 { return }
         if let existing = decodeDraft(at: url), existing.schemaVersion > 1 {
             return
         }

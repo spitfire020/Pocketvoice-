@@ -1620,10 +1620,17 @@ final class AppState {
         pendingExternalImport = nil
         clearPendingExternalFields()
         markPendingClipboardSeen()
+        // Single confirmation gate (104x108 reconciliation): record
+        // this exact payload as confirmed so the importer staging
+        // gate in PR #104 executes it instead of asking again.
+        // Standalone #108: coordinator ignores the gate, this alert
+        // remains the one confirmation.
         switch pending.kind {
         case .extract(let url):
+            ExternalImportConfirmationGate.markConfirmed(url: url, text: nil)
             importCoordinator.extractURL(url, shared: true)
         case .speak(let text, let title, let sourceURL):
+            ExternalImportConfirmationGate.markConfirmed(url: nil, text: text)
             importCoordinator.acceptSharedText(text, title: title, sourceURL: sourceURL)
         }
     }
@@ -1920,7 +1927,8 @@ final class AppState {
         } else if host == "extract",
                   let raw = components.queryItems?.first(where: { $0.name == "url" })?.value {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return }
+            guard !trimmed.isEmpty,
+                  trimmed.count <= Self.sharedInboxMaxURLCharacters else { return }
             if !liveReader.isPlaying { presentLiveReader = false }
             if hasPendingClipboardSharePayload() {
                 consumeClipboardShare()
@@ -2085,9 +2093,11 @@ final class AppState {
         if offlineQueue.runningJob?.voiceID == voiceID {
             queueTask?.cancel()
         }
-        // Pending jobs for a deleted voice must not silently fall back
-        // to a different voice in the drain.
-        offlineQueue.removePendingJobs { $0.voiceID == voiceID }
+        // Jobs for a deleted voice must not silently fall back to a
+        // different voice in the drain, including a running job
+        // whose drain was just cancelled (it would yield to pending
+        // and later resolve to a fallback voice).
+        offlineQueue.removeJobs { $0.voiceID == voiceID }
         if selectedVoiceKey == voiceID.uuidString {
             select(PresetVoices.defaultVoice)
         }
@@ -2096,6 +2106,18 @@ final class AppState {
 
     func deleteClip(_ clip: LibraryClip) {
         let stored = libraryStore.clip(withID: clip.id) ?? clip
+        // I8+I9: commit the library delete first. If it rolls back
+        // (save failure / corrupt-load refusal), playback, queue,
+        // resume and annotations must remain exactly as they were;
+        // pruning first would destroy them for a clip that still
+        // exists. Everything below is synchronous, so no playback
+        // or drain can interleave between delete and prune.
+        guard libraryStore.delete(clip) else {
+            if libraryStore.errorMessage == nil {
+                libraryStore.errorMessage = "That item could not be deleted, so nothing was changed."
+            }
+            return
+        }
         let key = clip.id.uuidString
         player.removeFromQueue(key: key)
         if player.playingKey == key {
@@ -2127,10 +2149,17 @@ final class AppState {
         }
         lastSavedPositions.removeValue(forKey: clip.id)
         cancelOfflineJobs(forClipID: clip.id)
-        libraryStore.delete(clip)
     }
 
     func deleteClipDownload(_ clip: LibraryClip) {
+        // Same ordering as deleteClip: only stop playback / cancel
+        // jobs once the download delete actually committed.
+        guard libraryStore.deleteDownload(clip) else {
+            if libraryStore.errorMessage == nil {
+                libraryStore.errorMessage = "That download could not be deleted, so nothing was changed."
+            }
+            return
+        }
         let key = clip.id.uuidString
         player.removeFromQueue(key: key)
         if player.playingKey == key {
@@ -2142,7 +2171,6 @@ final class AppState {
         }
         lastSavedPositions.removeValue(forKey: clip.id)
         cancelOfflineJobs(forClipID: clip.id)
-        libraryStore.deleteDownload(clip)
     }
 
     // MARK: - Offline Generation Queue & BGProcessingTask
