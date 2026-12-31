@@ -222,13 +222,16 @@ check('appendingPathComponent("staging.mp4")' in audio_processing
       and "fileType: .mp4" in audio_processing
       and 'appendingPathComponent("staging.m4a")' not in audio_processing
       and "fileType: .m4a" not in audio_processing,
-      "M4B staging writer is MPEG-4 (chapterList preserved, not audio-only)")
+      "M4B staging writer is MPEG-4 audio-only (chapters atom-injected)")
 check("if writer.status == .writing { writer.cancelWriting() }" in audio_processing,
       "M4B cleanup cancels only a live writer (no double-remove)")
-check("CMTextFormatDescriptionCreateFromBigEndianTextDescriptionData" in audio_processing
-      and "mediaSubType: kCMTextFormatType_QTText" not in audio_processing,
-      "M4B chapter track uses a real QT text sample description "
-      "(bare CMFormatDescriptionCreate -> TextDescBridge -12712)")
+check("injectChapterTrack" in audio_processing
+      and '"tx3g"' in audio_processing
+      and '"chap"' in audio_processing
+      and '"chpl"' in audio_processing
+      and "AVAssetWriterInput(mediaType: .text" not in audio_processing,
+      "M4B chapters are atom-injected tx3g+tref/chap (AVFoundation "
+      "reads but cannot author chapters; text writer input drops them)")
 check("attributesOfItem(atPath: url.path)" in tts
       and "url.resourceValues(forKeys: [.fileSizeKey])" not in tts,
       "TTSEngine.fileSize stats afresh (no NSURL-cached fileSize)")
