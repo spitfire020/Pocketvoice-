@@ -143,7 +143,7 @@ final class TTSEngine {
     @ObservationIgnored private var inferenceTail: Task<Void, Never>?
     @ObservationIgnored private var pendingStreamCleanups: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private(set) var activeForegroundWaiters: Int = 0
-    @ObservationIgnored private var activeBackgroundCancel: (id: UUID, cancel: () -> Void)?
+    @ObservationIgnored private var activeBackgroundCancels: [UUID: () -> Void] = [:]
     @ObservationIgnored var onForegroundIdle: (() -> Void)?
     @ObservationIgnored private(set) var activeTempURLs: Set<URL> = []
     /// Unload the resident model after this long without synthesis.
@@ -216,7 +216,7 @@ final class TTSEngine {
             prepareTask.cancel()
             await prepareTask.value
         }
-        activeBackgroundCancel?.cancel()
+        cancelAllBackgroundJobs()
         await inferenceTail?.value
         let drained = await awaitPendingStreamCleanup(maxWaitSeconds: 4.0)
         guard generation == switchGeneration else { return }
@@ -246,7 +246,7 @@ final class TTSEngine {
             prepareTask.cancel()
             await prepareTask.value
         }
-        activeBackgroundCancel?.cancel()
+        cancelAllBackgroundJobs()
         await inferenceTail?.value
         let drained = await awaitPendingStreamCleanup(maxWaitSeconds: 4.0)
         guard generation == switchGeneration else { return }
@@ -302,7 +302,7 @@ final class TTSEngine {
             prepareTask.cancel()
             await prepareTask.value
         }
-        activeBackgroundCancel?.cancel()
+        cancelAllBackgroundJobs()
         await inferenceTail?.value
         let drained = await awaitPendingStreamCleanup(maxWaitSeconds: 4.0)
         guard generation == switchGeneration else { return }
@@ -314,6 +314,14 @@ final class TTSEngine {
         downloadProgress = nil
         downloadPhaseText = "Preparing download…"
         modelState = .notPrepared
+    }
+
+    private func cancelAllBackgroundJobs() {
+        let cancels = Array(activeBackgroundCancels.values)
+        activeBackgroundCancels.removeAll()
+        for cancel in cancels {
+            cancel()
+        }
     }
 
     private static func cacheRootKey(for precision: ModelPrecision, language: SpeechLanguage) -> String {
@@ -356,7 +364,7 @@ final class TTSEngine {
             prepareTask.cancel()
             await prepareTask.value
         }
-        activeBackgroundCancel?.cancel()
+        cancelAllBackgroundJobs()
         await inferenceTail?.value
         let drained = await awaitPendingStreamCleanup(maxWaitSeconds: 4.0)
         guard generation == switchGeneration else { return }
@@ -577,18 +585,66 @@ final class TTSEngine {
         normalized: Bool,
         language: SpeechLanguage = .english
     ) -> URL {
-        // Cloned voices: reference filename changes on every replace-sample,
-        // so including it (plus cloneCacheVersion) busts stale garbled audio
-        // cached under the same voice UUID.
-        let voiceKey = voice.presetID
-            ?? "\(voice.id.uuidString)|\(voice.referenceFilename ?? "")|\(cloneCacheVersion)"
+        let temperature = effectiveTemperature(for: expressiveness, language: language, isCloned: voice.isCloned)
+        let tempTag = String(format: "%.2f", temperature)
+        let voiceKey: String
+        if voice.isCloned {
+            let parts = [voice.voiceDataFilename, voice.referenceFilename].compactMap { name -> String? in
+                guard let name, !name.isEmpty else { return nil }
+                let fileURL = AppDirectories.voices.appendingPathComponent(name)
+                let vals = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+                let size = vals?.fileSize ?? 0
+                let mtime = Int(vals?.contentModificationDate?.timeIntervalSince1970 ?? 0)
+                return "\(name):\(size):\(mtime)"
+            }
+            voiceKey = "\(voice.id.uuidString)|\(cloneCacheVersion)|\(parts.joined(separator: ","))"
+        } else {
+            voiceKey = voice.presetID ?? voice.id.uuidString
+        }
         let langPrefix = language == .english ? "" : "\(language.rawValue)|"
-        let digest = SHA256.hash(data: Data("\(langPrefix)\(precision.rawValue)|\(expressiveness.rawValue)|\(normalized ? "n1" : "n0")|\(voiceKey)|\(text)".utf8))
+        let digest = SHA256.hash(data: Data("\(langPrefix)\(precision.rawValue)|\(expressiveness.rawValue)|t\(tempTag)|\(normalized ? "n1" : "n0")|\(voiceKey)|\(text)".utf8))
         let hex = digest.map { String(format: "%02x", $0) }.joined()
         let dir = synthesisCacheDirectory
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         AppDirectories.excludeFromBackup(dir)
         return dir.appendingPathComponent("\(hex).wav")
+    }
+
+    /// Validates that a cached WAV file is larger than a header, starts with RIFF/WAVE,
+    /// contains a readable `data` chunk, and is not truncated below its declared payload length.
+    nonisolated static func isValidCachedWAV(at url: URL) -> Bool {
+        let totalSize = fileSize(at: url)
+        guard totalSize > 44,
+              let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
+        guard let header = try? handle.read(upToCount: 4096), header.count >= 44 else { return false }
+        let bytes = [UInt8](header)
+        guard bytes[0] == 0x52, bytes[1] == 0x49, bytes[2] == 0x46, bytes[3] == 0x46, // "RIFF"
+              bytes[8] == 0x57, bytes[9] == 0x41, bytes[10] == 0x56, bytes[11] == 0x45 // "WAVE"
+        else { return false }
+        func readUInt32LE(at offset: Int) -> UInt32 {
+            UInt32(bytes[offset])
+                | (UInt32(bytes[offset + 1]) << 8)
+                | (UInt32(bytes[offset + 2]) << 16)
+                | (UInt32(bytes[offset + 3]) << 24)
+        }
+        let riffSize = Int64(readUInt32LE(at: 4))
+        if riffSize > 0 && totalSize < riffSize + 8 {
+            return false
+        }
+        var offset = 12
+        while offset + 8 <= bytes.count {
+            let isData = bytes[offset] == 0x64 && bytes[offset + 1] == 0x61
+                && bytes[offset + 2] == 0x74 && bytes[offset + 3] == 0x61
+            let chunkSize = Int64(readUInt32LE(at: offset + 4))
+            if isData {
+                return chunkSize > 0 && totalSize >= Int64(offset + 8) + chunkSize
+            }
+            let step = Int64(offset) + 8 + chunkSize + (chunkSize & 1)
+            if step <= Int64(offset) || step > Int64(Int.max) { return false }
+            offset = Int(step)
+        }
+        return false
     }
 
     nonisolated private static func timingsCacheURL(for wavCacheURL: URL) -> URL {
@@ -668,7 +724,7 @@ final class TTSEngine {
         try Task.checkCancellation()
         if !isBackgroundJob {
             activeForegroundWaiters += 1
-            activeBackgroundCancel?.cancel()
+            cancelAllBackgroundJobs()
         }
         defer {
             if !isBackgroundJob {
@@ -692,12 +748,12 @@ final class TTSEngine {
             return try await operation()
         }
         if let bgID {
-            activeBackgroundCancel = (bgID, { task.cancel() })
+            activeBackgroundCancels[bgID] = { task.cancel() }
         }
         inferenceTail = Task { _ = try? await task.value }
         defer {
-            if let bgID, activeBackgroundCancel?.id == bgID {
-                activeBackgroundCancel = nil
+            if let bgID {
+                activeBackgroundCancels.removeValue(forKey: bgID)
             }
         }
         return try await withTaskCancellationHandler {
@@ -878,14 +934,51 @@ final class TTSEngine {
                 scheduleIdleUnload()
             }
         }
-
+        let timeoutSeconds = min(180.0, max(45.0, Double(trimmed.count) / 4.0 + 30.0))
         switch voice.kind {
         case .preset:
             let presetID = voice.presetID ?? PresetVoices.defaultVoice.presetID ?? "alba"
-            return try await manager.synthesize(text: trimmed, voice: presetID, temperature: temperature)
+            return try await runInferenceWithTimeout(
+                seconds: timeoutSeconds,
+                timeoutMessage: "Speech synthesis stopped responding after \(Int(timeoutSeconds))s. Try again or enable Compatibility mode in Settings."
+            ) {
+                try await manager.synthesize(text: trimmed, voice: presetID, temperature: temperature)
+            }
         case .cloned:
             let voiceData = try await resolveClonedVoiceData(for: voice, using: manager)
-            return try await manager.synthesize(text: trimmed, voiceData: voiceData, temperature: temperature)
+            return try await runInferenceWithTimeout(
+                seconds: timeoutSeconds,
+                timeoutMessage: "Speech synthesis stopped responding after \(Int(timeoutSeconds))s. Try again or enable Compatibility mode in Settings."
+            ) {
+                try await manager.synthesize(text: trimmed, voiceData: voiceData, temperature: temperature)
+            }
+        }
+    }
+
+    private func cachedResultIfValid(
+        cacheURL: URL,
+        checkpointID: String,
+        progress: (Int, Int) -> Void,
+        onDetailedProgress: ((GenerationProgress) -> Void)?,
+        onParagraphTimings: (([ParagraphTiming]) -> Void)?
+    ) -> (url: URL, fromCache: Bool)? {
+        guard FileManager.default.fileExists(atPath: cacheURL.path) else { return nil }
+        if Self.isValidCachedWAV(at: cacheURL) {
+            if let cachedTimings = Self.loadTimings(from: Self.timingsCacheURL(for: cacheURL)) {
+                onParagraphTimings?(cachedTimings)
+            }
+            progress(1, 1)
+            onDetailedProgress?(GenerationProgress(
+                fraction: 1, chunkDone: 1, chunkTotal: 1,
+                generatedAudioSeconds: 0, estimatedTotalAudioSeconds: 0,
+                elapsedSeconds: 0, etaSeconds: 0, speedRTFx: nil
+            ))
+            GenerationCheckpointStore().remove(identity: checkpointID)
+            return (cacheURL, true)
+        } else {
+            try? FileManager.default.removeItem(at: cacheURL)
+            try? FileManager.default.removeItem(at: Self.timingsCacheURL(for: cacheURL))
+            return nil
         }
     }
 
@@ -909,7 +1002,29 @@ final class TTSEngine {
         isBackgroundJob: Bool = false,
         expressivenessOverride: Expressiveness? = nil
     ) async throws -> (url: URL, fromCache: Bool) {
-        try await withInferenceGate(isBackgroundJob: isBackgroundJob) {
+        let initialVoice = voiceProvider?() ?? voice
+        let trimmed = prepareSpokenText(text, normalize: normalizeText, voice: initialVoice)
+        guard !trimmed.isEmpty, Self.isSpeakableParagraph(trimmed) else { throw EngineError.emptyText }
+        let requestedCacheURL = Self.synthesisCacheURL(
+            text: trimmed,
+            voice: initialVoice,
+            precision: precision,
+            expressiveness: expressivenessOverride ?? expressiveness,
+            normalized: normalizeText,
+            language: language
+        )
+        let resolvedCheckpointID = checkpointID
+            ?? GenerationStorage.checkpointIdentity(clipID: nil, chapterIndex: nil, text: trimmed)
+        if let hit = cachedResultIfValid(
+            cacheURL: requestedCacheURL,
+            checkpointID: resolvedCheckpointID,
+            progress: progress,
+            onDetailedProgress: onDetailedProgress,
+            onParagraphTimings: onParagraphTimings
+        ) {
+            return hit
+        }
+        return try await withInferenceGate(isBackgroundJob: isBackgroundJob) {
             try await self.synthesizeLongLocked(
                 text: text, voice: voice, progress: progress,
                 onDetailedProgress: onDetailedProgress, normalizeText: normalizeText,
@@ -955,23 +1070,14 @@ final class TTSEngine {
             ?? GenerationStorage.checkpointIdentity(clipID: nil, chapterIndex: nil, text: trimmed)
         let textHash = GenerationStorage.textHash(trimmed)
         let checkpointStore = GenerationCheckpointStore()
-        if FileManager.default.fileExists(atPath: initialCacheURL.path) {
-            if Self.fileSize(at: initialCacheURL) > 44 {
-                if let cachedTimings = Self.loadTimings(from: Self.timingsCacheURL(for: initialCacheURL)) {
-                    onParagraphTimings?(cachedTimings)
-                }
-                progress(1, 1)
-                onDetailedProgress?(GenerationProgress(
-                    fraction: 1, chunkDone: 1, chunkTotal: 1,
-                    generatedAudioSeconds: 0, estimatedTotalAudioSeconds: 0,
-                    elapsedSeconds: 0, etaSeconds: 0, speedRTFx: nil
-                ))
-                checkpointStore.remove(identity: resolvedCheckpointID)
-                return (initialCacheURL, true)
-            } else {
-                try? FileManager.default.removeItem(at: initialCacheURL)
-                try? FileManager.default.removeItem(at: Self.timingsCacheURL(for: initialCacheURL))
-            }
+        if let hit = cachedResultIfValid(
+            cacheURL: initialCacheURL,
+            checkpointID: resolvedCheckpointID,
+            progress: progress,
+            onDetailedProgress: onDetailedProgress,
+            onParagraphTimings: onParagraphTimings
+        ) {
+            return hit
         }
         let manager = try await requireManager()
         try Task.checkCancellation()
@@ -986,23 +1092,14 @@ final class TTSEngine {
             normalized: normalizeText,
             language: activeLanguage
         )
-        if FileManager.default.fileExists(atPath: cacheURL.path) {
-            if Self.fileSize(at: cacheURL) > 44 {
-                if let cachedTimings = Self.loadTimings(from: Self.timingsCacheURL(for: cacheURL)) {
-                    onParagraphTimings?(cachedTimings)
-                }
-                progress(1, 1)
-                onDetailedProgress?(GenerationProgress(
-                    fraction: 1, chunkDone: 1, chunkTotal: 1,
-                    generatedAudioSeconds: 0, estimatedTotalAudioSeconds: 0,
-                    elapsedSeconds: 0, etaSeconds: 0, speedRTFx: nil
-                ))
-                checkpointStore.remove(identity: resolvedCheckpointID)
-                return (cacheURL, true)
-            } else {
-                try? FileManager.default.removeItem(at: cacheURL)
-                try? FileManager.default.removeItem(at: Self.timingsCacheURL(for: cacheURL))
-            }
+        if let hit = cachedResultIfValid(
+            cacheURL: cacheURL,
+            checkpointID: resolvedCheckpointID,
+            progress: progress,
+            onDetailedProgress: onDetailedProgress,
+            onParagraphTimings: onParagraphTimings
+        ) {
+            return hit
         }
 
         if let freeBytes = Self.freeStorageBytes() {
@@ -1621,7 +1718,12 @@ final class TTSEngine {
                 scheduleIdleUnload()
             }
         }
-        let voiceData = try await manager.cloneVoice(from: referenceURL)
+        let voiceData = try await runInferenceWithTimeout(
+            seconds: 60.0,
+            timeoutMessage: "Voice cloning stopped responding after 60s. Try a shorter, clearer 5–10 second sample."
+        ) {
+            try await manager.cloneVoice(from: referenceURL)
+        }
         guard Self.isValidClonedVoiceData(voiceData) else {
             throw EngineError.cloneFailed("Voice encoding produced invalid audio data. Try recording or uploading a clearer 5–10 second sample.")
         }
@@ -1844,3 +1946,89 @@ private final class ParagraphWatchdogState {
         continuation.resume(with: result)
     }
 }
+
+private extension TTSEngine {
+    func runInferenceWithTimeout<T>(
+        seconds: Double,
+        timeoutMessage: String,
+        _ operation: @escaping @MainActor () async throws -> T
+    ) async throws -> T {
+        let cancelBox = WatchdogCancelBox()
+        let stateBox = TimeoutContinuationBox<T>()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<T, Error>) in
+                MainActor.assumeIsolated {
+                    stateBox.install(continuation: continuation, cancelBox: cancelBox)
+                    cancelBox.set {
+                        Task { @MainActor in
+                            stateBox.resolve(.failure(CancellationError()))
+                        }
+                    }
+                    if Task.isCancelled {
+                        stateBox.resolve(.failure(CancellationError()))
+                        return
+                    }
+                    let consumerID = UUID()
+                    let consumerTask = Task { @MainActor in
+                        defer {
+                            self.pendingStreamCleanups.removeValue(forKey: consumerID)
+                        }
+                        do {
+                            let value = try await operation()
+                            stateBox.resolve(.success(value))
+                        } catch {
+                            stateBox.resolve(.failure(error))
+                        }
+                    }
+                    self.pendingStreamCleanups[consumerID] = consumerTask
+                    let watchdogTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: UInt64(max(1.0, seconds) * 1_000_000_000))
+                        guard !Task.isCancelled else { return }
+                        stateBox.resolve(.failure(EngineError.timedOut(timeoutMessage)))
+                    }
+                    stateBox.start(consumer: consumerTask, watchdog: watchdogTask)
+                }
+            }
+        } onCancel: {
+            cancelBox.cancel()
+        }
+    }
+}
+
+@MainActor
+private final class TimeoutContinuationBox<T> {
+    private var resolved = false
+    private var consumerTask: Task<Void, Never>?
+    private var watchdogTask: Task<Void, Never>?
+    private var cancelBox: WatchdogCancelBox?
+    private var continuation: CheckedContinuation<T, Error>?
+
+    func install(continuation: CheckedContinuation<T, Error>, cancelBox: WatchdogCancelBox) {
+        self.continuation = continuation
+        self.cancelBox = cancelBox
+    }
+
+    func start(consumer: Task<Void, Never>, watchdog: Task<Void, Never>) {
+        if resolved {
+            consumer.cancel()
+            watchdog.cancel()
+            return
+        }
+        consumerTask = consumer
+        watchdogTask = watchdog
+    }
+
+    func resolve(_ result: Result<T, Error>) {
+        guard !resolved else { return }
+        resolved = true
+        cancelBox?.clear()
+        consumerTask?.cancel()
+        watchdogTask?.cancel()
+        consumerTask = nil
+        watchdogTask = nil
+        let pending = continuation
+        continuation = nil
+        pending?.resume(with: result)
+    }
+}
+

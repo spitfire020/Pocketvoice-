@@ -111,17 +111,18 @@ final class LiveReaderPlayer {
     }
 
     private var effectivePlaybackRate: Float {
-        ReaderSleepFade.effectiveRate(
+        let base = ReaderSleepFade.effectiveRate(
             baseRate: playbackRate,
             endsAt: sleepTimerEndsAt,
             enabled: ReaderProsodySettings.isSleepSpeedRampEnabled()
         )
+        return isOfflinePlayback ? min(max(0.5, base), 2.0) : base
     }
 
     private func applyEffectivePlaybackRate() {
         let rate = effectivePlaybackRate
         timePitchNode?.rate = rate
-        offlinePlayer?.rate = rate
+        offlinePlayer?.rate = min(max(0.5, rate), 2.0)
     }
 
     private(set) var settings: LiveReaderSettings?
@@ -475,9 +476,14 @@ final class LiveReaderPlayer {
             textHash: textHash,
             sentenceCount: sentences.count
         ) else { return }
+        let expectedVoiceKey = settings.map { GenerationStorage.voiceKey(for: $0.voice) }
+        let isDialogue = settings?.dialogue == true
         for record in manifest.sentences where sentences.indices.contains(record.index) {
-            let file = diskStore.directory(for: identity).appendingPathComponent(record.filename)
-            guard FileManager.default.fileExists(atPath: file.path) else { continue }
+            if !isDialogue, let expectedVoiceKey, record.voiceKey != expectedVoiceKey {
+                continue
+            }
+            guard let file = LibraryStore.containedFileURL(filename: record.filename, under: diskStore.directory(for: identity)),
+                  FileManager.default.fileExists(atPath: file.path) else { continue }
             sentenceFiles[record.index] = file
             sampleCounts[record.index] = record.sampleCount
             sentenceVersions[record.index] = settingsVersion
@@ -590,11 +596,11 @@ final class LiveReaderPlayer {
         positionInSentence = 0
         isFinished = false
         if hadActiveSession {
-            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
-            NowPlayingActivity.shared.end()
-            if deactivateSession {
-                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-            }
+            _ = AudioOwnership.shared.release(
+                .liveReader,
+                deactivateSession: deactivateSession,
+                clearNowPlaying: true
+            )
         }
         if wasGenerating {
             BackgroundGeneration.shared.endKeepalive(key: "live-reader")
@@ -1400,15 +1406,21 @@ final class LiveReaderPlayer {
                 switch type {
                 case .began:
                     guard !self.sentences.isEmpty else { return }
+                    let wasPlaying = self.isPlaying || (self.wantsPlayback && self.isBuffering)
+                    AudioOwnership.shared.beginInterruption(for: .liveReader, wasPlaying: wasPlaying)
                     if !self.wasPlayingBeforeInterruption {
-                        self.wasPlayingBeforeInterruption = self.isPlaying || (self.wantsPlayback && self.isBuffering)
+                        self.wasPlayingBeforeInterruption = wasPlaying
                     }
                     if self.isPlaying || self.wantsPlayback {
                         self.pause()
                     }
                 case .ended:
                     let options = AVAudioSession.InterruptionOptions(rawValue: rawOptions)
-                    if self.wasPlayingBeforeInterruption && options.contains(.shouldResume) && !self.sentences.isEmpty {
+                    let allowed = AudioOwnership.shared.consumeResumePermission(
+                        for: .liveReader,
+                        shouldResume: options.contains(.shouldResume)
+                    )
+                    if allowed && self.wasPlayingBeforeInterruption && !self.sentences.isEmpty {
                         self.resume()
                     }
                     self.wasPlayingBeforeInterruption = false
@@ -1441,6 +1453,8 @@ final class LiveReaderPlayer {
                 guard let self, let senderID, let engine = self.audioEngine,
                       senderID == ObjectIdentifier(engine) else { return }
                 self.updatePositionFromNode()
+                let wasPlaying = self.isPlaying || self.wantsPlayback
+                let savedPosition = self.positionInSentence
                 self.flushListeningClock(keepRunning: false)
                 self.playerNode?.stop()
                 self.audioEngine?.stop()
@@ -1449,14 +1463,20 @@ final class LiveReaderPlayer {
                 self.timePitchNode = nil
                 self.format = nil
                 self.scheduledIndex = nil
-                self.wantsPlayback = false
                 self.isPlaying = false
                 self.isBuffering = false
-                self.positionAnchorSeconds = self.positionInSentence
+                self.positionInSentence = savedPosition
+                self.positionAnchorSeconds = savedPosition
                 self.positionAnchorDate = nil
                 self.positionTimer?.invalidate()
                 self.positionTimer = nil
-                self.updateNowPlaying()
+                if wasPlaying && !self.sentences.isEmpty {
+                    self.wantsPlayback = true
+                    self.playCurrentIfReady(startingAt: savedPosition)
+                } else {
+                    self.wantsPlayback = false
+                    self.updateNowPlaying()
+                }
             }
         }
         sessionObservers = [interruption, routeChange, engineConfigChange]
@@ -1470,6 +1490,7 @@ final class LiveReaderPlayer {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .spokenAudio)
             try session.setActive(true)
+            AudioOwnership.shared.claim(.liveReader)
             if audioEngine?.isRunning != true {
                 try audioEngine?.start()
             }
@@ -1488,7 +1509,7 @@ final class LiveReaderPlayer {
         }
     }
 
-    private func playCurrentIfReady() {
+    private func playCurrentIfReady(startingAt: TimeInterval = 0) {
         guard wantsPlayback, !sentences.isEmpty else { return }
         // A failed current sentence is terminal until invalidated:
         // don't re-prioritise it or sit in buffering (errorMessage
@@ -1529,19 +1550,24 @@ final class LiveReaderPlayer {
         ensureAudioEngine()
         guard let format, let playerNode else { return }
         guard activateSession() else { return }
-        let frameCount = AVAudioFrameCount(sentenceSamples.count)
+        let requestedStart = startingAt.isFinite ? max(0, startingAt) : 0
+        let rawStartFrame = Int(requestedStart * sampleRate)
+        let startFrame = min(max(0, rawStartFrame), max(0, sentenceSamples.count - 1))
+        let clampedStart = Double(startFrame) / sampleRate
+        let remainingCount = sentenceSamples.count - startFrame
+        let frameCount = AVAudioFrameCount(remainingCount)
         guard frameCount > 0,
               let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount),
               let channel = buffer.floatChannelData?[0] else { return }
         buffer.frameLength = frameCount
-        for i in 0..<sentenceSamples.count {
-            let s = sentenceSamples[i]
+        for i in 0..<remainingCount {
+            let s = sentenceSamples[startFrame + i]
             channel[i] = s.isFinite ? max(-1, min(1, s)) : 0
         }
         let token = sessionToken
         let index = currentIndex
-        baseOffsetSeconds = 0
-        positionInSentence = 0
+        baseOffsetSeconds = clampedStart
+        positionInSentence = clampedStart
         scheduledIndex = index
         isBuffering = false
         playerNode.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
@@ -1555,7 +1581,7 @@ final class LiveReaderPlayer {
         playerNode.play()
         isPlaying = true
         listeningAnchorDate = Date()
-        positionAnchorSeconds = 0
+        positionAnchorSeconds = clampedStart
         positionAnchorDate = Date()
         startPositionTimer()
         updateNowPlaying()
@@ -1758,6 +1784,21 @@ final class LiveReaderPlayer {
         }
     }
 
+    /// Retries synthesis for a single sentence that previously entered `.failed`.
+    func retryFailedSentence(at index: Int) {
+        guard sentences.indices.contains(index), states[index] == .failed else { return }
+        states[index] = .pending
+        sentenceFiles[index] = nil
+        sampleCounts[index] = nil
+        sentenceGenerationTokens[index, default: 0] += 1
+        errorMessage = nil
+        priorityIndex = index
+        kickGeneration()
+        if currentIndex == index && wantsPlayback {
+            playCurrentIfReady()
+        }
+    }
+
     /// Publishes lock-screen / Live Activity state. The offline
     /// position timer used to call this at ~8 Hz, and each call
     /// re-scanned the whole session text for chapter headings, wrote
@@ -1769,6 +1810,9 @@ final class LiveReaderPlayer {
     /// publish immediately.
     private func updateNowPlaying(throttled: Bool = false) {
         guard !sentences.isEmpty else { return }
+        guard AudioOwnership.shared.activeOwner == .liveReader || AudioOwnership.shared.activeOwner == .none else {
+            return
+        }
         if throttled, let last = lastNowPlayingUpdate,
            Date().timeIntervalSince(last) < 1.0 {
             return

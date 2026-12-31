@@ -34,6 +34,8 @@ final class AudioRecorder {
     @ObservationIgnored private var recorder: AVAudioRecorder?
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var isStarting = false
+    @ObservationIgnored private var startCancelled = false
+    @ObservationIgnored private var startGeneration: UInt64 = 0
     @ObservationIgnored private var interruptionObserver: NSObjectProtocol?
 
     /// Matches FluidAudio v0.18.8's `mimi_encoderv2` fixed 10 s input window.
@@ -47,8 +49,13 @@ final class AudioRecorder {
         ) { [weak self] notification in
             let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
             Task { @MainActor [weak self] in
-                guard let self, self.isRecording, let rawType,
+                guard let self, let rawType,
                       AVAudioSession.InterruptionType(rawValue: rawType) == .began else { return }
+                if self.isStarting {
+                    self.startCancelled = true
+                    self.startGeneration &+= 1
+                }
+                guard self.isRecording else { return }
                 let finalURL = self.recordedURL
                 let finalDuration = max(self.recorder?.currentTime ?? 0, self.elapsed)
                 self.finishRecording()
@@ -76,6 +83,9 @@ final class AudioRecorder {
     func startRecording() async {
         guard !isRecording, !isStarting else { return }
         isStarting = true
+        startCancelled = false
+        startGeneration &+= 1
+        let generation = startGeneration
         defer { isStarting = false }
         errorMessage = nil
         guard await requestPermission() else {
@@ -121,6 +131,7 @@ final class AudioRecorder {
                 return
             }
             routeWarning = nil
+            AudioOwnership.shared.claim(.recorder)
 
             let recorder = try AVAudioRecorder(url: url, settings: settings)
             recorder.isMeteringEnabled = true
@@ -128,10 +139,16 @@ final class AudioRecorder {
             // Pre-roll: let the route switch settle so the first syllable is not
             // eaten by the input-change transient.
             try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled, !startCancelled, startGeneration == generation else {
+                onActiveURLChange?(nil)
+                try? FileManager.default.removeItem(at: url)
+                AudioOwnership.shared.release(.recorder, deactivateSession: true, clearNowPlaying: false)
+                return
+            }
             guard recorder.record(forDuration: Self.maxDuration) else {
                 onActiveURLChange?(nil)
                 try? FileManager.default.removeItem(at: url)
-                try? session.setActive(false, options: .notifyOthersOnDeactivation)
+                AudioOwnership.shared.release(.recorder, deactivateSession: true, clearNowPlaying: false)
                 errorMessage = "Recording could not start. Please try again."
                 return
             }
@@ -168,7 +185,7 @@ final class AudioRecorder {
         } catch {
             onActiveURLChange?(nil)
             try? FileManager.default.removeItem(at: url)
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            AudioOwnership.shared.release(.recorder, deactivateSession: true, clearNowPlaying: false)
             errorMessage = "Recording failed: \(error.localizedDescription)"
         }
     }
@@ -176,6 +193,10 @@ final class AudioRecorder {
     /// Stops recording and returns the file URL plus its duration.
     @discardableResult
     func stopRecording() -> (url: URL, duration: TimeInterval)? {
+        if isStarting {
+            startCancelled = true
+            startGeneration &+= 1
+        }
         guard isRecording, let url = recordedURL else { return nil }
         let duration = max(recorder?.currentTime ?? 0, elapsed)
         finishRecording()
@@ -191,10 +212,14 @@ final class AudioRecorder {
         level = 0
         isRecording = false
         onActiveURLChange?(nil)
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        AudioOwnership.shared.release(.recorder, deactivateSession: true, clearNowPlaying: false)
     }
 
     func reset() {
+        if isStarting {
+            startCancelled = true
+            startGeneration &+= 1
+        }
         if isRecording { finishRecording() }
         if let recordedURL {
             try? FileManager.default.removeItem(at: recordedURL)

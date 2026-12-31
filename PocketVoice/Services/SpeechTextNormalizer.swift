@@ -94,12 +94,97 @@ enum SpeechTextNormalizer {
         return output.joined(separator: "\n\n")
     }
 
-    /// Splits normalized text into non-empty paragraphs for session enqueuing.
-    static func paragraphs(from normalized: String) -> [String] {
-        normalized
-            .components(separatedBy: "\n\n")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+    /// Maximum character length for a single synthesis paragraph so unbroken walls
+    /// of text cannot allocate huge contiguous `[Float]` buffers in RAM.
+    static let maxParagraphCharacters = 1_200
+
+    /// Splits normalized text into non-empty paragraphs for session enqueuing,
+    /// breaking oversized paragraphs at sentence, clause, word, or character boundaries.
+    static func paragraphs(from normalized: String, maxCharacters: Int = maxParagraphCharacters) -> [String] {
+        let cap = max(1, maxCharacters)
+        var result: [String] = []
+        for rawBlock in normalized.components(separatedBy: "\n\n") {
+            let trimmed = rawBlock.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if trimmed.count <= cap {
+                result.append(trimmed)
+            } else {
+                result.append(contentsOf: splitOversizedParagraph(trimmed, maxCharacters: cap))
+            }
+        }
+        return result
+    }
+
+    private static func splitOversizedParagraph(_ paragraph: String, maxCharacters: Int) -> [String] {
+        var chunks: [String] = []
+        var remaining = paragraph[...]
+        let minPreferredOffset = max(1, maxCharacters / 4)
+
+        while !remaining.isEmpty {
+            remaining = remaining.drop(while: { $0.isWhitespace })
+            guard !remaining.isEmpty else { break }
+            if remaining.count <= maxCharacters {
+                chunks.append(String(remaining))
+                break
+            }
+
+            let windowEnd = remaining.index(remaining.startIndex, offsetBy: maxCharacters)
+            let window = remaining[..<windowEnd]
+            let splitIndex = preferredSplitIndex(in: window, minPreferredOffset: minPreferredOffset)
+                ?? windowEnd
+
+            let piece = remaining[..<splitIndex].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !piece.isEmpty {
+                chunks.append(piece)
+            }
+            if splitIndex == remaining.startIndex {
+                // Guarantee strict forward progress even for degenerate indices.
+                let next = remaining.index(after: remaining.startIndex)
+                let forced = String(remaining[..<next]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !forced.isEmpty { chunks.append(forced) }
+                remaining = remaining[next...]
+            } else {
+                remaining = remaining[splitIndex...]
+            }
+        }
+        return chunks
+    }
+
+    private static func preferredSplitIndex(in window: Substring, minPreferredOffset: Int) -> String.Index? {
+        let minIndex = window.index(
+            window.startIndex,
+            offsetBy: min(minPreferredOffset, window.count),
+            limitedBy: window.endIndex
+        ) ?? window.startIndex
+
+        var lastSentenceBreak: String.Index?
+        var lastClauseBreak: String.Index?
+        var lastWhitespaceBreak: String.Index?
+
+        var idx = window.startIndex
+        while idx < window.endIndex {
+            let ch = window[idx]
+            let nextIdx = window.index(after: idx)
+            if ch.isWhitespace {
+                if idx > window.startIndex {
+                    lastWhitespaceBreak = idx
+                }
+            } else if nextIdx < window.endIndex, window[nextIdx].isWhitespace, idx >= minIndex {
+                if ".!?".contains(ch) {
+                    lastSentenceBreak = nextIdx
+                } else if "\"'”’)]".contains(ch), idx > window.startIndex {
+                    let prev = window[window.index(before: idx)]
+                    if ".!?".contains(prev) {
+                        lastSentenceBreak = nextIdx
+                    }
+                } else if ";:,—–".contains(ch) {
+                    lastClauseBreak = nextIdx
+                }
+            }
+            idx = nextIdx
+        }
+
+        return lastSentenceBreak ?? lastClauseBreak ?? lastWhitespaceBreak
     }
 
     private static func isStandalonePageNumber(_ line: String) -> Bool {

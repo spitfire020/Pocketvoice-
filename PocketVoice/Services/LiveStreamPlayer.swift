@@ -31,6 +31,26 @@ final class LiveStreamPlayer {
     }
     var errorMessage: String?
 
+    /// Bounded live-stream queue (~30 s at 24 kHz mono Float32 ≈ 2.88 MB) so fast
+    /// producers or paused playback cannot grow memory unboundedly.
+    static let maxBufferedFrames = 375
+    static let maxBufferedSamples = 24_000 * 30
+    private(set) var bufferedSamples = 0
+    private(set) var droppedFrames = 0
+
+    var canAcceptMoreAudio: Bool {
+        isActive && !isPaused && inFlightBuffers < Self.maxBufferedFrames && bufferedSamples < Self.maxBufferedSamples
+    }
+
+    func canAcceptFrame(sampleCount: Int) -> Bool {
+        guard isActive, !isPaused, sampleCount > 0,
+              inFlightBuffers < Self.maxBufferedFrames else {
+            return false
+        }
+        return bufferedSamples <= Self.maxBufferedSamples - min(sampleCount, Self.maxBufferedSamples)
+            && sampleCount <= Self.maxBufferedSamples
+    }
+
     @ObservationIgnored private let sampleRate: Double = 24_000
     @ObservationIgnored private let prebufferFrames = 3 // ~240 ms at 80 ms/frame
     @ObservationIgnored private var engine: AVAudioEngine?
@@ -87,6 +107,7 @@ final class LiveStreamPlayer {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .spokenAudio)
             try session.setActive(true)
+            AudioOwnership.shared.claim(.liveStream)
 
             localEngine.attach(localNode)
             localEngine.attach(localTimePitch)
@@ -100,6 +121,8 @@ final class LiveStreamPlayer {
             self.format = format
             self.sessionToken += 1
             self.inFlightBuffers = 0
+            self.bufferedSamples = 0
+            self.droppedFrames = 0
             self.scheduledCount = 0
             self.hasStartedNode = false
             self.didFinishScheduling = false
@@ -120,7 +143,6 @@ final class LiveStreamPlayer {
             localEngine.stop()
             errorMessage = "Live playback unavailable: \(error.localizedDescription)"
             stop(deactivateSession: true)
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             return false
         }
     }
@@ -145,6 +167,7 @@ final class LiveStreamPlayer {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .spokenAudio)
             try session.setActive(true)
+            AudioOwnership.shared.claim(.liveStream)
             if engine?.isRunning != true {
                 try engine?.start()
             }
@@ -162,14 +185,17 @@ final class LiveStreamPlayer {
     }
 
     /// Appends one frame of 24 kHz mono Float32 samples.
+    /// Drops incoming frames while paused or once the bounded buffer cap is reached.
     func enqueue(samples: [Float]) {
-        guard isActive,
-              !samples.isEmpty,
-              let format,
+        guard isActive, !samples.isEmpty else { return }
+        guard canAcceptFrame(sampleCount: samples.count) else {
+            droppedFrames += 1
+            return
+        }
+        guard let format,
               let playerNode,
               let engine else { return }
         if !engine.isRunning {
-            guard !isPaused else { return }
             do {
                 try engine.start()
             } catch {
@@ -190,12 +216,15 @@ final class LiveStreamPlayer {
         }
 
         let token = sessionToken
+        let enqueuedCount = samples.count
         inFlightBuffers += 1
+        bufferedSamples += enqueuedCount
         scheduledCount += 1
         playerNode.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.sessionToken == token else { return }
                 self.inFlightBuffers = max(0, self.inFlightBuffers - 1)
+                self.bufferedSamples = max(0, self.bufferedSamples - enqueuedCount)
                 if self.didFinishScheduling && self.inFlightBuffers == 0 {
                     self.stop(deactivateSession: true)
                 }
@@ -257,6 +286,8 @@ final class LiveStreamPlayer {
         let wasActive = isActive || engine != nil
         sessionToken += 1
         inFlightBuffers = 0
+        bufferedSamples = 0
+        droppedFrames = 0
         scheduledCount = 0
         hasStartedNode = false
         didFinishScheduling = false
@@ -280,13 +311,11 @@ final class LiveStreamPlayer {
         engine = nil
         format = nil
 
-        if wasActive {
-            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
-            NowPlayingActivity.shared.update(title: nil, isPlaying: false, elapsed: 0, duration: 0, clipKey: nil)
-        }
-        if deactivateSession && wasActive {
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        }
+        _ = AudioOwnership.shared.release(
+            .liveStream,
+            deactivateSession: deactivateSession && wasActive,
+            clearNowPlaying: wasActive
+        )
     }
 
     private func flushElapsedAnchor(keepRunning: Bool = true) {
@@ -327,7 +356,16 @@ final class LiveStreamPlayer {
         progressTimer = nil
     }
 
+    func configureBufferStateForTesting(isActive: Bool, isPaused: Bool, inFlightBuffers: Int, bufferedSamples: Int) {
+        self.isActive = isActive
+        self.isPaused = isPaused
+        self.inFlightBuffers = max(0, inFlightBuffers)
+        self.bufferedSamples = max(0, bufferedSamples)
+        self.droppedFrames = 0
+    }
+
     private func updateNowPlayingInfo() {
+        guard AudioOwnership.shared.activeOwner == .liveStream || AudioOwnership.shared.activeOwner == .none else { return }
         let title = nowPlayingTitle ?? "Pocket Reader"
         NowPlayingActivity.shared.update(
             title: title,
