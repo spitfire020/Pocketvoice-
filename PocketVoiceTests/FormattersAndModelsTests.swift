@@ -1184,3 +1184,60 @@ final class ModelFailureRecoveryTests: XCTestCase {
         XCTAssertEqual(queue.failedCount, 0)
     }
 }
+
+/// Performance workstream: allocation-free word counting and the
+/// reader's cached derived-progress values must match the previous
+/// straightforward computations exactly.
+final class PerformanceCacheTests: XCTestCase {
+    func testWordCounterMatchesSplitCount() {
+        let samples = [
+            "",
+            "   \n\t  ",
+            "one",
+            "  one  two\nthree\tfour  ",
+            "Hello, world! It's a test-case.\n\nNew paragraph here.",
+            String(repeating: "word ", count: 5_000),
+        ]
+        for sample in samples {
+            XCTAssertEqual(
+                TextWordCounter.count(in: sample),
+                sample.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).count,
+                "mismatch for sample prefix: \(sample.prefix(30))")
+        }
+        XCTAssertEqual(TextWordCounter.count(in: ["a b", "", "c\nd e"]), 5)
+    }
+
+    @MainActor
+    func testReaderDerivedProgressCacheMatchesDirectComputation() {
+        let reader = LiveReaderPlayer()
+        let settings = LiveReaderSettings(
+            voice: PresetVoices.all[0],
+            secondVoice: PresetVoices.all[1],
+            controls: VoiceControls(speed: 1.0, pitchSemitones: 0),
+            expressiveness: .natural,
+            dialogue: false
+        )
+        reader.configureOfflineSessionForTesting(
+            text: "First sentence here. Second sentence follows. Third one ends it. Fourth for luck.",
+            settings: settings,
+            currentIndex: 2
+        )
+        // configureOfflineSessionForTesting marks every sentence ready
+        // with a 1-second duration.
+        XCTAssertEqual(reader.sentences.count, 4)
+        XCTAssertEqual(reader.totalDuration, 4, accuracy: 0.0001)
+        XCTAssertEqual(reader.elapsedDuration, 2, accuracy: 0.0001)
+        XCTAssertEqual(reader.generatedCount, 4)
+        XCTAssertEqual(reader.generatedFraction, 1, accuracy: 0.0001)
+        XCTAssertEqual(reader.playedFraction, 0.5, accuracy: 0.0001)
+        // Repeated reads (cache hits) stay identical.
+        XCTAssertEqual(reader.totalDuration, 4, accuracy: 0.0001)
+        XCTAssertEqual(reader.elapsedDuration, 2, accuracy: 0.0001)
+        // Binary-search sentence lookup over prefix sums.
+        XCTAssertEqual(reader.sentenceIndex(forFraction: 0), 0)
+        XCTAssertEqual(reader.sentenceIndex(forFraction: 0.24), 0)
+        XCTAssertEqual(reader.sentenceIndex(forFraction: 0.25), 1)
+        XCTAssertEqual(reader.sentenceIndex(forFraction: 0.99), 3)
+        XCTAssertEqual(reader.sentenceIndex(forFraction: 1), 3)
+    }
+}

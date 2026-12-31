@@ -164,22 +164,27 @@ struct ContentView: View {
     }
 
     private var tabPages: some View {
+        // Visited tabs stay alive (scroll/search state survives switching)
+        // but each page is equatable on `isActive` only, so a parent
+        // re-render (keyboard, mini-player progress, tab switch) does not
+        // re-evaluate every visited page's body. A page still re-renders
+        // when its own observed state changes, and always on activation.
         ZStack {
-            HomeView().tabPage(appState.selectedTab == .home)
+            TabPage(isActive: appState.selectedTab == .home) { HomeView() }.equatable()
             if visitedTabs.contains(.library) || appState.selectedTab == .library {
-                LibraryView().tabPage(appState.selectedTab == .library)
+                TabPage(isActive: appState.selectedTab == .library) { LibraryView() }.equatable()
             }
             if visitedTabs.contains(.voices) || appState.selectedTab == .voices {
-                VoicesView().tabPage(appState.selectedTab == .voices)
+                TabPage(isActive: appState.selectedTab == .voices) { VoicesView() }.equatable()
             }
             if visitedTabs.contains(.clone) || appState.selectedTab == .clone {
-                CloneView().tabPage(appState.selectedTab == .clone)
+                TabPage(isActive: appState.selectedTab == .clone) { CloneView() }.equatable()
             }
             if visitedTabs.contains(.stats) || appState.selectedTab == .stats {
-                StatsView().tabPage(appState.selectedTab == .stats)
+                TabPage(isActive: appState.selectedTab == .stats) { StatsView() }.equatable()
             }
             if visitedTabs.contains(.about) || appState.selectedTab == .about {
-                AboutView().tabPage(appState.selectedTab == .about)
+                TabPage(isActive: appState.selectedTab == .about) { AboutView() }.equatable()
             }
         }
     }
@@ -339,8 +344,28 @@ private extension View {
     func nowPlayingBarInset(isKeyboardVisible: Bool, playbackZoom: Namespace.ID) -> some View {
         modifier(NowPlayingBarInset(isKeyboardVisible: isKeyboardVisible, playbackZoom: playbackZoom))
     }
-    func tabPage(_ isActive: Bool) -> some View {
-        opacity(isActive ? 1 : 0)
+}
+
+/// One visited tab page. Equality deliberately ignores the content view
+/// (tab roots take no parameters; everything they read comes from the
+/// environment / observable stores, which invalidate them directly), so
+/// SwiftUI skips re-evaluating inactive pages on parent re-renders.
+private struct TabPage<Content: View>: View, Equatable {
+    let isActive: Bool
+    let content: Content
+
+    init(isActive: Bool, @ViewBuilder content: () -> Content) {
+        self.isActive = isActive
+        self.content = content()
+    }
+
+    static func == (lhs: TabPage, rhs: TabPage) -> Bool {
+        lhs.isActive == rhs.isActive
+    }
+
+    var body: some View {
+        content
+            .opacity(isActive ? 1 : 0)
             .allowsHitTesting(isActive)
             .accessibilityHidden(!isActive)
     }
@@ -404,14 +429,13 @@ struct NowPlayingBar: View {
         case .live: return nil
         }
     }
-    private var nowPlayingCover: UIImage? {
+    private var nowPlayingClip: LibraryClip? {
         if let clipID = appState.liveReaderClipID,
            let clip = appState.libraryStore.clip(withID: clipID) {
-            return CoverArt.image(for: clip)
+            return clip
         }
-        if let key = appState.player.playingKey, let uuid = UUID(uuidString: key),
-           let clip = appState.libraryStore.clip(withID: uuid) {
-            return CoverArt.image(for: clip)
+        if let key = appState.player.playingKey, let uuid = UUID(uuidString: key) {
+            return appState.libraryStore.clip(withID: uuid)
         }
         return nil
     }
@@ -433,8 +457,9 @@ struct NowPlayingBar: View {
                         width: 34,
                         height: 34,
                         cornerRadius: 17,
-                        image: nowPlayingCover,
-                        coverStyle: .editorial
+                        image: nowPlayingClip.flatMap { CoverArt.cachedImage(for: $0) },
+                        coverStyle: .editorial,
+                        coverClip: nowPlayingClip
                     )
 
                     VStack(alignment: .leading, spacing: 4) {
@@ -629,8 +654,8 @@ struct HomeView: View {
         return "Good evening"
     }
 
-    private var recentClips: [LibraryClip] {
-        let continueIDs = Set(continueShelfClips.map(\.id))
+    private func recentClips(excluding continueShelf: [LibraryClip]) -> [LibraryClip] {
+        let continueIDs = Set(continueShelf.map(\.id))
         let filtered = appState.libraryStore.clips.filter { !continueIDs.contains($0.id) }
         return Array(filtered.prefix(8))
     }
@@ -704,12 +729,13 @@ struct HomeView: View {
                         if appState.pendingClipboardURLChangeCount != nil {
                             clipboardURLPill
                         }
-                        let shelfItems = continueShelfClips.count > 1
-                            ? Array(continueShelfClips.dropFirst())
-                            : recentClips
+                        let shelfClips = continueShelfClips
+                        let shelfItems = shelfClips.count > 1
+                            ? Array(shelfClips.dropFirst())
+                            : recentClips(excluding: shelfClips)
                         if !shelfItems.isEmpty {
                             ContinueCoverShelf(
-                                title: continueShelfClips.count > 1 ? "ON YOUR SHELF" : "RECENTLY ADDED",
+                                title: shelfClips.count > 1 ? "ON YOUR SHELF" : "RECENTLY ADDED",
                                 clips: shelfItems,
                                 downloadClipID: appState.libraryStore.downloadProgress?.clipID,
                                 downloadPercent: appState.libraryStore.downloadProgress?.percent
@@ -1402,21 +1428,44 @@ struct StatsView: View {
     }
 
     private var clips: [LibraryClip] { appState.libraryStore.clips }
+
+    /// Memo box (reference type in @State, so filling it during body
+    /// does not invalidate the view). Compares clip IDs and text directly
+    /// (O(1) per unchanged CoW String) so same-length edits never stay stale.
+    private final class WordCountCache {
+        var entries: [(id: UUID, text: String)] = []
+        var hasValue = false
+        var value: Int = 0
+    }
+    @State private var wordCountCache = WordCountCache()
+
     private var totalWords: Int {
-        clips.reduce(0) { $0 + $1.text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).count }
+        let current = clips
+        let same = wordCountCache.hasValue
+            && wordCountCache.entries.count == current.count
+            && zip(wordCountCache.entries, current).allSatisfy { $0.0.id == $0.1.id && $0.0.text == $0.1.text }
+        if same { return wordCountCache.value }
+        let value = TextWordCounter.count(in: current.map(\.text))
+        wordCountCache.entries = current.map { ($0.id, $0.text) }
+        wordCountCache.hasValue = true
+        wordCountCache.value = value
+        return value
     }
     private var listenedMinutes: Double { appState.totalListeningMinutes }
     private var todayMinutes: Double {
         appState.listeningMinutes(onDayKey: AppState.dayKey())
     }
-    private var weekMinutes: Double { weekDays.reduce(0) { $0 + $1.minutes } }
     private var goalFraction: Double {
         guard dailyGoalMinutes > 0 else { return 0 }
         return min(1, todayMinutes / Double(dailyGoalMinutes))
     }
 
     var body: some View {
-        NavigationStack {
+        // Derived once per body pass and threaded into the cards below;
+        // previously weekDays/totalWords were recomputed by each card.
+        let days = weekDays
+        let words = totalWords
+        return NavigationStack {
             ZStack {
                 AppBackground()
                 ScrollView {
@@ -1465,7 +1514,7 @@ struct StatsView: View {
                                 .foregroundStyle(Theme.textPrimary)
                         }
 
-                        streakCard
+                        streakCard(days: days)
 
                         HStack(alignment: .top, spacing: 20) {
                             metricColumn(
@@ -1476,9 +1525,9 @@ struct StatsView: View {
                             )
                             metricColumn(
                                 label: "LIBRARY",
-                                value: totalWords >= 1000
-                                    ? String(format: "%.1fk", Double(totalWords) / 1000.0)
-                                    : "\(totalWords)",
+                                value: words >= 1000
+                                    ? String(format: "%.1fk", Double(words) / 1000.0)
+                                    : "\(words)",
                                 unit: nil,
                                 detail: "words · \(clips.count) \(clips.count == 1 ? "clip" : "clips")"
                             )
@@ -1491,7 +1540,7 @@ struct StatsView: View {
 
                         Divider().overlay(Theme.hairline)
 
-                        weekCard
+                        weekCard(days: days)
 
                         if clips.isEmpty && listenedMinutes < 0.5 && appState.listeningDays.isEmpty {
                             EmptyStateView(
@@ -1516,7 +1565,7 @@ struct StatsView: View {
         }
     }
 
-    private var streakCard: some View {
+    private func streakCard(days: [WeekDay]) -> some View {
         Card(style: .hero, padding: 16) {
             HStack(spacing: 16) {
                 ZStack {
@@ -1546,7 +1595,7 @@ struct StatsView: View {
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
                     HStack(spacing: 6) {
-                        ForEach(weekDays) { day in
+                        ForEach(days) { day in
                             Text(day.label)
                                 .font(.system(size: 10, weight: .bold))
                                 .foregroundStyle(day.listened ? Theme.onAccent : (day.isToday ? Theme.textPrimary : Theme.textSecondary))
@@ -1654,8 +1703,9 @@ struct StatsView: View {
         return "\(done) of \(dailyGoalMinutes) min today · \(remaining) min left"
     }
 
-    private var weekCard: some View {
-        let maxMinutes = max(weekDays.map(\.minutes).max() ?? 0, 1)
+    private func weekCard(days: [WeekDay]) -> some View {
+        let maxMinutes = max(days.map(\.minutes).max() ?? 0, 1)
+        let weekMinutes = days.reduce(0) { $0 + $1.minutes }
         return VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .firstTextBaseline) {
                 Text("THIS WEEK")
@@ -1667,7 +1717,7 @@ struct StatsView: View {
                     .foregroundStyle(Theme.textSecondary)
             }
             HStack(alignment: .bottom, spacing: 10) {
-                ForEach(weekDays) { day in
+                ForEach(days) { day in
                     VStack(spacing: 6) {
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
                             .fill(day.isToday ? Theme.accentColor : (day.minutes > 0 ? Theme.textSecondary.opacity(0.35) : Theme.elevatedColor))

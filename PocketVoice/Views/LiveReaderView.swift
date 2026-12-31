@@ -102,6 +102,18 @@ struct LiveReaderView: View {
     @State private var searchMatches: [ReaderSearchMatch] = []
     @State private var searchMatchesBySentence: [Int: [ReaderSearchMatch]] = [:]
     @State private var currentMatchOrdinal: Int?
+    @State private var searchTask: Task<Void, Never>?
+    /// Whole-book search corpus (chapter sentences), loaded once off
+    /// the main actor and reused across keystrokes. Previously every
+    /// keystroke re-read every chapter file and re-split the whole
+    /// book into sentences synchronously on the main actor.
+    private struct SearchCorpusChapter: Sendable {
+        var index: Int
+        var fileStamp: String
+        var sentences: [String]
+    }
+    @State private var bookSearchCorpus: [SearchCorpusChapter]?
+    @State private var bookSearchCorpusClipID: UUID?
     @FocusState private var searchFieldFocused: Bool
     @State private var scrollRequest: Int?
 
@@ -247,9 +259,11 @@ struct LiveReaderView: View {
             bookmarkUndoTask = nil
             snapBackTask?.cancel()
             snapBackTask = nil
+            searchTask?.cancel()
+            searchTask = nil
             stopQuickVoicePreview()
         }
-        .onChange(of: searchQuery) { _, _ in recomputeSearchMatches() }
+        .onChange(of: searchQuery) { _, _ in recomputeSearchMatches(debounced: true) }
         .onChange(of: reader.currentIndex) { _, index in
             handleCurrentIndexChange(index)
         }
@@ -2710,25 +2724,85 @@ struct LiveReaderView: View {
         return "\(searchMatches.count) matches"
     }
 
-    private func recomputeSearchMatches() {
-        if isBookMode, let bookClipID {
-            let chapters = bookChapters.map { chapter -> (index: Int, sentences: [String]) in
-                let text = (try? appState.libraryStore.chapterText(clipID: bookClipID, chapterIndex: chapter.index)) ?? ""
-                return (chapter.index, LiveReaderPlayer.sentences(for: text).map(\.text))
-            }
-            searchMatches = ReaderSearch.matches(query: searchQuery, chapters: chapters)
-        } else {
-            searchMatches = ReaderSearch.matches(
-                query: searchQuery, sentences: reader.sentences.map(\.text))
+    /// Debounced (while typing), cancellable, off-main search. The
+    /// book corpus is built once per book; matching itself is a pure
+    /// function over sentence strings. Results are applied only if
+    /// the query/book/chapter they were computed for is still current.
+    private func recomputeSearchMatches(debounced: Bool = false) {
+        searchTask?.cancel()
+        let query = searchQuery
+        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            searchMatches = []
+            searchMatchesBySentence = [:]
+            currentMatchOrdinal = nil
+            return
         }
-        searchMatchesBySentence = Dictionary(
-            grouping: searchMatches.filter { match in
-                !isBookMode || match.chapterIndex == currentChapterIndex
-            },
-            by: \.sentenceIndex
-        )
-        if let currentMatchOrdinal, currentMatchOrdinal >= searchMatches.count {
-            self.currentMatchOrdinal = nil
+        let bookMode = isBookMode
+        let clipID = bookClipID
+        let chapterIndices = bookChapters.map(\.index)
+        let chapterAtStart = currentChapterIndex
+        let sentenceTexts = reader.sentences.map(\.text)
+        let cachedCorpus = (bookSearchCorpusClipID == clipID) ? bookSearchCorpus : nil
+        searchTask = Task { @MainActor in
+            if debounced {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                guard !Task.isCancelled else { return }
+            }
+            let outcome = await Task.detached(priority: .userInitiated) {
+                () -> (matches: [ReaderSearchMatch], corpus: [SearchCorpusChapter]?) in
+                if bookMode, let clipID {
+                    let cachedByIndex = Dictionary(
+                        (cachedCorpus ?? []).map { ($0.index, $0) },
+                        uniquingKeysWith: { _, latest in latest }
+                    )
+                    let corpus: [SearchCorpusChapter] = chapterIndices.map { index in
+                        let url = AppDirectories.chapterTextURL(clipID: clipID, index: index)
+                        let attrs = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+                        let size = attrs?.fileSize ?? -1
+                        let mtime = attrs?.contentModificationDate?.timeIntervalSinceReferenceDate ?? -1
+                        let stamp = "\(size)|\(mtime)"
+                        if let existing = cachedByIndex[index], existing.fileStamp == stamp {
+                            return existing
+                        }
+                        let text = (try? Data(contentsOf: url))
+                            .flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                        return SearchCorpusChapter(
+                            index: index,
+                            fileStamp: stamp,
+                            sentences: LiveReaderPlayer.sentences(for: text).map(\.text))
+                    }
+                    let matches = ReaderSearch.matches(
+                        query: query,
+                        chapters: corpus.map { (index: $0.index, sentences: $0.sentences) })
+                    return (matches, corpus)
+                }
+                return (ReaderSearch.matches(query: query, sentences: sentenceTexts), nil)
+            }.value
+            guard !Task.isCancelled, query == searchQuery else { return }
+            if let corpus = outcome.corpus {
+                bookSearchCorpus = corpus
+                bookSearchCorpusClipID = clipID
+            }
+            searchMatches = outcome.matches
+            searchMatchesBySentence = Dictionary(
+                grouping: outcome.matches.filter { match in
+                    !bookMode || match.chapterIndex == chapterAtStart
+                },
+                by: \.sentenceIndex
+            )
+            if currentChapterIndex != chapterAtStart {
+                // Chapter changed while searching: regroup for display
+                // without rescanning the book.
+                searchMatchesBySentence = Dictionary(
+                    grouping: outcome.matches.filter { match in
+                        !bookMode || match.chapterIndex == currentChapterIndex
+                    },
+                    by: \.sentenceIndex
+                )
+            }
+            if let currentMatchOrdinal, currentMatchOrdinal >= searchMatches.count {
+                self.currentMatchOrdinal = nil
+            }
         }
     }
 

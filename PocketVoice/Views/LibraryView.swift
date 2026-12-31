@@ -62,6 +62,7 @@ struct LibraryView: View {
     @State private var errorMessage: String?
     @State private var bookmarkStore = ReaderBookmarkStore()
     @State private var highlightStore = ReaderHighlightStore()
+    @State private var noteHits: [NoteSearchHit] = []
     @State private var chapterSearchHits: [ChapterSearchHit] = []
     @State private var isSearchingChapters = false
     @State private var chapterSearchTask: Task<Void, Never>?
@@ -109,8 +110,9 @@ struct LibraryView: View {
             clips = clips.filter(\.isClipFinished)
         case .favourites: clips = clips.filter(\.isFavourite)
         }
-        if !searchText.isEmpty {
-            clips = clips.filter { appState.libraryStore.matchesSearch($0, query: searchText) }
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !query.isEmpty {
+            clips = clips.filter { Self.matchesMetadataSearch($0, query: query) }
         }
         switch sortOrder {
         case .newest: clips.sort { $0.createdAt > $1.createdAt }
@@ -121,15 +123,89 @@ struct LibraryView: View {
         return clips
     }
 
+    /// Render-path search: metadata and chapter titles only, no disk
+    /// reads. Searching inside chapter bodies is the explicit
+    /// "Search chapters" action, which runs off the main actor.
+    private static func matchesMetadataSearch(_ clip: LibraryClip, query: String) -> Bool {
+        if clip.displayTitle.localizedCaseInsensitiveContains(query)
+            || (clip.sourceTitle?.localizedCaseInsensitiveContains(query) ?? false)
+            || (clip.sourceURL?.localizedCaseInsensitiveContains(query) ?? false)
+            || clip.text.localizedCaseInsensitiveContains(query)
+            || clip.voiceName.localizedCaseInsensitiveContains(query)
+            || (clip.author?.localizedCaseInsensitiveContains(query) ?? false) {
+            return true
+        }
+        return clip.chapters?.contains {
+            $0.title.localizedCaseInsensitiveContains(query)
+        } ?? false
+    }
+
     private func isClipOfflineReady(_ clip: LibraryClip) -> Bool {
         clip.isDownloaded || (clip.isBook && (appState.libraryStore.fileSize(of: clip) ?? 0) > 0)
     }
 
-    private func missingChapterCount(for clip: LibraryClip) -> Int {
-        if clip.isBook {
-            return appState.libraryStore.missingOfflineChapters(for: clip, skipFrontMatter: skipFrontMatter).count
+    /// Per-book offline-chapter tallies. Computing these stats every
+    /// relevant chapter file (two `fileExists` calls each); rows, badges
+    /// and the offline studio previously recomputed them on every
+    /// render. Cached per book and invalidated by the store's
+    /// `chapterAudioRevision` (bumped whenever chapter audio is saved
+    /// or removed), the skip-front-matter setting, and a cheap chapter
+    /// fingerprint. Reference-type box in @State so filling it during
+    /// body does not invalidate the view.
+    private struct ChapterAudioStats {
+        var missing: Int
+        var saved: Int
+        var relevant: Int
+        var missingCharacterCount: Int
+    }
+    private final class ChapterStatsCache {
+        var entries: [UUID: (key: String, stats: ChapterAudioStats)] = [:]
+    }
+    @State private var chapterStatsCache = ChapterStatsCache()
+
+    private func chapterAudioStats(for clip: LibraryClip, skipFrontMatter skipFM: Bool) -> ChapterAudioStats {
+        if clip.isBook, (clip.chapters ?? []).isEmpty {
+            // No chapters to generate: matches queueableChapters == [].
+            return ChapterAudioStats(missing: 0, saved: 0, relevant: 0, missingCharacterCount: 0)
         }
-        return clip.isDownloaded ? 0 : 1
+        guard clip.isBook, let chapters = clip.chapters, !chapters.isEmpty else {
+            return ChapterAudioStats(
+                missing: clip.isDownloaded ? 0 : 1,
+                saved: clip.isDownloaded ? 1 : 0,
+                relevant: 1,
+                missingCharacterCount: clip.isDownloaded ? 0 : clip.text.count)
+        }
+        var fingerprint = Hasher()
+        for chapter in chapters {
+            fingerprint.combine(chapter.index)
+            fingerprint.combine(chapter.needsOCR)
+            fingerprint.combine(chapter.characterCount)
+        }
+        let key = "\(appState.libraryStore.chapterAudioRevision)|\(skipFM)|\(fingerprint.finalize())"
+        if let hit = chapterStatsCache.entries[clip.id], hit.key == key {
+            return hit.stats
+        }
+        let relevant = appState.libraryStore.queueableChapters(for: clip, skipFrontMatter: skipFM)
+        var saved = 0
+        var missingCharacters = 0
+        for chapter in relevant {
+            if appState.libraryStore.savedChapterAudioURL(clipID: clip.id, chapterIndex: chapter.index) != nil {
+                saved += 1
+            } else {
+                missingCharacters += max(0, chapter.characterCount)
+            }
+        }
+        let stats = ChapterAudioStats(
+            missing: relevant.count - saved,
+            saved: saved,
+            relevant: relevant.count,
+            missingCharacterCount: missingCharacters)
+        chapterStatsCache.entries[clip.id] = (key, stats)
+        return stats
+    }
+
+    private func missingChapterCount(for clip: LibraryClip) -> Int {
+        chapterAudioStats(for: clip, skipFrontMatter: skipFrontMatter).missing
     }
 
     private var undownloadedLibraryClips: [LibraryClip] {
@@ -326,7 +402,13 @@ struct LibraryView: View {
 
     var body: some View {
         let accent = Theme.adaptiveAccent(for: colorScheme)
-        NavigationStack {
+        // Derived once per body pass. visibleClips filters + sorts the
+        // whole library; the sections below previously recomputed it
+        // (and book/article subsets) five to seven times per render.
+        let visible = visibleClips
+        let books = visible.filter(\.isBook)
+        let articles = visible.filter { !$0.isBook }
+        return NavigationStack {
             ZStack {
                 AppBackground()
                 ScrollView {
@@ -413,8 +495,8 @@ struct LibraryView: View {
                         }
 
                         if filter == .offline && searchText.isEmpty && selectedCollectionID == nil {
-                            offlineStudioSection(accent: accent)
-                        } else if visibleClips.isEmpty {
+                            offlineStudioSection(accent: accent, visible: visible)
+                        } else if visible.isEmpty {
                             if filter != .all || !searchText.isEmpty || selectedCollectionID != nil {
                                 EmptyStateView(
                                     systemImage: !searchText.isEmpty ? "magnifyingglass" : (filter == .favourites ? "heart" : "books.vertical"),
@@ -456,17 +538,17 @@ struct LibraryView: View {
                                 .padding(.vertical, 32)
                             }
                         } else if showAllClips {
-                            editorialArticlesList(visibleClips, title: "ALL SAVED · \(visibleClips.count)", accent: accent)
+                            editorialArticlesList(visible, title: "ALL SAVED · \(visible.count)", accent: accent, visible: visible)
                         } else if filter == .books {
-                            editorialBooksGrid(bookClips)
+                            editorialBooksGrid(books)
                         } else if filter == .articles {
-                            editorialArticlesList(articleClips, title: "ARTICLES · \(articleClips.count)", accent: accent)
+                            editorialArticlesList(articles, title: "ARTICLES · \(articles.count)", accent: accent, visible: visible)
                         } else {
-                            if !bookClips.isEmpty {
-                                editorialBooksShelf(bookClips, showHeader: true)
+                            if !books.isEmpty {
+                                editorialBooksShelf(books, showHeader: true)
                             }
-                            if !articleClips.isEmpty {
-                                editorialArticlesList(articleClips, title: "ARTICLES", accent: accent)
+                            if !articles.isEmpty {
+                                editorialArticlesList(articles, title: "ARTICLES", accent: accent, visible: visible)
                             }
                         }
                         if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -483,12 +565,18 @@ struct LibraryView: View {
                 consumePendingFilter()
                 bookmarkStore = ReaderBookmarkStore()
                 highlightStore = ReaderHighlightStore()
+                noteHits = computeNoteSearchHits()
             }
             .onChange(of: searchText) { _, _ in
                 chapterSearchTask?.cancel()
                 chapterSearchTask = nil
                 isSearchingChapters = false
                 chapterSearchHits = []
+                noteHits = computeNoteSearchHits()
+            }
+            .onChange(of: appState.libraryStore.clips.map { "\($0.id.uuidString)|\($0.title ?? "")|\($0.sourceTitle ?? "")" }) { _, _ in
+                guard !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+                noteHits = computeNoteSearchHits()
             }
             .onDisappear {
                 chapterSearchTask?.cancel()
@@ -502,6 +590,9 @@ struct LibraryView: View {
             .onChange(of: appState.importCoordinator.activeSheet) { _, newSheet in
                 if newSheet == nil {
                     hasSavedDraft = SpeakDraftStore().load() != nil
+                    bookmarkStore = ReaderBookmarkStore()
+                    highlightStore = ReaderHighlightStore()
+                    noteHits = computeNoteSearchHits()
                 }
             }
             .navigationTitle("Library")
@@ -1069,11 +1160,11 @@ struct LibraryView: View {
         }()
         let bookStats: (saved: Int, total: Int, fraction: Double)? = {
             guard let clip = activeClip, clip.isBook, let chapters = clip.chapters, !chapters.isEmpty else { return nil }
-            let skipFM = OfflineGenerationQueue.isSkipFrontMatterEnabled()
-            let relevant = FrontMatterDetector.partition(chapters: chapters.filter { !$0.needsOCR }, skipFrontMatter: skipFM).queueable
-            let total = max(1, relevant.count)
-            let saved = relevant.filter { appState.libraryStore.savedChapterAudioURL(clipID: clip.id, chapterIndex: $0.index) != nil }.count
-            return (saved, total, Double(saved) / Double(total))
+            let stats = chapterAudioStats(
+                for: clip,
+                skipFrontMatter: OfflineGenerationQueue.isSkipFrontMatterEnabled())
+            let total = max(1, stats.relevant)
+            return (stats.saved, total, Double(stats.saved) / Double(total))
         }()
         let ringFraction: Double = {
             if let bookStats { return bookStats.fraction }
@@ -1511,7 +1602,8 @@ struct LibraryView: View {
             height: height,
             cornerRadius: 12,
             progress: fraction(of: clip),
-            image: CoverArt.image(for: clip)
+            image: CoverArt.cachedImage(for: clip),
+            coverClip: clip
         )
     }
 
@@ -1663,8 +1755,8 @@ struct LibraryView: View {
     }
 
     @ViewBuilder
-    private func offlineStudioSection(accent: Color) -> some View {
-        let ready = visibleClips.filter { missingChapterCount(for: $0) == 0 }
+    private func offlineStudioSection(accent: Color, visible: [LibraryClip]) -> some View {
+        let ready = visible.filter { missingChapterCount(for: $0) == 0 }
         let pending = undownloadedLibraryClips
         if ready.isEmpty && pending.isEmpty {
             EmptyStateView(
@@ -1684,7 +1776,7 @@ struct LibraryView: View {
                             .font(.caption2.weight(.bold)).tracking(1.3)
                             .foregroundStyle(Theme.textSecondary)
                         Card(style: .standard, padding: 6) {
-                            VStack(spacing: 0) {
+                            LazyVStack(spacing: 0) {
                                 ForEach(Array(ready.enumerated()), id: \.element.id) { index, clip in
                                     offlineStudioRow(clip: clip, isReady: true, accent: accent)
                                     if index < ready.count - 1 {
@@ -1716,7 +1808,7 @@ struct LibraryView: View {
                             .accessibilityLabel("Generate offline audio for all \(pending.count) items")
                         }
                         Card(style: .standard, padding: 6) {
-                            VStack(spacing: 0) {
+                            LazyVStack(spacing: 0) {
                                 ForEach(Array(pending.enumerated()), id: \.element.id) { index, clip in
                                     offlineStudioRow(clip: clip, isReady: false, accent: accent)
                                     if index < pending.count - 1 {
@@ -1732,14 +1824,10 @@ struct LibraryView: View {
     }
 
     private func offlineStudioRow(clip: LibraryClip, isReady: Bool, accent: Color) -> some View {
-        let missingChapters = clip.isBook
-            ? appState.libraryStore.missingOfflineChapters(for: clip, skipFrontMatter: skipFrontMatter)
-            : []
-        let missing = clip.isBook ? missingChapters.count : (clip.isDownloaded ? 0 : 1)
-        let speakableCount = clip.isBook
-            ? appState.libraryStore.queueableChapters(for: clip, skipFrontMatter: skipFrontMatter).count
-            : 1
-        let savedCount = max(0, speakableCount - missing)
+        let stats = chapterAudioStats(for: clip, skipFrontMatter: skipFrontMatter)
+        let missing = stats.missing
+        let speakableCount = stats.relevant
+        let savedCount = stats.saved
         let isDownloading = downloadProgress?.clipID == clip.id
         let isQueued = appState.offlineQueue.hasActiveJob(forClipID: clip.id)
         let subtitle: String = {
@@ -1751,7 +1839,7 @@ struct LibraryView: View {
                     : "\(sizeStr) · Offline"
             }
             let chars = clip.isBook
-                ? missingChapters.reduce(0) { $0 + max(0, $1.characterCount) }
+                ? stats.missingCharacterCount
                 : clip.text.count
             let estMB = max(1, Int((Double(GenerationStorage.estimatedCompressedAudioBytes(characterCount: chars)) / 1_000_000.0).rounded()))
             if clip.isBook {
@@ -1769,8 +1857,9 @@ struct LibraryView: View {
                         width: 34,
                         height: clip.isBook ? 44 : 34,
                         cornerRadius: clip.isBook ? 6 : 9,
-                        image: CoverArt.image(for: clip),
-                        coverStyle: clip.isBook ? .cloth : .monogram
+                        image: CoverArt.cachedImage(for: clip),
+                        coverStyle: clip.isBook ? .cloth : .monogram,
+                        coverClip: clip
                     )
                     VStack(alignment: .leading, spacing: 2) {
                         Text(clip.displayTitle)
@@ -1858,14 +1947,14 @@ struct LibraryView: View {
 
     private func bookChapterProgressLabel(for clip: LibraryClip) -> String? {
         guard clip.isBook, let chapters = clip.chapters, !chapters.isEmpty else { return nil }
-        let skipFM = OfflineGenerationQueue.isSkipFrontMatterEnabled()
-        let relevant = FrontMatterDetector.partition(chapters: chapters.filter { !$0.needsOCR }, skipFrontMatter: skipFM).queueable
-        guard !relevant.isEmpty else { return nil }
-        let saved = relevant.filter { appState.libraryStore.savedChapterAudioURL(clipID: clip.id, chapterIndex: $0.index) != nil }.count
-        guard saved > 0 || downloadProgress?.clipID == clip.id || appState.offlineQueue.hasActiveJob(forClipID: clip.id) else {
+        let stats = chapterAudioStats(
+            for: clip,
+            skipFrontMatter: OfflineGenerationQueue.isSkipFrontMatterEnabled())
+        guard stats.relevant > 0 else { return nil }
+        guard stats.saved > 0 || downloadProgress?.clipID == clip.id || appState.offlineQueue.hasActiveJob(forClipID: clip.id) else {
             return nil
         }
-        return "\(saved)/\(relevant.count) ch"
+        return "\(stats.saved)/\(stats.relevant) ch"
     }
 
     private func editorialBooksGrid(_ books: [LibraryClip]) -> some View {
@@ -1882,6 +1971,7 @@ struct LibraryView: View {
                     let shortDur = clip.durationSeconds.flatMap { d in
                         d >= 60 ? "\(Int((d / 60).rounded()))m" : (d > 0 ? "\(Int(d.rounded()))s" : nil)
                     } ?? (clip.isDownloaded ? "Audio" : "Read")
+                    let chapterLabel = bookChapterProgressLabel(for: clip)
                     ZStack(alignment: .topTrailing) {
                         Button { openClip(clip) } label: {
                             VStack(alignment: .leading, spacing: 6) {
@@ -1893,9 +1983,10 @@ struct LibraryView: View {
                                         height: 152,
                                         cornerRadius: 8,
                                         progress: frac > 0.01 ? frac : nil,
-                                        image: CoverArt.image(for: clip),
+                                        image: CoverArt.cachedImage(for: clip),
                                         author: clip.author,
-                                        coverStyle: .cloth
+                                        coverStyle: .cloth,
+                                        coverClip: clip
                                     )
                                     .shadow(
                                         color: .black.opacity(colorScheme == .dark ? 0.45 : 0.16),
@@ -1914,13 +2005,13 @@ struct LibraryView: View {
                                         .foregroundStyle(Theme.textPrimary)
                                         .lineLimit(2)
                                 }
-                                Text(bookChapterProgressLabel(for: clip)
+                                Text(chapterLabel
                                      ?? (downloadProgress?.clipID == clip.id
                                          ? (downloadStatusText(for: clip) ?? "Downloading…")
                                          : (clip.author.flatMap { $0.isEmpty ? nil : $0 } ?? shortDur)))
                                     .font(.caption2.monospacedDigit())
                                     .foregroundStyle(
-                                        bookChapterProgressLabel(for: clip) != nil
+                                        chapterLabel != nil
                                             && (downloadProgress?.clipID == clip.id || appState.offlineQueue.hasActiveJob(forClipID: clip.id))
                                             ? Theme.accentText
                                             : Theme.textSecondary
@@ -1964,7 +2055,7 @@ struct LibraryView: View {
             }
             VStack(spacing: 0) {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(alignment: .bottom, spacing: 14) {
+                    LazyHStack(alignment: .bottom, spacing: 14) {
                         ForEach(books) { clip in
                             let frac = fraction(of: clip)
                             VStack(spacing: 4) {
@@ -1978,9 +2069,10 @@ struct LibraryView: View {
                                             height: 152,
                                             cornerRadius: 6,
                                             progress: frac > 0.01 ? frac : nil,
-                                            image: CoverArt.image(for: clip),
+                                            image: CoverArt.cachedImage(for: clip),
                                             author: clip.author,
-                                            coverStyle: .cloth
+                                            coverStyle: .cloth,
+                                            coverClip: clip
                                         )
                                         .shadow(
                                             color: .black.opacity(colorScheme == .dark ? 0.55 : 0.22),
@@ -2055,8 +2147,9 @@ struct LibraryView: View {
         }
     }
 
-    private func editorialArticlesList(_ items: [LibraryClip], title: String, accent: Color) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+    private func editorialArticlesList(_ items: [LibraryClip], title: String, accent: Color, visible: [LibraryClip]) -> some View {
+        let playable = playableClips(from: visible)
+        return VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text(title)
                     .font(.caption2.weight(.bold)).tracking(1.3)
@@ -2066,13 +2159,15 @@ struct LibraryView: View {
                     Button("See all") { filter = .articles }
                         .font(.caption.weight(.medium))
                         .foregroundStyle(Theme.textSecondary)
-                } else if playableVisibleClips.count > 1 {
-                    Button("Play all") { playAll(playableVisibleClips) }
+                } else if playable.count > 1 {
+                    Button("Play all") { playAll(playable) }
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(accent)
                 }
             }
-            VStack(spacing: 0) {
+            // Lazy: rows (cover, menus, swipe actions) are only built
+            // near the viewport instead of for the whole library.
+            LazyVStack(spacing: 0) {
                 ForEach(Array(items.enumerated()), id: \.element.id) { index, clip in
                     SwipeableClipRow(
                         onPlayNext: {
@@ -2137,8 +2232,9 @@ struct LibraryView: View {
                         width: 44,
                         height: 44,
                         cornerRadius: 10,
-                        image: CoverArt.image(for: clip),
-                        coverStyle: .monogram
+                        image: CoverArt.cachedImage(for: clip),
+                        coverStyle: .monogram,
+                        coverClip: clip
                     )
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 4) {
@@ -2301,7 +2397,11 @@ struct LibraryView: View {
     }
 
     private var playableVisibleClips: [LibraryClip] {
-        visibleClips.filter { clip in
+        playableClips(from: visibleClips)
+    }
+
+    private func playableClips(from clips: [LibraryClip]) -> [LibraryClip] {
+        clips.filter { clip in
             !isBusy(clip)
                 && (clip.isBook || !clip.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
@@ -2887,7 +2987,11 @@ struct LibraryView: View {
         }
     }
 
-    private var noteSearchHits: [NoteSearchHit] {
+    /// Computed on search-text change / appear and stored in @State;
+    /// as a computed property it rebuilt the clip dictionary and
+    /// rescanned every bookmark/highlight on every render while
+    /// searching.
+    private func computeNoteSearchHits() -> [NoteSearchHit] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return [] }
         let clipsByDocID: [String: LibraryClip] = Dictionary(
@@ -2934,7 +3038,7 @@ struct LibraryView: View {
     @ViewBuilder
     private func unifiedSearchSection(accent: Color) -> some View {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let notes = noteSearchHits
+        let notes = noteHits
         let hasBooks = appState.libraryStore.clips.contains(where: \.isBook)
         VStack(alignment: .leading, spacing: 12) {
             if !notes.isEmpty {

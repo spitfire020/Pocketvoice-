@@ -1049,6 +1049,14 @@ struct BookCoverArtwork: View {
     var image: UIImage? = nil
     var author: String? = nil
     var coverStyle: CoverStyle = .editorial
+    /// When set (and `image` is nil), the cover is decoded off the main
+    /// actor and swapped in, instead of the caller decoding synchronously
+    /// inside a view body on the scroll path.
+    var coverClip: LibraryClip? = nil
+
+    @State private var loadedImage: UIImage? = nil
+
+    private var resolvedImage: UIImage? { image ?? loadedImage }
 
     private var effectiveStyle: CoverStyle {
         if coverStyle == .editorial && width < 52 {
@@ -1112,7 +1120,7 @@ struct BookCoverArtwork: View {
         let style = effectiveStyle
         let cleanAuthor = author?.trimmingCharacters(in: .whitespacesAndNewlines)
         ZStack(alignment: .bottomLeading) {
-            if let image {
+            if let image = resolvedImage {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFill()
@@ -1180,8 +1188,19 @@ struct BookCoverArtwork: View {
         }
         .frame(width: width, height: height)
         .clipShape(shape)
+        .task(id: coverClip.map { "\($0.id.uuidString)-\($0.coverFilename ?? "")" } ?? "") {
+            guard image == nil, let coverClip else {
+                loadedImage = nil
+                return
+            }
+            if let cached = CoverArt.cachedImage(for: coverClip) {
+                loadedImage = cached
+                return
+            }
+            loadedImage = await CoverArt.loadImage(for: coverClip)
+        }
         .overlay {
-            if style == .monogram && image == nil {
+            if style == .monogram && resolvedImage == nil {
                 let p = Self.monogramPalettes[titleHash % Self.monogramPalettes.count]
                 shape.strokeBorder(p.hasBorder ? Color.black.opacity(0.10) : Color.clear, lineWidth: 0.75)
             } else {
@@ -1802,7 +1821,7 @@ struct ContinueCoverShelf: View {
                 .font(.caption2.weight(.bold)).tracking(1.3)
                 .foregroundStyle(Theme.textSecondary)
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .top, spacing: 14) {
+                LazyHStack(alignment: .top, spacing: 14) {
                     ForEach(clips.prefix(12)) { clip in
                         let frac = progress(for: clip)
                         Button { onOpen(clip) } label: {
@@ -1815,9 +1834,10 @@ struct ContinueCoverShelf: View {
                                     height: 152,
                                     cornerRadius: 8,
                                     progress: nil,
-                                    image: CoverArt.image(for: clip),
+                                    image: CoverArt.cachedImage(for: clip),
                                     author: clip.author,
-                                    coverStyle: .editorial
+                                    coverStyle: .editorial,
+                                    coverClip: clip
                                 )
                                 .shadow(
                                     color: .black.opacity(colorScheme == .dark ? 0.45 : 0.16),
