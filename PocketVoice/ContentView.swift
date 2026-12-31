@@ -6,6 +6,19 @@ import UserNotifications
 /// above a floating mini-player + tab bar; iPad gets a split view.
 /// The live reader is presented from here (hoisted in AppState) so
 /// minimising it keeps playback alive in the mini-player.
+/// Daily-goal bounds: stored value can be stale/corrupt (older build,
+/// restored defaults), so every read clamps to the stepper's range.
+enum DailyGoalLogic {
+    static func clamped(_ minutes: Int) -> Int { min(120, max(5, minutes)) }
+    static func stepped(_ minutes: Int, by delta: Int) -> Int {
+        clamped(clamped(minutes) + delta)
+    }
+    static func fraction(todayMinutes: Double, goalMinutes: Int) -> Double {
+        guard todayMinutes.isFinite, todayMinutes > 0 else { return 0 }
+        return min(1, todayMinutes / Double(clamped(goalMinutes)))
+    }
+}
+
 struct ContentView: View {
     @Environment(AppState.self) private var appState
     @AppStorage("hasSeenOnboarding") private var hasSeenOnboarding = false
@@ -16,7 +29,6 @@ struct ContentView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotionPhone
     @State private var isKeyboardVisible = false
-    @State private var lastNonSettingsTab: AppTab = .home
     @State private var visitedTabs: Set<AppTab> = [.home]
     @Namespace private var playbackZoom
 
@@ -36,28 +48,34 @@ struct ContentView: View {
             }
             .onChange(of: appState.selectedTab) { _, tab in
                 visitedTabs.insert(tab)
-                if tab != .about {
-                    lastNonSettingsTab = tab
-                }
             }
             .onChange(of: appState.pendingLibraryFilter) { _, filter in
                 if filter != nil {
                     visitedTabs.insert(.library)
                 }
             }
-            .sheet(isPresented: settingsPresentationBinding) { settingsSheetContent }
+            // Settings is a tab only. Legacy routes (Create gear, deep
+            // links) set `presentSettings`; convert that request into a
+            // tab selection so there is never a second live Settings
+            // instance racing the tab over iCloud/cache/preview state.
+            .onChange(of: appState.presentSettings) { _, _ in
+                consumePresentSettingsIfNeeded()
+            }
+            .onChange(of: hasSeenOnboarding) { _, seen in
+                if seen { consumePresentSettingsIfNeeded() }
+            }
             // One cover only: two fullScreenCover modifiers on the same
             // view conflict in SwiftUI presentation. Onboarding and the
             // reader are mutually exclusive, so they share one cover.
             .fullScreenCover(isPresented: coverPresentationBinding) { coverContent }
             .task {
+                // A settings request set before this view appeared
+                // never fires onChange; consume it here too.
+                consumePresentSettingsIfNeeded()
                 if appState.pendingLibraryFilter != nil {
                     visitedTabs.insert(.library)
                 }
                 visitedTabs.insert(appState.selectedTab)
-                if appState.selectedTab != .about {
-                    lastNonSettingsTab = appState.selectedTab
-                }
                 // Book-first: reopen the last document, paused in place.
                 if hasSeenOnboarding {
                     appState.resumeLastDocumentIfNeeded()
@@ -79,11 +97,13 @@ struct ContentView: View {
     // chain (the inline `Binding(get:set:)` closures plus cover content
     // in a single chain are a classic type-checker timeout / exit 65).
 
-    private var settingsPresentationBinding: Binding<Bool> {
-        Binding(
-            get: { appState.presentSettings },
-            set: { appState.presentSettings = $0 }
-        )
+    private func consumePresentSettingsIfNeeded() {
+        // Defer while onboarding covers the shell: switching tabs
+        // behind the cover would hijack the post-onboarding route.
+        guard appState.presentSettings, hasSeenOnboarding else { return }
+        appState.presentSettings = false
+        visitedTabs.insert(.about)
+        appState.selectedTab = .about
     }
 
     private var coverPresentationBinding: Binding<Bool> {
@@ -119,13 +139,6 @@ struct ContentView: View {
             get: { appState.selectedTab },
             set: { if let tab = $0 { appState.selectedTab = tab } }
         )
-    }
-
-    private var settingsSheetContent: some View {
-        AboutView(isSheet: true)
-            .environment(appState)
-            .presentationDragIndicator(.visible)
-            .presentationBackground(Theme.backgroundColor)
     }
 
     @ViewBuilder
@@ -165,11 +178,14 @@ struct ContentView: View {
     }
 
     private var tabPages: some View {
-        // Visited tabs stay alive (scroll/search state survives switching)
-        // but each page is equatable on `isActive` only, so a parent
-        // re-render (keyboard, mini-player progress, tab switch) does not
-        // re-evaluate every visited page's body. A page still re-renders
-        // when its own observed state changes, and always on activation.
+        // Lazy tabs: a tab is first built only when selected. The four
+        // main tabs then stay alive (scroll/search state survives) but
+        // are equatable on `isActive`, so parent re-renders do not
+        // re-evaluate inactive pages; each main tab cancels its own
+        // previews/searches on `selectedTab` change instead of relying
+        // on `onDisappear`, which keep-alive pages never receive.
+        // Clone and Stats are active-only: leaving destroys them, so
+        // recording/analysis cleanup and Stats caches cannot linger.
         ZStack {
             TabPage(isActive: appState.selectedTab == .home) { HomeView() }.equatable()
             if visitedTabs.contains(.library) || appState.selectedTab == .library {
@@ -178,11 +194,11 @@ struct ContentView: View {
             if visitedTabs.contains(.voices) || appState.selectedTab == .voices {
                 TabPage(isActive: appState.selectedTab == .voices) { VoicesView() }.equatable()
             }
-            if visitedTabs.contains(.clone) || appState.selectedTab == .clone {
-                TabPage(isActive: appState.selectedTab == .clone) { CloneView() }.equatable()
+            if appState.selectedTab == .clone {
+                CloneView()
             }
-            if visitedTabs.contains(.stats) || appState.selectedTab == .stats {
-                TabPage(isActive: appState.selectedTab == .stats) { StatsView() }.equatable()
+            if appState.selectedTab == .stats {
+                StatsView()
             }
             if visitedTabs.contains(.about) || appState.selectedTab == .about {
                 TabPage(isActive: appState.selectedTab == .about) { AboutView() }.equatable()
@@ -258,6 +274,16 @@ struct ContentView: View {
                 tabPages
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // Screenshot review 2026-12-31: floating chrome is an overlay,
+            // so scroll views ran underneath the mini-player/tab bar and
+            // rows (Voices Save, Settings Listening stats/Pacing) were
+            // half-hidden. Reserve the chrome height in the safe area;
+            // pages now scroll clear of it on every tab, light and dark.
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                Color.clear.frame(height: BottomChromeLayout.contentInset(
+                    hasActiveAudio: hasActiveAudio && !appState.presentLiveReader,
+                    keyboardVisible: isKeyboardVisible))
+            }
 
             if showsBottomChrome {
                 VStack(spacing: 10) {
@@ -274,7 +300,7 @@ struct ContentView: View {
                         } label: {
                             Image(systemName: "plus")
                                 .font(.system(size: 24, weight: .medium))
-                                .foregroundStyle(Color.white)
+                                .foregroundStyle(Theme.onAccent)
                                 .frame(width: 60, height: 60)
                                 .background(
                                     LinearGradient(
@@ -308,6 +334,17 @@ struct ContentView: View {
 
     private func openNowPlaying() {
         appState.openNowPlayingInReader()
+    }
+}
+
+/// Single bottom-chrome skeleton for phone tabs (screenshot review
+/// 2026-12-31). Tab bar + Add button ≈ 76pt incl. padding; mini-player
+/// adds ≈ 70pt. Content insets by exactly this so no row sits under
+/// floating chrome; keyboard hides chrome, so inset collapses.
+enum BottomChromeLayout {
+    static func contentInset(hasActiveAudio: Bool, keyboardVisible: Bool) -> CGFloat {
+        if keyboardVisible { return 0 }
+        return hasActiveAudio ? 156 : 86
     }
 }
 
@@ -474,14 +511,18 @@ struct NowPlayingBar: View {
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(Theme.textPrimary)
                                 .lineLimit(1)
+                                .layoutPriority(1)
                             Text("· \(speedLabel)")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(Theme.textSecondary)
                                 .lineLimit(1)
-                                .fixedSize()
                         }
+                        Text(subtitle)
+                            .font(.caption2)
+                            .foregroundStyle(Theme.textSecondary)
+                            .lineLimit(1)
                         if let progress {
-                            PaperProgressBar(fraction: max(0.02, progress), height: 2.5)
+                            PaperProgressBar(fraction: progress, height: 2.5)
                         }
                     }
                     Spacer(minLength: 4)
@@ -499,12 +540,22 @@ struct NowPlayingBar: View {
                     Image(systemName: "gobackward.15")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(Theme.textSecondary)
-                        .frame(width: 38, height: Theme.minTouchTarget)
+                        .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
                         .contentShape(Circle())
                 }
                 .buttonStyle(PressableButtonStyle())
                 .accessibilityLabel("Back 15 seconds")
             }
+
+            Button { stop() } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(Theme.textSecondary)
+                    .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(PressableButtonStyle())
+            .accessibilityLabel("Stop and close player")
 
             Button { toggle() } label: {
                 Image(systemName: isPlaying ? "pause.fill" : "play.fill")
@@ -523,13 +574,7 @@ struct NowPlayingBar: View {
         .frame(minHeight: 50)
         .floatingGlass(isCapsule: true)
         .padding(.horizontal, 10)
-        .gesture(
-            DragGesture(minimumDistance: 16)
-                .onEnded { value in
-                    if value.translation.height < -36 { onOpen() }
-                }
-        )
-        .accessibilityHint("Opens the reader. Drag up to expand.")
+        .accessibilityHint("Tap the title to open the reader.")
         .contextMenu {
             if source == .reader || source == .clip {
                 Button { skip(by: -15) } label: {
@@ -601,15 +646,9 @@ struct FloatingTabBar: View {
     }
 
     private func isSelected(_ tab: AppTab) -> Bool {
-        if appState.presentSettings {
-            return tab == .about
-        }
-        switch appState.selectedTab {
-        case .stats: return tab == .home
-        case .clone: return tab == .voices
-        case .about: return tab == .about
-        default: return appState.selectedTab == tab
-        }
+        // Stats/Clone are secondary routes: no tab claims to be selected
+        // (visually or to VoiceOver) while they are showing.
+        appState.selectedTab == tab
     }
 
     private var activeTabTint: Color {
@@ -621,7 +660,6 @@ struct FloatingTabBar: View {
             ForEach(items) { item in
                 let selected = isSelected(item.tab)
                 Button {
-                    appState.presentSettings = false
                     appState.selectedTab = item.tab
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 } label: {
@@ -660,40 +698,55 @@ struct HomeView: View {
     @AppStorage("dailyListeningGoalMinutes") private var dailyGoalMinutes = 30
     @AppStorage("homeSafariTipDismissed") private var safariTipDismissed = false
     @ScaledMetric(relativeTo: .largeTitle) private var greetingTitleSize: CGFloat = 36
+    @State private var showClearUpNextConfirm = false
 
-    private var greeting: String {
-        let hour = Calendar.current.component(.hour, from: Date())
+    /// Drop stale/duplicate reader-queue IDs so Up Next never renders
+    /// an empty card (or duplicate ForEach identities) for clips that
+    /// no longer exist.
+    private func pruneReaderQueue() {
+        var seen = Set<UUID>()
+        let pruned = appState.readerQueue.filter { id in
+            seen.insert(id).inserted
+                && appState.libraryStore.clip(withID: id) != nil
+        }
+        if pruned != appState.readerQueue {
+            appState.readerQueue = pruned
+        }
+    }
+
+    private func greeting(for date: Date) -> String {
+        let hour = Calendar.current.component(.hour, from: date)
         if hour < 12 { return "Good morning" }
         if hour < 18 { return "Good afternoon" }
         return "Good evening"
     }
 
-    private func recentClips(excluding continueShelf: [LibraryClip]) -> [LibraryClip] {
-        let continueIDs = Set(continueShelf.map(\.id))
-        let filtered = appState.libraryStore.clips.filter { !continueIDs.contains($0.id) }
-        return Array(filtered.prefix(8))
+    /// Home sections derived once per body pass from a single
+    /// recency-sorted clip list (newest first; the model has no
+    /// last-opened timestamp, so `createdAt` is the explicit order
+    /// instead of assuming store order is recency).
+    private struct HomeSections {
+        var continueClip: LibraryClip?
+        var shelfItems: [LibraryClip]
+        var shelfTitle: String
     }
 
-    private var continueClip: LibraryClip? {
-        CoverArt.homeContinueClip(from: appState.libraryStore.clips)
-    }
-
-    private var continueShelfClips: [LibraryClip] {
-        CoverArt.continueClips(from: appState.libraryStore.clips)
-    }
-
-    private var continueHeroCover: UIImage? {
-        if let clipID = appState.liveReaderClipID,
-           let clip = appState.libraryStore.clip(withID: clipID) {
-            return CoverArt.image(for: clip)
+    private func homeSections() -> HomeSections {
+        let sorted = appState.libraryStore.clips.sorted { $0.createdAt > $1.createdAt }
+        let shelf = CoverArt.continueClips(from: sorted)
+        let continueClip = shelf.first
+            ?? sorted.first(where: { !$0.isClipFinished })
+            ?? sorted.first
+        if shelf.count > 1 {
+            return HomeSections(continueClip: continueClip,
+                                shelfItems: Array(shelf.dropFirst()),
+                                shelfTitle: "ON YOUR SHELF")
         }
-        if let clip = appState.lastDocumentClip {
-            return CoverArt.image(for: clip)
-        }
-        if let clip = continueClip {
-            return CoverArt.image(for: clip)
-        }
-        return nil
+        let shelfIDs = Set(shelf.map(\.id))
+        let recent = Array(sorted.filter { !shelfIDs.contains($0.id) }.prefix(8))
+        return HomeSections(continueClip: continueClip,
+                            shelfItems: recent,
+                            shelfTitle: "RECENTLY ADDED")
     }
 
     private var streakDays: Int {
@@ -705,14 +758,7 @@ struct HomeView: View {
     }
 
     private var goalFraction: Double {
-        guard dailyGoalMinutes > 0 else { return 0 }
-        return min(1, todayMinutes / Double(dailyGoalMinutes))
-    }
-
-    private var hasContinueSource: Bool {
-        appState.hasLiveReaderSession
-            || appState.lastDocumentSummary != nil
-            || continueClip != nil
+        DailyGoalLogic.fraction(todayMinutes: todayMinutes, goalMinutes: dailyGoalMinutes)
     }
 
     private var showActiveModelStatus: Bool {
@@ -723,7 +769,14 @@ struct HomeView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        let sections = homeSections()
+        let hasContinueSource = appState.hasLiveReaderSession
+            || appState.lastDocumentSummary != nil
+            || sections.continueClip != nil
+        let hasActiveAudio = appState.hasLiveReaderSession
+            || appState.player.playingKey != nil
+            || appState.liveStream.isActive
+        return NavigationStack {
             ZStack {
                 AppBackground()
                 ScrollView {
@@ -736,21 +789,17 @@ struct HomeView: View {
                             homeOfflineQueueCard
                         }
                         if hasContinueSource {
-                            continueListeningHero
+                            continueListeningHero(continueClip: sections.continueClip)
                         } else if appState.libraryStore.clips.isEmpty {
                             emptyReadingRoomHero
                         }
                         if appState.pendingClipboardURLChangeCount != nil {
                             clipboardURLPill
                         }
-                        let shelfClips = continueShelfClips
-                        let shelfItems = shelfClips.count > 1
-                            ? Array(shelfClips.dropFirst())
-                            : recentClips(excluding: shelfClips)
-                        if !shelfItems.isEmpty {
+                        if !sections.shelfItems.isEmpty {
                             ContinueCoverShelf(
-                                title: shelfClips.count > 1 ? "ON YOUR SHELF" : "RECENTLY ADDED",
-                                clips: shelfItems,
+                                title: sections.shelfTitle,
+                                clips: sections.shelfItems,
                                 downloadClipID: appState.libraryStore.downloadProgress?.clipID,
                                 downloadPercent: appState.libraryStore.downloadProgress?.percent
                             ) { clip in
@@ -767,9 +816,14 @@ struct HomeView: View {
                     }
                     .padding(.horizontal, Theme.screenMargin)
                     .padding(.top, 10)
-                    .padding(.bottom, 140)
+                    // Clear the floating tab bar, plus the mini-player
+                    // when it is showing, instead of a fixed 140pt.
+                    .padding(.bottom, 24)
                 }
                 .scrollDismissesKeyboard(.interactively)
+            }
+            .task(id: appState.readerQueue) {
+                pruneReaderQueue()
             }
             .navigationTitle("Pocket Reader")
             .toolbar(.hidden, for: .navigationBar)
@@ -778,7 +832,8 @@ struct HomeView: View {
 
     private static let eyebrowDateFormatter: DateFormatter = {
         let df = DateFormatter()
-        df.dateFormat = "EEEE, d MMM"
+        df.locale = .current
+        df.setLocalizedDateFormatFromTemplate("EEEE d MMM")
         return df
     }()
 
@@ -863,7 +918,7 @@ struct HomeView: View {
                 .font(.caption.weight(.bold))
                 .foregroundStyle(Theme.accentText)
                 .padding(.horizontal, 11)
-                .frame(minHeight: 30)
+                .frame(minHeight: Theme.minTouchTarget)
                 .background(Theme.accentColor.opacity(0.14), in: Capsule())
                 .buttonStyle(PressableButtonStyle())
             }
@@ -886,19 +941,23 @@ struct HomeView: View {
                 narratorPill
                 AppearanceToggleButton()
             }
-            VStack(alignment: .leading, spacing: 2) {
-                Text(Self.eyebrowDateFormatter.string(from: Date()).uppercased())
-                    .font(.caption2.weight(.bold)).tracking(1.4)
-                    .foregroundStyle(Theme.accentText)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-                Text(greeting)
-                    .font(.system(size: greetingTitleSize, weight: .semibold, design: .serif))
-                    .foregroundStyle(Theme.textPrimary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .accessibilityAddTraits(.isHeader)
+            // Refreshes each minute so the date/greeting cannot go stale
+            // across midnight while the Home tab stays alive.
+            TimelineView(.periodic(from: .now, by: 60)) { context in
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(Self.eyebrowDateFormatter.string(from: context.date).uppercased())
+                        .font(.caption2.weight(.bold)).tracking(1.4)
+                        .foregroundStyle(Theme.accentText)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                    Text(greeting(for: context.date))
+                        .font(.system(size: greetingTitleSize, weight: .semibold, design: .serif))
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityAddTraits(.isHeader)
+                }
             }
         }
     }
@@ -915,7 +974,7 @@ struct HomeView: View {
                     .lineLimit(1)
             }
             .padding(.horizontal, 12)
-            .frame(minHeight: 34)
+            .frame(minHeight: Theme.minTouchTarget)
             .background(Theme.surfaceColor.opacity(0.90), in: Capsule())
             .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
             .contentShape(Capsule())
@@ -947,7 +1006,7 @@ struct HomeView: View {
                         Text("Add your first book or article")
                             .font(.subheadline.weight(.semibold))
                     }
-                    .foregroundStyle(Color.white)
+                    .foregroundStyle(Theme.onAccent)
                     .padding(.horizontal, 18)
                     .frame(minHeight: 44)
                     .background(Theme.accentColor, in: Capsule())
@@ -960,7 +1019,7 @@ struct HomeView: View {
     // MARK: - Continue Listening Hero
 
     @ViewBuilder
-    private var continueListeningHero: some View {
+    private func continueListeningHero(continueClip: LibraryClip?) -> some View {
         if appState.hasLiveReaderSession {
             let reader = appState.liveReader
             let title = appState.liveReaderTitle.isEmpty ? "Current Reading" : appState.liveReaderTitle
@@ -981,6 +1040,7 @@ struct HomeView: View {
                 subtitle: byline,
                 progress: reader.playedFraction,
                 isPlaying: reader.showsPauseAffordance,
+                coverClip: activeClip,
                 onTogglePlayback: {
                     appState.liveReader.togglePlayPause()
                 }
@@ -999,7 +1059,8 @@ struct HomeView: View {
                 title: clip?.displayTitle ?? last.title,
                 subtitle: byline,
                 progress: clip?.isBook == true ? clip?.bookProgressFraction : nil,
-                isPlaying: false
+                isPlaying: false,
+                coverClip: clip
             ) {
                 _ = appState.resumeLastDocumentIfNeeded(autoplay: true)
             }
@@ -1027,6 +1088,7 @@ struct HomeView: View {
                 subtitle: byline,
                 progress: progress,
                 isPlaying: isPlayingClip,
+                coverClip: clip,
                 onTogglePlayback: appState.player.playingKey == clip.id.uuidString ? {
                     if appState.player.isPlaying {
                         appState.player.pause()
@@ -1047,6 +1109,7 @@ struct HomeView: View {
         subtitle: String,
         progress: Double?,
         isPlaying: Bool,
+        coverClip: LibraryClip? = nil,
         onTogglePlayback: (() -> Void)? = nil,
         action: @escaping () -> Void
     ) -> some View {
@@ -1055,19 +1118,23 @@ struct HomeView: View {
                 .font(.system(.title3, design: .serif).weight(.semibold))
                 .foregroundStyle(Theme.textPrimary)
             Card(style: .hero, padding: 16) {
-                HStack(alignment: .center, spacing: 16) {
+                HStack(alignment: .top, spacing: 16) {
                     Button(action: action) {
                         BookCoverArtwork(
                             title: title,
                             badge: nil,
                             durationLabel: nil,
-                            width: 96,
-                            height: 136,
+                            width: 84,
+                            height: 119,
                             cornerRadius: 8,
                             progress: nil,
-                            image: continueHeroCover,
+                            // Cached image only; BookCoverArtwork decodes
+                            // off-main via coverClip when uncached. No
+                            // synchronous CoverArt.image(for:) in body.
+                            image: coverClip.flatMap { CoverArt.cachedImage(for: $0) },
                             author: author,
-                            coverStyle: .editorial
+                            coverStyle: .editorial,
+                            coverClip: coverClip
                         )
                         .shadow(color: .black.opacity(0.20), radius: 12, x: 0, y: 7)
                     }
@@ -1090,7 +1157,7 @@ struct HomeView: View {
                                     .font(.caption)
                                     .foregroundStyle(Theme.textSecondary)
                                     .lineLimit(1)
-                                PaperProgressBar(fraction: (progress ?? 0) > 0.01 ? max(0.04, progress ?? 0) : 0, height: 5)
+                                PaperProgressBar(fraction: progress ?? 0, height: 5)
                                     .padding(.top, 3)
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1103,7 +1170,7 @@ struct HomeView: View {
                             Button(action: onTogglePlayback ?? action) {
                                 Image(systemName: isPlaying ? "pause.fill" : "play.fill")
                                     .font(.system(size: 15, weight: .bold))
-                                    .foregroundStyle(Color.white)
+                                    .foregroundStyle(Theme.onAccent)
                                     .offset(x: isPlaying ? 0 : 1.5)
                                     .frame(width: 44, height: 44)
                                     .background(
@@ -1169,7 +1236,11 @@ struct HomeView: View {
     // MARK: - Up Next Queue
 
     private var upNextCard: some View {
-        let readerItems = appState.readerQueue.compactMap { appState.libraryStore.clip(withID: $0) }
+        var seenReaderIDs = Set<UUID>()
+        let readerItems = appState.readerQueue.compactMap { id -> LibraryClip? in
+            guard seenReaderIDs.insert(id).inserted else { return nil }
+            return appState.libraryStore.clip(withID: id)
+        }
         let displayedReader = Array(readerItems.prefix(3))
         let displayedPlayer = Array(appState.player.queue.prefix(3))
         let total = readerItems.count + appState.player.queue.count
@@ -1181,17 +1252,34 @@ struct HomeView: View {
                 Spacer()
                 if total > 0 {
                     Button("Clear") {
-                        appState.readerQueue = []
-                        appState.player.clearQueue()
+                        showClearUpNextConfirm = true
                     }
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Theme.textSecondary)
+                    .frame(minHeight: Theme.minTouchTarget)
+                    .confirmationDialog(
+                        "Clear Up Next?",
+                        isPresented: $showClearUpNextConfirm,
+                        titleVisibility: .visible
+                    ) {
+                        Button("Clear \(total) item\(total == 1 ? "" : "s")", role: .destructive) {
+                            appState.readerQueue = []
+                            appState.player.clearQueue()
+                        }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text("Playback of the current item continues.")
+                    }
                 }
             }
             ForEach(Array(displayedReader.enumerated()), id: \.element.id) { idx, clip in
                 Button {
+                    // Resolve fresh: a clip deleted since render must
+                    // not be opened, and its queue entry is pruned.
                     appState.readerQueue.removeAll { $0 == clip.id }
-                    appState.openLibraryClip(clip)
+                    if let fresh = appState.libraryStore.clip(withID: clip.id) {
+                        appState.openLibraryClip(fresh)
+                    }
                 } label: {
                     HStack(spacing: 12) {
                         Text(String(format: "%02d", idx + 1))
@@ -1348,13 +1436,15 @@ struct HomeView: View {
                 .frame(width: 26, height: 26)
                 .accessibilityHidden(true)
 
-                if streakDays > 0 || todayMinutes >= 1 {
+                if todayMinutes >= 1 {
                     Text("\(streakDays)-day streak · \(Int(todayMinutes.rounded())) / \(dailyGoalMinutes) min")
                         .font(.caption.weight(.semibold).monospacedDigit())
                         .foregroundStyle(Theme.textPrimary)
                         .lineLimit(1)
                 } else {
-                    Text("Start your \(dailyGoalMinutes) min daily goal")
+                    Text(streakDays > 0
+                         ? "\(streakDays)-day streak · Start today's \(dailyGoalMinutes) min goal"
+                         : "Start your \(dailyGoalMinutes) min daily goal")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(Theme.textSecondary)
                         .lineLimit(1)
@@ -1380,18 +1470,6 @@ struct HomeView: View {
 
     // MARK: - Helpers
 
-    private func continueClipSubtitle(_ clip: LibraryClip) -> String {
-        var parts = [clip.voiceName]
-        if let duration = clip.durationSeconds, duration > 0 {
-            let remaining = max(0, duration - clip.lastPosition)
-            parts.append((clip.isBook ? clip.isBookInProgress : clip.isClipInProgress)
-                ? "\(PocketFormatters.time(remaining)) left"
-                : PocketFormatters.time(duration))
-        } else if !clip.isDownloaded {
-            parts.append("Live page reader")
-        }
-        return parts.joined(separator: " · ")
-    }
 
     private func openClip(_ clip: LibraryClip) {
         appState.openLibraryClip(clip)
@@ -1421,20 +1499,23 @@ struct StatsView: View {
     }
 
     private var weekDays: [WeekDay] {
+        // Locale-aware week: first weekday and day names come from the
+        // user's calendar/locale, not a hardcoded Monday/English week.
         let calendar = Calendar.current
         let today = calendar.startOfDay(for: Date())
         let weekday = calendar.component(.weekday, from: today)
-        let mondayOffset = (weekday + 5) % 7
-        let monday = calendar.date(byAdding: .day, value: -mondayOffset, to: today) ?? today
-        let labels = ["M", "T", "W", "T", "F", "S", "S"]
-        let fullLabels = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+        let offsetFromWeekStart = (weekday - calendar.firstWeekday + 7) % 7
+        let weekStart = calendar.date(byAdding: .day, value: -offsetFromWeekStart, to: today) ?? today
+        let symbols = calendar.veryShortWeekdaySymbols
+        let fullSymbols = calendar.weekdaySymbols
         return (0..<7).map { offset in
-            let date = calendar.date(byAdding: .day, value: offset, to: monday) ?? monday
+            let date = calendar.date(byAdding: .day, value: offset, to: weekStart) ?? weekStart
+            let dayIndex = calendar.component(.weekday, from: date) - 1
             let key = AppState.dayKey(for: date)
             return WeekDay(
                 id: offset,
-                label: labels[offset],
-                fullLabel: fullLabels[offset],
+                label: symbols.indices.contains(dayIndex) ? symbols[dayIndex] : "",
+                fullLabel: fullSymbols.indices.contains(dayIndex) ? fullSymbols[dayIndex] : "",
                 listened: appState.listeningDays.contains(key),
                 isToday: calendar.isDate(date, inSameDayAs: today),
                 minutes: appState.listeningMinutes(onDayKey: key))
@@ -1444,23 +1525,38 @@ struct StatsView: View {
     private var clips: [LibraryClip] { appState.libraryStore.clips }
 
     /// Memo box (reference type in @State, so filling it during body
-    /// does not invalidate the view). Compares clip IDs and text directly
-    /// (O(1) per unchanged CoW String) so same-length edits never stay stale.
+    /// does not invalidate the view). Stores only a bounded fingerprint
+    /// per clip (id, character count, head/tail hash) — never the full
+    /// text of every clip — so the cache cannot retain the library.
     private final class WordCountCache {
-        var entries: [(id: UUID, text: String)] = []
+        var entries: [(id: UUID, count: Int, fingerprint: Int)] = []
         var hasValue = false
         var value: Int = 0
     }
     @State private var wordCountCache = WordCountCache()
 
+    private static func textFingerprint(_ text: String) -> Int {
+        var hasher = Hasher()
+        hasher.combine(text.count)
+        hasher.combine(String(text.prefix(128)))
+        hasher.combine(String(text.suffix(128)))
+        return hasher.finalize()
+    }
+
     private var totalWords: Int {
         let current = clips
+        let fingerprints = current.map {
+            (id: $0.id, count: $0.text.count, fingerprint: Self.textFingerprint($0.text))
+        }
         let same = wordCountCache.hasValue
-            && wordCountCache.entries.count == current.count
-            && zip(wordCountCache.entries, current).allSatisfy { $0.0.id == $0.1.id && $0.0.text == $0.1.text }
+            && wordCountCache.entries.count == fingerprints.count
+            && zip(wordCountCache.entries, fingerprints).allSatisfy {
+                $0.0.id == $0.1.id && $0.0.count == $0.1.count
+                    && $0.0.fingerprint == $0.1.fingerprint
+            }
         if same { return wordCountCache.value }
         let value = TextWordCounter.count(in: current.map(\.text))
-        wordCountCache.entries = current.map { ($0.id, $0.text) }
+        wordCountCache.entries = fingerprints
         wordCountCache.hasValue = true
         wordCountCache.value = value
         return value
@@ -1470,8 +1566,7 @@ struct StatsView: View {
         appState.listeningMinutes(onDayKey: AppState.dayKey())
     }
     private var goalFraction: Double {
-        guard dailyGoalMinutes > 0 else { return 0 }
-        return min(1, todayMinutes / Double(dailyGoalMinutes))
+        DailyGoalLogic.fraction(todayMinutes: todayMinutes, goalMinutes: dailyGoalMinutes)
     }
 
     var body: some View {
@@ -1494,7 +1589,7 @@ struct StatsView: View {
                                     .font(.subheadline.weight(.bold))
                                     .foregroundStyle(Theme.backgroundColor)
                                     .padding(.horizontal, 16)
-                                    .frame(minHeight: 36)
+                                    .frame(minHeight: Theme.minTouchTarget)
                                     .background(Theme.textPrimary, in: Capsule())
                                     .buttonStyle(PressableButtonStyle())
                                     .accessibilityLabel("Close Stats")
@@ -1571,7 +1666,7 @@ struct StatsView: View {
                     }
                     .padding(.horizontal, Theme.screenMargin)
                     .padding(.top, 8)
-                    .padding(.bottom, isSheet ? 28 : 140)
+                    .padding(.bottom, isSheet ? 28 : 96)
                 }
             }
             .navigationTitle("Stats")
@@ -1600,7 +1695,7 @@ struct StatsView: View {
                 }
                 .frame(width: 78, height: 78)
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel("\(streak) day streak")
+                .accessibilityLabel("\(streak) day streak. Ring fills at 14 days.")
 
                 VStack(alignment: .leading, spacing: 8) {
                     Text(streak >= 3 ? "Quiet consistency" : streak > 0 ? "Keep it going" : "Start today")
@@ -1608,6 +1703,9 @@ struct StatsView: View {
                         .foregroundStyle(Theme.textPrimary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
+                    Text("Ring fills at 14 days")
+                        .font(.caption2)
+                        .foregroundStyle(Theme.textSecondary)
                     HStack(spacing: 6) {
                         ForEach(days) { day in
                             Text(day.label)
@@ -1671,7 +1769,7 @@ struct StatsView: View {
                 Spacer(minLength: 4)
                 HStack(spacing: 8) {
                     Button {
-                        dailyGoalMinutes = max(5, dailyGoalMinutes - 5)
+                        dailyGoalMinutes = DailyGoalLogic.stepped(dailyGoalMinutes, by: -5)
                     } label: {
                         Image(systemName: "minus")
                             .font(.caption.weight(.bold))
@@ -1683,13 +1781,13 @@ struct StatsView: View {
                     .disabled(dailyGoalMinutes <= 5)
                     .accessibilityLabel("Decrease daily goal by 5 minutes")
 
-                    Text("\(dailyGoalMinutes)m")
+                    Text("\(DailyGoalLogic.clamped(dailyGoalMinutes))m")
                         .font(.caption.weight(.bold).monospacedDigit())
                         .foregroundStyle(Theme.textPrimary)
                         .frame(minWidth: 34)
 
                     Button {
-                        dailyGoalMinutes = min(120, dailyGoalMinutes + 5)
+                        dailyGoalMinutes = DailyGoalLogic.stepped(dailyGoalMinutes, by: 5)
                     } label: {
                         Image(systemName: "plus")
                             .font(.caption.weight(.bold))
@@ -1768,8 +1866,10 @@ struct OnboardingView: View {
     @State private var downloadStartProgress: Double = 0
     @State private var sampleState: SampleState = .idle
     @State private var sampleTask: Task<Void, Never>?
+    @State private var sampleGeneration = 0
     @State private var showSampleDownloadConfirm = false
     @State private var notificationsAsked = false
+    @State private var onboardingPreviewMessage: String?
     @State private var showAllOnboardingVoices = false
     @ScaledMetric(relativeTo: .largeTitle) private var titleSizeLarge: CGFloat = 36
     @ScaledMetric(relativeTo: .largeTitle) private var titleSize: CGFloat = 34
@@ -1831,7 +1931,7 @@ struct OnboardingView: View {
                     Label("Back", systemImage: "chevron.left")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(Theme.accentText)
-                        .frame(minHeight: 34)
+                        .frame(minHeight: Theme.minTouchTarget)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Previous onboarding page")
@@ -1857,7 +1957,7 @@ struct OnboardingView: View {
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(Theme.textPrimary)
                 .padding(.horizontal, 14)
-                .frame(minHeight: 36)
+                .frame(minHeight: Theme.minTouchTarget)
                 .background(Theme.surfaceColor, in: Capsule())
                 .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
                 .accessibilityLabel("Skip onboarding")
@@ -1948,6 +2048,12 @@ struct OnboardingView: View {
                 .padding(.top, 8)
 
                 narratorGrid
+                if let onboardingPreviewMessage {
+                    Text(onboardingPreviewMessage)
+                        .font(.caption)
+                        .foregroundStyle(Theme.textSecondary)
+                        .accessibilityLabel(onboardingPreviewMessage)
+                }
                 modelCard
                 Spacer(minLength: 12)
             }
@@ -2015,7 +2121,7 @@ struct OnboardingView: View {
                     }
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Theme.accentText)
-                    .frame(maxWidth: .infinity, minHeight: 32)
+                    .frame(maxWidth: .infinity, minHeight: Theme.minTouchTarget)
                 }
                 .buttonStyle(.plain)
             }
@@ -2089,6 +2195,7 @@ struct OnboardingView: View {
     }
 
     private func stopOnboardingSample() {
+        sampleGeneration += 1
         sampleTask?.cancel()
         sampleTask = nil
         sampleState = .idle
@@ -2106,7 +2213,8 @@ struct OnboardingView: View {
             return
         }
         if let bundledURL = PresetVoices.bundledPreviewURL(for: voice) {
-            sampleTask?.cancel()
+            sampleGeneration += 1
+        sampleTask?.cancel()
             sampleTask = nil
             sampleState = .idle
             appState.player.play(
@@ -2117,24 +2225,48 @@ struct OnboardingView: View {
             )
             return
         }
-        guard appState.engine.isReady else { return }
+        guard appState.engine.isReady else {
+            // No bundled preview for this voice and the model is not
+            // downloaded yet: say so and offer the download instead of
+            // a tap that silently does nothing.
+            onboardingPreviewMessage =
+                "\(voice.name) previews after the voice model downloads."
+            showSampleDownloadConfirm = true
+            return
+        }
+        onboardingPreviewMessage = nil
+        sampleGeneration += 1
         sampleTask?.cancel()
+        let generation = sampleGeneration
         sampleTask = Task { @MainActor in
-            defer { sampleTask = nil }
+            defer { if generation == sampleGeneration { sampleTask = nil } }
             do {
                 let data = try await appState.engine.synthesize(
                     text: "Hello. This is \(voice.name), reading with Pocket Reader.",
                     voice: voice
                 )
                 try Task.checkCancellation()
+                guard generation == sampleGeneration,
+                      appState.isSelected(voice) else { return }
                 let url = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("\(key).wav")
+                    .appendingPathComponent("\(key)-\(UUID().uuidString).wav")
                 try data.write(to: url, options: .atomic)
                 appState.player.play(url: url, key: key, title: "\(voice.name) preview", subtitle: voice.name)
-            } catch {
+            } catch is CancellationError {
                 return
+            } catch {
+                onboardingPreviewMessage =
+                    "Preview failed: \(TTSEngine.friendlyMessage(for: error))"
             }
         }
+    }
+
+    private var sampleDurationText: String {
+        if appState.player.playingKey == onboardingSampleKey,
+           appState.player.duration.isFinite, appState.player.duration > 0 {
+            return PocketFormatters.time(appState.player.duration)
+        }
+        return "Sample"
     }
 
     private var sampleCard: some View {
@@ -2186,7 +2318,7 @@ struct OnboardingView: View {
 
                     Spacer(minLength: 0)
 
-                    Text(sampleState == .failed ? "Retry" : "0:04")
+                    Text(sampleState == .failed ? "Retry" : sampleDurationText)
                         .font(.caption.weight(.semibold).monospacedDigit())
                         .foregroundStyle(sampleState == .failed ? Theme.danger : Theme.textSecondary)
                 }
@@ -2212,16 +2344,7 @@ struct OnboardingView: View {
                 }
                 Spacer(minLength: 0)
                 Button(notificationsAsked ? "Enabled" : "Notify me") {
-                    BackgroundGeneration.shared.requestNotificationPermission()
-                    Task {
-                        try? await Task.sleep(nanoseconds: 500_000_000)
-                        let settings = await UNUserNotificationCenter.current().notificationSettings()
-                        await MainActor.run {
-                            notificationsAsked = settings.authorizationStatus == .authorized
-                                || settings.authorizationStatus == .provisional
-                                || settings.authorizationStatus == .ephemeral
-                        }
-                    }
+                    requestNotifications()
                 }
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(notificationsAsked ? Theme.textSecondary : Theme.accentText)
@@ -2238,6 +2361,29 @@ struct OnboardingView: View {
         }
     }
 
+    /// Requests notification permission and reflects the *actual*
+    /// authorization status (polled until the user answers the system
+    /// prompt), never an optimistic "enabled".
+    private func requestNotifications() {
+        BackgroundGeneration.shared.requestNotificationPermission()
+        Task { @MainActor in
+            for _ in 0..<20 {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                let settings = await UNUserNotificationCenter.current().notificationSettings()
+                switch settings.authorizationStatus {
+                case .authorized, .provisional, .ephemeral:
+                    notificationsAsked = true
+                    return
+                case .denied:
+                    notificationsAsked = false
+                    return
+                default:
+                    continue
+                }
+            }
+        }
+    }
+
     private func playSample() {
         let key = onboardingSampleKey
         if sampleIsPlaying {
@@ -2250,7 +2396,8 @@ struct OnboardingView: View {
         }
         if !appState.engine.isReady {
             if let bundledURL = PresetVoices.bundledPreviewURL(for: appState.selectedVoice) {
-                sampleTask?.cancel()
+                sampleGeneration += 1
+        sampleTask?.cancel()
                 sampleTask = nil
                 sampleState = .idle
                 appState.player.play(
@@ -2268,12 +2415,14 @@ struct OnboardingView: View {
     }
 
     private func startSampleSynthesis() {
+        sampleGeneration += 1
         sampleTask?.cancel()
+        let generation = sampleGeneration
         sampleState = .preparing
         let voice = appState.selectedVoice
         let key = onboardingSampleKey
         sampleTask = Task { @MainActor in
-            defer { sampleTask = nil }
+            defer { if generation == sampleGeneration { sampleTask = nil } }
             await appState.engine.prepare()
             guard !Task.isCancelled else {
                 sampleState = .idle
@@ -2284,11 +2433,15 @@ struct OnboardingView: View {
                     text: "The mind that comes to rest grows still, like a quiet shore.",
                     voice: voice)
                 try Task.checkCancellation()
+                guard generation == sampleGeneration, appState.isSelected(voice) else {
+                    if generation == sampleGeneration { sampleState = .idle }
+                    return
+                }
                 let url = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("\(key).wav")
+                    .appendingPathComponent("\(key)-\(UUID().uuidString).wav")
                 try data.write(to: url, options: .atomic)
-                guard !Task.isCancelled else {
-                    sampleState = .idle
+                guard !Task.isCancelled, generation == sampleGeneration else {
+                    if generation == sampleGeneration { sampleState = .idle }
                     return
                 }
                 sampleState = .idle
@@ -2327,7 +2480,7 @@ struct OnboardingView: View {
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(Theme.textPrimary)
                     Spacer()
-                    Text("fp16 · ~767 MB")
+                    Text("\(appState.engine.precision.shortTitle) · ~\(appState.engine.precision.approximateMB) MB")
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(Theme.textSecondary)
                 }
@@ -2344,7 +2497,7 @@ struct OnboardingView: View {
                             .font(.caption.weight(.bold))
                             .foregroundStyle(Theme.accentText)
                             .padding(.horizontal, 12)
-                            .frame(minHeight: 34)
+                            .frame(minHeight: Theme.minTouchTarget)
                             .background(Theme.accentColor.opacity(0.14), in: Capsule())
                     }
                 case .preparing:
@@ -2371,8 +2524,7 @@ struct OnboardingView: View {
                     }
                     HStack {
                         Button {
-                            BackgroundGeneration.shared.requestNotificationPermission()
-                            notificationsAsked = true
+                            requestNotifications()
                         } label: {
                             Label(notificationsAsked ? "Will notify" : "Notify when complete",
                                   systemImage: notificationsAsked ? "checkmark" : "bell")
@@ -2441,7 +2593,7 @@ struct ModelStatusView: View {
                 .font(.caption.weight(.bold))
                 .foregroundStyle(Theme.accentText)
                 .padding(.horizontal, 12)
-                .frame(minHeight: 30)
+                .frame(minHeight: Theme.minTouchTarget)
                 .background(Theme.accentColor.opacity(0.14), in: Capsule())
                 .buttonStyle(PressableButtonStyle())
             }
@@ -2458,7 +2610,9 @@ struct ModelStatusView: View {
                     Text(appState.engine.downloadPhaseText.isEmpty
                          ? "Preparing model…" : appState.engine.downloadPhaseText)
                         .font(.caption.weight(.semibold)).foregroundStyle(Theme.textPrimary)
-                        .lineLimit(1)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .layoutPriority(1)
                     Spacer(minLength: 4)
                     if let progress = appState.engine.downloadProgress {
                         Text("\(Int((progress * 100).rounded()))%")
@@ -2489,7 +2643,7 @@ struct ModelStatusView: View {
                 Button("Cancel", role: .destructive) { appState.engine.cancelPrepare() }
                     .font(.caption.weight(.semibold))
                     .padding(.horizontal, 10)
-                    .frame(minHeight: 30)
+                    .frame(minHeight: Theme.minTouchTarget)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
@@ -2512,7 +2666,7 @@ struct ModelStatusView: View {
                         .font(.caption.weight(.bold))
                         .foregroundStyle(Theme.accentText)
                         .padding(.horizontal, 10)
-                        .frame(minHeight: 30)
+                        .frame(minHeight: Theme.minTouchTarget)
                         .background(Theme.accentColor.opacity(0.14), in: Capsule())
                 }
             }

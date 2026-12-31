@@ -927,7 +927,7 @@ struct LiveReaderView: View {
             AirPlayButton(accentColor: UIColor(airPlayActive ? Theme.accentColor : Theme.textSecondary))
                 .frame(width: 44, height: 21)
             Text("AirPlay")
-                .font(.caption2.weight(.medium))
+                .font(.caption.weight(.medium))
                 .foregroundStyle(airPlayActive ? Theme.accentText : Theme.textSecondary)
                 .lineLimit(1)
                 .accessibilityHidden(true)
@@ -944,7 +944,7 @@ struct LiveReaderView: View {
                     .font(.system(size: 15, weight: .regular))
                     .frame(height: 21)
                 Text(title)
-                    .font(.caption2.weight(.medium))
+                    .font(.caption.weight(.medium))
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
             } else {
@@ -953,7 +953,7 @@ struct LiveReaderView: View {
                     .foregroundStyle(tint)
                     .frame(height: 21)
                 Text(subtitle ?? "")
-                    .font(.caption2.weight(.medium))
+                    .font(.caption.weight(.medium))
                     .foregroundStyle(Theme.textSecondary)
                     .lineLimit(1)
             }
@@ -3225,8 +3225,8 @@ struct LiveReaderView: View {
                 let previewFraction = scrubPreviewIndex.flatMap { idx in
                     fractions.indices.contains(idx) ? fractions[idx] : nil
                 }
-                let thumbX = max(0, min(width - 12, width * (previewFraction ?? played) - 6))
-                let trackHeight: CGFloat = scrubPreviewIndex == nil ? 3 : 5
+                let thumbX = max(0, min(width - 16, width * (previewFraction ?? played) - 8))
+                let trackHeight: CGFloat = scrubPreviewIndex == nil ? 5 : 7
                 ZStack(alignment: .leading) {
                     Capsule().fill(Theme.hairline).frame(height: trackHeight)
                     Capsule().fill(accent.opacity(0.32))
@@ -3253,7 +3253,7 @@ struct LiveReaderView: View {
                     Circle()
                         .fill(accent)
                         .overlay(Circle().strokeBorder(Theme.elevatedColor, lineWidth: 2))
-                        .frame(width: 12, height: 12)
+                        .frame(width: 16, height: 16)
                         .offset(x: thumbX)
                 }
                 .frame(maxHeight: .infinity)
@@ -3298,7 +3298,7 @@ struct LiveReaderView: View {
                     .lineLimit(1).fixedSize()
             }
             .padding(.horizontal, 2)
-            .font(.caption2.monospacedDigit())
+            .font(.caption.monospacedDigit())
             .foregroundStyle(isSepia ? sepiaText.opacity(0.72) : Theme.textSecondary)
         }
         .accessibilityElement(children: .ignore)

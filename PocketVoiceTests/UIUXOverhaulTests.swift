@@ -614,6 +614,21 @@ final class ScreenshotSeedTests: XCTestCase {
             enabled: true, defaults: defaults, libraryRoot: tempRoot))
         XCTAssertEqual(try Data(contentsOf: clipsURL), before)
     }
+
+    // MARK: - Screenshot review 2026-12-31 layout skeleton
+
+    /// Floating chrome must reserve safe-area space on every phone tab:
+    /// with the mini-player showing, Voices/Settings rows were half
+    /// hidden under it; without audio the tab bar alone still needs
+    /// clearance; keyboard hides chrome so inset collapses to zero.
+    func testBottomChromeInsetReservesMiniPlayerAndTabBar() {
+        XCTAssertEqual(BottomChromeLayout.contentInset(hasActiveAudio: true, keyboardVisible: false), 156)
+        XCTAssertEqual(BottomChromeLayout.contentInset(hasActiveAudio: false, keyboardVisible: false), 86)
+        XCTAssertEqual(BottomChromeLayout.contentInset(hasActiveAudio: true, keyboardVisible: true), 0)
+        XCTAssertGreaterThan(
+            BottomChromeLayout.contentInset(hasActiveAudio: true, keyboardVisible: false),
+            BottomChromeLayout.contentInset(hasActiveAudio: false, keyboardVisible: false))
+    }
 }
 
 /// Area 6 P2-8/P1-3 config regressions: the shipped Info.plist contract.

@@ -85,6 +85,21 @@ final class PhraseStore {
         save()
     }
     func delete(_ phrase: SavedPhrase) { phrases.removeAll { $0.id == phrase.id }; save() }
+
+    /// Explicit recovery from corrupt saved data: the corrupt payload
+    /// stays under the backup key, current (default/edited) phrases
+    /// become the saved set, and saving works again.
+    func recoverFromCorruptData() {
+        guard loadFailed else { return }
+        loadFailed = false
+        errorMessage = nil
+        save()
+    }
+
+    var corruptBackupText: String? {
+        guard loadFailed, let data = defaults.data(forKey: backupKey) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
     private func save() {
         guard !loadFailed else {
             errorMessage = "Could not load saved phrases; existing data was preserved and changes were not saved."
@@ -105,13 +120,15 @@ struct PhraseBoardView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
-    @State private var store = PhraseStore()
+    /// Owned by VoicesView so segment switches do not destroy it.
+    var store: PhraseStore
     @State private var selectedCategory: String? = nil
     @State private var showAddSheet = false
     @State private var newText = ""
     @State private var newCategory = "Everyday"
     @State private var speakingID: UUID?
     @State private var speakTask: Task<Void, Never>?
+    @State private var speakGeneration = 0
     @State private var errorMessage: String?
     @State private var phraseToDelete: SavedPhrase?
 
@@ -152,7 +169,7 @@ struct PhraseBoardView: View {
                         .font(.caption.weight(.bold))
                         .foregroundStyle(Theme.backgroundColor)
                         .padding(.horizontal, 14)
-                        .frame(minHeight: 36)
+                        .frame(minHeight: Theme.minTouchTarget)
                         .background(Theme.textPrimary, in: Capsule())
                         .contentShape(Capsule())
                 }
@@ -196,6 +213,33 @@ struct PhraseBoardView: View {
 
             if let message = errorMessage ?? store.errorMessage {
                 ErrorBanner(message: message)
+            }
+            if store.loadFailed {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Saved phrases could not be loaded. The original data is backed up; start fresh to save phrases again.")
+                        .font(.caption)
+                        .foregroundStyle(Theme.textSecondary)
+                    HStack(spacing: 10) {
+                        Button("Keep backup & start fresh") {
+                            store.recoverFromCorruptData()
+                        }
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(Theme.accentText)
+                        .frame(minHeight: Theme.minTouchTarget)
+                        if let backup = store.corruptBackupText {
+                            ShareLink(item: backup) {
+                                Label("Export backup", systemImage: "square.and.arrow.up")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Theme.accentText)
+                                    .frame(minHeight: Theme.minTouchTarget)
+                            }
+                        }
+                    }
+                }
+                .padding(12)
+                .background(Theme.surfaceColor, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(Theme.hairline, lineWidth: 0.75))
             }
             if visiblePhrases.isEmpty {
                 EmptyStateView(
@@ -245,9 +289,28 @@ struct PhraseBoardView: View {
             Text(phraseToDelete?.text ?? "")
         }
         .onDisappear {
+            speakGeneration += 1
             speakTask?.cancel()
             speakTask = nil
+            // Stop phrase audio this board started; cancelling the
+            // synthesis task alone leaves shared-player audio playing.
+            if let speakingID,
+               appState.player.playingKey == "phrase-\(speakingID.uuidString)" {
+                appState.player.stop(persistPosition: false)
+            }
             speakingID = nil
+        }
+        .onChange(of: appState.selectedTab) { _, tab in
+            if tab != .voices {
+                speakGeneration += 1
+            speakTask?.cancel()
+                speakTask = nil
+                if let speakingID,
+                   appState.player.playingKey == "phrase-\(speakingID.uuidString)" {
+                    appState.player.stop(persistPosition: false)
+                }
+                speakingID = nil
+            }
         }
     }
 
@@ -305,6 +368,9 @@ struct PhraseBoardView: View {
                 Label("Delete phrase", systemImage: "trash")
             }
         }
+        .accessibilityAction(named: "Delete phrase") {
+            phraseToDelete = phrase
+        }
     }
 
     private func addPhraseSheet(accent: Color) -> some View {
@@ -354,6 +420,7 @@ struct PhraseBoardView: View {
     private func deletePhrase(_ phrase: SavedPhrase) {
         let key = "phrase-\(phrase.id.uuidString)"
         if speakingID == phrase.id {
+            speakGeneration += 1
             speakTask?.cancel()
             speakTask = nil
             speakingID = nil
@@ -365,6 +432,9 @@ struct PhraseBoardView: View {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("phrase-\(phrase.id.uuidString).wav")
         try? FileManager.default.removeItem(at: url)
         store.delete(phrase)
+        if store.phrases.contains(where: { $0.id == phrase.id }) {
+            errorMessage = "That phrase could not be deleted. Try again."
+        }
         if let selectedCategory, !store.categories.contains(selectedCategory) {
             self.selectedCategory = nil
         }
@@ -373,6 +443,7 @@ struct PhraseBoardView: View {
     private func speak(_ phrase: SavedPhrase) {
         let key = "phrase-\(phrase.id.uuidString)"
         if speakingID == phrase.id {
+            speakGeneration += 1
             speakTask?.cancel()
             speakTask = nil
             speakingID = nil
@@ -386,28 +457,32 @@ struct PhraseBoardView: View {
             }
             return
         }
-        speakTask?.cancel()
+        speakGeneration += 1
+            speakTask?.cancel()
         speakingID = phrase.id
         errorMessage = nil
         let targetID = phrase.id
         let voice = appState.selectedVoice
+        let generation = speakGeneration
         speakTask = Task {
             defer {
-                if speakingID == targetID {
+                if generation == speakGeneration, speakingID == targetID {
                     speakingID = nil
                 }
             }
             do {
                 let wav = try await appState.engine.synthesize(text: phrase.text, voice: voice)
                 try Task.checkCancellation()
-                guard speakingID == targetID else { return }
+                // Same-phrase restart reuses the ID; generation decides.
+                guard generation == speakGeneration, speakingID == targetID,
+                      store.phrases.contains(where: { $0.id == targetID }) else { return }
                 let url = FileManager.default.temporaryDirectory.appendingPathComponent("phrase-\(targetID.uuidString).wav")
                 try wav.write(to: url, options: .atomic)
                 appState.player.play(url: url, key: key, title: phrase.text, text: phrase.text)
             } catch is CancellationError {
                 return
             } catch {
-                if speakingID == targetID {
+                if generation == speakGeneration, speakingID == targetID {
                     errorMessage = error.localizedDescription
                 }
             }

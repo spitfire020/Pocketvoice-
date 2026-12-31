@@ -1975,4 +1975,150 @@ final class AuditImprovementsTests: XCTestCase {
         try disclosed.write(to: disclosedURL)
         XCTAssertTrue(TTSEngine.isValidCachedWAV(at: disclosedURL))
     }
+
+    // MARK: - Area 4 (Library/Voices/Settings/Home) contracts
+
+    func testLibraryMetadataSearchDoesNotScanBodyText() {
+        let clip = LibraryClip(
+            id: UUID(),
+            text: "The body mentions zebrafish repeatedly.",
+            voiceName: "Alba",
+            filename: "clip.wav",
+            createdAt: Date(),
+            title: "Morning Notes",
+            author: "A. Writer"
+        )
+        XCTAssertTrue(LibraryView.matchesMetadataSearch(clip, query: "morning"))
+        XCTAssertTrue(LibraryView.matchesMetadataSearch(clip, query: "writer"))
+        XCTAssertTrue(LibraryView.matchesMetadataSearch(clip, query: "alba"))
+        // Body-only terms are explicit article/chapter search, never
+        // the per-render metadata filter.
+        XCTAssertFalse(LibraryView.matchesMetadataSearch(clip, query: "zebrafish"))
+    }
+
+    func testVoicePickerArmedFreshnessWindow() {
+        let now = Date()
+        XCTAssertTrue(VoicePickerGrid.isArmedFresh(armedAt: now, now: now))
+        XCTAssertTrue(VoicePickerGrid.isArmedFresh(
+            armedAt: now.addingTimeInterval(-9), now: now))
+        XCTAssertFalse(VoicePickerGrid.isArmedFresh(
+            armedAt: now.addingTimeInterval(-10), now: now))
+        XCTAssertFalse(VoicePickerGrid.isArmedFresh(armedAt: nil, now: now))
+        // Clock moved backwards: a future arm must not stay fresh.
+        XCTAssertFalse(VoicePickerGrid.isArmedFresh(
+            armedAt: now.addingTimeInterval(60), now: now))
+    }
+
+    func testPreviewTuningFingerprintIsDeterministicAndAudible() {
+        let base = VoiceStudioTuning()
+        XCTAssertEqual(
+            VoicePickerGrid.tuningFingerprint(base),
+            VoicePickerGrid.tuningFingerprint(VoiceStudioTuning())
+        )
+        var faster = VoiceStudioTuning()
+        faster.pace = 1.2
+        XCTAssertNotEqual(
+            VoicePickerGrid.tuningFingerprint(base),
+            VoicePickerGrid.tuningFingerprint(faster)
+        )
+        XCTAssertNotEqual(
+            VoicePickerGrid.tuningFingerprint(base, extra: "recipe-a"),
+            VoicePickerGrid.tuningFingerprint(base, extra: "recipe-b")
+        )
+    }
+
+    @MainActor
+    func testPhraseStoreCorruptRecoveryKeepsBackupAndSaves() throws {
+        let suiteName = "PhraseRecovery-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let corrupt = Data("{not-json".utf8)
+        defaults.set(corrupt, forKey: "savedPhrases")
+        let store = PhraseStore(defaults: defaults, key: "savedPhrases")
+        XCTAssertTrue(store.loadFailed)
+        XCTAssertEqual(store.corruptBackupText, "{not-json")
+
+        store.recoverFromCorruptData()
+        XCTAssertFalse(store.loadFailed)
+        XCTAssertNil(store.errorMessage)
+        // Backup of the corrupt payload is preserved…
+        XCTAssertEqual(defaults.data(forKey: "savedPhrases.corruptBackup"), corrupt)
+        // …and saving works again.
+        store.add(text: "Recovered phrase", category: "Test")
+        let reloaded = PhraseStore(defaults: defaults, key: "savedPhrases")
+        XCTAssertFalse(reloaded.loadFailed)
+        XCTAssertTrue(reloaded.phrases.contains { $0.text == "Recovered phrase" })
+    }
+
+    // MARK: - Matrix verify: UI/library/voices/settings (2026-12-31)
+
+    func testLibraryActionVerificationDetectsSilentRollback() {
+        let id = UUID()
+        let collectionID = UUID()
+        var clip = LibraryClip(
+            id: id, text: "Body", voiceName: "Alba",
+            filename: "clip.wav", createdAt: Date(), title: "Old")
+        XCTAssertFalse(LibraryView.renameVerified(clips: [clip], id: id, title: "New"))
+        clip.title = "New"
+        XCTAssertTrue(LibraryView.renameVerified(clips: [clip], id: id, title: "New"))
+        XCTAssertFalse(LibraryView.deletionVerified(clips: [clip], id: id))
+        XCTAssertTrue(LibraryView.deletionVerified(clips: [], id: id))
+        XCTAssertFalse(LibraryView.collectionMoveVerified(
+            clips: [clip], id: id, collectionID: collectionID))
+        clip.collectionID = collectionID
+        XCTAssertTrue(LibraryView.collectionMoveVerified(
+            clips: [clip], id: id, collectionID: collectionID))
+        XCTAssertFalse(LibraryView.collectionMoveVerified(
+            clips: [], id: id, collectionID: nil))
+        let collection = LibraryCollection(id: collectionID, name: "Shelf")
+        XCTAssertFalse(LibraryView.collectionDeletionVerified(
+            collections: [collection], id: collectionID))
+        XCTAssertTrue(LibraryView.collectionDeletionVerified(
+            collections: [], id: collectionID))
+    }
+
+    func testAboutProtectedPathCheckKeepsPlayingPreview() {
+        let dir = URL(fileURLWithPath: "/tmp/Caches/VoicePreviews")
+        let playing = dir.appendingPathComponent("voice-preview-alba.wav")
+        let idle = dir.appendingPathComponent("voice-preview-other.wav")
+        XCTAssertTrue(AboutView.isProtected(
+            playing, protectedPaths: [playing.standardizedFileURL.path]))
+        XCTAssertFalse(AboutView.isProtected(
+            idle, protectedPaths: [playing.standardizedFileURL.path]))
+        // A protected file inside a directory protects the directory.
+        XCTAssertTrue(AboutView.isProtected(
+            dir, protectedPaths: [playing.standardizedFileURL.path]))
+        // Sibling with a shared prefix is not protected.
+        let sibling = URL(fileURLWithPath: "/tmp/Caches/VoicePreviews2/x.wav")
+        XCTAssertFalse(AboutView.isProtected(
+            sibling, protectedPaths: [dir.standardizedFileURL.path]))
+    }
+
+    func testAboutAtomicReplacePreservesDestinationOnFailure() throws {
+        let dir = try makeTempDir(prefix: "AtomicReplace")
+        let source = dir.appendingPathComponent("source.bin")
+        let dest = dir.appendingPathComponent("dest.bin")
+        try Data(repeating: 0x41, count: 16).write(to: source)
+        try Data(repeating: 0x42, count: 8).write(to: dest)
+        try AboutView.replaceFileAtomically(from: source, to: dest)
+        XCTAssertEqual(try Data(contentsOf: dest).count, 16)
+        // Missing source: previous backup survives untouched.
+        XCTAssertThrowsError(try AboutView.replaceFileAtomically(
+            from: dir.appendingPathComponent("missing.bin"), to: dest))
+        XCTAssertEqual(try Data(contentsOf: dest).count, 16)
+        // No temp litter.
+        let names = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+        XCTAssertFalse(names.contains { $0.hasPrefix(".pv-replace-") })
+    }
+
+    func testDailyGoalLogicClampsStaleStoredValues() {
+        XCTAssertEqual(DailyGoalLogic.clamped(0), 5)
+        XCTAssertEqual(DailyGoalLogic.clamped(-30), 5)
+        XCTAssertEqual(DailyGoalLogic.clamped(10_000), 120)
+        XCTAssertEqual(DailyGoalLogic.stepped(0, by: -5), 5)
+        XCTAssertEqual(DailyGoalLogic.stepped(119, by: 5), 120)
+        XCTAssertEqual(DailyGoalLogic.fraction(todayMinutes: 15, goalMinutes: 0), 1)
+        XCTAssertEqual(DailyGoalLogic.fraction(todayMinutes: .nan, goalMinutes: 30), 0)
+        XCTAssertEqual(DailyGoalLogic.fraction(todayMinutes: 15, goalMinutes: 30), 0.5)
+    }
 }
