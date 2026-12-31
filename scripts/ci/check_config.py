@@ -182,18 +182,21 @@ check("libraryPresentations<Content: View>(accent: Color," in library
       and "libraryPresentations(accent: accent," in library,
       "libraryPresentations takes accent as a parameter (body local)")
 
-# Group A regressions (CI 2026-12-31): M4B writer container/cleanup and
-# cached-WAV size. AVFileType.mp4 for the audio+chapter-text pair made
-# the writer fail and its cleanup throw the masking staging-removal
-# ENOENT; cancelWriting/removing staging unconditionally double-removes
+# Group A regressions (CI 2026-12-31 / 2027-01-01): M4B writer
+# container/cleanup and cached-WAV size. The audio-only M4A file type
+# completes but drops the chapterList (tref/chap) association, so
+# readback reports zero chapters (FigExport -12785); the earlier
+# MPEG-4 failures were the bare text format description
+# (TextDescBridge -12712), masked by staging-removal ENOENT.
+# cancelWriting/removing staging unconditionally double-removes
 # after failure or publish. NSURL-cached fileSize accepted truncated
 # cached WAVs rewritten in place at the same URL.
 audio_processing = read("PocketVoice/Services/AudioProcessing.swift")
-check('appendingPathComponent("staging.m4a")' in audio_processing
-      and "fileType: .m4a" in audio_processing
-      and 'appendingPathComponent("staging.mp4")' not in audio_processing
-      and "fileType: .mp4" not in audio_processing,
-      "M4B staging writer stays .m4a (not .mp4 audio+text)")
+check('appendingPathComponent("staging.mp4")' in audio_processing
+      and "fileType: .mp4" in audio_processing
+      and 'appendingPathComponent("staging.m4a")' not in audio_processing
+      and "fileType: .m4a" not in audio_processing,
+      "M4B staging writer is MPEG-4 (chapterList preserved, not audio-only)")
 check("if writer.status == .writing { writer.cancelWriting() }" in audio_processing,
       "M4B cleanup cancels only a live writer (no double-remove)")
 check("CMTextFormatDescriptionCreateFromBigEndianTextDescriptionData" in audio_processing
