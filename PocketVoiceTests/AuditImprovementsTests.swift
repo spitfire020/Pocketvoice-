@@ -1767,6 +1767,7 @@ final class AuditImprovementsTests: XCTestCase {
         }
     }
 
+    @MainActor
     func testTTSEngineValidatesCachedWAVHeaderAndPersistsPrecision() throws {
         let dir = try makeTempDir(prefix: "WAVCache")
         let validURL = dir.appendingPathComponent("valid.wav")
@@ -1862,7 +1863,7 @@ final class AuditImprovementsTests: XCTestCase {
             BookChapter(index: 0, title: "Intro *Raw*", characterCount: 10),
             BookChapter(index: 0, title: "Duplicate", characterCount: 10),
         ]
-        let md = ReaderExport.export(
+        let md = ReaderMarkdownExporter.export(
             title: "Test Book",
             chapters: dupChapters,
             bookmarks: [ReaderBookmark(sentenceIndex: 0, snippet: "Check #1 [link]", chapterIndex: 0, note: "_note_")],
@@ -1914,5 +1915,57 @@ final class AuditImprovementsTests: XCTestCase {
         XCTAssertNil(LibraryStore.containedFileURL(filename: "", under: dir))
         XCTAssertNil(LibraryStore.containedFileURL(filename: "../escape.wav", under: dir))
         XCTAssertNotNil(LibraryStore.containedFileURL(filename: "clip.wav", under: dir))
+    }
+
+    func testCheckpointAndManifestHardeningAndListInfoWAV() throws {
+        // Distinct raw identities that sanitize alike must not collide.
+        XCTAssertNotEqual(
+            GenerationStorage.sanitizedIdentity("a/b"),
+            GenerationStorage.sanitizedIdentity("a-b")
+        )
+        // Integer overflow guard on sampleCount.
+        let dir = try makeTempDir(prefix: "Hardening")
+        let dummyFile = dir.appendingPathComponent("0000.f32")
+        try Data(count: 16).write(to: dummyFile)
+        XCTAssertNil(GenerationAudioIO.readFloats(from: dummyFile, sampleCount: Int.max))
+
+        // Non-finite peak rejected on saveChunk.
+        let cpStore = GenerationCheckpointStore(root: dir)
+        XCTAssertThrowsError(try cpStore.saveChunk(
+            identity: "nan-peak", index: 0, samples: [0.1],
+            peak: .nan, voiceKey: "alba", textHash: "h", chunkTotal: 1
+        ))
+
+        // LiveReaderManifest settingsFingerprint gate & truncated WAV rejection.
+        let readerStore = LiveReaderDiskStore(root: dir.appendingPathComponent("reader", isDirectory: true))
+        _ = try readerStore.prepare(
+            identity: "fp", textHash: "hash", sentenceCount: 2,
+            settingsFingerprint: "voice-a"
+        )
+        let wav = VoiceAudioProcessor.encodeWAV(
+            samples: [Float](repeating: 0.05, count: 240), sampleRate: 24_000
+        )
+        _ = try readerStore.saveSentence(
+            identity: "fp", index: 0, wavData: wav,
+            sampleCount: 240, duration: 0.01, voiceKey: "alba"
+        )
+        XCTAssertNotNil(readerStore.loadValidManifest(
+            identity: "fp", textHash: "hash", sentenceCount: 2,
+            settingsFingerprint: "voice-a"
+        ))
+        XCTAssertNil(readerStore.loadValidManifest(
+            identity: "fp", textHash: "hash", sentenceCount: 2,
+            settingsFingerprint: "voice-b"
+        ))
+        XCTAssertThrowsError(try readerStore.saveSentence(
+            identity: "fp", index: 1, wavData: Data(count: 60),
+            sampleCount: 240, duration: 0.01, voiceKey: "alba"
+        ))
+
+        // Chunk-walking isValidCachedWAV accepts disclosed WAVs containing LIST/INFO chunks.
+        let disclosed = CloneSafety.addingDisclosure(to: wav, voiceName: "Alba")
+        let disclosedURL = dir.appendingPathComponent("disclosed.wav")
+        try disclosed.write(to: disclosedURL)
+        XCTAssertTrue(TTSEngine.isValidCachedWAV(at: disclosedURL))
     }
 }

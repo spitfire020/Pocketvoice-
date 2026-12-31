@@ -48,6 +48,7 @@ struct LiveReaderManifest: Codable, Equatable, Sendable {
     var textHash: String
     var sentenceCount: Int
     var sentences: [LiveReaderSentenceRecord]
+    var settingsFingerprint: String? = nil
 }
 
 enum GenerationStorage {
@@ -78,6 +79,12 @@ enum GenerationStorage {
             cleaned = "-" + cleaned.drop(while: { $0 == "." })
         }
         if cleaned.count > 120 {
+            let suffix = textHash(raw).prefix(16)
+            return "\(cleaned.prefix(103))-\(suffix)"
+        }
+        if cleaned != raw {
+            // Distinct identities that sanitise to the same string
+            // ("a/b" vs "a-b") must not share a checkpoint directory.
             let suffix = textHash(raw).prefix(16)
             return "\(cleaned.prefix(103))-\(suffix)"
         }
@@ -181,12 +188,19 @@ final class GenerationCheckpointStore: @unchecked Sendable {
         }
 
         let dir = directory(for: identity)
+        var seenIndices: Set<Int> = []
         manifest.chunks = manifest.chunks.filter { record in
+            let (expectedBytes, overflow) = Int64(record.sampleCount)
+                .multipliedReportingOverflow(by: Int64(MemoryLayout<Float>.size))
             guard record.index >= 0,
+                  record.index < chunkTotal,
                   record.sampleCount > 0,
+                  record.peak.isFinite,
+                  !overflow,
+                  seenIndices.insert(record.index).inserted,
                   let file = LibraryStore.containedFileURL(filename: record.filename, under: dir),
                   let size = fileSize(at: file),
-                  size == Int64(record.sampleCount * MemoryLayout<Float>.size)
+                  size == expectedBytes
             else { return false }
             return true
         }
@@ -223,7 +237,7 @@ final class GenerationCheckpointStore: @unchecked Sendable {
         textHash: String? = nil,
         chunkTotal: Int? = nil
     ) throws -> GenerationChunkRecord {
-        guard index >= 0, !samples.isEmpty else {
+        guard index >= 0, !samples.isEmpty, peak.isFinite else {
             throw CocoaError(.fileWriteInvalidFileName)
         }
         Self.manifestLock.lock()
@@ -359,11 +373,21 @@ final class LiveReaderDiskStore: @unchecked Sendable {
         directory(for: identity).appendingPathComponent("sentence-\(index).wav")
     }
 
-    func prepare(identity: String, textHash: String, sentenceCount: Int) throws -> LiveReaderManifest {
+    func prepare(
+        identity: String,
+        textHash: String,
+        sentenceCount: Int,
+        settingsFingerprint: String? = nil
+    ) throws -> LiveReaderManifest {
         Self.manifestLock.lock()
         defer { Self.manifestLock.unlock() }
         ensureRoot()
-        if let existing = loadValidManifest(identity: identity, textHash: textHash, sentenceCount: sentenceCount) {
+        if let existing = loadValidManifest(
+            identity: identity,
+            textHash: textHash,
+            sentenceCount: sentenceCount,
+            settingsFingerprint: settingsFingerprint
+        ) {
             return existing
         }
         remove(identity: identity)
@@ -374,13 +398,19 @@ final class LiveReaderDiskStore: @unchecked Sendable {
             identity: identity,
             textHash: textHash,
             sentenceCount: sentenceCount,
-            sentences: []
+            sentences: [],
+            settingsFingerprint: settingsFingerprint
         )
         try writeManifest(manifest)
         return manifest
     }
 
-    func loadValidManifest(identity: String, textHash: String, sentenceCount: Int) -> LiveReaderManifest? {
+    func loadValidManifest(
+        identity: String,
+        textHash: String,
+        sentenceCount: Int,
+        settingsFingerprint: String? = nil
+    ) -> LiveReaderManifest? {
         Self.manifestLock.lock()
         defer { Self.manifestLock.unlock() }
         ensureRoot()
@@ -392,14 +422,23 @@ final class LiveReaderDiskStore: @unchecked Sendable {
         if manifest.textHash != textHash || manifest.sentenceCount != sentenceCount {
             return nil
         }
+        if settingsFingerprint != nil || manifest.settingsFingerprint != nil {
+            guard manifest.settingsFingerprint == settingsFingerprint else { return nil }
+        }
         let dir = directory(for: identity)
+        var seenIndices: Set<Int> = []
         manifest.sentences = manifest.sentences.filter { record in
+            let (pcmBytes, overflow) = Int64(record.sampleCount).multipliedReportingOverflow(by: 2)
             guard record.index >= 0,
+                  record.index < sentenceCount,
                   record.sampleCount > 0,
+                  !overflow,
+                  record.duration.isFinite, record.duration > 0,
+                  seenIndices.insert(record.index).inserted,
                   let file = LibraryStore.containedFileURL(filename: record.filename, under: dir),
                   fileManager.fileExists(atPath: file.path),
                   let size = fileSize(at: file),
-                  size > 44
+                  size >= 44 + pcmBytes
             else { return false }
             return true
         }
@@ -414,7 +453,10 @@ final class LiveReaderDiskStore: @unchecked Sendable {
         duration: Double,
         voiceKey: String
     ) throws -> LiveReaderSentenceRecord {
-        guard index >= 0 else {
+        let (pcmBytes, overflow) = sampleCount.multipliedReportingOverflow(by: 2)
+        guard index >= 0, sampleCount > 0, !overflow,
+              duration.isFinite, duration > 0,
+              wavData.count >= 44 + pcmBytes else {
             throw CocoaError(.fileWriteInvalidFileName)
         }
         Self.manifestLock.lock()
@@ -456,10 +498,14 @@ final class LiveReaderDiskStore: @unchecked Sendable {
     }
 
     func remove(identity: String) {
+        Self.manifestLock.lock()
+        defer { Self.manifestLock.unlock() }
         try? fileManager.removeItem(at: directory(for: identity))
     }
 
     func removeAll(clipID: UUID) {
+        Self.manifestLock.lock()
+        defer { Self.manifestLock.unlock() }
         let prefix = clipID.uuidString
         guard let items = try? fileManager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return }
         for item in items where item.lastPathComponent == prefix || item.lastPathComponent.hasPrefix(prefix + "-ch") {
@@ -468,6 +514,8 @@ final class LiveReaderDiskStore: @unchecked Sendable {
     }
 
     func pruneOrphans(validClipIDs: Set<UUID>) {
+        Self.manifestLock.lock()
+        defer { Self.manifestLock.unlock() }
         prune(root: root, validClipIDs: validClipIDs)
         prune(root: GenerationStorage.checkpointsRoot, validClipIDs: validClipIDs)
         pruneAdHocCaches()
@@ -480,6 +528,8 @@ final class LiveReaderDiskStore: @unchecked Sendable {
         maxTotalBytes: Int64 = 250_000_000,
         excluding protectedPaths: [String] = []
     ) {
+        Self.manifestLock.lock()
+        defer { Self.manifestLock.unlock() }
         pruneAdHoc(root: root, maxAgeDays: maxAgeDays, maxTotalBytes: maxTotalBytes, excluding: protectedPaths)
         pruneAdHoc(root: GenerationStorage.checkpointsRoot, maxAgeDays: maxAgeDays, maxTotalBytes: maxTotalBytes, excluding: protectedPaths)
     }
@@ -580,9 +630,11 @@ enum GenerationAudioIO {
     }
 
     static func readFloats(from url: URL, sampleCount: Int) -> [Float]? {
-        guard sampleCount > 0,
+        let (expectedBytes, overflow) = sampleCount
+            .multipliedReportingOverflow(by: MemoryLayout<Float>.size)
+        guard sampleCount > 0, !overflow,
               let data = try? Data(contentsOf: url),
-              data.count == sampleCount * MemoryLayout<Float>.size
+              data.count == expectedBytes
         else { return nil }
         return data.withUnsafeBytes { raw in
             Array(raw.bindMemory(to: Float.self))

@@ -1845,6 +1845,7 @@ final class AppState {
 
     func resumeOfflineQueue() {
         queuePausedForBackground = false
+        consecutiveModelFailures = 0
         offlineQueue.resumeAll()
         scheduleBackgroundGenerationIfNeeded()
         startOfflineQueueIfNeeded()
@@ -1859,6 +1860,7 @@ final class AppState {
     func retryFailedOfflineJobs() {
         let retried = offlineQueue.retryFailed()
         if retried > 0 {
+            consecutiveModelFailures = 0
             scheduleBackgroundGenerationIfNeeded()
             startOfflineQueueIfNeeded()
         }

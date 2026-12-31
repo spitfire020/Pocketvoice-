@@ -943,7 +943,12 @@ enum DocumentImporter {
 
 private protocol EPUBReadable {
     var allEntryNames: [String] { get }
+    func entry(matching path: String) -> EPUBZipEntry?
     func readEntry(named name: String, maxOutputBytes: Int) throws -> Data
+}
+
+private extension EPUBReadable {
+    func entry(matching path: String) -> EPUBZipEntry? { nil }
 }
 
 private struct EPUBZipEntry {

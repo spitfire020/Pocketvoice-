@@ -144,6 +144,9 @@ final class TTSEngine {
     @ObservationIgnored private var pendingStreamCleanups: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private(set) var activeForegroundWaiters: Int = 0
     @ObservationIgnored private var activeBackgroundCancels: [UUID: () -> Void] = [:]
+    /// Set when a previous inference timed out or could not be confirmed terminated.
+    /// While poisoned, `prepare()` refuses to create a second manager (E5RT abort).
+    @ObservationIgnored private var inferencePoisoned = false
     @ObservationIgnored var onForegroundIdle: (() -> Void)?
     @ObservationIgnored private(set) var activeTempURLs: Set<URL> = []
     /// Unload the resident model after this long without synthesis.
@@ -410,6 +413,13 @@ final class TTSEngine {
     /// Safe to call repeatedly; concurrent calls await the same in-flight task.
     func prepare() async {
         if modelState == .ready { return }
+        if inferencePoisoned || !pendingStreamCleanups.isEmpty {
+            let drained = await awaitPendingStreamCleanup(maxWaitSeconds: 4.0)
+            guard drained else {
+                modelState = .failed("The previous generation is still finishing on-device. Wait a moment and retry, or restart Pocket Reader.")
+                return
+            }
+        }
         if let prepareTask {
             await prepareTask.value
             return
@@ -711,9 +721,11 @@ final class TTSEngine {
             }
             if !pendingStreamCleanups.isEmpty {
                 // Still stuck inside CoreML/E5RT — caller must not start another inference.
+                inferencePoisoned = true
                 return false
             }
         }
+        inferencePoisoned = false
         return true
     }
 
@@ -1972,6 +1984,9 @@ private extension TTSEngine {
                     let consumerTask = Task { @MainActor in
                         defer {
                             self.pendingStreamCleanups.removeValue(forKey: consumerID)
+                            if self.pendingStreamCleanups.isEmpty {
+                                self.inferencePoisoned = false
+                            }
                         }
                         do {
                             let value = try await operation()
@@ -1984,6 +1999,7 @@ private extension TTSEngine {
                     let watchdogTask = Task { @MainActor in
                         try? await Task.sleep(nanoseconds: UInt64(max(1.0, seconds) * 1_000_000_000))
                         guard !Task.isCancelled else { return }
+                        self.inferencePoisoned = true
                         stateBox.resolve(.failure(EngineError.timedOut(timeoutMessage)))
                     }
                     stateBox.start(consumer: consumerTask, watchdog: watchdogTask)

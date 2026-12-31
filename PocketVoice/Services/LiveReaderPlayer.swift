@@ -14,6 +14,27 @@ struct LiveReaderSettings: Equatable {
     var controls: VoiceControls
     var expressiveness: TTSEngine.Expressiveness
     var dialogue: Bool
+
+    /// Identity of everything that changes generated sentence audio.
+    /// Persisted reader cache is only restored when this matches.
+    func cacheFingerprint(engine: TTSEngine?) -> String {
+        func voiceKey(_ voice: VoiceProfile) -> String {
+            voice.presetID
+                ?? "\(voice.id.uuidString)|\(voice.referenceFilename ?? "")|\(voice.voiceDataFilename ?? "")"
+        }
+        let parts = [
+            voiceKey(voice),
+            voiceKey(secondVoice),
+            dialogue ? "dialogue" : "single",
+            "speed=\(controls.speed)",
+            "pitch=\(controls.pitchSemitones)",
+            "exp=\(expressiveness.rawValue)",
+            "lang=\(engine?.language.rawValue ?? "unknown")",
+            "precision=\(engine?.precision.rawValue ?? "unknown")",
+            "compat=\(engine?.useCompatibilityComputeUnits == true)",
+        ]
+        return GenerationStorage.textHash(parts.joined(separator: "|"))
+    }
 }
 
 /// Sentence-level live reader: generation queue + player in one.
@@ -452,7 +473,8 @@ final class LiveReaderPlayer {
             _ = try self.diskStore.prepare(
                 identity: identity,
                 textHash: textHash,
-                sentenceCount: sentences.count
+                sentenceCount: sentences.count,
+                settingsFingerprint: settings.cacheFingerprint(engine: engine)
             )
         } catch {
             errorMessage = "Could not open the reader audio cache: \(error.localizedDescription)"
@@ -474,13 +496,14 @@ final class LiveReaderPlayer {
         guard let manifest = diskStore.loadValidManifest(
             identity: identity,
             textHash: textHash,
-            sentenceCount: sentences.count
+            sentenceCount: sentences.count,
+            settingsFingerprint: settings?.cacheFingerprint(engine: engine)
         ) else { return }
-        let expectedVoiceKey = settings.map { GenerationStorage.voiceKey(for: $0.voice) }
-        let isDialogue = settings?.dialogue == true
         for record in manifest.sentences where sentences.indices.contains(record.index) {
-            if !isDialogue, let expectedVoiceKey, record.voiceKey != expectedVoiceKey {
-                continue
+            if let settings {
+                let expectedVoice = (settings.dialogue && record.index % 2 == 1)
+                    ? settings.secondVoice : settings.voice
+                guard record.voiceKey == GenerationStorage.voiceKey(for: expectedVoice) else { continue }
             }
             guard let file = LibraryStore.containedFileURL(filename: record.filename, under: diskStore.directory(for: identity)),
                   FileManager.default.fileExists(atPath: file.path) else { continue }
@@ -649,6 +672,11 @@ final class LiveReaderPlayer {
         let pausedDuration = pausedAt.map { Date().timeIntervalSince($0) } ?? 0
         pausedAt = nil
         wantsPlayback = true
+        if !isOfflinePlayback, sentences.indices.contains(currentIndex),
+           states[currentIndex] == .failed {
+            retryFailedSentence(at: currentIndex)
+            return
+        }
         if isOfflinePlayback {
             let currentPos = offlinePlayer?.currentTime ?? 0
             let rewind = SmartRewindPolicy.rewindSeconds(pausedDuration: pausedDuration, currentPosition: currentPos)
@@ -1166,25 +1194,29 @@ final class LiveReaderPlayer {
                     states[index] = .pending
                     return
                 }
-                guard let decoded = VoiceAudioProcessor.decodeWAV(wav) else {
-                    throw TTSEngine.EngineError.generationFailed("Could not decode generated audio.")
-                }
-                var processedSamples = decoded.samples
-                if decoded.sampleRate != Int(sampleRate), decoded.sampleRate > 0 {
-                    processedSamples = VoiceAudioProcessor.resample(
-                        processedSamples, factor: Double(decoded.sampleRate) / sampleRate
-                    )
-                }
-                if !settings.controls.isDefault {
-                    let speed = settings.controls.speed
-                    let pitch = settings.controls.pitchSemitones
-                    let input = processedSamples
-                    processedSamples = await Task.detached(priority: .userInitiated) {
-                        VoiceAudioProcessor.apply(
-                            VoiceControls(speed: speed, pitchSemitones: pitch),
-                            to: input, sampleRate: 24_000
+                let targetRate = Int(sampleRate)
+                let targetRateDouble = sampleRate
+                let applyControls = !settings.controls.isDefault
+                let speed = settings.controls.speed
+                let pitch = settings.controls.pitchSemitones
+                let processedOrNil: [Float]? = await Task.detached(priority: .userInitiated) {
+                    guard let decoded = VoiceAudioProcessor.decodeWAV(wav) else { return nil }
+                    var samples = decoded.samples
+                    if decoded.sampleRate != targetRate, decoded.sampleRate > 0 {
+                        samples = VoiceAudioProcessor.resample(
+                            samples, factor: Double(decoded.sampleRate) / targetRateDouble
                         )
-                    }.value
+                    }
+                    if applyControls {
+                        samples = VoiceAudioProcessor.apply(
+                            VoiceControls(speed: speed, pitchSemitones: pitch),
+                            to: samples, sampleRate: 24_000
+                        )
+                    }
+                    return samples
+                }.value
+                guard var processedSamples = processedOrNil else {
+                    throw TTSEngine.EngineError.generationFailed("Could not decode generated audio.")
                 }
                 if pauseSeconds > 0 {
                     processedSamples += [Float](repeating: 0, count: Int(pauseSeconds * sampleRate))

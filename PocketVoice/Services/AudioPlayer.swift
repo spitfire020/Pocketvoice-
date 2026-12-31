@@ -1088,7 +1088,9 @@ final class AudioPlayer: NSObject {
             MPMediaItemPropertyArtist: nowPlayingSubtitle ?? "Pocket Reader",
             MPMediaItemPropertyPlaybackDuration: duration,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
-            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(playbackRate) : 0,
+            // AVAudioPlayer fallback caps at 2.0x; report the applied rate.
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying
+                ? Double(engine != nil ? playbackRate : min(playbackRate, 2.0)) : 0,
         ]
         info[MPNowPlayingInfoPropertyMediaType] = MPNowPlayingInfoMediaType.audio.rawValue
         if let key = playingKey, let uuid = UUID(uuidString: key),
