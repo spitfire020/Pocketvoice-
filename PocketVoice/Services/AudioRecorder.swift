@@ -37,6 +37,8 @@ final class AudioRecorder {
     @ObservationIgnored private var startCancelled = false
     @ObservationIgnored private var startGeneration: UInt64 = 0
     @ObservationIgnored private var interruptionObserver: NSObjectProtocol?
+    @ObservationIgnored private var routeObserver: NSObjectProtocol?
+    @ObservationIgnored private var previousPreferredInput: AVAudioSessionPortDescription?
 
     /// Matches FluidAudio v0.18.8's `mimi_encoderv2` fixed 10 s input window.
     static let maxDuration: TimeInterval = 10
@@ -64,6 +66,24 @@ final class AudioRecorder {
                 }
             }
         }
+        // A headset connecting mid-record can switch capture to narrowband
+        // HFP (garbled clone). Fail the capture instead of silently
+        // recording through it.
+        routeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isRecording else { return }
+                let inputs = AVAudioSession.sharedInstance().currentRoute.inputs
+                if inputs.contains(where: { $0.portType == .bluetoothHFP }) {
+                    self.routeWarning = "Bluetooth headset mic took over recording — it records narrowband, garbled audio. Disconnect it and record with the iPhone microphone."
+                    self.errorMessage = self.routeWarning
+                    self.finishRecording()
+                }
+            }
+        }
     }
 
     deinit {
@@ -71,6 +91,9 @@ final class AudioRecorder {
         recorder?.stop()
         if let interruptionObserver {
             NotificationCenter.default.removeObserver(interruptionObserver)
+        }
+        if let routeObserver {
+            NotificationCenter.default.removeObserver(routeObserver)
         }
     }
 
@@ -111,6 +134,11 @@ final class AudioRecorder {
         onActiveURLChange?(url)
         do {
             let session = AVAudioSession.sharedInstance()
+            // Claim ownership before touching the shared session, so the
+            // HFP-block/failure paths release through the ownership
+            // coordinator instead of deactivating another owner's session.
+            AudioOwnership.shared.claim(.recorder)
+            previousPreferredInput = session.preferredInput
             // .default mode keeps system AGC / noise suppression / echo cancellation.
             // PR #89's .measurement mode disabled all three and produced quiet,
             // room-heavy, garbled reference samples on device. Deliberately omit
@@ -126,12 +154,12 @@ final class AudioRecorder {
                 routeWarning = "Bluetooth headset mic is active — it records narrowband, garbled audio. Disconnect it and record with the iPhone microphone."
                 onActiveURLChange?(nil)
                 try? FileManager.default.removeItem(at: url)
-                try? session.setActive(false, options: .notifyOthersOnDeactivation)
+                restorePreferredInput()
+                AudioOwnership.shared.release(.recorder, deactivateSession: true, clearNowPlaying: true)
                 errorMessage = routeWarning
                 return
             }
             routeWarning = nil
-            AudioOwnership.shared.claim(.recorder)
 
             let recorder = try AVAudioRecorder(url: url, settings: settings)
             recorder.isMeteringEnabled = true
@@ -142,13 +170,15 @@ final class AudioRecorder {
             guard !Task.isCancelled, !startCancelled, startGeneration == generation else {
                 onActiveURLChange?(nil)
                 try? FileManager.default.removeItem(at: url)
-                AudioOwnership.shared.release(.recorder, deactivateSession: true, clearNowPlaying: false)
+                restorePreferredInput()
+                AudioOwnership.shared.release(.recorder, deactivateSession: true, clearNowPlaying: true)
                 return
             }
             guard recorder.record(forDuration: Self.maxDuration) else {
                 onActiveURLChange?(nil)
                 try? FileManager.default.removeItem(at: url)
-                AudioOwnership.shared.release(.recorder, deactivateSession: true, clearNowPlaying: false)
+                restorePreferredInput()
+                AudioOwnership.shared.release(.recorder, deactivateSession: true, clearNowPlaying: true)
                 errorMessage = "Recording could not start. Please try again."
                 return
             }
@@ -185,7 +215,8 @@ final class AudioRecorder {
         } catch {
             onActiveURLChange?(nil)
             try? FileManager.default.removeItem(at: url)
-            AudioOwnership.shared.release(.recorder, deactivateSession: true, clearNowPlaying: false)
+            restorePreferredInput()
+            AudioOwnership.shared.release(.recorder, deactivateSession: true, clearNowPlaying: true)
             errorMessage = "Recording failed: \(error.localizedDescription)"
         }
     }
@@ -204,6 +235,11 @@ final class AudioRecorder {
         return (url, duration)
     }
 
+    private func restorePreferredInput() {
+        try? AVAudioSession.sharedInstance().setPreferredInput(previousPreferredInput)
+        previousPreferredInput = nil
+    }
+
     private func finishRecording() {
         recorder?.stop()
         recorder = nil
@@ -212,7 +248,8 @@ final class AudioRecorder {
         level = 0
         isRecording = false
         onActiveURLChange?(nil)
-        AudioOwnership.shared.release(.recorder, deactivateSession: true, clearNowPlaying: false)
+        restorePreferredInput()
+        AudioOwnership.shared.release(.recorder, deactivateSession: true, clearNowPlaying: true)
     }
 
     func reset() {

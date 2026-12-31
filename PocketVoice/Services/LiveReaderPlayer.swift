@@ -20,9 +20,25 @@ struct LiveReaderSettings: Equatable {
     @MainActor
     func cacheFingerprint(engine: TTSEngine?) -> String {
         func voiceKey(_ voice: VoiceProfile) -> String {
-            voice.presetID
-                ?? "\(voice.id.uuidString)|\(voice.referenceFilename ?? "")|\(voice.voiceDataFilename ?? "")|\(voice.designedRecipe?.cacheKey ?? "")"
+            if let presetID = voice.presetID, !voice.isCloned {
+                return presetID
+            }
+            func fileTag(_ name: String?) -> String {
+                guard let name, !name.isEmpty else { return "" }
+                let url = AppDirectories.voices.appendingPathComponent(name)
+                let vals = try? url.resourceValues(
+                    forKeys: [.fileSizeKey, .contentModificationDateKey])
+                return "\(name):\(vals?.fileSize ?? 0):\(Int(vals?.contentModificationDate?.timeIntervalSince1970 ?? 0))"
+            }
+            return "\(voice.id.uuidString)|\(fileTag(voice.referenceFilename))|\(fileTag(voice.voiceDataFilename))|\(voice.designedRecipe?.cacheKey ?? "")|\(TTSEngine.cloneCacheVersion)"
         }
+        let prosody = ReaderProsodySettings.preferred
+        let pronunciationTag: String = {
+            let url = AppDirectories.documents.appendingPathComponent("pronunciations.json")
+            let vals = try? url.resourceValues(
+                forKeys: [.fileSizeKey, .contentModificationDateKey])
+            return "\(vals?.fileSize ?? 0):\(Int(vals?.contentModificationDate?.timeIntervalSince1970 ?? 0))"
+        }()
         let parts = [
             voiceKey(voice),
             voiceKey(secondVoice),
@@ -33,6 +49,9 @@ struct LiveReaderSettings: Equatable {
             "lang=\(engine?.language.rawValue ?? "unknown")",
             "precision=\(engine?.precision.rawValue ?? "unknown")",
             "compat=\(engine?.useCompatibilityComputeUnits == true)",
+            "prosody=\(prosody.sentenceGapSeconds)/\(prosody.paragraphGapSeconds)",
+            "pron=\(pronunciationTag)",
+            "model=\(TTSEngine.modelVersionTag)",
         ]
         return GenerationStorage.textHash(parts.joined(separator: "|"))
     }
@@ -282,6 +301,8 @@ final class LiveReaderPlayer {
     @ObservationIgnored private var generatingIndex: Int?
     @ObservationIgnored private var priorityIndex: Int?
     @ObservationIgnored private var sessionToken = 0
+    @ObservationIgnored private var clonedVoiceNameUsed: String?
+    @ObservationIgnored private var autoRetriedSentences: Set<Int> = []
     @ObservationIgnored private var isGenerationPausedForBackground = false
 
     @ObservationIgnored private let sampleRate: Double = 24_000
@@ -460,6 +481,9 @@ final class LiveReaderPlayer {
         }
         settingsVersion = 0
         didAnnounceAllGenerated = false
+        clonedVoiceNameUsed = nil
+        autoRetriedSentences = []
+        isGenerationPausedForBackground = false
         let spans = SentenceTiming.spans(for: text)
         sentences = spans.map {
             Sentence(id: $0.id, text: $0.text, paragraphIndex: $0.paragraphIndex, blockKind: $0.blockKind,
@@ -485,6 +509,12 @@ final class LiveReaderPlayer {
         currentIndex = 0
         positionInSentence = 0
         isFinished = false
+        guard !sentences.isEmpty else {
+            wantsPlayback = false
+            isBuffering = false
+            errorMessage = "There is no readable text to play."
+            return
+        }
         wantsPlayback = true
         ensureAudioEngine()
         kickGeneration()
@@ -501,10 +531,10 @@ final class LiveReaderPlayer {
             settingsFingerprint: settings?.cacheFingerprint(engine: engine)
         ) else { return }
         for record in manifest.sentences where sentences.indices.contains(record.index) {
-            if let settings {
-                let expectedVoice = (settings.dialogue && record.index % 2 == 1)
-                    ? settings.secondVoice : settings.voice
-                guard record.voiceKey == GenerationStorage.voiceKey(for: expectedVoice) else { continue }
+            if let settings,
+               record.voiceKey == GenerationStorage.voiceKey(for: settings.voice),
+               settings.voice.isCloned {
+                clonedVoiceNameUsed = settings.voice.name
             }
             guard let file = LibraryStore.containedFileURL(filename: record.filename, under: diskStore.directory(for: identity)),
                   FileManager.default.fileExists(atPath: file.path) else { continue }
@@ -608,6 +638,9 @@ final class LiveReaderPlayer {
         didAnnounceAllGenerated = false
         sentenceVersions.removeAll()
         sentenceGenerationTokens.removeAll()
+        isGenerationPausedForBackground = false
+        clonedVoiceNameUsed = nil
+        autoRetriedSentences = []
         clearSleepTimer(restoreVolume: false)
         // A stopped reader has no session: the mini-player hides and the
         // next open starts fresh. (Minimising never calls stop().)
@@ -753,7 +786,10 @@ final class LiveReaderPlayer {
         updateNowPlaying()
     }
 
-    func next() { seek(toSentence: min(sentences.count - 1, currentIndex + 1)) }
+    func next() {
+        guard currentIndex + 1 < sentences.count else { return }
+        seek(toSentence: currentIndex + 1)
+    }
     func previous() { seek(toSentence: max(0, currentIndex - 1)) }
 
     /// Jump (search match, bookmark, chapter) without changing whether
@@ -787,9 +823,14 @@ final class LiveReaderPlayer {
         sleepTimerEndsAt = ends
         let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, self.sleepTimerEndsAt == ends else { return }
+                guard let self, let ends = self.sleepTimerEndsAt else { return }
                 self.updateSleepFade()
                 if Date() >= ends {
+                    guard self.isPlaying else {
+                        // Sleep timer must not expire while paused.
+                        self.sleepTimerEndsAt = Date().addingTimeInterval(0.5)
+                        return
+                    }
                     self.pause()
                     self.clearSleepTimer(restoreVolume: true)
                 }
@@ -970,6 +1011,12 @@ final class LiveReaderPlayer {
         let voiceOnlyChange = Self.isVoiceOnlyChange(from: current, to: newSettings)
         settings = newSettings
         settingsVersion += 1
+        if let identity = persistenceIdentity {
+            diskStore.updateSettingsFingerprint(
+                identity: identity,
+                fingerprint: newSettings.cacheFingerprint(engine: engine)
+            )
+        }
         if voiceOnlyChange {
             // Keep every finished sentence on disk. Remaining / in-flight
             // unplayed sentences pick up the new voice.
@@ -1091,8 +1138,11 @@ final class LiveReaderPlayer {
 
     /// Cancels in-flight lookahead synthesis and marks it to resume on foreground.
     func pauseGenerationForBackground() {
-        guard !isOfflinePlayback, generationTask != nil else { return }
+        guard !isOfflinePlayback else { return }
+        // Set the flag even with no task running, so seek/settings/
+        // retry cannot restart lookahead synthesis in the background.
         isGenerationPausedForBackground = true
+        guard generationTask != nil else { return }
         generationID += 1
         generationTask?.cancel()
         generationTask = nil
@@ -1120,7 +1170,8 @@ final class LiveReaderPlayer {
     }
 
     private func kickGeneration() {
-        guard !isOfflinePlayback, generationTask == nil, settings != nil, engine != nil else { return }
+        guard !isOfflinePlayback, !isGenerationPausedForBackground,
+              generationTask == nil, settings != nil, engine != nil else { return }
         let token = sessionToken
         generationID += 1
         let id = generationID
@@ -1155,6 +1206,9 @@ final class LiveReaderPlayer {
         let tokenAtStart = sentenceGenerationTokens[index, default: 0]
         let sentence = sentences[index]
         let voice = (settings.dialogue && index % 2 == 1) ? settings.secondVoice : settings.voice
+        if voice.isCloned {
+            clonedVoiceNameUsed = voice.name
+        }
         let (spokenText, pauseSeconds) = Self.stripMarkup(sentence.text)
         do {
             let sentenceSamples: [Float]
@@ -1246,6 +1300,9 @@ final class LiveReaderPlayer {
             let sampleCount = sentenceSamples.count
             let rate = Int(sampleRate)
             let store = diskStore
+            let expectedTextHash = GenerationStorage.textHash(sessionText)
+            let expectedSentenceCount = sentences.count
+            let expectedFingerprint = (self.settings ?? settings).cacheFingerprint(engine: engine)
             let record = try await Task.detached(priority: .userInitiated) {
                 let wav = VoiceAudioProcessor.encodeWAV(samples: sentenceSamples, sampleRate: rate)
                 return try store.saveSentence(
@@ -1254,7 +1311,10 @@ final class LiveReaderPlayer {
                     wavData: wav,
                     sampleCount: sampleCount,
                     duration: duration,
-                    voiceKey: voiceKey
+                    voiceKey: voiceKey,
+                    expectedTextHash: expectedTextHash,
+                    expectedSentenceCount: expectedSentenceCount,
+                    expectedFingerprint: expectedFingerprint
                 )
             }.value
             try Task.checkCancellation()
@@ -1299,7 +1359,9 @@ final class LiveReaderPlayer {
                     .flatMap { Double(result[$0]) } ?? 1
                 let unit = Range(match.range(at: 2), in: result)
                     .map { result[$0].lowercased() } ?? "s"
-                pause += min(10, max(0, unit == "ms" ? value / 1000 : value))
+                // Per-sentence total cap: unlimited tags summed into a
+                // silence allocation was a jetsam vector.
+                pause = min(30, pause + min(10, max(0, unit == "ms" ? value / 1000 : value)))
             }
             result = regex.stringByReplacingMatches(
                 in: result, range: range, withTemplate: " "
@@ -1329,6 +1391,9 @@ final class LiveReaderPlayer {
             totalSamples += count
         }
         let rate = Int(sampleRate)
+        let disclosureVoiceName = clonedVoiceNameUsed
+            ?? settings.flatMap { $0.voice.isCloned ? $0.voice.name : nil }
+            ?? settings.flatMap { $0.secondVoice.isCloned ? $0.secondVoice.name : nil }
         return await Task.detached(priority: .userInitiated) {
             let destination = FileManager.default.temporaryDirectory
                 .appendingPathComponent("LiveReaderSave-\(UUID().uuidString).wav")
@@ -1346,7 +1411,7 @@ final class LiveReaderPlayer {
                 for entry in entries {
                     let reader = try FileHandle(forReadingFrom: entry.file)
                     defer { try? reader.close() }
-                    try reader.seek(toOffset: 44)
+                    try reader.seek(toOffset: UInt64(Self.dataChunkOffset(of: entry.file) ?? 44))
                     var remaining = entry.sampleCount * 2
                     while remaining > 0 {
                         guard let chunk = try reader.read(
@@ -1358,6 +1423,12 @@ final class LiveReaderPlayer {
                     }
                 }
                 try writer.close()
+                // Disclose if *any* sentence used a cloned voice, not
+                // only when the final/current voice is cloned.
+                if let disclosureVoiceName {
+                    CloneSafety.addingDisclosure(
+                        toFileAt: destination, voiceName: disclosureVoiceName)
+                }
                 return destination
             } catch {
                 try? writer.close()
@@ -1365,6 +1436,31 @@ final class LiveReaderPlayer {
                 return nil
             }
         }.value
+    }
+
+    /// Byte offset of the WAV `data` chunk payload (disclosed WAVs carry
+    /// a LIST/INFO chunk before it, so 44 is not always correct).
+    private nonisolated static func dataChunkOffset(of url: URL) -> Int? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        guard let header = try? handle.read(upToCount: 65_536), header.count >= 12 else {
+            return nil
+        }
+        var offset = 12
+        while offset + 8 <= header.count {
+            let id = String(decoding: header[offset..<offset + 4], as: UTF8.self)
+            let size = Int(header[offset + 4])
+                | (Int(header[offset + 5]) << 8)
+                | (Int(header[offset + 6]) << 16)
+                | (Int(header[offset + 7]) << 24)
+            if id == "data" {
+                return offset + 8
+            }
+            let next = offset + 8 + size + (size % 2)
+            guard next > offset else { return nil }
+            offset = next
+        }
+        return nil
     }
 
     private nonisolated static func wavHeader(sampleCount: Int, sampleRate: Int) -> Data? {
@@ -1548,8 +1644,18 @@ final class LiveReaderPlayer {
         // don't re-prioritise it or sit in buffering (errorMessage
         // already explains; the user can seek past it).
         if states[currentIndex] == .failed {
-            isBuffering = false
-            isPlaying = false
+            if autoRetriedSentences.insert(currentIndex).inserted {
+                retryFailedSentence(at: currentIndex)
+            } else if currentIndex + 1 < sentences.count {
+                // Advancing into a failed sentence must not stall
+                // forever: one auto-retry, then skip it.
+                seek(toSentence: currentIndex + 1, autoplay: wantsPlayback)
+            } else {
+                isBuffering = false
+                isPlaying = false
+                isFinished = true
+                wantsPlayback = false
+            }
             return
         }
         // Load only the current sentence from the disk cache.
@@ -1913,6 +2019,10 @@ final class LiveReaderPlayer {
                 cursor += (Double(c) / sum) * total
             }
         }
+        // Binary search assumes monotonic starts; enforce it.
+        for i in starts.indices where i > 0 {
+            starts[i] = max(starts[i], starts[i - 1])
+        }
         offlineSentenceStarts = starts
         var newStates: [Int: SentenceState] = [:]
         for i in sentences.indices {
@@ -1958,6 +2068,11 @@ final class LiveReaderPlayer {
     private func syncOfflinePosition() {
         guard isOfflinePlayback, let player = offlinePlayer else { return }
         applyOfflineTime(player.currentTime)
+        if let stopAt = sleepStopAtSentence, isPlaying, currentIndex >= stopAt {
+            sleepStopAtSentence = nil
+            pause()
+            return
+        }
         flushListeningClock(keepRunning: isPlaying)
         if !player.isPlaying, wantsPlayback, player.currentTime >= player.duration - 0.08 {
             isPlaying = false
@@ -1997,6 +2112,8 @@ final class LiveReaderPlayer {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .spokenAudio)
             try session.setActive(true)
+            // Offline playback owns the session/Now Playing too.
+            AudioOwnership.shared.claim(.liveReader)
             return true
         } catch {
             errorMessage = "Audio playback could not start: \(error.localizedDescription)"

@@ -159,7 +159,8 @@ enum WAVStitcher {
             offset = nextOffset
         }
         guard sawFmt, (audioFormat == 1 || audioFormat == 3),
-              channels > 0, sampleRate > 0, bitsPerSample > 0, let dataOffset else { return nil }
+              (1...8).contains(channels), (8_000...192_000).contains(sampleRate),
+              bitsPerSample == 16 || bitsPerSample == 32, let dataOffset else { return nil }
         let bytesPerSample = Int(channels) * Int(bitsPerSample) / 8
         let byteRate = Double(sampleRate) * Double(bytesPerSample)
         guard byteRate > 0 else { return nil }
@@ -178,6 +179,8 @@ enum WAVStitcher {
     }
 
     static func stitch(_ wavFiles: [Data]) -> Data? {
+        // Bounded total: stitching must not allocate unbounded RAM.
+        guard wavFiles.reduce(0, { $0 + $1.count }) <= 200_000_000 else { return nil }
         guard wavFiles.count > 1 else { return wavFiles.first }
         var infos: [WAVInfo] = []
         for data in wavFiles {
@@ -239,7 +242,9 @@ enum WAVStitcher {
             offset = nextOffset
         }
 
-        guard sawFmt, channels > 0, sampleRate > 0, bitsPerSample > 0, let pcm else { return nil }
+        guard sawFmt, (1...8).contains(channels),
+              (8_000...192_000).contains(sampleRate),
+              bitsPerSample == 16 || bitsPerSample == 32, let pcm else { return nil }
         return WAVInfo(
             audioFormat: format,
             channels: channels,
