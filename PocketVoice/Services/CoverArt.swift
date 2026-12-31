@@ -60,9 +60,44 @@ enum CoverArt {
         missingLock.unlock()
     }
 
+    /// Synchronous lookup. On a cache miss this reads and decodes the
+    /// cover file on the caller's thread, so list rows should use
+    /// `cachedImage(for:)` + `loadImage(for:)` instead and keep first
+    /// decode off the main actor / scroll path.
     static func image(for clip: LibraryClip, under libraryRoot: URL = AppDirectories.library) -> UIImage? {
         guard let filename = clip.coverFilename, !filename.isEmpty else { return nil }
         let url = coverURL(filename: filename, under: libraryRoot)
+        return decodeImage(at: url)
+    }
+
+    /// Cache-only lookup: never touches the filesystem or decodes.
+    /// Safe to call from a view body on every render.
+    static func cachedImage(for clip: LibraryClip, under libraryRoot: URL = AppDirectories.library) -> UIImage? {
+        guard let filename = clip.coverFilename, !filename.isEmpty else { return nil }
+        let path = coverURL(filename: filename, under: libraryRoot).path
+        return imageCache.object(forKey: path as NSString)
+    }
+
+    /// Whether a cover file is already known to be absent, so rows do
+    /// not schedule a load task for gradient-only clips.
+    static func isCoverKnownMissing(for clip: LibraryClip, under libraryRoot: URL = AppDirectories.library) -> Bool {
+        guard let filename = clip.coverFilename, !filename.isEmpty else { return true }
+        return isMarkedMissing(coverURL(filename: filename, under: libraryRoot).path)
+    }
+
+    /// Reads + downsamples the cover off the main actor and populates
+    /// the shared cache. Returns the cached image when already decoded.
+    static func loadImage(for clip: LibraryClip, under libraryRoot: URL = AppDirectories.library) async -> UIImage? {
+        if let cached = cachedImage(for: clip, under: libraryRoot) { return cached }
+        guard let filename = clip.coverFilename, !filename.isEmpty,
+              !isCoverKnownMissing(for: clip, under: libraryRoot) else { return nil }
+        let url = coverURL(filename: filename, under: libraryRoot)
+        return await Task.detached(priority: .utility) {
+            decodeImage(at: url)
+        }.value
+    }
+
+    private static func decodeImage(at url: URL) -> UIImage? {
         let path = url.path
         let key = path as NSString
         if let cached = imageCache.object(forKey: key) { return cached }

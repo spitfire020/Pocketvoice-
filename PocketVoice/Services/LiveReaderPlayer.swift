@@ -51,9 +51,15 @@ final class LiveReaderPlayer {
         case failed
     }
 
-    private(set) var sentences: [Sentence] = []
-    private(set) var states: [Int: SentenceState] = [:]
-    private(set) var currentIndex = 0
+    private(set) var sentences: [Sentence] = [] {
+        didSet { derivedCacheVersion &+= 1 }
+    }
+    private(set) var states: [Int: SentenceState] = [:] {
+        didSet { derivedCacheVersion &+= 1 }
+    }
+    private(set) var currentIndex = 0 {
+        didSet { if currentIndex != oldValue { lastPublishedPositionBucket = nil } }
+    }
     /// Seconds played inside the current sentence (sample-accurate).
     private(set) var positionInSentence: Double = 0
     private(set) var isPlaying = false
@@ -283,6 +289,24 @@ final class LiveReaderPlayer {
     @ObservationIgnored private var offlineParagraphTimings: [ParagraphTiming]?
     @ObservationIgnored private var offlineSentenceStarts: [Double] = []
     @ObservationIgnored private var pausedAt: Date?
+    /// Versioned cache for derived progress (prefix sums of sentence
+    /// durations, generated frontier/count). totalDuration /
+    /// elapsedDuration / generatedFraction / generatedCount were O(n)
+    /// reductions evaluated on every position-timer tick (12.5 Hz) and
+    /// every reader/mini-player render; they are now O(1) between
+    /// sentence/state changes, which bump `derivedCacheVersion`.
+    @ObservationIgnored private var derivedCacheVersion = 0
+    @ObservationIgnored private var cachedDerivedVersion = -1
+    @ObservationIgnored private var cachedPrefixSums: [Double] = [0]
+    @ObservationIgnored private var cachedGeneratedFrontier = 0
+    @ObservationIgnored private var cachedGeneratedCount = 0
+    /// Throttle + chapter-list cache for Now Playing updates (see
+    /// updateNowPlaying).
+    @ObservationIgnored private var lastNowPlayingUpdate: Date?
+    @ObservationIgnored private var cachedNowPlayingChapterText: String?
+    @ObservationIgnored private var cachedNowPlayingChapters: [ChapterMarker] = []
+    /// Last word-highlight bucket published via positionInSentence.
+    @ObservationIgnored private var lastPublishedPositionBucket: Int?
 
     var activeCacheDirectoryURL: URL? {
         sentences.isEmpty ? nil : cacheDirectory
@@ -310,21 +334,46 @@ final class LiveReaderPlayer {
         return sentences.indices.contains(index) ? sentences[index].estimatedDuration : 0
     }
 
-    var totalDuration: Double { sentences.indices.reduce(0) { $0 + duration(of: $1) } }
+    private func refreshDerivedCacheIfNeeded() {
+        guard cachedDerivedVersion != derivedCacheVersion else { return }
+        cachedDerivedVersion = derivedCacheVersion
+        var prefix: [Double] = [0]
+        prefix.reserveCapacity(sentences.count + 1)
+        var frontier = 0
+        var frontierOpen = true
+        var readyCount = 0
+        for i in sentences.indices {
+            prefix.append(prefix[i] + duration(of: i))
+            if case .ready = states[i] {
+                readyCount += 1
+                if frontierOpen { frontier += 1 }
+            } else {
+                frontierOpen = false
+            }
+        }
+        cachedPrefixSums = prefix
+        cachedGeneratedFrontier = frontier
+        cachedGeneratedCount = readyCount
+    }
+
+    var totalDuration: Double {
+        refreshDerivedCacheIfNeeded()
+        return cachedPrefixSums.last ?? 0
+    }
 
     var elapsedDuration: Double {
-        sentences.indices.prefix(currentIndex).reduce(0) { $0 + duration(of: $1) } + positionInSentence
+        refreshDerivedCacheIfNeeded()
+        let base = cachedPrefixSums.indices.contains(currentIndex)
+            ? cachedPrefixSums[currentIndex] : 0
+        return base + positionInSentence
     }
 
     /// Contiguous generated frontier from the start, as a 0...1 fraction.
     var generatedFraction: Double {
-        guard totalDuration > 0 else { return 0 }
-        var seconds = 0.0
-        for i in sentences.indices {
-            guard case .ready = states[i] else { break }
-            seconds += duration(of: i)
-        }
-        return min(1, seconds / totalDuration)
+        refreshDerivedCacheIfNeeded()
+        let total = cachedPrefixSums.last ?? 0
+        guard total > 0 else { return 0 }
+        return min(1, cachedPrefixSums[cachedGeneratedFrontier] / total)
     }
 
     var playedFraction: Double {
@@ -333,7 +382,8 @@ final class LiveReaderPlayer {
     }
 
     var generatedCount: Int {
-        states.values.filter { if case .ready = $0 { return true }; return false }.count
+        refreshDerivedCacheIfNeeded()
+        return cachedGeneratedCount
     }
 
     var allGenerated: Bool { !sentences.isEmpty && generatedCount == sentences.count }
@@ -347,14 +397,20 @@ final class LiveReaderPlayer {
 
     func sentenceIndex(forFraction fraction: Double) -> Int {
         guard !sentences.isEmpty else { return 0 }
-        let target = min(1, max(0, fraction)) * totalDuration
-        var cursor = 0.0
-        for i in sentences.indices {
-            let d = duration(of: i)
-            if target < cursor + d { return i }
-            cursor += d
+        refreshDerivedCacheIfNeeded()
+        let target = min(1, max(0, fraction)) * (cachedPrefixSums.last ?? 0)
+        // First sentence whose end (prefix[i + 1]) is past the target.
+        var low = 0
+        var high = sentences.count - 1
+        while low < high {
+            let mid = (low + high) / 2
+            if target < cachedPrefixSums[mid + 1] {
+                high = mid
+            } else {
+                low = mid + 1
+            }
         }
-        return sentences.count - 1
+        return low
     }
 
     // MARK: - Lifecycle
@@ -1662,8 +1718,13 @@ final class LiveReaderPlayer {
         guard isPlaying, scheduledIndex == currentIndex,
               let positionAnchorDate else { return }
         let elapsed = Date().timeIntervalSince(positionAnchorDate) * Double(effectivePlaybackRate)
-        positionInSentence = min(duration(of: currentIndex),
-                                 max(0, positionAnchorSeconds + elapsed))
+        let position = min(duration(of: currentIndex),
+                           max(0, positionAnchorSeconds + elapsed))
+        // Publish only when the word-highlight character bucket moves.
+        // Assigning positionInSentence invalidates every view reading
+        // progress/highlight state; at 12.5 Hz most ticks land in the
+        // same word and previously re-rendered the reader for nothing.
+        publishPosition(position)
         flushListeningClock(keepRunning: true)
     }
 
@@ -1682,12 +1743,47 @@ final class LiveReaderPlayer {
         }
     }
 
-    private func updateNowPlaying() {
+    /// Assigns `positionInSentence` only when the highlighted
+    /// character bucket changes (see updatePositionFromNode).
+    private func publishPosition(_ position: Double) {
+        let sentenceLength = sentences.indices.contains(currentIndex)
+            ? max(1, sentences[currentIndex].text.count) : 1
+        let duration = duration(of: currentIndex)
+        let bucket = duration > 0
+            ? Int((position / duration) * Double(sentenceLength))
+            : 0
+        if bucket != lastPublishedPositionBucket || position >= duration {
+            lastPublishedPositionBucket = bucket
+            positionInSentence = position
+        }
+    }
+
+    /// Publishes lock-screen / Live Activity state. The offline
+    /// position timer used to call this at ~8 Hz, and each call
+    /// re-scanned the whole session text for chapter headings, wrote
+    /// widget defaults, spawned a Live Activity update task, and
+    /// replaced the MPNowPlayingInfo dictionary. Periodic callers now
+    /// pass `throttled: true` (1 Hz; the system extrapolates elapsed
+    /// time from the playback rate between updates), chapter markers
+    /// are cached per session text, and state-change callers still
+    /// publish immediately.
+    private func updateNowPlaying(throttled: Bool = false) {
         guard !sentences.isEmpty else { return }
+        if throttled, let last = lastNowPlayingUpdate,
+           Date().timeIntervalSince(last) < 1.0 {
+            return
+        }
+        lastNowPlayingUpdate = Date()
+        let total = totalDuration
+        let elapsed = elapsedDuration
         let currentChapterTitle: String?
-        if !sessionText.isEmpty, totalDuration.isFinite, totalDuration > 0 {
-            let fraction = min(1.0, max(0.0, elapsedDuration / totalDuration))
-            currentChapterTitle = DocumentNavigation.chapters(in: sessionText)
+        if !sessionText.isEmpty, total.isFinite, total > 0 {
+            if cachedNowPlayingChapterText != sessionText {
+                cachedNowPlayingChapterText = sessionText
+                cachedNowPlayingChapters = DocumentNavigation.chapters(in: sessionText)
+            }
+            let fraction = min(1.0, max(0.0, elapsed / total))
+            currentChapterTitle = cachedNowPlayingChapters
                 .last(where: { $0.fraction <= fraction })?.title
         } else {
             currentChapterTitle = nil
@@ -1695,8 +1791,8 @@ final class LiveReaderPlayer {
         NowPlayingActivity.shared.update(
             title: title,
             isPlaying: isPlaying,
-            elapsed: elapsedDuration,
-            duration: totalDuration,
+            elapsed: elapsed,
+            duration: total,
             clipKey: "live-reader",
             subtitle: settings?.voice.name ?? "Pocket Reader",
             chapterTitle: currentChapterTitle
@@ -1704,8 +1800,8 @@ final class LiveReaderPlayer {
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: title,
             MPMediaItemPropertyArtist: nowPlayingAuthor ?? settings?.voice.name ?? "Pocket Reader",
-            MPMediaItemPropertyPlaybackDuration: totalDuration,
-            MPNowPlayingInfoPropertyElapsedPlaybackTime: elapsedDuration,
+            MPMediaItemPropertyPlaybackDuration: total,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: elapsed,
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(effectivePlaybackRate) : 0.0,
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
         ]
@@ -1794,18 +1890,28 @@ final class LiveReaderPlayer {
             offlineTimer = nil
             onChapterFinished?()
         }
-        updateNowPlaying()
+        updateNowPlaying(throttled: true)
     }
 
     private func applyOfflineTime(_ time: Double) {
         guard !sentences.isEmpty else { return }
+        // Binary search: last sentence start at or before `time`
+        // (was a linear scan from sentence 0 on every 0.12 s tick).
+        var low = 0
+        var high = offlineSentenceStarts.count - 1
         var index = 0
-        for i in offlineSentenceStarts.indices {
-            if offlineSentenceStarts[i] <= time { index = i } else { break }
+        while low <= high {
+            let mid = (low + high) / 2
+            if offlineSentenceStarts[mid] <= time {
+                index = mid
+                low = mid + 1
+            } else {
+                high = mid - 1
+            }
         }
-        currentIndex = index
+        if currentIndex != index { currentIndex = index }
         let start = offlineSentenceStarts.indices.contains(index) ? offlineSentenceStarts[index] : 0
-        positionInSentence = max(0, time - start)
+        publishPosition(max(0, time - start))
     }
 
     @discardableResult

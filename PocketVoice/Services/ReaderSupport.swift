@@ -156,6 +156,33 @@ extension ReaderAppearance: RawRepresentable {
     }
 }
 
+// MARK: - Word counting
+
+/// Word counts without materialising a substring per word. The previous
+/// Stats implementation ran `text.split(whereSeparator:).count` over every
+/// clip on every render, allocating an array of substrings for whole
+/// books. This is a single pass with no allocations and matches
+/// `split(whereSeparator: { $0.isWhitespace || $0.isNewline }).count`.
+enum TextWordCounter {
+    static func count(in text: String) -> Int {
+        var words = 0
+        var inWord = false
+        for character in text {
+            if character.isWhitespace || character.isNewline {
+                inWord = false
+            } else if !inWord {
+                inWord = true
+                words += 1
+            }
+        }
+        return words
+    }
+
+    static func count(in texts: [String]) -> Int {
+        texts.reduce(0) { $0 + count(in: $1) }
+    }
+}
+
 // MARK: - Search in text
 
 struct ReaderSearchMatch: Identifiable, Equatable {
