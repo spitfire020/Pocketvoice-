@@ -19,13 +19,14 @@ struct LiveReaderSettings: Equatable {
     /// Persisted reader cache is only restored when this matches.
     @MainActor
     func cacheFingerprint(engine: TTSEngine?) -> String {
-        func voiceKey(_ voice: VoiceProfile) -> String {
-            voice.presetID
-                ?? "\(voice.id.uuidString)|\(voice.referenceFilename ?? "")|\(voice.voiceDataFilename ?? "")|\(voice.designedRecipe?.cacheKey ?? "")"
-        }
+        // Content-hash voice identity (same key as the synthesis
+        // cache): size+mtime tags served stale saved sentences
+        // after a same-size/same-mtime sample replacement, and the
+        // pronunciation tag missed voice-tunings edits entirely.
+        let prosody = ReaderProsodySettings.preferred
         let parts = [
-            voiceKey(voice),
-            voiceKey(secondVoice),
+            TTSEngine.voiceFingerprintKey(for: voice),
+            TTSEngine.voiceFingerprintKey(for: secondVoice),
             dialogue ? "dialogue" : "single",
             "speed=\(controls.speed)",
             "pitch=\(controls.pitchSemitones)",
@@ -33,6 +34,9 @@ struct LiveReaderSettings: Equatable {
             "lang=\(engine?.language.rawValue ?? "unknown")",
             "precision=\(engine?.precision.rawValue ?? "unknown")",
             "compat=\(engine?.useCompatibilityComputeUnits == true)",
+            "prosody=\(prosody.sentenceGapSeconds)/\(prosody.paragraphGapSeconds)",
+            "spoken=\(TTSEngine.spokenTextSettingsTag())",
+            "model=\(TTSEngine.modelVersionTag)",
         ]
         return GenerationStorage.textHash(parts.joined(separator: "|"))
     }
@@ -282,7 +286,17 @@ final class LiveReaderPlayer {
     @ObservationIgnored private var generatingIndex: Int?
     @ObservationIgnored private var priorityIndex: Int?
     @ObservationIgnored private var sessionToken = 0
+    @ObservationIgnored private var clonedVoiceNameUsed: String?
+    @ObservationIgnored private var autoRetriedSentences: Set<Int> = []
     @ObservationIgnored private var isGenerationPausedForBackground = false
+    /// Named hold on the engine's CPU-only background manager, held
+    /// only while this reader's background refill owns it. Tracked
+    /// explicitly so foreground resume releases only the reader's
+    /// hold (never the BG queue drain's) and a duplicated refill
+    /// start cannot acquire twice.
+    @ObservationIgnored private var holdsBackgroundCPUMode = false
+    @ObservationIgnored private var backgroundRefillSwapInFlight = false
+    static let backgroundCPUModeOwner = "live-reader-refill"
 
     @ObservationIgnored private let sampleRate: Double = 24_000
     @ObservationIgnored private var audioEngine: AVAudioEngine?
@@ -444,7 +458,8 @@ final class LiveReaderPlayer {
         settings: LiveReaderSettings,
         engine: TTSEngine,
         persistenceIdentity: String? = nil,
-        diskStore: LiveReaderDiskStore? = nil
+        diskStore: LiveReaderDiskStore? = nil,
+        autoplay: Bool = true
     ) {
         let preservedChapter = chapterContext
         stop(deactivateSession: false)
@@ -460,6 +475,9 @@ final class LiveReaderPlayer {
         }
         settingsVersion = 0
         didAnnounceAllGenerated = false
+        clonedVoiceNameUsed = nil
+        autoRetriedSentences = []
+        isGenerationPausedForBackground = false
         let spans = SentenceTiming.spans(for: text)
         sentences = spans.map {
             Sentence(id: $0.id, text: $0.text, paragraphIndex: $0.paragraphIndex, blockKind: $0.blockKind,
@@ -485,11 +503,44 @@ final class LiveReaderPlayer {
         currentIndex = 0
         positionInSentence = 0
         isFinished = false
-        wantsPlayback = true
-        ensureAudioEngine()
+        guard !sentences.isEmpty else {
+            wantsPlayback = false
+            isBuffering = false
+            errorMessage = "There is no readable text to play."
+            return
+        }
+        wantsPlayback = autoplay
+        if autoplay {
+            ensureAudioEngine()
+        }
+        // Generation (and durable per-sentence saving) starts either
+        // way; only playback waits for the user's tap.
         kickGeneration()
-        playCurrentIfReady()
+        if autoplay {
+            playCurrentIfReady()
+        }
         announceAllGeneratedIfNeeded()
+    }
+
+    /// Generates and durably saves the lookahead window without
+    /// starting playback, so opening a chapter (not only tapping
+    /// play) makes the first sentences instant. Whole-chapter
+    /// generation remains the offline queue's job; this is the
+    /// bounded live window. Reader UI hook: call on chapter display
+    /// with the same identity/settings a later `start` will use, so
+    /// the saved sentences restore instead of regenerating.
+    func prefetchAhead(
+        text: String,
+        title: String,
+        settings: LiveReaderSettings,
+        engine: TTSEngine,
+        persistenceIdentity: String? = nil,
+        diskStore: LiveReaderDiskStore? = nil
+    ) {
+        start(
+            text: text, title: title, settings: settings, engine: engine,
+            persistenceIdentity: persistenceIdentity, diskStore: diskStore,
+            autoplay: false)
     }
 
     /// Reloads durable sentence WAVs written by a previous session.
@@ -501,10 +552,10 @@ final class LiveReaderPlayer {
             settingsFingerprint: settings?.cacheFingerprint(engine: engine)
         ) else { return }
         for record in manifest.sentences where sentences.indices.contains(record.index) {
-            if let settings {
-                let expectedVoice = (settings.dialogue && record.index % 2 == 1)
-                    ? settings.secondVoice : settings.voice
-                guard record.voiceKey == GenerationStorage.voiceKey(for: expectedVoice) else { continue }
+            if let settings,
+               record.voiceKey == GenerationStorage.voiceKey(for: settings.voice),
+               settings.voice.isCloned {
+                clonedVoiceNameUsed = settings.voice.name
             }
             guard let file = LibraryStore.containedFileURL(filename: record.filename, under: diskStore.directory(for: identity)),
                   FileManager.default.fileExists(atPath: file.path) else { continue }
@@ -608,6 +659,9 @@ final class LiveReaderPlayer {
         didAnnounceAllGenerated = false
         sentenceVersions.removeAll()
         sentenceGenerationTokens.removeAll()
+        isGenerationPausedForBackground = false
+        clonedVoiceNameUsed = nil
+        autoRetriedSentences = []
         clearSleepTimer(restoreVolume: false)
         // A stopped reader has no session: the mini-player hides and the
         // next open starts fresh. (Minimising never calls stop().)
@@ -753,7 +807,10 @@ final class LiveReaderPlayer {
         updateNowPlaying()
     }
 
-    func next() { seek(toSentence: min(sentences.count - 1, currentIndex + 1)) }
+    func next() {
+        guard currentIndex + 1 < sentences.count else { return }
+        seek(toSentence: currentIndex + 1)
+    }
     func previous() { seek(toSentence: max(0, currentIndex - 1)) }
 
     /// Jump (search match, bookmark, chapter) without changing whether
@@ -787,9 +844,14 @@ final class LiveReaderPlayer {
         sleepTimerEndsAt = ends
         let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, self.sleepTimerEndsAt == ends else { return }
+                guard let self, let ends = self.sleepTimerEndsAt else { return }
                 self.updateSleepFade()
                 if Date() >= ends {
+                    guard self.isPlaying else {
+                        // Sleep timer must not expire while paused.
+                        self.sleepTimerEndsAt = Date().addingTimeInterval(0.5)
+                        return
+                    }
                     self.pause()
                     self.clearSleepTimer(restoreVolume: true)
                 }
@@ -970,6 +1032,12 @@ final class LiveReaderPlayer {
         let voiceOnlyChange = Self.isVoiceOnlyChange(from: current, to: newSettings)
         settings = newSettings
         settingsVersion += 1
+        if let identity = persistenceIdentity {
+            diskStore.updateSettingsFingerprint(
+                identity: identity,
+                fingerprint: newSettings.cacheFingerprint(engine: engine)
+            )
+        }
         if voiceOnlyChange {
             // Keep every finished sentence on disk. Remaining / in-flight
             // unplayed sentences pick up the new voice.
@@ -1047,12 +1115,35 @@ final class LiveReaderPlayer {
         return pauseSeconds > 0 ? pauseSeconds : 0.25
     }
 
+    /// Seconds of consecutive saved audio from the playhead. This is
+    /// what keeps playing after an app switch while generation is
+    /// paused, so foreground generation prebuffers minutes, not the
+    /// old 8-sentence window that ran dry and then hit the GPU ban.
+    var bufferedAheadSeconds: Double {
+        var total = 0.0
+        var index = currentIndex
+        while sentences.indices.contains(index), isReady(index), hasCachedAudio(index) {
+            total += duration(of: index)
+            index += 1
+        }
+        return max(0, total - positionInSentence)
+    }
+
     private func nextGenerationTarget() -> Int? {
-        // Bounded lookahead only: current sentence plus the next few.
-        // Earlier ungenerated sentences (skipped by a seek) wait until the
-        // playhead returns to them; the window slides as playback advances.
+        // Prebuffer window: up to prebufferMaxSentences ahead, stopping
+        // once prebufferTargetSeconds of saved audio is banked (the
+        // current sentence always generates). Earlier ungenerated
+        // sentences (skipped by a seek) wait until the playhead
+        // returns to them; the window slides as playback advances.
+        if priorityIndex == nil,
+           !BackgroundSynthesisPolicy.shouldGenerateAhead(
+               bufferedAheadSeconds: bufferedAheadSeconds,
+               isCurrentReady: isReady(currentIndex)) {
+            return nil
+        }
         let window = Self.generationWindow(
-            currentIndex: currentIndex, sentenceCount: sentences.count)
+            currentIndex: currentIndex, sentenceCount: sentences.count,
+            lookahead: BackgroundSynthesisPolicy.prebufferMaxSentences)
         // A sentence in the window marked ready whose cache file vanished
         // (temp purge) goes back to pending so it regenerates instead of
         // stalling. Scoped to the window so this stays O(lookahead).
@@ -1082,17 +1173,148 @@ final class LiveReaderPlayer {
         return false
     }
 
-    /// Pauses lookahead synthesis when entering background while not actively playing
-    /// so iOS does not kill the process for GPU use after expiration.
+    /// Entering background: always pause synthesis, playing or not.
+    /// The old `!isPlaying` guard was the device bug — while playing,
+    /// lookahead kept submitting GPU work, iOS denied it
+    /// (kIOGPU...BackgroundExecutionNotPermitted), the sentence was
+    /// marked failed and playback stalled. Playback itself is not
+    /// touched: saved/prebuffered audio keeps playing under the
+    /// .playback session + Now Playing, and generation resumes on
+    /// foreground (resumeGenerationIfNeeded).
     func pauseGenerationIfNotPlaying() {
-        guard !isOfflinePlayback, !isPlaying, generationTask != nil else { return }
+        guard !isOfflinePlayback else { return }
         pauseGenerationForBackground()
+        updateNowPlaying()
+        maybeStartBackgroundCPURefill()
+        // Playback wants audio the bank does not have and refill
+        // cannot run (serious/critical thermal, or low-power
+        // watermark): say so instead of buffering silently in the
+        // background until foreground. Foreground resume clears it.
+        if wantsPlayback, !isPlaying, !isFinished,
+           sentences.indices.contains(currentIndex),
+           !isReady(currentIndex),
+           !BackgroundSynthesisPolicy.shouldRefillInBackground(
+               bufferedAheadSeconds: bufferedAheadSeconds,
+               wantsPlayback: wantsPlayback,
+               thermalState: ProcessInfo.processInfo.thermalState,
+               lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled) {
+            isBuffering = false
+            errorMessage = Self.backgroundPauseNotice
+            updateNowPlaying()
+        }
+    }
+
+    /// Clever refill: saved audio plays first; only when the banked
+    /// buffer drops below the thermal/battery watermark do we swap
+    /// the GPU manager for the CPU-only one and generate ahead in
+    /// the background (no GPU submission, checkpointed per sentence
+    /// to disk, same voice/settings fingerprint). Playback is never
+    /// touched by the swap. Foreground swaps back (see
+    /// resumeGenerationIfNeeded).
+    private func maybeStartBackgroundCPURefill() {
+        guard !isOfflinePlayback, isGenerationPausedForBackground,
+              let engine,
+              BackgroundSynthesisPolicy.shouldRefillInBackground(
+                  bufferedAheadSeconds: bufferedAheadSeconds,
+                  wantsPlayback: wantsPlayback,
+                  thermalState: ProcessInfo.processInfo.thermalState,
+                  lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled)
+        else { return }
+        // Already on the CPU-only manager (refill was paused by a
+        // second .background transition or keepalive expiration):
+        // just resume generation. The old guard required
+        // !isBackgroundCPUMode, so that pause stranded refill until
+        // foreground even though no GPU work was involved.
+        if engine.isBackgroundCPUMode {
+            if !holdsBackgroundCPUMode, !backgroundRefillSwapInFlight {
+                // CPU mode is another owner's (BG queue drain):
+                // take our own hold so its release cannot swap the
+                // GPU manager back under background refill.
+                backgroundRefillSwapInFlight = true
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    defer { self.backgroundRefillSwapInFlight = false }
+                    _ = await engine.acquireBackgroundCPUMode(
+                        owner: Self.backgroundCPUModeOwner)
+                    self.holdsBackgroundCPUMode = engine.backgroundCPUModeIsHeld(
+                        by: Self.backgroundCPUModeOwner)
+                }
+            }
+            isGenerationPausedForBackground = false
+            if errorMessage == Self.backgroundPauseNotice {
+                errorMessage = nil
+            }
+            kickGeneration()
+            if wantsPlayback && !isPlaying && !isFinished {
+                playCurrentIfReady()
+            }
+            return
+        }
+        // Single-flight the manager swap: sentence advance and
+        // scene transitions can both call here while a swap is in
+        // flight, and each extra acquisition pinned CPU mode for
+        // another foreground cycle.
+        guard !backgroundRefillSwapInFlight else { return }
+        backgroundRefillSwapInFlight = true
+        let token = sessionToken
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.backgroundRefillSwapInFlight = false }
+            guard self.sessionToken == token,
+                  UIApplication.shared.applicationState != .active
+            else { return }
+            let acquired = await engine.acquireBackgroundCPUMode(
+                owner: Self.backgroundCPUModeOwner)
+            self.holdsBackgroundCPUMode = engine.backgroundCPUModeIsHeld(
+                by: Self.backgroundCPUModeOwner)
+            guard acquired, engine.isBackgroundCPUMode else {
+                // Swap could not drain, or another owner's swap is
+                // still in flight: drop our hold so CPU mode is not
+                // pinned by a refill that never started. A later
+                // sentence advance retries.
+                if self.holdsBackgroundCPUMode {
+                    await engine.releaseBackgroundCPUMode(
+                        owner: Self.backgroundCPUModeOwner)
+                    self.holdsBackgroundCPUMode = engine.backgroundCPUModeIsHeld(
+                        by: Self.backgroundCPUModeOwner)
+                }
+                return
+            }
+            guard self.sessionToken == token,
+                  UIApplication.shared.applicationState != .active else {
+                // Foregrounded / session replaced during the swap:
+                // foreground resume owns releasing the hold; if the
+                // app is active it has already run or will run on
+                // the scene transition. Never kick GPU-manager
+                // generation from here.
+                if UIApplication.shared.applicationState == .active {
+                    self.resumeGenerationIfNeeded()
+                }
+                return
+            }
+            self.isGenerationPausedForBackground = false
+            if self.errorMessage == Self.backgroundPauseNotice {
+                self.errorMessage = nil
+            }
+            self.kickGeneration()
+            if self.wantsPlayback && !self.isPlaying && !self.isFinished {
+                self.playCurrentIfReady()
+            }
+        }
     }
 
     /// Cancels in-flight lookahead synthesis and marks it to resume on foreground.
     func pauseGenerationForBackground() {
-        guard !isOfflinePlayback, generationTask != nil else { return }
+        guard !isOfflinePlayback else { return }
+        // Set the flag even with no task running, so seek/settings/
+        // retry cannot restart lookahead synthesis in the background.
         isGenerationPausedForBackground = true
+        // Stop a GPU manager still loading; CPU-only background
+        // preparation (BGProcessingTask) is allowed to continue.
+        if let engine, !engine.isBackgroundCPUMode {
+            engine.cancelPrepare()
+        }
+        guard generationTask != nil else { return }
         generationID += 1
         generationTask?.cancel()
         generationTask = nil
@@ -1104,10 +1326,38 @@ final class LiveReaderPlayer {
         onGenerationIdle?()
     }
 
-    private static let backgroundPauseNotice = "Unlock Pocket Reader to continue generating ahead."
+    private static let backgroundPauseNotice = BackgroundSynthesisPolicy.pausedMessage
 
-    /// Resumes lookahead synthesis that was paused for backgrounding or expiration.
+    /// Foreground: swap CPU refill manager back to the fast
+    /// GPU/ANE manager (saved audio keeps playing through the swap),
+    /// then resume generation. Also plain resume when generation was
+    /// simply paused with enough buffer banked.
     func resumeGenerationIfNeeded() {
+        if let engine, holdsBackgroundCPUMode {
+            pauseGenerationForBackground()
+            let token = sessionToken
+            Task { @MainActor [weak self] in
+                await engine.releaseBackgroundCPUMode(
+                    owner: Self.backgroundCPUModeOwner)
+                guard let self else { return }
+                self.holdsBackgroundCPUMode = engine.backgroundCPUModeIsHeld(
+                    by: Self.backgroundCPUModeOwner)
+                guard self.sessionToken == token,
+                      UIApplication.shared.applicationState == .active
+                else { return }
+                self.isGenerationPausedForBackground = false
+                if self.errorMessage == Self.backgroundPauseNotice {
+                    self.errorMessage = nil
+                }
+                self.kickGeneration()
+                if self.wantsPlayback && !self.isPlaying && !self.isFinished {
+                    self.playCurrentIfReady()
+                }
+            }
+            return
+        }
+        // CPU mode held only by the BG queue drain is not ours to
+        // swap back; plain foreground resume below still applies.
         guard isGenerationPausedForBackground else { return }
         isGenerationPausedForBackground = false
         if errorMessage == Self.backgroundPauseNotice {
@@ -1120,7 +1370,8 @@ final class LiveReaderPlayer {
     }
 
     private func kickGeneration() {
-        guard !isOfflinePlayback, generationTask == nil, settings != nil, engine != nil else { return }
+        guard !isOfflinePlayback, !isGenerationPausedForBackground,
+              generationTask == nil, settings != nil, engine != nil else { return }
         let token = sessionToken
         generationID += 1
         let id = generationID
@@ -1131,7 +1382,12 @@ final class LiveReaderPlayer {
 
     private func generationLoop(token: Int, id: Int) async {
         BackgroundGeneration.shared.beginKeepalive(title: title, key: "live-reader") { [weak self] in
-            self?.pauseGenerationForBackground()
+            // Keepalive expiration must not pause CPU-only refill:
+            // audio background mode keeps the app alive while saved
+            // audio plays, and pausing refill here stranded it
+            // (buffer drained with no resume trigger).
+            guard let self, self.engine?.isBackgroundCPUMode != true else { return }
+            self.pauseGenerationForBackground()
         }
         defer {
             if generationID == id {
@@ -1143,11 +1399,20 @@ final class LiveReaderPlayer {
         }
         while !Task.isCancelled, sessionToken == token {
             guard let target = nextGenerationTarget() else { return }
-            await generateSentence(target, token: token)
+            await generateSentence(target, token: token, generationID: id)
         }
     }
 
-    private func generateSentence(_ index: Int, token: Int) async {
+    private func generateSentence(_ index: Int, token: Int, generationID id: Int) async {
+        // I11: a result is applied only if this generation is still
+        // the current one. Session token alone was not enough:
+        // pause/resume and settings changes restart generation in
+        // the same session, and the superseded task's completion /
+        // error / cancellation handlers could clobber the new
+        // generation's state or pause it outright.
+        func isCurrentGeneration() -> Bool {
+            sessionToken == token && generationID == id
+        }
         guard let settings, let engine, sentences.indices.contains(index) else { return }
         generatingIndex = index
         states[index] = .generating
@@ -1155,6 +1420,9 @@ final class LiveReaderPlayer {
         let tokenAtStart = sentenceGenerationTokens[index, default: 0]
         let sentence = sentences[index]
         let voice = (settings.dialogue && index % 2 == 1) ? settings.secondVoice : settings.voice
+        if voice.isCloned {
+            clonedVoiceNameUsed = voice.name
+        }
         let (spokenText, pauseSeconds) = Self.stripMarkup(sentence.text)
         do {
             let sentenceSamples: [Float]
@@ -1182,7 +1450,7 @@ final class LiveReaderPlayer {
                     )
                 }
                 try Task.checkCancellation()
-                guard sessionToken == token else { return }
+                guard isCurrentGeneration() else { return }
                 // Settings changed while generating an unplayed sentence: discard
                 // stale audio; the loop will regenerate it with new settings.
                 if versionAtStart != settingsVersion, index > currentIndex {
@@ -1227,7 +1495,7 @@ final class LiveReaderPlayer {
                 sentenceSamples = processedSamples
             }
             try Task.checkCancellation()
-            guard sessionToken == token else { return }
+            guard isCurrentGeneration() else { return }
             if versionAtStart != settingsVersion, index > currentIndex {
                 states[index] = .pending
                 return
@@ -1246,6 +1514,9 @@ final class LiveReaderPlayer {
             let sampleCount = sentenceSamples.count
             let rate = Int(sampleRate)
             let store = diskStore
+            let expectedTextHash = GenerationStorage.textHash(sessionText)
+            let expectedSentenceCount = sentences.count
+            let expectedFingerprint = (self.settings ?? settings).cacheFingerprint(engine: engine)
             let record = try await Task.detached(priority: .userInitiated) {
                 let wav = VoiceAudioProcessor.encodeWAV(samples: sentenceSamples, sampleRate: rate)
                 return try store.saveSentence(
@@ -1254,11 +1525,29 @@ final class LiveReaderPlayer {
                     wavData: wav,
                     sampleCount: sampleCount,
                     duration: duration,
-                    voiceKey: voiceKey
+                    voiceKey: voiceKey,
+                    expectedTextHash: expectedTextHash,
+                    expectedSentenceCount: expectedSentenceCount,
+                    expectedFingerprint: expectedFingerprint
                 )
             }.value
             try Task.checkCancellation()
-            guard sessionToken == token else { return }
+            guard isCurrentGeneration() else { return }
+            // Settings/pronunciation changed during the detached
+            // save: the sentence just written is stale-voice audio
+            // under the new manifest fingerprint. Remove it and
+            // regenerate instead of marking it ready (the pre-save
+            // recheck cannot close the save-duration race).
+            if (versionAtStart != settingsVersion
+                    || tokenAtStart != sentenceGenerationTokens[index, default: 0]),
+               index > currentIndex {
+                diskStore.removeSentence(identity: identity, index: index)
+                states[index] = .pending
+                sentenceFiles[index] = nil
+                sampleCounts[index] = nil
+                sentenceVersions[index] = nil
+                return
+            }
             let fileURL = diskStore.directory(for: identity).appendingPathComponent(record.filename)
             sentenceFiles[index] = fileURL
             sampleCounts[index] = sampleCount
@@ -1270,11 +1559,39 @@ final class LiveReaderPlayer {
             }
             announceAllGeneratedIfNeeded()
         } catch is CancellationError {
-            if sessionToken == token, case .generating = states[index] {
+            if isCurrentGeneration(), case .generating = states[index] {
                 states[index] = .pending
             }
         } catch {
-            guard sessionToken == token else { return }
+            guard isCurrentGeneration() else { return }
+            // A settings/pronunciation change during generation can
+            // make the detached save throw fingerprint validation.
+            // That is staleness, not failure: regenerate with the
+            // new settings instead of marking the sentence failed.
+            if versionAtStart != settingsVersion
+                || tokenAtStart != sentenceGenerationTokens[index, default: 0] {
+                if case .generating = states[index] {
+                    states[index] = .pending
+                }
+                return
+            }
+            if BackgroundSynthesisPolicy.isBackgroundGPUError(error) {
+                // App switched mid-inference: pause, never fail. The
+                // sentence stays pending, playback of saved audio
+                // continues, no raw CoreML card, and foreground
+                // resume regenerates exactly this sentence.
+                if case .generating = states[index] {
+                    states[index] = .pending
+                }
+                if priorityIndex == index { priorityIndex = nil }
+                pauseGenerationForBackground()
+                if index == currentIndex, wantsPlayback, !isPlaying {
+                    isBuffering = false
+                    errorMessage = Self.backgroundPauseNotice
+                }
+                updateNowPlaying()
+                return
+            }
             states[index] = .failed
             // A failed sentence must never stay the priority target:
             // nextGenerationTarget would retry it forever.
@@ -1299,7 +1616,9 @@ final class LiveReaderPlayer {
                     .flatMap { Double(result[$0]) } ?? 1
                 let unit = Range(match.range(at: 2), in: result)
                     .map { result[$0].lowercased() } ?? "s"
-                pause += min(10, max(0, unit == "ms" ? value / 1000 : value))
+                // Per-sentence total cap: unlimited tags summed into a
+                // silence allocation was a jetsam vector.
+                pause = min(30, pause + min(10, max(0, unit == "ms" ? value / 1000 : value)))
             }
             result = regex.stringByReplacingMatches(
                 in: result, range: range, withTemplate: " "
@@ -1329,6 +1648,9 @@ final class LiveReaderPlayer {
             totalSamples += count
         }
         let rate = Int(sampleRate)
+        let disclosureVoiceName = clonedVoiceNameUsed
+            ?? settings.flatMap { $0.voice.isCloned ? $0.voice.name : nil }
+            ?? settings.flatMap { $0.secondVoice.isCloned ? $0.secondVoice.name : nil }
         return await Task.detached(priority: .userInitiated) {
             let destination = FileManager.default.temporaryDirectory
                 .appendingPathComponent("LiveReaderSave-\(UUID().uuidString).wav")
@@ -1346,7 +1668,7 @@ final class LiveReaderPlayer {
                 for entry in entries {
                     let reader = try FileHandle(forReadingFrom: entry.file)
                     defer { try? reader.close() }
-                    try reader.seek(toOffset: 44)
+                    try reader.seek(toOffset: UInt64(Self.dataChunkOffset(of: entry.file) ?? 44))
                     var remaining = entry.sampleCount * 2
                     while remaining > 0 {
                         guard let chunk = try reader.read(
@@ -1358,6 +1680,12 @@ final class LiveReaderPlayer {
                     }
                 }
                 try writer.close()
+                // Disclose if *any* sentence used a cloned voice, not
+                // only when the final/current voice is cloned.
+                if let disclosureVoiceName {
+                    CloneSafety.addingDisclosure(
+                        toFileAt: destination, voiceName: disclosureVoiceName)
+                }
                 return destination
             } catch {
                 try? writer.close()
@@ -1365,6 +1693,31 @@ final class LiveReaderPlayer {
                 return nil
             }
         }.value
+    }
+
+    /// Byte offset of the WAV `data` chunk payload (disclosed WAVs carry
+    /// a LIST/INFO chunk before it, so 44 is not always correct).
+    private nonisolated static func dataChunkOffset(of url: URL) -> Int? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        guard let header = try? handle.read(upToCount: 65_536), header.count >= 12 else {
+            return nil
+        }
+        var offset = 12
+        while offset + 8 <= header.count {
+            let id = String(decoding: header[offset..<offset + 4], as: UTF8.self)
+            let size = Int(header[offset + 4])
+                | (Int(header[offset + 5]) << 8)
+                | (Int(header[offset + 6]) << 16)
+                | (Int(header[offset + 7]) << 24)
+            if id == "data" {
+                return offset + 8
+            }
+            let next = offset + 8 + size + (size % 2)
+            guard next > offset else { return nil }
+            offset = next
+        }
+        return nil
     }
 
     private nonisolated static func wavHeader(sampleCount: Int, sampleRate: Int) -> Data? {
@@ -1548,8 +1901,18 @@ final class LiveReaderPlayer {
         // don't re-prioritise it or sit in buffering (errorMessage
         // already explains; the user can seek past it).
         if states[currentIndex] == .failed {
-            isBuffering = false
-            isPlaying = false
+            if autoRetriedSentences.insert(currentIndex).inserted {
+                retryFailedSentence(at: currentIndex)
+            } else if currentIndex + 1 < sentences.count {
+                // Advancing into a failed sentence must not stall
+                // forever: one auto-retry, then skip it.
+                seek(toSentence: currentIndex + 1, autoplay: wantsPlayback)
+            } else {
+                isBuffering = false
+                isPlaying = false
+                isFinished = true
+                wantsPlayback = false
+            }
             return
         }
         // Load only the current sentence from the disk cache.
@@ -1679,6 +2042,9 @@ final class LiveReaderPlayer {
             positionTimer = nil
         }
         updateNowPlaying()
+        if UIApplication.shared.applicationState != .active {
+            maybeStartBackgroundCPURefill()
+        }
     }
 
     private func scheduleNextSentencePlay(after seconds: Double) {
@@ -1913,6 +2279,10 @@ final class LiveReaderPlayer {
                 cursor += (Double(c) / sum) * total
             }
         }
+        // Binary search assumes monotonic starts; enforce it.
+        for i in starts.indices where i > 0 {
+            starts[i] = max(starts[i], starts[i - 1])
+        }
         offlineSentenceStarts = starts
         var newStates: [Int: SentenceState] = [:]
         for i in sentences.indices {
@@ -1958,6 +2328,11 @@ final class LiveReaderPlayer {
     private func syncOfflinePosition() {
         guard isOfflinePlayback, let player = offlinePlayer else { return }
         applyOfflineTime(player.currentTime)
+        if let stopAt = sleepStopAtSentence, isPlaying, currentIndex >= stopAt {
+            sleepStopAtSentence = nil
+            pause()
+            return
+        }
         flushListeningClock(keepRunning: isPlaying)
         if !player.isPlaying, wantsPlayback, player.currentTime >= player.duration - 0.08 {
             isPlaying = false
@@ -1997,6 +2372,8 @@ final class LiveReaderPlayer {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .spokenAudio)
             try session.setActive(true)
+            // Offline playback owns the session/Now Playing too.
+            AudioOwnership.shared.claim(.liveReader)
             return true
         } catch {
             errorMessage = "Audio playback could not start: \(error.localizedDescription)"

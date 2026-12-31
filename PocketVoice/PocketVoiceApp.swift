@@ -309,6 +309,12 @@ final class AppState {
     let importCoordinator = ImportCoordinator()
     let offlineQueue = OfflineGenerationQueue()
     @ObservationIgnored private var queueTask: Task<Void, Never>?
+    /// BGProcessingTask drain handle. Delete/cancel/voice-delete/
+    /// user-pause must cancel this drain too, not only the
+    /// foreground queueTask: a BG drain that ignored cancellation
+    /// kept generating (CPU) for a job the user had deleted, and
+    /// only the save-time identity guard prevented resurrection.
+    @ObservationIgnored private var backgroundQueueTask: Task<Void, Never>?
     @ObservationIgnored private var queueBackoffTask: Task<Void, Never>?
     @ObservationIgnored private var queueTaskID = 0
     @ObservationIgnored private var queueRunID = 0
@@ -316,6 +322,11 @@ final class AppState {
     /// drives the staged self-heal circuit breaker. Reset on any success.
     @ObservationIgnored private var consecutiveModelFailures = 0
     @ObservationIgnored private var queuePausedForBackground = false
+    /// Language to restore after a queue drain switched the engine for
+    /// a foreign-language job but foreground synthesis was busy at
+    /// drain end. Without this the engine stayed on the queue job's
+    /// language for later previews/reader sentences.
+    @ObservationIgnored private var pendingLanguageRestore: SpeechLanguage?
     @ObservationIgnored private var sharedInboxURLInFlight: String?
     @ObservationIgnored private var pendingOpenTask: Task<Void, Never>?
     var isProcessingOfflineQueue = false
@@ -446,16 +457,32 @@ final class AppState {
                     Task { @MainActor [weak self] in
                         defer { try? FileManager.default.removeItem(at: fileURL) }
                         guard let self else { return }
-                        let activeIndex = self.liveReaderChapterIndex ?? targetIndex
+                        // The assembled file is for the chapter that
+                        // was opened, not wherever the reader has
+                        // navigated since; saving under the live
+                        // index mislabelled another chapter's audio.
+                        // Deleted/edited since open: do not resurrect.
+                        guard self.libraryStore.clip(withID: clip.id) != nil,
+                              (try? self.libraryStore.chapterText(
+                                  clipID: clip.id, chapterIndex: targetIndex)) == loadedText
+                        else { return }
                         do {
                             _ = try await self.libraryStore.saveChapterAudioAsM4AAsync(
                                 wavFileURL: fileURL,
                                 clipID: clip.id,
-                                chapterIndex: activeIndex,
+                                chapterIndex: targetIndex,
                                 disclosureVoiceName: resolved.voice.isCloned ? resolved.voice.name : nil
                             )
-                            self.markOfflineQueueSatisfied(clipID: clip.id, chapterIndex: activeIndex)
-                            self.importCoordinator.notice = "Saved offline audio for Chapter \(activeIndex + 1)."
+                            guard self.libraryStore.clip(withID: clip.id) != nil,
+                                  (try? self.libraryStore.chapterText(
+                                      clipID: clip.id, chapterIndex: targetIndex)) == loadedText
+                            else {
+                                self.libraryStore.removeChapterAudio(
+                                    clipID: clip.id, chapterIndex: targetIndex)
+                                return
+                            }
+                            self.markOfflineQueueSatisfied(clipID: clip.id, chapterIndex: targetIndex)
+                            self.importCoordinator.notice = "Saved offline audio for Chapter \(targetIndex + 1)."
                         } catch {
                             self.importCoordinator.errorMessage = "Couldn't save chapter audio: \(error.localizedDescription)"
                         }
@@ -679,6 +706,10 @@ final class AppState {
         Task { @MainActor in
             defer { try? FileManager.default.removeItem(at: fileURL) }
             if let clipID, let chapterIndex {
+                guard libraryStore.clip(withID: clipID) != nil,
+                      (try? libraryStore.chapterText(
+                          clipID: clipID, chapterIndex: chapterIndex)) == text
+                else { return }
                 if (try? await libraryStore.saveChapterAudioAsM4AAsync(
                     wavFileURL: fileURL,
                     clipID: clipID,
@@ -688,6 +719,7 @@ final class AppState {
                     markOfflineQueueSatisfied(clipID: clipID, chapterIndex: chapterIndex)
                 }
             } else if let clipID {
+                guard libraryStore.clip(withID: clipID)?.text == text else { return }
                 if let saved = try? await libraryStore.attachAudioAsync(to: clipID, wavFileURL: fileURL, voice: voice) {
                     markOfflineQueueSatisfied(clipID: clipID, chapterIndex: nil)
                     if player.playingKey != saved.id.uuidString {
@@ -714,13 +746,27 @@ final class AppState {
         guard let clipID = liveReaderClipID,
               let clip = libraryStore.clip(withID: clipID) else { return }
         let voice = liveReader.settings?.voice ?? selectedVoice
+        let sessionText = liveReader.sessionText
         if clip.isBook, let chapterIndex = liveReaderChapterIndex {
             if libraryStore.savedChapterAudioURL(clipID: clipID, chapterIndex: chapterIndex) != nil {
+                return
+            }
+            // A running queue job for this chapter will save its
+            // own audio; promoting concurrently overwrote each
+            // other's chapter file with different voices.
+            if let running = offlineQueue.runningJob,
+               running.clipID == clipID, running.chapterIndex == chapterIndex {
                 return
             }
             Task { @MainActor in
                 guard let fileURL = await liveReader.assembledWAVFileURLAsync() else { return }
                 defer { try? FileManager.default.removeItem(at: fileURL) }
+                guard libraryStore.clip(withID: clipID) != nil,
+                      libraryStore.savedChapterAudioURL(
+                          clipID: clipID, chapterIndex: chapterIndex) == nil,
+                      (try? libraryStore.chapterText(
+                          clipID: clipID, chapterIndex: chapterIndex)) == sessionText
+                else { return }
                 if (try? await libraryStore.saveChapterAudioAsM4AAsync(
                     wavFileURL: fileURL,
                     clipID: clipID,
@@ -733,9 +779,16 @@ final class AppState {
             return
         }
         guard !clip.isDownloaded else { return }
+        if let running = offlineQueue.runningJob,
+           running.clipID == clipID, running.chapterIndex == nil {
+            return
+        }
         Task { @MainActor in
             guard let fileURL = await liveReader.assembledWAVFileURLAsync() else { return }
             defer { try? FileManager.default.removeItem(at: fileURL) }
+            guard let current = libraryStore.clip(withID: clipID),
+                  !current.isDownloaded, current.text == sessionText
+            else { return }
             if let saved = try? await libraryStore.attachAudioAsync(
                 to: clipID, wavFileURL: fileURL, voice: voice
             ) {
@@ -809,13 +862,17 @@ final class AppState {
                 onSave: { [weak self] fileURL in
                     Task { @MainActor [weak self] in
                         defer { try? FileManager.default.removeItem(at: fileURL) }
-                        guard let self else { return }
+                        guard let self,
+                              self.libraryStore.clip(withID: clip.id)?.text == clip.text
+                        else { return }
                         do {
                             try await self.libraryStore.attachAudioAsync(
                                 to: clip.id,
                                 wavFileURL: fileURL,
                                 voice: resolved.voice
                             )
+                            guard self.libraryStore.clip(withID: clip.id)?.text == clip.text
+                            else { return }
                             self.markOfflineQueueSatisfied(clipID: clip.id, chapterIndex: nil)
                             self.importCoordinator.notice = "Saved offline audio for “\(clip.displayTitle)”."
                         } catch {
@@ -1142,7 +1199,19 @@ final class AppState {
             return self.pronunciationStore.apply(to: perVoice)
         }
         engine.onForegroundIdle = { [weak self] in
-            self?.resumeDeferredOfflineQueueIfIdle()
+            guard let self else { return }
+            if let restore = self.pendingLanguageRestore,
+               self.engine.language != restore,
+               !self.isForegroundSynthesisBusy {
+                self.pendingLanguageRestore = nil
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    await self.engine.setLanguage(restore, autoPrepare: false)
+                    self.resumeDeferredOfflineQueueIfIdle()
+                }
+            } else {
+                self.resumeDeferredOfflineQueueIfIdle()
+            }
         }
         // Every reader stop path (mini-player, Stop and close, clip
         // playback taking over, a fresh session replacing the old one)
@@ -1675,6 +1744,7 @@ final class AppState {
         offlineQueue.removeJobs(forClipID: clipID)
         if wasRunning {
             queueTask?.cancel()
+            backgroundQueueTask?.cancel()
             scheduleBackgroundGenerationIfNeeded()
             if !offlineQueue.isPaused, offlineQueue.nextPendingJob() != nil {
                 Task { @MainActor [weak self] in
@@ -1686,10 +1756,55 @@ final class AppState {
         }
     }
 
-    func handleDeletedClonedVoice(_ voiceID: UUID) {
-        if offlineQueue.runningJob?.voiceID == voiceID {
+    /// Cancels one queued job, including the running one. Removing a
+    /// running job without cancelling the drain let generation finish
+    /// and save audio the user had just cancelled; the drain also
+    /// re-checks job existence before saving, so even a synthesis
+    /// that ignores cancellation cannot resurrect deleted audio.
+    /// Library queue-row hook: call this instead of
+    /// `offlineQueue.removeJob(id:)` directly.
+    func cancelOfflineJob(id: UUID) {
+        let wasRunning = offlineQueue.runningJob?.id == id
+        offlineQueue.removeJob(id: id)
+        if wasRunning {
             queueTask?.cancel()
+            backgroundQueueTask?.cancel()
         }
+        scheduleBackgroundGenerationIfNeeded()
+        if wasRunning, !offlineQueue.isPaused,
+           offlineQueue.nextPendingJob() != nil {
+            Task { @MainActor [weak self] in
+                self?.startOfflineQueueIfNeeded()
+            }
+        }
+    }
+
+    /// Clears the durable synthesis cache except files currently
+    /// playing, generating, or referenced by a view (and their
+    /// timings sidecars). Settings hook: call this instead of
+    /// `TTSEngine.clearSynthesisCache()` with no protected set, which
+    /// either deleted the playing file or (with the all-or-nothing
+    /// guard in About) cleared nothing while reporting success.
+    func clearSynthesisCache() {
+        TTSEngine.clearSynthesisCache(excluding: protectedTempURLs)
+    }
+
+    func handleDeletedClonedVoice(_ voiceID: UUID) {
+        let wasRunning = offlineQueue.runningJob?.voiceID == voiceID
+        // Every job for the deleted voice goes, running included:
+        // leaving them queued silently regenerated chapters in a
+        // fallback voice the user never chose.
+        offlineQueue.removeJobs(forVoiceID: voiceID)
+        if wasRunning {
+            queueTask?.cancel()
+            backgroundQueueTask?.cancel()
+            if !offlineQueue.isPaused, offlineQueue.nextPendingJob() != nil {
+                Task { @MainActor [weak self] in
+                    self?.startOfflineQueueIfNeeded()
+                }
+            }
+        }
+        scheduleBackgroundGenerationIfNeeded()
     }
 
     func deleteClip(_ clip: LibraryClip) {
@@ -1887,6 +2002,7 @@ final class AppState {
         queueDeferredForForeground = false
         queuePausedForBackground = false
         queueTask?.cancel()
+        backgroundQueueTask?.cancel()
         offlineQueue.pauseAll()
         scheduleBackgroundGenerationIfNeeded()
     }
@@ -1957,6 +2073,21 @@ final class AppState {
                 self.queueTask = nil
             }
             self.scheduleBackgroundGenerationIfNeeded()
+            // A foreground generation cancels the running queue job at
+            // the inference gate; if that foreground work finished
+            // before the drain's cancellation handler ran, nothing
+            // restarted the queue and pending jobs stranded until the
+            // next enqueue/foreground. Restart here when work is
+            // ready and nothing legitimately blocks it (user pause,
+            // background pause, foreground busy, backoff-only).
+            if !self.offlineQueue.isPaused,
+               !self.queuePausedForBackground,
+               !self.isProcessingOfflineQueue,
+               !self.isForegroundSynthesisBusy,
+               self.offlineQueue.nextPendingJob(respectBackoff: true) != nil {
+                self.startOfflineQueueIfNeeded()
+                return
+            }
             if !self.offlineQueue.isPaused, let wakeup = self.offlineQueue.nextBackoffDate() {
                 let delay = max(0.5, wakeup.timeIntervalSinceNow)
                 self.queueBackoffTask?.cancel()
@@ -1995,11 +2126,19 @@ final class AppState {
         let completionGate = gate ?? BGTaskCompletionGate { success in
             task.setTaskCompleted(success: success)
         }
+        guard backgroundQueueTask == nil else {
+            // A BG drain is already running; a second one would
+            // double-acquire CPU mode and race the first drain.
+            scheduleBackgroundGenerationIfNeeded()
+            completionGate.complete(success: false)
+            return
+        }
         let bgTask = Task { @MainActor [weak self] in
             guard let self else {
                 completionGate.complete(success: false)
                 return
             }
+            defer { self.backgroundQueueTask = nil }
             let hasCachedJob = self.offlineQueue.hasPendingJobWithCachedLanguage(
                 { self.engine.isLanguageCached($0) },
                 fallbackLanguage: self.engine.language
@@ -2009,12 +2148,48 @@ final class AppState {
                 completionGate.complete(success: true)
                 return
             }
-            await self.engine.setBackgroundCPUMode(true)
+            // A foreground drain (or reader refill swap) already owns
+            // generation; a second drain returns immediately and its
+            // CPU-mode toggle would swap managers under the first.
+            guard !self.isProcessingOfflineQueue else {
+                self.scheduleBackgroundGenerationIfNeeded()
+                completionGate.complete(success: false)
+                return
+            }
+            // Serious/critical thermal: do not start CPU synthesis in
+            // the background. The queue is not paused (no user action
+            // needed); reschedule and let the system retry when cool.
+            let thermal = ProcessInfo.processInfo.thermalState
+            guard thermal != .serious, thermal != .critical else {
+                self.scheduleBackgroundGenerationIfNeeded()
+                completionGate.complete(success: false)
+                return
+            }
+            let acquired = await self.engine.acquireBackgroundCPUMode(
+                owner: "offline-queue")
+            guard acquired, self.engine.isBackgroundCPUMode else {
+                // Swap could not drain (foreground inference tail):
+                // never drain on the GPU manager from the background.
+                // Drop any hold we took so CPU mode is not pinned
+                // by a drain that never started.
+                await self.engine.releaseBackgroundCPUMode(owner: "offline-queue")
+                self.scheduleBackgroundGenerationIfNeeded()
+                completionGate.complete(success: false)
+                return
+            }
             let finishedAll = await self.drainOfflineQueue(notifyOnCompletion: true)
-            await self.engine.setBackgroundCPUMode(false)
+            await self.engine.releaseBackgroundCPUMode(owner: "offline-queue")
             self.scheduleBackgroundGenerationIfNeeded()
+            if UIApplication.shared.applicationState == .active {
+                // Foreground returned during the BG drain; a
+                // foreground start attempt during it no-oped on
+                // isProcessingOfflineQueue, so restart here or
+                // pending jobs strand until the next enqueue.
+                self.startOfflineQueueIfNeeded()
+            }
             completionGate.complete(success: finishedAll)
         }
+        backgroundQueueTask = bgTask
         task.expirationHandler = {
             bgTask.cancel()
             // Complete promptly: a drain stuck in CoreML may never observe
@@ -2047,6 +2222,14 @@ final class AppState {
     /// replaces the old behaviour where one poisoned manager failed every
     /// queued chapter three times ("90 failed", 2026-12-30).
     private func handleOfflineJobError(_ error: Error, job: GenerationQueueJob) async -> Bool {
+        if BackgroundSynthesisPolicy.isBackgroundGPUError(error) {
+            // App backgrounded mid-job: yield without consuming an
+            // attempt and stop draining; foreground resume (or the
+            // CPU-only BGProcessingTask) picks the same job up.
+            offlineQueue.yieldRunningJobToPending(job.id)
+            queuePausedForBackground = true
+            return true
+        }
         if ModelLevelFailure.isModelLevel(error) {
             consecutiveModelFailures += 1
             let diagnostic = ModelLevelFailure.diagnosticDescription(for: error)
@@ -2071,7 +2254,7 @@ final class AppState {
                 return false
             case .pauseQueue:
                 offlineQueue.pauseAll(
-                    reason: "Speech model keeps failing on-device (\(diagnostic)). Queue paused so chapters are not marked failed — restart Pocket Reader, then Resume."
+                    reason: "Speech model keeps failing on-device. Queue paused so chapters are not marked failed — restart Pocket Reader, then Resume."
                 )
                 return true
             }
@@ -2087,6 +2270,10 @@ final class AppState {
             case .emptyText, .missingVoiceData, .cloneFailed:
                 offlineQueue.markFailedOrRetry(job.id, error: err.localizedDescription, retryable: false)
                 return false
+            case .backgroundPaused:
+                offlineQueue.yieldRunningJobToPending(job.id)
+                queuePausedForBackground = true
+                return true
             case .timedOut, .emptyAudio, .generationFailed, .importFailed:
                 offlineQueue.markFailedOrRetry(
                     job.id,
@@ -2126,6 +2313,25 @@ final class AppState {
         // download progress stuck and temp WAVs accumulating on disk.
         var activeDownloadClipID: UUID?
         var tempSynthesisURLs: [URL] = []
+        // Text edited mid-generation yields the job for regeneration;
+        // cap consecutive yields per job in one drain so continuous
+        // editing cannot starve the queue in a regenerate loop
+        // (attempts are refunded on yield, so it would never fail).
+        var textEditYields: [UUID: Int] = [:]
+        func yieldForTextEdit(_ job: GenerationQueueJob, checkpointID: String) {
+            let yields = (textEditYields[job.id] ?? 0) + 1
+            textEditYields[job.id] = yields
+            engine.discardCheckpoint(identity: checkpointID)
+            if yields > 3 {
+                offlineQueue.markFailedOrRetry(
+                    job.id,
+                    error: "Text kept changing while generating; will retry shortly.",
+                    retryable: true,
+                    backoffSeconds: 60)
+            } else {
+                offlineQueue.yieldRunningJobToPending(job.id)
+            }
+        }
         func cleanupPreviousJob() {
             if let activeDownloadClipID {
                 libraryStore.endDownload(clipID: activeDownloadClipID)
@@ -2140,6 +2346,16 @@ final class AppState {
 
         while !Task.isCancelled, let job = offlineQueue.nextPendingJob(respectBackoff: true) {
             cleanupPreviousJob()
+            if engine.isBackgroundCPUMode,
+               UIApplication.shared.applicationState != .active,
+               !BackgroundSynthesisPolicy.canContinueBackgroundQueue(
+                   thermalState: ProcessInfo.processInfo.thermalState) {
+                // Device heated up mid-drain: stop starting new
+                // CPU chapters, reschedule for a cooler BG window.
+                // Job stays pending, attempt untouched.
+                interrupted = true
+                break
+            }
             if isForegroundSynthesisBusy {
                 queueDeferredForForeground = true
                 interrupted = true
@@ -2149,7 +2365,25 @@ final class AppState {
                 offlineQueue.markCompleted(job.id)
                 continue
             }
+            // A queued cloned voice that no longer exists must not
+            // silently regenerate in a fallback voice (delete path
+            // removes these jobs; a restored/resurrected queue can
+            // still contain them).
+            if let voiceID = job.voiceID,
+               !voiceStore.clonedVoices.contains(where: { $0.id == voiceID }) {
+                offlineQueue.markFailedOrRetry(
+                    job.id,
+                    error: "The voice for this download was deleted. Queue it again with a current voice.",
+                    retryable: false
+                )
+                continue
+            }
             let voice = resolveQueuedVoice(for: job, fallbackClip: clip)
+            // Consume the enqueue-time expressiveness snapshot so a
+            // later settings change does not silently change queued
+            // chapters (fingerprint/cache key follow the snapshot).
+            let jobExpressiveness = job.expressivenessRaw
+                .flatMap(TTSEngine.Expressiveness.init(rawValue:))
 
             if let rawLang = job.languageRaw ?? clip.preferredLanguageRaw,
                let targetLang = SpeechLanguage(rawValue: rawLang),
@@ -2164,6 +2398,14 @@ final class AppState {
                 }
                 queueSwitchedLanguageTo = targetLang
                 await engine.setLanguage(targetLang, autoPrepare: false)
+            }
+            // Deleted/cancelled/paused while switching language:
+            // never synthesize for a job that no longer exists or
+            // through a pause that landed during the switch.
+            guard offlineQueue.containsJob(id: job.id) else { continue }
+            if offlineQueue.isPaused {
+                interrupted = true
+                break
             }
 
             if let chapterIndex = job.chapterIndex {
@@ -2182,13 +2424,19 @@ final class AppState {
                 }
 
                 let snapshotText = text
-                offlineQueue.markRunning(job.id)
+                guard offlineQueue.markRunning(job.id) else {
+                    interrupted = true
+                    break
+                }
                 let checkpointID = GenerationStorage.checkpointIdentity(clipID: clip.id, chapterIndex: chapterIndex, text: snapshotText)
                 let checkpointInfo = engine.preparedCheckpointInfo(for: snapshotText, voice: voice)
                 let isResuming = GenerationCheckpointStore().hasResumableProgress(
                     identity: checkpointID,
                     textHash: checkpointInfo.textHash,
-                    chunkTotal: checkpointInfo.chunkTotal
+                    chunkTotal: checkpointInfo.chunkTotal,
+                    fingerprint: engine.generationFingerprint(
+                        voice: voice,
+                        expressiveness: jobExpressiveness ?? engine.expressiveness)
                 )
                 libraryStore.beginDownload(clipID: clip.id, isResuming: isResuming)
                 activeDownloadClipID = clip.id
@@ -2205,7 +2453,8 @@ final class AppState {
                         onParagraphTimings: { capturedTimings = $0 },
                         checkpointID: checkpointID,
                         discardCheckpointOnSuccess: false,
-                        isBackgroundJob: true
+                        isBackgroundJob: true,
+                        expressivenessOverride: jobExpressiveness
                     )
                     if !synthesis.fromCache {
                         tempSynthesisURLs.append(synthesis.url)
@@ -2215,10 +2464,27 @@ final class AppState {
                         offlineQueue.markCompleted(job.id)
                         continue
                     }
+                    // Job removed while generating (delete download,
+                    // cancel job, deleted voice): synthesis may ignore
+                    // cancellation and complete anyway — never save
+                    // audio the user just deleted/cancelled.
+                    guard offlineQueue.containsJob(id: job.id) else {
+                        engine.discardCheckpoint(identity: checkpointID)
+                        continue
+                    }
+                    if offlineQueue.isPaused {
+                        // User/breaker pause landed while synthesis
+                        // ignored cancellation and finished. Do not
+                        // save or complete through the pause: the
+                        // audio is in the durable synthesis cache and
+                        // checkpoint, so resume completes instantly
+                        // from cache.
+                        interrupted = true
+                        break
+                    }
                     let currentChapterText = try? libraryStore.chapterText(clipID: job.clipID, chapterIndex: chapterIndex)
                     guard currentChapterText == snapshotText else {
-                        engine.discardCheckpoint(identity: checkpointID)
-                        offlineQueue.yieldRunningJobToPending(job.id)
+                        yieldForTextEdit(job, checkpointID: checkpointID)
                         continue
                     }
                     _ = try await libraryStore.saveChapterAudioAsM4AAsync(
@@ -2232,8 +2498,13 @@ final class AppState {
                     // old text must not be marked complete for the new text.
                     guard (try? libraryStore.chapterText(clipID: job.clipID, chapterIndex: chapterIndex)) == snapshotText else {
                         libraryStore.removeChapterAudio(clipID: clip.id, chapterIndex: chapterIndex)
+                        yieldForTextEdit(job, checkpointID: checkpointID)
+                        continue
+                    }
+                    // Deleted/cancelled during the M4A save itself.
+                    guard offlineQueue.containsJob(id: job.id) else {
+                        libraryStore.removeChapterAudio(clipID: clip.id, chapterIndex: chapterIndex)
                         engine.discardCheckpoint(identity: checkpointID)
-                        offlineQueue.yieldRunningJobToPending(job.id)
                         continue
                     }
                     engine.discardCheckpoint(identity: checkpointID)
@@ -2259,13 +2530,19 @@ final class AppState {
                     continue
                 }
                 let snapshotText = clip.text
-                offlineQueue.markRunning(job.id)
+                guard offlineQueue.markRunning(job.id) else {
+                    interrupted = true
+                    break
+                }
                 let checkpointID = GenerationStorage.checkpointIdentity(clipID: clip.id, chapterIndex: nil, text: snapshotText)
                 let checkpointInfo = engine.preparedCheckpointInfo(for: snapshotText, voice: voice)
                 let isResuming = GenerationCheckpointStore().hasResumableProgress(
                     identity: checkpointID,
                     textHash: checkpointInfo.textHash,
-                    chunkTotal: checkpointInfo.chunkTotal
+                    chunkTotal: checkpointInfo.chunkTotal,
+                    fingerprint: engine.generationFingerprint(
+                        voice: voice,
+                        expressiveness: jobExpressiveness ?? engine.expressiveness)
                 )
                 libraryStore.beginDownload(clipID: clip.id, isResuming: isResuming)
                 activeDownloadClipID = clip.id
@@ -2281,7 +2558,8 @@ final class AppState {
                         onParagraphTimings: { capturedTimings = $0 },
                         checkpointID: checkpointID,
                         discardCheckpointOnSuccess: false,
-                        isBackgroundJob: true
+                        isBackgroundJob: true,
+                        expressivenessOverride: jobExpressiveness
                     )
                     if !synthesis.fromCache {
                         tempSynthesisURLs.append(synthesis.url)
@@ -2291,9 +2569,16 @@ final class AppState {
                         offlineQueue.markCompleted(job.id)
                         continue
                     }
-                    guard latestClip.text == snapshotText else {
+                    guard offlineQueue.containsJob(id: job.id) else {
                         engine.discardCheckpoint(identity: checkpointID)
-                        offlineQueue.yieldRunningJobToPending(job.id)
+                        continue
+                    }
+                    if offlineQueue.isPaused {
+                        interrupted = true
+                        break
+                    }
+                    guard latestClip.text == snapshotText else {
+                        yieldForTextEdit(job, checkpointID: checkpointID)
                         continue
                     }
                     let restored = try await libraryStore.restoreDownloadAsync(
@@ -2302,14 +2587,19 @@ final class AppState {
                         voice: voice,
                         paragraphTimings: capturedTimings
                     )
-                    if restored, libraryStore.clip(withID: job.clipID)?.text != snapshotText {
+                    if restored, !offlineQueue.containsJob(id: job.id) {
+                        // Deleted/cancelled during the save commit.
+                        if let staleClip = libraryStore.clip(withID: job.clipID) {
+                            libraryStore.deleteDownload(staleClip)
+                        }
+                        engine.discardCheckpoint(identity: checkpointID)
+                    } else if restored, libraryStore.clip(withID: job.clipID)?.text != snapshotText {
                         // Edited during the save commit: drop the stale
                         // audio and requeue for the new text.
                         if let staleClip = libraryStore.clip(withID: job.clipID) {
                             libraryStore.deleteDownload(staleClip)
                         }
-                        engine.discardCheckpoint(identity: checkpointID)
-                        offlineQueue.yieldRunningJobToPending(job.id)
+                        yieldForTextEdit(job, checkpointID: checkpointID)
                     } else if restored {
                         engine.discardCheckpoint(identity: checkpointID)
                         try? await convertClipToM4A(latestClip)
@@ -2344,9 +2634,15 @@ final class AppState {
 
         if let switched = queueSwitchedLanguageTo,
            engine.language == switched,
-           engine.language != priorLanguage,
-           !isForegroundSynthesisBusy {
-            await engine.setLanguage(priorLanguage, autoPrepare: false)
+           engine.language != priorLanguage {
+            if isForegroundSynthesisBusy {
+                // Restore on foreground idle (engine.onForegroundIdle)
+                // instead of leaving the engine on the queue job's
+                // language for later previews/reader sentences.
+                pendingLanguageRestore = priorLanguage
+            } else {
+                await engine.setLanguage(priorLanguage, autoPrepare: false)
+            }
         }
         if interrupted {
             return false
@@ -2520,6 +2816,14 @@ struct PocketVoiceApp: App {
                             appState.scheduleBackgroundGenerationIfNeeded()
                             GenerationGuard.shared.releaseAllKeepAwake()
                         } else if phase == .inactive {
+                            // GPU submission is already unsafe while
+                            // transitioning out; pause synthesis now,
+                            // saved audio keeps playing. .active resumes.
+                            // The offline queue drain is synthesis too:
+                            // it previously kept submitting GPU work
+                            // through inactive until .background.
+                            appState.liveReader.pauseGenerationIfNotPlaying()
+                            appState.pauseOfflineQueue(forBackground: true)
                             appState.player.persistCurrentPosition()
                             appState.libraryStore.flushPendingSave()
                         }

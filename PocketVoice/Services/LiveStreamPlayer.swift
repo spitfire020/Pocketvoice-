@@ -37,6 +37,12 @@ final class LiveStreamPlayer {
     static let maxBufferedSamples = 24_000 * 30
     private(set) var bufferedSamples = 0
     private(set) var droppedFrames = 0
+    /// Frames spooled to disk because playback is paused/full. Producer
+    /// backpressure via spool: synthesis faster than realtime (or a
+    /// pause mid-generation) no longer silently loses the middle of
+    /// the audio.
+    private(set) var spooledSamples = 0
+    private(set) var didDropAudio = false
 
     var canAcceptMoreAudio: Bool {
         isActive && !isPaused && inFlightBuffers < Self.maxBufferedFrames && bufferedSamples < Self.maxBufferedSamples
@@ -67,6 +73,12 @@ final class LiveStreamPlayer {
     @ObservationIgnored private var progressTimer: Timer?
     @ObservationIgnored private var tailWatchdog: Task<Void, Never>?
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
+    @ObservationIgnored private var anchorRate: Float = 1.0
+    @ObservationIgnored private var spoolURL: URL?
+    @ObservationIgnored private var spoolWriteHandle: FileHandle?
+    @ObservationIgnored private var spoolReadHandle: FileHandle?
+    @ObservationIgnored private var spoolReadOffset: UInt64 = 0
+    @ObservationIgnored private var progressTickCount = 0
 
     init() {
         observeSystemEvents()
@@ -131,6 +143,8 @@ final class LiveStreamPlayer {
             self.elapsedSeconds = 0
             self.elapsedAnchorSeconds = 0
             self.playAnchorDate = nil
+            self.anchorRate = playbackRate
+            self.didDropAudio = false
             self.estimatedDuration = estimatedDuration.isFinite ? max(0, estimatedDuration) : 0
             self.nowPlayingTitle = title
             self.nowPlayingSubtitle = subtitle
@@ -142,6 +156,10 @@ final class LiveStreamPlayer {
             localNode.stop()
             localEngine.stop()
             errorMessage = "Live playback unavailable: \(error.localizedDescription)"
+            // Session was activated/claimed before the failure point;
+            // release it even though isActive never became true.
+            _ = AudioOwnership.shared.release(
+                .liveStream, deactivateSession: true, clearNowPlaying: true)
             stop(deactivateSession: true)
             return false
         }
@@ -172,11 +190,13 @@ final class LiveStreamPlayer {
                 try engine?.start()
             }
             isPaused = false
-            if hasStartedNode || didFinishScheduling {
+            anchorRate = playbackRate
+            if hasStartedNode || didFinishScheduling || spooledSamples > 0 {
                 hasStartedNode = true
                 playAnchorDate = Date()
                 playerNode?.play()
             }
+            drainSpool()
             startProgressTimer()
             updateNowPlayingInfo()
         } catch {
@@ -184,37 +204,118 @@ final class LiveStreamPlayer {
         }
     }
 
-    /// Appends one frame of 24 kHz mono Float32 samples.
-    /// Drops incoming frames while paused or once the bounded buffer cap is reached.
+    /// Appends one frame of 24 kHz mono Float32 samples. When paused or
+    /// the bounded in-flight buffer is full, frames spool to disk and
+    /// drain as buffers complete — never silently dropped. Frames are
+    /// only counted dropped when there is no live engine at all.
     func enqueue(samples: [Float]) {
-        guard isActive, !samples.isEmpty else { return }
-        guard canAcceptFrame(sampleCount: samples.count) else {
-            droppedFrames += 1
+        guard isActive, !samples.isEmpty else {
+            if !samples.isEmpty {
+                droppedFrames += 1
+                didDropAudio = true
+            }
             return
         }
-        guard let format,
-              let playerNode,
-              let engine else { return }
+        guard engine != nil, playerNode != nil, format != nil else {
+            droppedFrames += 1
+            didDropAudio = true
+            return
+        }
+        if spooledSamples > 0 || !canAcceptFrame(sampleCount: samples.count) {
+            appendToSpool(samples)
+            drainSpool()
+            return
+        }
+        if !schedule(samples: samples) {
+            appendToSpool(samples)
+        }
+    }
+
+    private func appendToSpool(_ samples: [Float]) {
+        do {
+            if spoolWriteHandle == nil {
+                let url = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("livestream-spool-\(UUID().uuidString).f32")
+                FileManager.default.createFile(atPath: url.path, contents: nil)
+                spoolURL = url
+                spoolWriteHandle = try FileHandle(forWritingTo: url)
+                spoolReadHandle = try FileHandle(forReadingFrom: url)
+                spoolReadOffset = 0
+            }
+            guard let spoolWriteHandle else { throw CocoaError(.fileWriteUnknown) }
+            try spoolWriteHandle.seekToEnd()
+            try samples.withUnsafeBufferPointer { buffer in
+                try spoolWriteHandle.write(contentsOf: Data(buffer: buffer))
+            }
+            spooledSamples += samples.count
+        } catch {
+            droppedFrames += 1
+            didDropAudio = true
+            errorMessage = "Live playback could not buffer audio: \(error.localizedDescription)"
+        }
+    }
+
+    private func drainSpool() {
+        while spooledSamples > 0, isActive, !isPaused {
+            let chunkSamples = min(1_920, spooledSamples)
+            guard canAcceptFrame(sampleCount: chunkSamples),
+                  let spoolReadHandle else { return }
+            do {
+                try spoolReadHandle.seek(toOffset: spoolReadOffset)
+                guard let data = try spoolReadHandle.read(upToCount: chunkSamples * 4),
+                      data.count == chunkSamples * 4 else { return }
+                let samples = data.withUnsafeBytes { raw in
+                    Array(raw.bindMemory(to: Float.self))
+                }
+                guard schedule(samples: samples) else { return }
+                spoolReadOffset += UInt64(data.count)
+                spooledSamples -= chunkSamples
+            } catch {
+                return
+            }
+        }
+        if spooledSamples == 0 {
+            cleanupSpool()
+            if didFinishScheduling, inFlightBuffers == 0, isActive {
+                stop(deactivateSession: true)
+            }
+        }
+    }
+
+    private func cleanupSpool() {
+        try? spoolWriteHandle?.close()
+        try? spoolReadHandle?.close()
+        spoolWriteHandle = nil
+        spoolReadHandle = nil
+        if let spoolURL {
+            try? FileManager.default.removeItem(at: spoolURL)
+        }
+        spoolURL = nil
+        spoolReadOffset = 0
+        spooledSamples = 0
+    }
+
+    @discardableResult
+    private func schedule(samples: [Float]) -> Bool {
+        guard let format, let playerNode, let engine else { return false }
         if !engine.isRunning {
             do {
                 try engine.start()
             } catch {
                 errorMessage = "Live audio output paused: \(error.localizedDescription)"
-                return
+                return false
             }
         }
-
         let frameCount = AVAudioFrameCount(samples.count)
         guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount),
               let channel = buffer.floatChannelData?[0] else {
-            return
+            return false
         }
         buffer.frameLength = frameCount
         for i in 0..<samples.count {
             let sample = samples[i]
             channel[i] = sample.isFinite ? max(-1.0, min(1.0, sample)) : 0
         }
-
         let token = sessionToken
         let enqueuedCount = samples.count
         inFlightBuffers += 1
@@ -225,17 +326,20 @@ final class LiveStreamPlayer {
                 guard let self, self.sessionToken == token else { return }
                 self.inFlightBuffers = max(0, self.inFlightBuffers - 1)
                 self.bufferedSamples = max(0, self.bufferedSamples - enqueuedCount)
-                if self.didFinishScheduling && self.inFlightBuffers == 0 {
+                self.drainSpool()
+                if self.didFinishScheduling && self.inFlightBuffers == 0
+                    && self.spooledSamples == 0 {
                     self.stop(deactivateSession: true)
                 }
             }
         }
-
         if !isPaused && !hasStartedNode && scheduledCount >= prebufferFrames {
             hasStartedNode = true
+            anchorRate = playbackRate
             playAnchorDate = Date()
             playerNode.play()
         }
+        return true
     }
 
     /// Signals that no more frames will arrive; lets the buffered tail finish playing.
@@ -243,7 +347,10 @@ final class LiveStreamPlayer {
     func finishScheduling() {
         guard isActive else { return }
         didFinishScheduling = true
-        if scheduledCount == 0 || inFlightBuffers == 0 || engine?.isRunning != true {
+        drainSpool()
+        if (scheduledCount == 0 && spooledSamples == 0)
+            || (inFlightBuffers == 0 && spooledSamples == 0)
+            || (engine?.isRunning != true && spooledSamples == 0) {
             stop(deactivateSession: true)
             return
         }
@@ -255,7 +362,8 @@ final class LiveStreamPlayer {
         let token = sessionToken
         tailWatchdog?.cancel()
         let rate = Double(max(0.5, playbackRate))
-        let remainingSeconds = max(3.0, (Double(inFlightBuffers) * 0.09) / rate + 3.0)
+        let queuedSeconds = Double(bufferedSamples + spooledSamples) / sampleRate
+        let remainingSeconds = max(3.0, queuedSeconds / rate + 3.0)
         tailWatchdog = Task { [weak self] in
             var waited: Double = 0
             while waited < remainingSeconds {
@@ -303,6 +411,7 @@ final class LiveStreamPlayer {
         stopProgressTimer()
         tailWatchdog?.cancel()
         tailWatchdog = nil
+        cleanupSpool()
 
         playerNode?.stop()
         engine?.stop()
@@ -321,12 +430,15 @@ final class LiveStreamPlayer {
     private func flushElapsedAnchor(keepRunning: Bool = true) {
         if let anchor = playAnchorDate {
             let delta = max(0, Date().timeIntervalSince(anchor))
-            elapsedAnchorSeconds += delta * Double(playbackRate)
+            // The elapsed interval ran at the *old* rate; applying a
+            // just-changed rate to it skews elapsed/Now Playing.
+            elapsedAnchorSeconds += delta * Double(anchorRate)
             elapsedSeconds = elapsedAnchorSeconds
             playAnchorDate = keepRunning ? Date() : nil
         } else {
             elapsedSeconds = elapsedAnchorSeconds
         }
+        anchorRate = playbackRate
     }
 
     private func startProgressTimer() {
@@ -344,6 +456,10 @@ final class LiveStreamPlayer {
                 self.flushElapsedAnchor(keepRunning: true)
                 if self.estimatedDuration > 0 && self.elapsedSeconds > self.estimatedDuration {
                     self.estimatedDuration = self.elapsedSeconds
+                }
+                self.progressTickCount += 1
+                if self.progressTickCount % 4 == 0 {
+                    self.updateNowPlayingInfo()
                 }
             }
         }
@@ -396,7 +512,12 @@ final class LiveStreamPlayer {
                 guard let self, self.isActive, let rawType,
                       let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
                 if type == .began {
+                    let hadQueuedAudio = self.bufferedSamples > 0 || self.spooledSamples > 0
                     self.stop(deactivateSession: false)
+                    if hadQueuedAudio {
+                        self.didDropAudio = true
+                        self.errorMessage = "Live playback was interrupted; the generated file will still be saved."
+                    }
                 }
             }
         }
@@ -425,7 +546,12 @@ final class LiveStreamPlayer {
                       let senderID,
                       let engine = self.engine,
                       senderID == ObjectIdentifier(engine) else { return }
+                let hadQueuedAudio = self.bufferedSamples > 0 || self.spooledSamples > 0
                 self.stop(deactivateSession: false)
+                if hadQueuedAudio {
+                    self.didDropAudio = true
+                    self.errorMessage = "Live playback stopped after an audio route change; the generated file will still be saved."
+                }
             }
         }
         observers = [interruption, routeChange, configChange]

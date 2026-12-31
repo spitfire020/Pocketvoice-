@@ -18,6 +18,12 @@ struct GenerationCheckpointManifest: Codable, Equatable, Sendable {
     var textHash: String
     var chunkTotal: Int
     var chunks: [GenerationChunkRecord]
+    /// Full generation fingerprint (voice sample/recipe, precision,
+    /// language, expressiveness, pronunciation, model version). Resume
+    /// under different settings must never stitch — or cache — audio
+    /// generated with the old voice/settings. Nil only in manifests
+    /// written before fingerprinting; those never match a fingerprint.
+    var fingerprint: String? = nil
 
     var mixedVoice: Bool {
         Set(chunks.map(\.voiceKey)).count > 1
@@ -115,9 +121,13 @@ enum GenerationStorage {
     /// covering raw float buffer, checkpoint chunks, WAV output, and cache
     /// staging copy) plus 150 MB safety headroom.
     static func estimatedRequiredBytes(characterCount: Int) -> Int64 {
+        // ~12 KB/char covers raw Float32 + checkpoint chunks + WAV +
+        // cache staging coexisting; 50 MB headroom. The old
+        // 150 MB + 20 KB/char demanded ~2.15 GB for a 100k-char chapter
+        // and blocked feasible downloads.
         let clampedChars = Int64(min(max(0, characterCount), 50_000_000))
-        let safetyHeadroom: Int64 = 150_000_000
-        let transientBytes = clampedChars * 20_000
+        let safetyHeadroom: Int64 = 50_000_000
+        let transientBytes = clampedChars * 12_000
         return safetyHeadroom + transientBytes
     }
 
@@ -130,9 +140,9 @@ enum GenerationStorage {
     /// Peak free bytes required for a sequential batch of items/chapters where each item
     /// deletes its transient WAV/checkpoints after committing compressed M4A audio.
     static func estimatedBatchQueueRequiredBytes(itemCharacterCounts: [Int]) -> Int64 {
-        let positive = itemCharacterCounts.map { max(0, $0) }.filter { $0 > 0 }
+        let positive = itemCharacterCounts.map { min(max(0, $0), 50_000_000) }.filter { $0 > 0 }
         guard let largest = positive.max() else { return 0 }
-        let totalChars = positive.reduce(0, +)
+        let totalChars = positive.reduce(0) { min(50_000_000, $0 + $1) }
         return estimatedCompressedAudioBytes(characterCount: totalChars)
             + estimatedRequiredBytes(characterCount: largest)
     }
@@ -169,6 +179,7 @@ final class GenerationCheckpointStore: @unchecked Sendable {
         identity: String,
         textHash: String,
         chunkTotal: Int,
+        fingerprint: String? = nil,
         removeOnMismatch: Bool = true
     ) -> GenerationCheckpointManifest? {
         Self.manifestLock.lock()
@@ -180,7 +191,9 @@ final class GenerationCheckpointStore: @unchecked Sendable {
               var manifest = try? JSONDecoder().decode(GenerationCheckpointManifest.self, from: data)
         else { return nil }
 
-        if manifest.textHash != textHash || manifest.chunkTotal != chunkTotal {
+        if manifest.identity != identity || manifest.version != 1
+            || manifest.textHash != textHash || manifest.chunkTotal != chunkTotal
+            || (fingerprint != nil && manifest.fingerprint != fingerprint) {
             if removeOnMismatch {
                 remove(identity: identity)
             }
@@ -208,13 +221,23 @@ final class GenerationCheckpointStore: @unchecked Sendable {
     }
 
     @discardableResult
-    func prepare(identity: String, textHash: String, chunkTotal: Int) throws -> GenerationCheckpointManifest {
+    func prepare(
+        identity: String,
+        textHash: String,
+        chunkTotal: Int,
+        fingerprint: String? = nil
+    ) throws -> GenerationCheckpointManifest {
         Self.manifestLock.lock()
         defer { Self.manifestLock.unlock() }
         ensureRoot()
-        if let existing = loadValidManifest(identity: identity, textHash: textHash, chunkTotal: chunkTotal) {
+        if let existing = loadValidManifest(
+            identity: identity, textHash: textHash, chunkTotal: chunkTotal,
+            fingerprint: fingerprint
+        ) {
             return existing
         }
+        // Mismatch (including fingerprint) may have left a stale directory.
+        remove(identity: identity)
         let dir = directory(for: identity)
         try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
         AppDirectories.excludeFromBackup(dir)
@@ -222,7 +245,8 @@ final class GenerationCheckpointStore: @unchecked Sendable {
             identity: identity,
             textHash: textHash,
             chunkTotal: chunkTotal,
-            chunks: []
+            chunks: [],
+            fingerprint: fingerprint
         )
         try writeManifest(manifest)
         return manifest
@@ -235,49 +259,89 @@ final class GenerationCheckpointStore: @unchecked Sendable {
         peak: Float,
         voiceKey: String,
         textHash: String? = nil,
-        chunkTotal: Int? = nil
+        chunkTotal: Int? = nil,
+        fingerprint: String? = nil
     ) throws -> GenerationChunkRecord {
         guard index >= 0, !samples.isEmpty, peak.isFinite else {
             throw CocoaError(.fileWriteInvalidFileName)
-        }
-        Self.manifestLock.lock()
-        defer { Self.manifestLock.unlock() }
-
-        let dir = directory(for: identity)
-        var manifest = loadManifestIgnoringValidation(identity: identity) ?? GenerationCheckpointManifest(
-            identity: identity,
-            textHash: textHash ?? "",
-            chunkTotal: chunkTotal ?? max(index + 1, 1),
-            chunks: []
-        )
-        if let textHash, !textHash.isEmpty {
-            if !manifest.textHash.isEmpty && manifest.textHash != textHash {
-                throw CocoaError(.fileWriteUnknown)
-            }
-            manifest.textHash = textHash
         }
         if let chunkTotal {
             guard index < chunkTotal else {
                 throw CocoaError(.fileWriteInvalidFileName)
             }
-            if !manifest.chunks.isEmpty && manifest.chunkTotal != chunkTotal {
-                throw CocoaError(.fileWriteUnknown)
-            }
-            manifest.chunkTotal = chunkTotal
         }
-
+        let dir = directory(for: identity)
         try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
         let filename = String(format: "%04d.f32", index)
         let destination = dir.appendingPathComponent(filename)
         let staging = dir.appendingPathComponent(".\(filename).\(UUID().uuidString).tmp")
         defer { try? fileManager.removeItem(at: staging) }
+        // Chunk file write happens outside the manifest lock so multi-MB
+        // IO never serialises every checkpoint/live-reader operation.
         try writeFloats(samples, to: staging)
+
+        Self.manifestLock.lock()
+        defer { Self.manifestLock.unlock() }
+        var manifest: GenerationCheckpointManifest
+        if let existing = loadManifestIgnoringValidation(identity: identity) {
+            guard existing.identity == identity, existing.version == 1 else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            manifest = existing
+        } else if fileManager.fileExists(atPath: manifestURL(for: identity).path) {
+            // Corrupt manifest: never fabricate a replacement that later
+            // wipes or misattributes chunks.
+            throw CocoaError(.fileReadCorruptFile)
+        } else {
+            manifest = GenerationCheckpointManifest(
+                identity: identity,
+                textHash: textHash ?? "",
+                chunkTotal: chunkTotal ?? max(index + 1, 1),
+                chunks: [],
+                fingerprint: fingerprint
+            )
+        }
+        // I4: a manifest with finished chunks but no fingerprint /
+        // text hash (legacy or tampered) must never adopt the new
+        // writer's identity — that would relabel unknown-voice
+        // chunks as current-settings audio and stitch them on
+        // resume. Adoption is only safe with no chunks to mislabel;
+        // prepare() wipes such manifests before a real run.
+        if let fingerprint {
+            if let existingFingerprint = manifest.fingerprint {
+                guard existingFingerprint == fingerprint else {
+                    throw CocoaError(.fileWriteUnknown)
+                }
+            } else {
+                guard manifest.chunks.isEmpty else {
+                    throw CocoaError(.fileWriteUnknown)
+                }
+                manifest.fingerprint = fingerprint
+            }
+        }
+        if let textHash, !textHash.isEmpty {
+            if !manifest.textHash.isEmpty {
+                guard manifest.textHash == textHash else {
+                    throw CocoaError(.fileWriteUnknown)
+                }
+            } else {
+                guard manifest.chunks.isEmpty else {
+                    throw CocoaError(.fileWriteUnknown)
+                }
+                manifest.textHash = textHash
+            }
+        }
+        if let chunkTotal {
+            if !manifest.chunks.isEmpty && manifest.chunkTotal != chunkTotal {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            manifest.chunkTotal = chunkTotal
+        }
         if fileManager.fileExists(atPath: destination.path) {
             _ = try fileManager.replaceItemAt(destination, withItemAt: staging)
         } else {
             try fileManager.moveItem(at: staging, to: destination)
         }
-
         let record = GenerationChunkRecord(
             index: index,
             sampleCount: samples.count,
@@ -315,11 +379,17 @@ final class GenerationCheckpointStore: @unchecked Sendable {
         }
     }
 
-    func hasResumableProgress(identity: String, textHash: String, chunkTotal: Int) -> Bool {
+    func hasResumableProgress(
+        identity: String,
+        textHash: String,
+        chunkTotal: Int,
+        fingerprint: String? = nil
+    ) -> Bool {
         guard let manifest = loadValidManifest(
             identity: identity,
             textHash: textHash,
             chunkTotal: chunkTotal,
+            fingerprint: fingerprint,
             removeOnMismatch: false
         ) else {
             return false
@@ -419,7 +489,8 @@ final class LiveReaderDiskStore: @unchecked Sendable {
               let data = try? Data(contentsOf: url),
               var manifest = try? JSONDecoder().decode(LiveReaderManifest.self, from: data)
         else { return nil }
-        if manifest.textHash != textHash || manifest.sentenceCount != sentenceCount {
+        if manifest.identity != identity || manifest.version != 1
+            || manifest.textHash != textHash || manifest.sentenceCount != sentenceCount {
             return nil
         }
         if settingsFingerprint != nil || manifest.settingsFingerprint != nil {
@@ -451,7 +522,10 @@ final class LiveReaderDiskStore: @unchecked Sendable {
         wavData: Data,
         sampleCount: Int,
         duration: Double,
-        voiceKey: String
+        voiceKey: String,
+        expectedTextHash: String? = nil,
+        expectedSentenceCount: Int? = nil,
+        expectedFingerprint: String? = nil
     ) throws -> LiveReaderSentenceRecord {
         let (pcmBytes, overflow) = sampleCount.multipliedReportingOverflow(by: 2)
         guard index >= 0, sampleCount > 0, !overflow,
@@ -459,20 +533,57 @@ final class LiveReaderDiskStore: @unchecked Sendable {
               wavData.count >= 44 + pcmBytes else {
             throw CocoaError(.fileWriteInvalidFileName)
         }
+        if let expectedSentenceCount {
+            guard index < expectedSentenceCount else {
+                throw CocoaError(.fileWriteInvalidFileName)
+            }
+        }
+        // Validate against the live manifest before writing any audio, so
+        // a stale session's detached save cannot pollute a new session
+        // that prepared/wiped the same identity.
+        func validatedManifest() throws -> LiveReaderManifest {
+            guard let manifest = loadManifestIgnoringValidation(identity: identity) else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            guard manifest.identity == identity, manifest.version == 1 else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            if let expectedTextHash, manifest.textHash != expectedTextHash {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            if let expectedSentenceCount, manifest.sentenceCount != expectedSentenceCount {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            if let expectedFingerprint, manifest.settingsFingerprint != expectedFingerprint {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            return manifest
+        }
         Self.manifestLock.lock()
-        defer { Self.manifestLock.unlock() }
+        do {
+            _ = try validatedManifest()
+        } catch {
+            Self.manifestLock.unlock()
+            throw error
+        }
+        Self.manifestLock.unlock()
+
         let dir = directory(for: identity)
         try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
         let filename = "sentence-\(index).wav"
         let destination = dir.appendingPathComponent(filename)
-        try wavData.write(to: destination, options: .atomic)
+        let staging = dir.appendingPathComponent(".\(filename).\(UUID().uuidString).tmp")
+        defer { try? fileManager.removeItem(at: staging) }
+        try wavData.write(to: staging, options: .atomic)
 
-        var manifest = loadManifestIgnoringValidation(identity: identity) ?? LiveReaderManifest(
-            identity: identity,
-            textHash: "",
-            sentenceCount: max(index + 1, 1),
-            sentences: []
-        )
+        Self.manifestLock.lock()
+        defer { Self.manifestLock.unlock() }
+        var manifest = try validatedManifest()
+        if fileManager.fileExists(atPath: destination.path) {
+            _ = try fileManager.replaceItemAt(destination, withItemAt: staging)
+        } else {
+            try fileManager.moveItem(at: staging, to: destination)
+        }
         let record = LiveReaderSentenceRecord(
             index: index,
             sampleCount: sampleCount,
@@ -485,6 +596,20 @@ final class LiveReaderDiskStore: @unchecked Sendable {
         manifest.sentences.sort { $0.index < $1.index }
         try writeManifest(manifest)
         return record
+    }
+
+    /// Updates only the settings fingerprint, keeping finished sentences.
+    /// Used after an in-session voice/settings change that deliberately
+    /// keeps already-generated sentences: without this, the manifest kept
+    /// the old fingerprint and relaunch wiped the cache the flow exists
+    /// to preserve.
+    func updateSettingsFingerprint(identity: String, fingerprint: String) {
+        Self.manifestLock.lock()
+        defer { Self.manifestLock.unlock() }
+        guard var manifest = loadManifestIgnoringValidation(identity: identity),
+              manifest.identity == identity, manifest.version == 1 else { return }
+        manifest.settingsFingerprint = fingerprint
+        try? writeManifest(manifest)
     }
 
     func removeSentence(identity: String, index: Int) {
@@ -670,7 +795,8 @@ struct LibraryDownloadProgress: Equatable, Sendable {
     var isResuming: Bool
 
     var percent: Int {
-        Int((min(1, max(0, progress.fraction)) * 100).rounded())
+        let fraction = progress.fraction.isFinite ? min(1, max(0, progress.fraction)) : 0
+        return Int((fraction * 100).rounded())
     }
 
     var chunkLabel: String? {

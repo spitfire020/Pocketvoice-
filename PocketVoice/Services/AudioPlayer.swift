@@ -128,6 +128,7 @@ final class AudioPlayer: NSObject {
             }
             guard !suppressRateRestart else { return }
             let previousRate = min(max(0.5, oldValue), 4.0)
+            flushListeningClock(keepRunning: isPlaying, rate: previousRate)
             // AVAudioPlayer caps at 2x; above that an AVAudioEngine +
             // AVAudioUnitTimePitch path keeps pitch corrected up to 4x.
             let needsEngine = playbackRate > 2
@@ -137,7 +138,9 @@ final class AudioPlayer: NSObject {
                 pendingText = item.text
                 pendingParagraphTimings = item.paragraphTimings
                 if wasPlaying {
-                    _ = startWithQueueFallback(item, startAt: position)
+                    // Restart failure stays on this item; it must not
+                    // silently fall through to the next queued clip.
+                    _ = start(item, startAt: position, autoPlay: true)
                 } else {
                     _ = start(item, startAt: position, autoPlay: false)
                 }
@@ -237,6 +240,7 @@ final class AudioPlayer: NSObject {
     @ObservationIgnored private var sessionObservers: [NSObjectProtocol] = []
     @ObservationIgnored private var remoteTargets: [(MPRemoteCommand, Any)] = []
     @ObservationIgnored private var pausedAt: Date?
+    @ObservationIgnored private var pendingEngineFinish = false
 
     override init() {
         super.init()
@@ -293,6 +297,9 @@ final class AudioPlayer: NSObject {
             preferredRate: preferredRate,
             paragraphTimings: paragraphTimings
         )
+        // A direct play replaces the play-next queue; stale queued items
+        // must not resurrect via remote-next after stop/sleep-at-end.
+        clearQueue()
         pendingText = text
         pendingParagraphTimings = paragraphTimings
         if let preferredRate {
@@ -300,7 +307,7 @@ final class AudioPlayer: NSObject {
             playbackRate = preferredRate
             suppressRateRestart = false
         }
-        _ = startWithQueueFallback(item, startAt: startAt)
+        _ = start(item, startAt: startAt, autoPlay: true)
     }
 
     /// Play a whole list from the beginning of the first playable item
@@ -420,14 +427,19 @@ final class AudioPlayer: NSObject {
 
     @discardableResult
     private func start(_ item: QueueItem, startAt: TimeInterval, autoPlay: Bool = true) -> Bool {
-        if autoPlay { onWillStartPlayback?() }
-        stopEngine()
-        player?.stop(); player = nil
+        // Validate and persist the outgoing position before destroying
+        // previous (possibly paused) playback.
         guard Self.isPlayableFile(item.url) else {
-            clearPlaybackStateAfterFailure()
             errorMessage = "\u{201C}\(item.title)\u{201D} could not be played — the audio file is missing or unreadable."
             return false
         }
+        if playingKey != nil, playingKey != item.key {
+            reportPosition(force: true)
+        }
+        pendingEngineFinish = false
+        if autoPlay { onWillStartPlayback?() }
+        stopEngine()
+        player?.stop(); player = nil
         if playbackRate > 2 {
             return startEngine(item, startAt: startAt, autoPlay: autoPlay)
         }
@@ -517,8 +529,14 @@ final class AudioPlayer: NSObject {
             let generation = engineGeneration
             node.scheduleSegment(file, startingFrame: startFrame, frameCount: frames, at: nil, completionCallbackType: .dataPlayedBack) { [weak self] _ in
                 Task { @MainActor in
-                    guard let self, self.engineGeneration == generation, self.isPlaying else { return }
-                    self.finishPlayback()
+                    guard let self, self.engineGeneration == generation else { return }
+                    if self.isPlaying {
+                        self.finishPlayback()
+                    } else {
+                        // Completion dropped while paused exactly at the
+                        // end left resume playing silence forever.
+                        self.pendingEngineFinish = true
+                    }
                 }
             }
             self.engine = engine; engineNode = node; timePitch = pitch
@@ -598,6 +616,12 @@ final class AudioPlayer: NSObject {
 
     func resume() {
         guard !isPlaying else { return }
+        if pendingEngineFinish
+            || (engine != nil && duration > 0 && currentPlaybackTime >= duration - 0.05) {
+            pendingEngineFinish = false
+            finishPlayback()
+            return
+        }
         let pausedDuration = pausedAt.map { Date().timeIntervalSince($0) } ?? 0
         pausedAt = nil
         let rewind = SmartRewindPolicy.rewindSeconds(pausedDuration: pausedDuration, currentPosition: currentPlaybackTime)
@@ -622,7 +646,7 @@ final class AudioPlayer: NSObject {
             if let item = currentItem {
                 pendingText = activeText
                 pendingParagraphTimings = activeParagraphTimings
-                _ = startWithQueueFallback(item, startAt: currentTime)
+                _ = start(item, startAt: currentTime, autoPlay: true)
             }
             return
         }
@@ -662,6 +686,8 @@ final class AudioPlayer: NSObject {
     }
 
     func stop(persistPosition: Bool = true) {
+        clearQueue()
+        pendingEngineFinish = false
         pausedAt = nil
         let stoppedKey = playingKey
         flushListeningClock(keepRunning: false)
@@ -709,7 +735,7 @@ final class AudioPlayer: NSObject {
             }
             let wasPlaying = isPlaying
             if wasPlaying {
-                _ = startWithQueueFallback(item, startAt: safeTime)
+                _ = start(item, startAt: safeTime, autoPlay: true)
             } else {
                 _ = start(item, startAt: safeTime, autoPlay: false)
             }
@@ -846,9 +872,14 @@ final class AudioPlayer: NSObject {
         sleepTimerEndsAt = ends
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, self.sleepTimerEndsAt == ends else { return }
+                guard let self, let ends = self.sleepTimerEndsAt else { return }
                 self.updateSleepFade()
                 guard Date() >= ends else { return }
+                // Sleep timer must not expire while paused.
+                guard self.isPlaying else {
+                    self.sleepTimerEndsAt = Date().addingTimeInterval(1)
+                    return
+                }
                 self.pause()
                 self.setSleepTimer(minutes: nil)
             }
@@ -932,16 +963,20 @@ final class AudioPlayer: NSObject {
         }
     }
 
-    private func flushListeningClock(keepRunning: Bool) {
+    private func flushListeningClock(keepRunning: Bool, rate: Float? = nil) {
         guard let anchor = listeningAnchorDate else { return }
         let now = Date()
-        let elapsed = now.timeIntervalSince(anchor)
+        let wallElapsed = now.timeIntervalSince(anchor)
         if keepRunning {
-            guard elapsed >= 1.0 else { return }
+            guard wallElapsed >= 1.0 else { return }
             listeningAnchorDate = now
         } else {
             listeningAnchorDate = nil
         }
+        // Listening time is audio time, not wall time: scale by the
+        // applied playback rate (AVAudioPlayer path caps at 2x).
+        let appliedRate = rate ?? (engine != nil ? playbackRate : min(playbackRate, 2.0))
+        let elapsed = wallElapsed * Double(min(max(0.5, appliedRate), 4.0))
         if elapsed > 0 {
             onListeningSeconds?(elapsed)
         }
@@ -1021,17 +1056,20 @@ final class AudioPlayer: NSObject {
                 guard let self, let senderID, let engine = self.engine,
                       senderID == ObjectIdentifier(engine) else { return }
                 let savedPosition = self.currentPlaybackTime
+                let wasPlaying = self.isPlaying
                 self.flushListeningClock(keepRunning: false)
+                // Persist before teardown: reportPosition no-ops once
+                // the engine is nil.
+                self.reportPosition(force: true)
                 self.isPlaying = false
                 self.engineOffset = savedPosition
                 self.currentTime = savedPosition
                 self.stopProgressTimer()
                 self.stopEngine()
-                self.reportPosition(force: true)
                 if let item = self.currentItem {
                     self.pendingText = self.activeText
                     self.pendingParagraphTimings = self.activeParagraphTimings
-                    _ = self.start(item, startAt: savedPosition, autoPlay: false)
+                    _ = self.start(item, startAt: savedPosition, autoPlay: wasPlaying)
                 } else {
                     self.updateNowPlayingInfo()
                 }

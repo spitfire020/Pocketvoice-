@@ -198,7 +198,7 @@ final class GenerationGuard {
     static let shared = GenerationGuard()
     static let keepAwakeDefaultsKey = "keepAwakeDuringGeneration"
 
-    private var activeReasons: Set<String> = []
+    private var activeReasons: [String: Int] = [:]
     /// Optional seam for unit tests to observe idle-timer updates without mutating UIApplication.
     var applyIdleTimerDisabled: (Bool) -> Void = { disabled in
         UIApplication.shared.isIdleTimerDisabled = disabled
@@ -215,12 +215,20 @@ final class GenerationGuard {
 
     func acquireKeepAwake(reason: String, defaults: UserDefaults = .standard) {
         guard Self.isKeepAwakeEnabled(defaults: defaults) else { return }
-        activeReasons.insert(reason)
+        activeReasons[reason, default: 0] += 1
         syncIdleTimer()
     }
 
     func releaseKeepAwake(reason: String) {
-        activeReasons.remove(reason)
+        // True refcount: two acquires of the same reason need two
+        // releases before keep-awake drops.
+        if let count = activeReasons[reason] {
+            if count <= 1 {
+                activeReasons.removeValue(forKey: reason)
+            } else {
+                activeReasons[reason] = count - 1
+            }
+        }
         syncIdleTimer()
     }
 
@@ -229,7 +237,7 @@ final class GenerationGuard {
         syncIdleTimer()
     }
 
-    var activeReasonCount: Int { activeReasons.count }
+    var activeReasonCount: Int { activeReasons.values.reduce(0, +) }
 
     private func syncIdleTimer() {
         let shouldDisable = !activeReasons.isEmpty
@@ -265,6 +273,10 @@ struct GenerationQueueJob: Codable, Identifiable, Equatable, Sendable {
     var voiceID: UUID?
     var voiceName: String
     var languageRaw: String?
+    /// Generation settings snapshot at enqueue time, so a later settings
+    /// change does not silently change queued chapters. Optional for
+    /// queues persisted before snapshotting.
+    var expressivenessRaw: String? = nil
     var status: Status
     var attempts: Int = 0
     var lastError: String? = nil
@@ -281,6 +293,7 @@ struct GenerationQueueJob: Codable, Identifiable, Equatable, Sendable {
         voiceID: UUID?,
         voiceName: String,
         languageRaw: String?,
+        expressivenessRaw: String? = nil,
         status: Status,
         attempts: Int = 0,
         lastError: String? = nil,
@@ -296,6 +309,7 @@ struct GenerationQueueJob: Codable, Identifiable, Equatable, Sendable {
         self.voiceID = voiceID
         self.voiceName = voiceName
         self.languageRaw = languageRaw
+        self.expressivenessRaw = expressivenessRaw
         self.status = status
         self.attempts = attempts
         self.lastError = lastError
@@ -314,12 +328,167 @@ struct GenerationQueueJob: Codable, Identifiable, Equatable, Sendable {
         voiceID = try container.decodeIfPresent(UUID.self, forKey: .voiceID)
         voiceName = try container.decode(String.self, forKey: .voiceName)
         languageRaw = try container.decodeIfPresent(String.self, forKey: .languageRaw)
+        expressivenessRaw = try container.decodeIfPresent(String.self, forKey: .expressivenessRaw)
         status = try container.decode(Status.self, forKey: .status)
-        attempts = max(0, try container.decodeIfPresent(Int.self, forKey: .attempts) ?? 0)
+        attempts = min(1_000, max(0, try container.decodeIfPresent(Int.self, forKey: .attempts) ?? 0))
+        chapterIndex = chapterIndex.flatMap { $0 >= 0 ? $0 : nil }
         lastError = try container.decodeIfPresent(String.self, forKey: .lastError)
         nextAttemptAt = try container.decodeIfPresent(Date.self, forKey: .nextAttemptAt)
         createdAt = (try? container.decodeIfPresent(Date.self, forKey: .createdAt)) ?? Date()
         updatedAt = (try? container.decodeIfPresent(Date.self, forKey: .updatedAt)) ?? createdAt
+    }
+}
+
+/// Background synthesis state machine (2026-12-31 device bug: switching
+/// app while playing, 37/318 generated, surfaced raw CoreML E5RT
+/// "Insufficient Permission (to submit GPU work from background)" and
+/// playback paused). Root cause: the resident manager is created with
+/// `.default` compute units (GPU-eligible stages) and lookahead kept
+/// submitting inference after backgrounding because generation was only
+/// paused when *not* playing. iOS forbids GPU submission from the
+/// background regardless of the audio background mode, so:
+/// - foreground: inference may submit (GPU/ANE as configured);
+/// - background + CPU-only manager (BGProcessingTask): may submit;
+/// - background/inactive otherwise: never submit — pause generation,
+///   keep playing already-saved audio, resume on foreground.
+/// A background-GPU denial that still races through is a pause signal,
+/// never a model failure: it must not mark sentences failed, trip the
+/// circuit breaker, or trigger manager recreation/precision fallback.
+enum BackgroundSynthesisPolicy {
+    static let pausedMessage =
+        "Generation is paused while Pocket Reader is in the background. "
+        + "Saved audio keeps playing, and generation resumes when you return."
+
+    static func canSubmitInference(
+        appIsActive: Bool,
+        isBackgroundCPUMode: Bool
+    ) -> Bool {
+        appIsActive || isBackgroundCPUMode
+    }
+
+    static func isBackgroundGPUError(_ error: Error) -> Bool {
+        if let engineError = error as? TTSEngine.EngineError,
+           case .backgroundPaused = engineError {
+            return true
+        }
+        var current: NSError? = error as NSError
+        var depth = 0
+        while let nsError = current, depth < 5 {
+            let text = (
+                nsError.localizedDescription + " "
+                + (nsError.userInfo[NSLocalizedFailureReasonErrorKey] as? String ?? "")
+            ).lowercased()
+            if text.contains("insufficient permission")
+                || text.contains("submit gpu work")
+                || text.contains("background execution not permitted")
+                || text.contains("backgroundexecutionnotpermitted")
+                || text.contains("kiogpucommandbuffercallbackerror") {
+                return true
+            }
+            current = nsError.userInfo[NSUnderlyingErrorKey] as? NSError
+            depth += 1
+        }
+        return false
+    }
+
+    /// Prebuffer target: generate/save this much audio ahead of the
+    /// playhead while foreground, so an app switch has minutes of
+    /// saved audio to play while generation is paused.
+    static let prebufferTargetSeconds: Double = 180
+    static let prebufferMaxSentences = 32
+
+    /// Background CPU refill watermark: only swap to the CPU-only
+    /// manager and refill when saved audio runs low, and only when
+    /// thermal/battery state allows. Refill then banks back up to
+    /// prebufferTargetSeconds (shouldGenerateAhead stops there), so
+    /// the swap cost is paid rarely, not per sentence. ANE is not
+    /// used in background: FluidAudio's ANE-eligible placement still
+    /// routes some stages to GPU, which is exactly what iOS denies.
+    static func refillWatermarkSeconds(
+        thermalState: ProcessInfo.ThermalState,
+        lowPowerMode: Bool
+    ) -> Double? {
+        switch thermalState {
+        case .nominal:
+            return lowPowerMode ? 45 : 120
+        case .fair:
+            return lowPowerMode ? 30 : 90
+        case .serious, .critical:
+            return nil
+        @unknown default:
+            return 60
+        }
+    }
+
+    static func shouldRefillInBackground(
+        bufferedAheadSeconds: Double,
+        wantsPlayback: Bool,
+        thermalState: ProcessInfo.ThermalState,
+        lowPowerMode: Bool
+    ) -> Bool {
+        guard wantsPlayback,
+              let watermark = refillWatermarkSeconds(
+                  thermalState: thermalState, lowPowerMode: lowPowerMode)
+        else { return false }
+        return bufferedAheadSeconds < watermark
+    }
+
+    static func shouldGenerateAhead(
+        bufferedAheadSeconds: Double,
+        isCurrentReady: Bool
+    ) -> Bool {
+        !isCurrentReady || bufferedAheadSeconds < prebufferTargetSeconds
+    }
+
+    /// A BGProcessingTask drain that started cool must not keep
+    /// starting new CPU chapters once the device is serious/critical:
+    /// the start-of-task thermal check alone let a long drain heat
+    /// the device for its whole window. The current paragraph
+    /// checkpoints; the next job waits for a cooler BG window.
+    static func canContinueBackgroundQueue(
+        thermalState: ProcessInfo.ThermalState
+    ) -> Bool {
+        thermalState != .serious && thermalState != .critical
+    }
+}
+
+/// Per-owner refcount for the shared CPU-only background manager.
+/// A plain integer count let one owner release another owner's hold
+/// (foreground reader resume decrementing the BG queue drain's
+/// acquisition, swapping the GPU manager back under it) and let a
+/// duplicated refill acquisition pin CPU mode for an extra
+/// foreground cycle. Releases only ever drop the caller's own hold.
+struct BackgroundCPUModeOwners: Equatable {
+    private(set) var counts: [String: Int] = [:]
+
+    var total: Int { counts.values.reduce(0, +) }
+    var isEmpty: Bool { total == 0 }
+
+    /// Returns true when this acquisition is the first hold overall
+    /// (the caller must swap to the CPU-only manager).
+    @discardableResult
+    mutating func acquire(owner: String) -> Bool {
+        let wasEmpty = isEmpty
+        counts[owner, default: 0] += 1
+        return wasEmpty
+    }
+
+    /// Returns true when this release dropped the last hold overall
+    /// (the caller must swap back). Releasing a hold the owner does
+    /// not have is a no-op and never steals another owner's hold.
+    @discardableResult
+    mutating func release(owner: String) -> Bool {
+        guard let count = counts[owner], count > 0 else { return false }
+        if count == 1 {
+            counts.removeValue(forKey: owner)
+        } else {
+            counts[owner] = count - 1
+        }
+        return isEmpty
+    }
+
+    func holds(owner: String) -> Bool {
+        (counts[owner] ?? 0) > 0
     }
 }
 
@@ -330,6 +499,29 @@ struct GenerationQueueJob: Codable, Identifiable, Equatable, Sendable {
 /// (the 2026-12-30 "90 failed" incident: 90 chapters x 3 attempts, one cause).
 enum ModelLevelFailure {
     static func isModelLevel(_ error: Error) -> Bool {
+        // Background GPU denial indicts app state, not the model:
+        // recreating the manager / dropping to int8 cannot fix it and
+        // burning queue attempts on it recreates the 90-failed shape.
+        if BackgroundSynthesisPolicy.isBackgroundGPUError(error) {
+            return false
+        }
+        // A hung (rather than erroring) CoreML model surfaces as an
+        // engine timeout / poisoned-gate refusal. That indicts the model
+        // exactly like an E5RT error: without this, every queued job
+        // burned its 3 attempts against the hung model (the "90 failed
+        // jobs" incident shape, just slower).
+        if let engineError = error as? TTSEngine.EngineError {
+            switch engineError {
+            case .timedOut:
+                return true
+            case .modelUnavailable(let message):
+                if message.localizedCaseInsensitiveContains("still finishing") {
+                    return true
+                }
+            default:
+                break
+            }
+        }
         var current: NSError? = error as NSError
         var depth = 0
         while let nsError = current, depth < 5 {
@@ -414,10 +606,15 @@ enum GenerationQueuePolicy {
 final class OfflineGenerationQueue {
     private struct QueueState: Codable {
         var isPaused: Bool
+        var pauseReason: String? = nil
     }
 
     private(set) var jobs: [GenerationQueueJob] = []
     private(set) var isPaused = false
+    /// Why the queue is paused (user / circuit breaker / background),
+    /// persisted so the UI can explain and enqueue cannot silently
+    /// clear a breaker or user pause.
+    private(set) var pauseReason: String?
     var lastRecoveryNotice: String?
 
     @ObservationIgnored private let queueURL: URL
@@ -471,7 +668,9 @@ final class OfflineGenerationQueue {
             languageRaw: languageRaw
         )
         if added {
-            isPaused = false
+            // Enqueue never clears a global pause: adding one chapter
+            // after a circuit-breaker/user pause must not resume every
+            // paused job. The new job waits as .paused (see upsertJob).
             save()
         }
         return added
@@ -492,7 +691,8 @@ final class OfflineGenerationQueue {
         var added = 0
         for chapter in chapters {
             let label = chapter.title.trimmingCharacters(in: .whitespacesAndNewlines)
-            let jobTitle = label.isEmpty ? "\(bookTitle) — Ch \(chapter.index + 1)" : "\(bookTitle) — \(label)"
+            let chapterNumber = chapter.index == Int.max ? "?" : "\(chapter.index + 1)"
+            let jobTitle = label.isEmpty ? "\(bookTitle) — Ch \(chapterNumber)" : "\(bookTitle) — \(label)"
             if upsertJob(
                 clipID: clipID,
                 chapterIndex: chapter.index,
@@ -504,7 +704,6 @@ final class OfflineGenerationQueue {
             }
         }
         if added > 0 {
-            isPaused = false
             save()
         }
         return added
@@ -545,15 +744,25 @@ final class OfflineGenerationQueue {
         }
     }
 
-    func markRunning(_ id: UUID) {
-        guard let idx = jobs.firstIndex(where: { $0.id == id }),
-              jobs[idx].status == .pending else { return }
+    /// I5: at most one running job, and never while globally
+    /// paused. Enforced here, not only by drain-loop discipline, so
+    /// a second drain / stale caller cannot start parallel
+    /// generation or run through a user/breaker pause. Returns
+    /// whether the job actually transitioned; callers must not
+    /// synthesize when it returns false (job deleted/paused while
+    /// the drain was switching language, etc.).
+    @discardableResult
+    func markRunning(_ id: UUID) -> Bool {
+        guard !isPaused, runningJob == nil,
+              let idx = jobs.firstIndex(where: { $0.id == id }),
+              jobs[idx].status == .pending else { return false }
         jobs[idx].status = .running
-        jobs[idx].attempts += 1
+        jobs[idx].attempts = min(jobs[idx].attempts + 1, GenerationQueuePolicy.maxAttempts + 1)
         jobs[idx].lastError = nil
         jobs[idx].nextAttemptAt = nil
         jobs[idx].updatedAt = Date()
         save()
+        return true
     }
 
     func markCompleted(_ id: UUID) {
@@ -614,7 +823,14 @@ final class OfflineGenerationQueue {
         let willRetry = retryable && jobs[idx].attempts < GenerationQueuePolicy.maxAttempts
         if willRetry {
             jobs[idx].status = .pending
-            jobs[idx].nextAttemptAt = safeBackoff > 0 ? now.addingTimeInterval(safeBackoff) : nil
+            // A retryable failure recorded against a job that never
+            // ran (attempts untouched) must still back off and
+            // rotate: leaving it immediately eligible made the drain
+            // re-pick the same job in a tight loop. A minimum backoff
+            // applies when the caller supplied none.
+            let effectiveBackoff = wasRunning ? safeBackoff : max(safeBackoff, 10)
+            jobs[idx].nextAttemptAt = effectiveBackoff > 0
+                ? now.addingTimeInterval(effectiveBackoff) : nil
         } else {
             jobs[idx].status = .failed
             jobs[idx].nextAttemptAt = nil
@@ -630,8 +846,9 @@ final class OfflineGenerationQueue {
     }
 
     func pauseAll(reason: String? = nil) {
-        let stateChanged = !isPaused
+        let stateChanged = !isPaused || pauseReason != reason
         isPaused = true
+        pauseReason = reason
         var changed = false
         let now = Date()
         for idx in jobs.indices where jobs[idx].status == .pending || jobs[idx].status == .running {
@@ -652,8 +869,9 @@ final class OfflineGenerationQueue {
     }
 
     func resumeAll() {
-        let stateChanged = isPaused
+        let stateChanged = isPaused || pauseReason != nil
         isPaused = false
+        pauseReason = nil
         var changed = false
         let now = Date()
         for idx in jobs.indices where jobs[idx].status == .paused {
@@ -689,7 +907,19 @@ final class OfflineGenerationQueue {
             count += 1
         }
         if count > 0 {
+            // Explicit retry is an explicit resume: clearing the
+            // global pause while leaving .paused jobs behind stranded
+            // them forever (nextPendingJob only takes .pending, and
+            // the UI then showed Pause, not Resume). Paused jobs
+            // resume alongside the retried failures.
+            for idx in jobs.indices where jobs[idx].status == .paused {
+                jobs[idx].status = .pending
+                jobs[idx].lastError = nil
+                jobs[idx].nextAttemptAt = nil
+                jobs[idx].updatedAt = now
+            }
             isPaused = false
+            pauseReason = nil
             save()
         }
         return count
@@ -705,6 +935,24 @@ final class OfflineGenerationQueue {
         let before = jobs.count
         jobs.removeAll { $0.clipID == clipID }
         if jobs.count != before { save() }
+    }
+
+    func containsJob(id: UUID) -> Bool {
+        jobs.contains { $0.id == id }
+    }
+
+    /// Removes every job queued for a voice (pending, paused, failed
+    /// and the running one). Used when a cloned voice is deleted:
+    /// queued chapters must not silently regenerate in a fallback
+    /// voice, and the drain's job-existence guard stops the running
+    /// job's audio being saved after removal.
+    @discardableResult
+    func removeJobs(forVoiceID voiceID: UUID) -> Int {
+        let before = jobs.count
+        jobs.removeAll { $0.voiceID == voiceID }
+        let removed = before - jobs.count
+        if removed > 0 { save() }
+        return removed
     }
 
     func removeJob(id: UUID) {
@@ -733,8 +981,16 @@ final class OfflineGenerationQueue {
 
     var statusSummary: String {
         var parts: [String] = []
-        if runningJob != nil { parts.append("1 generating") }
+        let runningCount = jobs.filter { $0.status == .running }.count
+        if runningCount > 0 { parts.append("\(runningCount) generating") }
         if pendingCount > 0 { parts.append("\(pendingCount) pending") }
+        let backoffCount = jobs.filter {
+            $0.status == .pending && ($0.nextAttemptAt ?? .distantPast) > Date()
+        }.count
+        if backoffCount > 0 { parts.append("\(backoffCount) waiting to retry") }
+        if isPaused, let pauseReason, !pauseReason.isEmpty {
+            parts.append("paused: \(pauseReason)")
+        }
         if pausedCount > 0 { parts.append("\(pausedCount) paused") }
         if failedCount > 0 { parts.append("\(failedCount) failed") }
         if parts.isEmpty && completedCount > 0 {
@@ -753,15 +1009,52 @@ final class OfflineGenerationQueue {
         let now = Date()
         if let idx = jobs.firstIndex(where: { $0.clipID == clipID && $0.chapterIndex == chapterIndex }) {
             switch jobs[idx].status {
-            case .pending, .running:
+            case .running:
+                // In-flight generation keeps its snapshot; the drain's
+                // identity guards decide what gets saved.
                 return false
+            case .pending:
+                // Not started yet: a re-enqueue with a different
+                // voice/language/settings snapshot must update the
+                // job instead of silently generating in the old
+                // voice. Identical re-enqueue is a dedupe no-op so
+                // added-counts stay truthful.
+                let expressiveness = UserDefaults.standard.string(forKey: "voiceExpressiveness")
+                let voiceID = voice.isCloned ? voice.id : nil
+                let generationChanged = jobs[idx].voicePresetID != voice.presetID
+                    || jobs[idx].voiceID != voiceID
+                    || jobs[idx].languageRaw != languageRaw
+                    || jobs[idx].expressivenessRaw != expressiveness
+                guard generationChanged else {
+                    // Title/voice-name refresh only: persist it, but
+                    // it is not a newly added job.
+                    if jobs[idx].title != title || jobs[idx].voiceName != voice.name {
+                        jobs[idx].title = title
+                        jobs[idx].voiceName = voice.name
+                        jobs[idx].updatedAt = now
+                        save()
+                    }
+                    return false
+                }
+                jobs[idx].title = title
+                jobs[idx].voicePresetID = voice.presetID
+                jobs[idx].voiceID = voiceID
+                jobs[idx].voiceName = voice.name
+                jobs[idx].languageRaw = languageRaw
+                jobs[idx].expressivenessRaw = expressiveness
+                jobs[idx].status = isPaused ? .paused : .pending
+                jobs[idx].lastError = nil
+                jobs[idx].nextAttemptAt = nil
+                jobs[idx].updatedAt = now
+                return true
             case .paused, .failed, .completed:
                 jobs[idx].title = title
                 jobs[idx].voicePresetID = voice.presetID
                 jobs[idx].voiceID = voice.isCloned ? voice.id : nil
                 jobs[idx].voiceName = voice.name
                 jobs[idx].languageRaw = languageRaw
-                jobs[idx].status = .pending
+                jobs[idx].expressivenessRaw = UserDefaults.standard.string(forKey: "voiceExpressiveness")
+                jobs[idx].status = isPaused ? .paused : .pending
                 jobs[idx].attempts = 0
                 jobs[idx].lastError = nil
                 jobs[idx].nextAttemptAt = nil
@@ -778,7 +1071,8 @@ final class OfflineGenerationQueue {
             voiceID: voice.isCloned ? voice.id : nil,
             voiceName: voice.name,
             languageRaw: languageRaw,
-            status: .pending,
+            expressivenessRaw: UserDefaults.standard.string(forKey: "voiceExpressiveness"),
+            status: isPaused ? .paused : .pending,
             attempts: 0,
             lastError: nil,
             nextAttemptAt: nil,
@@ -797,11 +1091,13 @@ final class OfflineGenerationQueue {
         guard fm.fileExists(atPath: queueURL.path) || fm.fileExists(atPath: backupURL.path) else {
             if let loadedState {
                 isPaused = loadedState.isPaused
+                pauseReason = loadedState.pauseReason
             }
             return
         }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
+        var recoveredFromBackup = false
         if let data = try? Data(contentsOf: queueURL),
            let decoded = try? decoder.decode([GenerationQueueJob].self, from: data) {
             jobs = decoded
@@ -810,18 +1106,42 @@ final class OfflineGenerationQueue {
                   let decoded = try? decoder.decode([GenerationQueueJob].self, from: bakData) {
             jobs = decoded
             loadFailed = false
+            recoveredFromBackup = true
             lastRecoveryNotice = "Recovered offline queue from backup."
-            save()
+            // No save yet: isPaused/pauseReason are not restored at
+            // this point, and saving here rewrote the state file as
+            // unpaused over a paused queue. Saved once below, after
+            // reconciliation.
         } else {
             loadFailed = true
             lastRecoveryNotice = "Could not read saved offline queue; existing queue files were preserved."
             return
         }
 
-        let effectivePaused = loadedState?.isPaused ?? (
+        // Dedupe restored jobs: duplicate IDs / duplicate (clip, chapter)
+        // pairs break first-match mutators and double-generate chapters.
+        var seenIDs: Set<UUID> = []
+        var seenPairs: Set<String> = []
+        jobs = jobs.filter { job in
+            let pair = "\(job.clipID.uuidString)|\(job.chapterIndex.map(String.init) ?? "-")"
+            return seenIDs.insert(job.id).inserted && seenPairs.insert(pair).inserted
+        }
+        pauseReason = loadedState?.pauseReason
+        var effectivePaused = loadedState?.isPaused ?? (
             !jobs.contains(where: { $0.status == .pending || $0.status == .running })
                 && jobs.contains(where: { $0.status == .paused })
         )
+        // Torn two-file commit (force-close between the state and jobs
+        // writes): state says unpaused but every live job is .paused.
+        // That is a half-written pause/resume; treating it as paused
+        // keeps the jobs resumable from the UI instead of stranding
+        // them under an unpaused queue that never picks them up.
+        if !effectivePaused,
+           jobs.contains(where: { $0.status == .paused }),
+           !jobs.contains(where: { $0.status == .pending || $0.status == .running }) {
+            effectivePaused = true
+        }
+        isPaused = effectivePaused
         // Recover any job left in `.running` after an unexpected termination.
         var recovered = false
         let now = Date()
@@ -833,13 +1153,22 @@ final class OfflineGenerationQueue {
             jobs[idx].updatedAt = now
             recovered = true
         }
-        isPaused = effectivePaused
-        if recovered { save() }
+        // State-first save (below): a crash after the state write of a
+        // pause leaves pending jobs under a paused state; reconcile
+        // them to .paused so counts and Resume agree.
+        if effectivePaused {
+            for idx in jobs.indices where jobs[idx].status == .pending {
+                jobs[idx].status = .paused
+                jobs[idx].updatedAt = now
+                recovered = true
+            }
+        }
+        if recovered || recoveredFromBackup { save() }
     }
 
     private func writeState(fm: FileManager) throws {
         try fm.createDirectory(at: stateURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let data = try JSONEncoder().encode(QueueState(isPaused: isPaused))
+        let data = try JSONEncoder().encode(QueueState(isPaused: isPaused, pauseReason: pauseReason))
         try data.write(to: stateURL, options: .atomic)
     }
 
@@ -879,8 +1208,14 @@ final class OfflineGenerationQueue {
                     try fm.moveItem(at: stagedBackup, to: backupURL)
                 }
             }
-            try data.write(to: queueURL, options: .atomic)
+            // State first, then jobs: load reconciles both torn
+            // directions, so a crash between writes never strands
+            // paused jobs under an unpaused queue (or vice versa).
             try writeState(fm: fm)
+            try data.write(to: queueURL, options: .atomic)
+            if lastRecoveryNotice?.hasPrefix("Could not save offline queue") == true {
+                lastRecoveryNotice = nil
+            }
         } catch {
             lastRecoveryNotice = "Could not save offline queue: \(error.localizedDescription)"
         }

@@ -68,8 +68,10 @@ enum CloneSafety {
         else if duration < 5 { issues.append("⚠ Short — 5–10 seconds clones better.") }
         if clipFrac > 0.01 { issues.append("✕ Clipping detected — move phone further away / speak softer.") }
         if peak < 0.08 { issues.append("✕ Too quiet — move closer (20–30 cm) and speak up.") }
+        else if rms < 0.015 { issues.append("✕ Too quiet overall — move closer (20–30 cm) and speak up.") }
         else if rms < 0.03 { issues.append("⚠ Low level — background noise may affect the clone.") }
-        if silenceFrac > 0.6 { issues.append("⚠ Mostly silence — speak continuously through the script.") }
+        if silenceFrac > 0.75 { issues.append("✕ Mostly silence — speak continuously through the script.") }
+        else if silenceFrac > 0.6 { issues.append("⚠ Mostly silence — speak continuously through the script.") }
         // SNR estimate: quietest-decile block RMS (noise floor) vs loudest-decile
         // (speech). A noisy room clones garbled even at good peak level, so block
         // rather than warn when speech barely rises above the floor.
@@ -93,7 +95,7 @@ enum CloneSafety {
             let pauseBlocks = blockRMS.filter { $0 < speech * 0.5 }.sorted()
             if speech > 0, pauseBlocks.count >= max(5, blockRMS.count / 20) {
                 let noise = pauseBlocks[pauseBlocks.count / 2]
-                if noise > 0.01, speech / noise < 3.0 {
+                if noise > 0.002, speech / noise < 3.0 {
                     issues.append("✕ Too much background noise — record in a quieter room, phone 20–30 cm away.")
                 }
             }
@@ -108,6 +110,9 @@ enum CloneSafety {
     }
 
     /// Analyses a `[startSeconds, startSeconds + durationSeconds]` window of an audio file.
+    /// Channels are mixed to mono by signed averaging — the exact signal
+    /// the encoder receives — not max-absolute-channel peaks, which let
+    /// out-of-phase/one-sided stereo pass quality then cancel to garble.
     static func analyseWindow(
         url: URL,
         startSeconds: TimeInterval,
@@ -117,32 +122,45 @@ enum CloneSafety {
         let format = file.processingFormat
         let channelCount = Int(format.channelCount)
         let sampleRate = format.sampleRate
-        guard file.length > 0, sampleRate > 0, sampleRate.isFinite, channelCount > 0 else {
+        guard file.length > 0, sampleRate > 0, sampleRate.isFinite,
+              (1...8).contains(channelCount) else {
             return nil
         }
         let clampedStart = max(0, min(Double(file.length), startSeconds * sampleRate))
         let startFrame = AVAudioFramePosition(clampedStart)
         let available = max(0, file.length - startFrame)
-        let desiredFrames = AVAudioFramePosition(max(0, durationSeconds) * sampleRate)
-        let framesToRead = AVAudioFrameCount(min(available, desiredFrames > 0 ? desiredFrames : available))
+        // durationSeconds <= 0 means the default window, never the whole
+        // file; the window is hard-capped so analysis stays bounded.
+        let effectiveDuration = durationSeconds > 0 ? min(durationSeconds, 30) : 10
+        let desiredFrames = AVAudioFramePosition(effectiveDuration * sampleRate)
+        let framesToRead = min(available, desiredFrames)
         guard framesToRead > 0 else { return nil }
         file.framePosition = startFrame
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: framesToRead),
-              (try? file.read(into: buffer, frameCount: framesToRead)) != nil,
-              let channels = buffer.floatChannelData else { return nil }
-        let count = Int(buffer.frameLength)
-        guard count > 0 else { return nil }
-        var framePeaks = [Float](repeating: 0, count: count)
-        for i in 0..<count {
-            var framePeak: Float = 0
-            for ch in 0..<channelCount {
-                let s = channels[ch][i]
-                guard s.isFinite else { continue }
-                framePeak = max(framePeak, abs(s))
-            }
-            framePeaks[i] = framePeak
+        var mono: [Float] = []
+        mono.reserveCapacity(Int(min(framesToRead, 30 * 48_000)))
+        var remaining = framesToRead
+        let chunkCapacity: AVAudioFrameCount = 16_384
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunkCapacity) else {
+            return nil
         }
-        return analyseSamples(framePeaks, sampleRate: sampleRate)
+        while remaining > 0 {
+            let chunk = AVAudioFrameCount(min(Int64(chunkCapacity), remaining))
+            guard (try? file.read(into: buffer, frameCount: chunk)) != nil,
+                  let channels = buffer.floatChannelData else { break }
+            let count = Int(buffer.frameLength)
+            guard count > 0 else { break }
+            for i in 0..<count {
+                var sum: Float = 0
+                for ch in 0..<channelCount {
+                    let sample = channels[ch][i]
+                    if sample.isFinite { sum += sample }
+                }
+                mono.append(sum / Float(channelCount))
+            }
+            remaining -= Int64(count)
+        }
+        guard !mono.isEmpty else { return nil }
+        return analyseSamples(mono, sampleRate: sampleRate)
     }
 
     /// Computes a normalized peak-amplitude envelope (`0.08...1.0`) across `bins` buckets.
@@ -228,11 +246,13 @@ enum CloneSafety {
             let n = Int(buffer.frameLength)
             guard n > 0 else { break }
             for i in 0..<n {
-                var p: Float = 0
+                // Signed mono mixdown (encoder signal), not channel peaks.
+                var mixed: Float = 0
                 for ch in 0..<channelCount {
-                    let s = channels[ch][i]
-                    if s.isFinite { p = max(p, abs(s)) }
+                    let sample = channels[ch][i]
+                    if sample.isFinite { mixed += sample }
                 }
+                let p = abs(mixed / Float(channelCount))
                 let b = min(blockCount - 1, (frameOffset + i) / blockFrames)
                 if p > blockPeaks[b] { blockPeaks[b] = p }
                 blockSumSq[b] += Double(p * p)
@@ -245,8 +265,7 @@ enum CloneSafety {
 
         let blockDuration = Double(blockFrames) / sampleRate
         let maxStart = max(0, totalDuration - effectiveWindow)
-        var bestStart: TimeInterval = 0
-        var bestApproxScore = -Double.infinity
+        var candidates: [(start: TimeInterval, score: Double)] = []
 
         var candidateStart: TimeInterval = 0
         while candidateStart <= maxStart + 0.001 {
@@ -275,6 +294,22 @@ enum CloneSafety {
                 if peak < 0.08 { issues.append("✕ Too quiet — move closer (20–30 cm) and speak up.") }
                 else if rms < 0.03 { issues.append("⚠ Low level — background noise may affect the clone.") }
                 if silenceFrac > 0.6 { issues.append("⚠ Mostly silence — speak continuously through the script.") }
+                // Noise estimate from per-block RMS so a loud noisy
+                // window cannot outscore a clean one, then block.
+                let windowBlockRMS = (startBlock..<endBlock).compactMap { b -> Float? in
+                    guard blockCounts[b] > 0 else { return nil }
+                    return Float((blockSumSq[b] / Double(blockCounts[b])).squareRoot())
+                }.sorted()
+                if windowBlockRMS.count >= 20 {
+                    let speech = windowBlockRMS[min(windowBlockRMS.count - 1, windowBlockRMS.count * 9 / 10)]
+                    let pauseBlocks = windowBlockRMS.filter { $0 < speech * 0.5 }
+                    if speech > 0, pauseBlocks.count >= max(5, windowBlockRMS.count / 20) {
+                        let noise = pauseBlocks[pauseBlocks.count / 2]
+                        if noise > 0.002, speech / noise < 3.0 {
+                            issues.append("✕ Too much background noise — record in a quieter room, phone 20–30 cm away.")
+                        }
+                    }
+                }
                 let approx = QualityReport(
                     duration: effectiveWindow,
                     peak: peak,
@@ -283,25 +318,31 @@ enum CloneSafety {
                     silenceFraction: silenceFrac,
                     issues: issues
                 )
-                let s = score(approx)
-                if s > bestApproxScore {
-                    bestApproxScore = s
-                    bestStart = min(candidateStart, maxStart)
-                }
+                candidates.append((start: min(candidateStart, maxStart), score: score(approx)))
             }
             candidateStart += step
         }
 
-        let clampedBest = min(bestStart, maxStart)
-        guard let exactReport = analyseWindow(url: url, startSeconds: clampedBest, durationSeconds: effectiveWindow) else {
-            return nil
+        // Exactly evaluate the top few approximate candidates and keep
+        // the best exact score (usable first via score's bonus).
+        let topStarts = candidates.sorted { $0.score > $1.score }
+            .prefix(3).map(\.start)
+        var best: TrimCandidate?
+        for start in topStarts {
+            guard let exactReport = analyseWindow(
+                url: url, startSeconds: start, durationSeconds: effectiveWindow
+            ) else { continue }
+            let candidate = TrimCandidate(
+                startSeconds: start,
+                durationSeconds: exactReport.duration,
+                report: exactReport,
+                score: score(exactReport)
+            )
+            if best == nil || candidate.score > (best?.score ?? -Double.infinity) {
+                best = candidate
+            }
         }
-        return TrimCandidate(
-            startSeconds: clampedBest,
-            durationSeconds: exactReport.duration,
-            report: exactReport,
-            score: score(exactReport)
-        )
+        return best
     }
 
     private static func score(_ report: QualityReport) -> Double {
@@ -324,8 +365,14 @@ enum CloneSafety {
         let tracks = try await asset.loadTracks(withMediaType: .audio)
         guard !tracks.isEmpty else { throw ExtractionError.noAudioTrack }
 
+        guard !AudioProcessing.isSameFile(sourceURL, destinationURL) else {
+            throw ExtractionError.readerFailed("Extraction destination must be different from the source file.")
+        }
         let targetRate = 24_000
-        let maxSamples = max(1, Int(maxDurationSeconds * Double(targetRate)))
+        // Hard cap regardless of caller: only the best ≤10 s window is
+        // ever used, so decoding hours of audio is pure disk/memory risk.
+        let cappedDuration = min(max(1, maxDurationSeconds), 600)
+        let maxSamples = max(1, Int(cappedDuration * Double(targetRate)))
         let outputSettings: [String: Any] = [
             AVFormatIDKey: kAudioFormatLinearPCM,
             AVSampleRateKey: targetRate,
@@ -347,16 +394,26 @@ enum CloneSafety {
             throw ExtractionError.readerFailed(reader.error?.localizedDescription ?? "Unknown error.")
         }
 
-        try? FileManager.default.removeItem(at: destinationURL)
-        guard FileManager.default.createFile(atPath: destinationURL.path, contents: nil),
-              let handle = try? FileHandle(forWritingTo: destinationURL) else {
+        // Stage beside the destination and replace only on success:
+        // cancellation/failure leaves no partial destination, and the
+        // source is never destroyed before extraction succeeds.
+        let stagingURL = destinationURL.deletingLastPathComponent()
+            .appendingPathComponent(".extract-\(UUID().uuidString).tmp.wav")
+        guard FileManager.default.createFile(atPath: stagingURL.path, contents: nil),
+              let handle = try? FileHandle(forWritingTo: stagingURL) else {
             reader.cancelReading()
             throw ExtractionError.writeFailed
         }
-        defer { try? handle.close() }
+        var extractionSucceeded = false
+        defer {
+            try? handle.close()
+            if !extractionSucceeded {
+                try? FileManager.default.removeItem(at: stagingURL)
+            }
+        }
 
         // Reserve canonical 44-byte RIFF/WAVE header; patched with final byte sizes below.
-        handle.write(makePCM16WAVHeader(sampleRate: targetRate, dataByteCount: 0))
+        try handle.write(contentsOf: makePCM16WAVHeader(sampleRate: targetRate, dataByteCount: 0))
 
         var totalBytes = 0
         let maxBytes = maxSamples * 2
@@ -382,24 +439,28 @@ enum CloneSafety {
             }
             guard status == kCMBlockBufferNoErr else {
                 reader.cancelReading()
-                try? FileManager.default.removeItem(at: destinationURL)
                 throw ExtractionError.readerFailed("Buffer copy error (\(status)).")
             }
-            handle.write(chunk)
+            try handle.write(contentsOf: chunk)
             totalBytes += alignedBytes
         }
 
         if reader.status == .failed {
-            try? FileManager.default.removeItem(at: destinationURL)
             throw ExtractionError.readerFailed(reader.error?.localizedDescription ?? "Extraction failed.")
         }
         guard totalBytes > 0 else {
-            try? FileManager.default.removeItem(at: destinationURL)
             throw ExtractionError.emptyAudio
         }
 
         try handle.seek(toOffset: 0)
-        handle.write(makePCM16WAVHeader(sampleRate: targetRate, dataByteCount: UInt32(totalBytes)))
+        try handle.write(contentsOf: makePCM16WAVHeader(sampleRate: targetRate, dataByteCount: UInt32(totalBytes)))
+        try handle.close()
+        if FileManager.default.fileExists(atPath: destinationURL.path) {
+            _ = try FileManager.default.replaceItemAt(destinationURL, withItemAt: stagingURL)
+        } else {
+            try FileManager.default.moveItem(at: stagingURL, to: destinationURL)
+        }
+        extractionSucceeded = true
         return Double(totalBytes / 2) / Double(targetRate)
     }
 
@@ -451,7 +512,7 @@ enum CloneSafety {
             payload[i * 2 + 1] = UInt8(intSample >> 8)
         }
         pcm.append(contentsOf: payload)
-        try? FileManager.default.removeItem(at: destinationURL)
+        // Atomic write replaces the destination only on success.
         try pcm.write(to: destinationURL, options: .atomic)
         return Double(frameCount) / sampleRate
     }
@@ -709,7 +770,7 @@ enum CloneSafety {
             payload[i * 2 + 1] = UInt8(intSample >> 8)
         }
         pcm.append(contentsOf: payload)
-        try? FileManager.default.removeItem(at: destinationURL)
+        // Atomic write replaces the destination only on success.
         try pcm.write(to: destinationURL, options: .atomic)
         return Double(frameCount) / targetRate
     }
@@ -760,7 +821,7 @@ enum CloneSafety {
         while offset + 8 <= data.count {
             let id = String(bytes: data[offset..<offset + 4], encoding: .ascii) ?? ""
             let size = u32(offset + 4)
-            guard size >= 0, offset + 8 + size <= data.count + 1 else { return nil }
+            guard size >= 0, offset + 8 + size <= data.count else { return nil }
             if id == "fmt ", size >= 16 {
                 channels = max(1, u16(offset + 10))
                 sampleRate = max(1, u32(offset + 12))
@@ -772,8 +833,12 @@ enum CloneSafety {
             }
             offset += 8 + size + (size % 2)
         }
-        guard bits == 16, let start = pcmStart, pcmCount >= channels * 2 else { return nil }
-        let frames = pcmCount / (channels * 2)
+        guard bits == 16, (1...8).contains(channels),
+              (8_000...192_000).contains(sampleRate),
+              let start = pcmStart, pcmCount >= channels * 2 else { return nil }
+        // Only the encoder's 10 s window (plus varispeed headroom) is
+        // ever used; never decode a whole long file into RAM.
+        let frames = min(pcmCount / (channels * 2), sampleRate * 12)
         guard frames > sampleRate / 2 else { return nil } // need > 0.5 s
         var mono = [Float](repeating: 0, count: frames)
         for i in 0..<frames {
@@ -785,8 +850,12 @@ enum CloneSafety {
             mono[i] = sum / Float(channels)
         }
         // Varispeed: step > 1 raises pitch and shortens; pace divides step.
-        let pitch = min(4.0, max(-4.0, recipe.pitchSemitones))
-        let pace = min(1.15, max(0.85, recipe.paceFactor))
+        // NaN recipe values survive min/max clamping and trap on Int
+        // conversion; sanitise finite first.
+        let pitch = recipe.pitchSemitones.isFinite
+            ? min(4.0, max(-4.0, recipe.pitchSemitones)) : 0
+        let pace = recipe.paceFactor.isFinite
+            ? min(1.15, max(0.85, recipe.paceFactor)) : 1
         let step = pow(2.0, pitch / 12.0) / pace
         let outCount = min(sampleRate * 10, max(1, Int(Double(frames) / step)))
         var out = [Float](repeating: 0, count: outCount)
@@ -799,7 +868,8 @@ enum CloneSafety {
         }
         // Warmth/brightness: blend with one-pole low-pass (dark) or its
         // complementary high-pass residue (bright).
-        let brightness = Float(min(1.0, max(-1.0, recipe.brightness)))
+        let brightness = Float(recipe.brightness.isFinite
+            ? min(1.0, max(-1.0, recipe.brightness)) : 0)
         if abs(brightness) > 0.01 {
             let alpha: Float = 0.18
             var lp: Float = 0
@@ -857,7 +927,13 @@ enum CloneSafety {
             guard offset + 8 + size <= data.count else { break }
             if id == "LIST", size >= 4,
                data[offset + 8..<offset + 12] == Data("INFO".utf8) {
-                return wav
+                // Only an existing *synthetic* disclosure dedupes; any
+                // other LIST/INFO must not suppress provenance.
+                let chunkText = String(
+                    decoding: data[offset + 8..<offset + 8 + size], as: UTF8.self)
+                if chunkText.contains("Synthetic audio generated") {
+                    return wav
+                }
             }
             if id == "data" { insertAt = offset; break }
             let nextOffset = offset + 8 + size + (size % 2)
@@ -884,6 +960,19 @@ enum CloneSafety {
               let endOffset = try? handle.seekToEnd(),
               endOffset >= 44
         else { return }
+        // Dedupe: scan head/tail for an existing synthetic disclosure.
+        let marker = Data("Synthetic audio generated".utf8)
+        let scanCount: UInt64 = 65_536
+        if let head = try? handle.read(upToCount: Int(min(scanCount, endOffset))),
+           head.range(of: marker) != nil {
+            return
+        }
+        if endOffset > scanCount,
+           (try? handle.seek(toOffset: endOffset - scanCount)) != nil,
+           let tail = try? handle.read(upToCount: Int(scanCount)),
+           tail.range(of: marker) != nil {
+            return
+        }
         func subchunk(_ id: String, _ text: String) -> Data {
             var payload = Data(text.utf8); payload.append(0)
             if payload.count % 2 == 1 { payload.append(0) }
@@ -912,7 +1001,10 @@ enum CloneSafety {
             var riffSize = riffSizeU32.littleEndian
             try handle.write(contentsOf: withUnsafeBytes(of: &riffSize) { Data($0) })
         } catch {
-            // Leave file untouched on I/O errors.
+            // Roll back a partial append so the file is truly untouched
+            // (LIST chunk without updated RIFF size corrupts strict
+            // parsers).
+            try? handle.truncate(atOffset: endOffset)
         }
     }
 }

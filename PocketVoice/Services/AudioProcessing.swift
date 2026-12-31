@@ -25,12 +25,35 @@ enum VoicePolishPreset: String, CaseIterable, Identifiable {
 /// Post-processing for generated speech: silence trimming, optional broadcast
 /// warmth/leveling polish, loudness normalisation, and M4A/AAC export.
 enum AudioProcessing {
+    /// True when two URLs name the same file, including via symlink or
+    /// hardlink (standardized-path comparison misses both).
+    static func isSameFile(_ lhs: URL, _ rhs: URL) -> Bool {
+        if lhs.standardizedFileURL.resolvingSymlinksInPath()
+            == rhs.standardizedFileURL.resolvingSymlinksInPath() {
+            return true
+        }
+        let lhsID = (try? lhs.resourceValues(forKeys: [.fileResourceIdentifierKey]))?
+            .fileResourceIdentifier
+        let rhsID = (try? rhs.resourceValues(forKeys: [.fileResourceIdentifierKey]))?
+            .fileResourceIdentifier
+        if let lhsID, let rhsID {
+            return lhsID.isEqual(rhsID)
+        }
+        return false
+    }
+
     /// Trims leading/trailing silence, applies optional voice polish DSP, and
     /// peak-normalises to -1 dBFS. Handles 16-bit PCM WAV; others pass through.
     static func processedWAV(_ wavData: Data, polish: VoicePolishPreset = VoicePolishPreset.preferred) -> Data {
-        guard let parsed = parsePCM16(wavData) else { return wavData }
+        // Whole-file copies multiply peak memory; very large WAVs pass
+        // through unpolished rather than risking jetsam.
+        guard wavData.count <= 100_000_000,
+              let parsed = parsePCM16(wavData) else { return wavData }
         let rawSamples = parsed.samples
-        let threshold: Int16 = 328 // ~ -40 dBFS
+        // Relative silence threshold: an absolute -40 dBFS gate cut
+        // quiet speech entirely.
+        let peakSample = rawSamples.reduce(0) { max($0, abs(Int($1))) }
+        let threshold = Int16(min(328, max(16, peakSample / 100)))
         var lo = 0, hi = rawSamples.count
         while lo < hi, abs(Int(rawSamples[lo])) <= Int(threshold) { lo += 1 }
         while hi > lo, abs(Int(rawSamples[hi - 1])) <= Int(threshold) { hi -= 1 }
@@ -159,7 +182,7 @@ enum AudioProcessing {
         to destination: URL,
         disclosureVoiceName: String? = nil
     ) async throws {
-        guard source.standardizedFileURL != destination.standardizedFileURL else {
+        guard !isSameFile(source, destination) else {
             throw NSError(domain: "PocketVoice", code: 2,
                           userInfo: [NSLocalizedDescriptionKey: "Export destination must be different from the source file."])
         }
@@ -206,6 +229,7 @@ enum AudioProcessing {
         title: String,
         author: String? = nil,
         artworkData: Data? = nil,
+        disclosureVoiceName: String? = nil,
         to destination: URL
     ) async throws {
         guard !chapters.isEmpty else {
@@ -232,9 +256,22 @@ enum AudioProcessing {
         for chapter in chapters {
             let asset = AVURLAsset(url: chapter.url)
             let tracks = try await asset.loadTracks(withMediaType: .audio)
-            guard let sourceTrack = tracks.first else { continue }
+            // Never silently skip a chapter and report success.
+            guard let sourceTrack = tracks.first else {
+                throw NSError(
+                    domain: "PocketVoice",
+                    code: 20,
+                    userInfo: [NSLocalizedDescriptionKey: "Chapter \"\(chapter.title)\" has no readable audio track; audiobook export cancelled."]
+                )
+            }
             let duration = try await asset.load(.duration)
-            guard duration.isNumeric && duration > .zero else { continue }
+            guard duration.isNumeric && duration > .zero else {
+                throw NSError(
+                    domain: "PocketVoice",
+                    code: 21,
+                    userInfo: [NSLocalizedDescriptionKey: "Chapter \"\(chapter.title)\" has no readable duration; audiobook export cancelled."]
+                )
+            }
             let range = CMTimeRange(start: .zero, duration: duration)
             try compTrack.insertTimeRange(range, of: sourceTrack, at: cursor)
             let cleanTitle = chapter.title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -254,8 +291,7 @@ enum AudioProcessing {
             )
         }
 
-        let destStd = destination.standardizedFileURL
-        guard !chapters.contains(where: { $0.url.standardizedFileURL == destStd }) else {
+        guard !chapters.contains(where: { isSameFile($0.url, destination) }) else {
             throw NSError(
                 domain: "PocketVoice",
                 code: 17,
@@ -361,6 +397,21 @@ enum AudioProcessing {
         software.value = "Pocket Reader" as NSString
         software.dataType = kCMMetadataBaseDataType_UTF8 as String
         containerMeta.append(software)
+
+        // Synthetic-voice disclosure, like M4A: cloned-voice audiobooks
+        // must not lose provenance. All Pocket Reader audio is synthetic,
+        // so disclosure is unconditional; the clone name is included
+        // when the caller provides it.
+        let disclosure = AVMutableMetadataItem()
+        disclosure.identifier = .commonIdentifierDescription
+        if let voiceName = disclosureVoiceName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !voiceName.isEmpty {
+            disclosure.value = "Synthetic speech generated by Pocket Reader using cloned voice '\(voiceName)'" as NSString
+        } else {
+            disclosure.value = "Synthetic speech generated by Pocket Reader" as NSString
+        }
+        disclosure.dataType = kCMMetadataBaseDataType_UTF8 as String
+        containerMeta.append(disclosure)
 
         if let artworkData, !artworkData.isEmpty {
             let artItem = AVMutableMetadataItem()
@@ -577,7 +628,11 @@ enum AudioProcessing {
                 }
             }
             try Task.checkCancellation()
+            metadataInput.markAsFinished()
             await writer.finishWriting()
+            // finishWriting is not cancellation-responsive; honour a
+            // cancellation that landed during it instead of committing.
+            try Task.checkCancellation()
             guard writer.status == .completed else {
                 throw writer.error ?? NSError(
                     domain: "PocketVoice",
@@ -659,15 +714,21 @@ enum AudioProcessing {
             guard nextOffset > offset else { break }
             offset = nextOffset
         }
-        guard format == 1, bits == 16, channels == 1, sampleRate > 0, let pcm else { return nil }
+        guard format == 1, bits == 16, (1...2).contains(channels),
+              (8_000...192_000).contains(sampleRate), let pcm else { return nil }
+        // Stereo mixes down to mono instead of passing through unpolished.
+        let frameCount = pcm.count / (2 * channels)
         var samples: [Int16] = []
-        samples.reserveCapacity(pcm.count / 2)
-        var i = 0
-        while i + 1 < pcm.count {
-            samples.append(Int16(bitPattern: UInt16(pcm[i]) | UInt16(pcm[i + 1]) << 8))
-            i += 2
+        samples.reserveCapacity(frameCount)
+        for frame in 0..<frameCount {
+            var sum = 0
+            for channel in 0..<channels {
+                let i = (frame * channels + channel) * 2
+                sum += Int(Int16(bitPattern: UInt16(pcm[i]) | UInt16(pcm[i + 1]) << 8))
+            }
+            samples.append(Int16(clamping: sum / channels))
         }
-        return Parsed(samples: samples, sampleRate: sampleRate, channels: channels)
+        return Parsed(samples: samples, sampleRate: sampleRate, channels: 1)
     }
 
     private static func makeWAV(samples: [Int16], sampleRate: Int, channels: Int) -> Data {
