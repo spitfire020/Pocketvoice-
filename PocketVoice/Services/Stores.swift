@@ -3,10 +3,29 @@ import Observation
 
 /// Per-voice Voice Studio preferences: default pace, expressiveness preset,
 /// and voice-specific pronunciation overrides.
-struct VoiceStudioTuning: Codable, Equatable {
+struct VoiceStudioTuning: Codable, Equatable, Sendable {
     var pace: Float = 1.0
     var stylePresetRaw: String = "natural"
     var pronunciations: [PronunciationEntry] = []
+
+    init(
+        pace: Float = 1.0,
+        stylePresetRaw: String = "natural",
+        pronunciations: [PronunciationEntry] = []
+    ) {
+        self.pace = pace
+        self.stylePresetRaw = stylePresetRaw
+        self.pronunciations = pronunciations
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let rawPace = (try? container.decodeIfPresent(Float.self, forKey: .pace)) ?? 1.0
+        pace = rawPace.isFinite ? rawPace : 1.0
+        stylePresetRaw = (try? container.decodeIfPresent(String.self, forKey: .stylePresetRaw)) ?? "natural"
+        let rawPronunciations = (try? container.decodeIfPresent([PronunciationEntry].self, forKey: .pronunciations)) ?? []
+        pronunciations = PronunciationStore.sanitized(rawPronunciations)
+    }
 }
 
 /// Persists cloned voices (metadata JSON + reference audio + voice data
@@ -61,7 +80,9 @@ final class VoiceStore {
     func setTuning(_ tuning: VoiceStudioTuning, for voice: VoiceProfile) {
         let key = Self.favouriteKey(for: voice)
         let previous = tunings[key]
-        tunings[key] = tuning
+        var sanitized = tuning
+        sanitized.pronunciations = PronunciationStore.sanitized(tuning.pronunciations)
+        tunings[key] = sanitized
         pronunciationRegexCache.removeValue(forKey: key)
         if !saveTunings() {
             tunings[key] = previous
@@ -70,7 +91,9 @@ final class VoiceStore {
     }
 
     func applyVoicePronunciations(to text: String, voiceKey: String) -> String {
-        guard let list = tunings[voiceKey]?.pronunciations, !list.isEmpty else { return text }
+        guard let rawList = tunings[voiceKey]?.pronunciations, !rawList.isEmpty else { return text }
+        let list = PronunciationStore.sanitized(rawList)
+        guard !list.isEmpty else { return text }
         let compiled: (regex: NSRegularExpression, map: [String: String])
         if let cached = pronunciationRegexCache[voiceKey], cached.entries == list {
             compiled = (cached.regex, cached.map)
@@ -1995,7 +2018,8 @@ final class LibraryStore {
                     bookSizes[clip.id] = total
                 }
             } else if clip.isDownloaded,
-                      let size = (try? FileManager.default.attributesOfItem(atPath: url(for: clip).path)[.size] as? NSNumber)?.int64Value {
+                      let fileURL = Self.containedFileURL(filename: clip.filename, under: libraryRoot),
+                      let size = (try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.size] as? NSNumber)?.int64Value {
                 sizes[clip.id] = size
             }
         }
@@ -2317,6 +2341,20 @@ final class PronunciationStore {
     @ObservationIgnored private var cachedRegex: NSRegularExpression?
     @ObservationIgnored private var cachedMap: [String: String] = [:]
 
+    nonisolated static func sanitized(_ raw: [PronunciationEntry]) -> [PronunciationEntry] {
+        var seen = Set<String>()
+        var result: [PronunciationEntry] = []
+        for entry in raw {
+            let word = entry.word.trimmingCharacters(in: .whitespacesAndNewlines)
+            let spoken = entry.spoken.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !word.isEmpty, !spoken.isEmpty else { continue }
+            let key = word.lowercased()
+            guard seen.insert(key).inserted else { continue }
+            result.append(PronunciationEntry(id: entry.id, word: word, spoken: spoken))
+        }
+        return result
+    }
+
     init(fileURL: URL = AppDirectories.documents.appendingPathComponent("pronunciations.json")) {
         self.url = fileURL
         load()
@@ -2360,12 +2398,13 @@ final class PronunciationStore {
     }
 
     private func rebuildRegexCache() {
-        guard !entries.isEmpty else {
+        let valid = Self.sanitized(entries)
+        guard !valid.isEmpty else {
             cachedRegex = nil
             cachedMap = [:]
             return
         }
-        let sorted = entries.sorted { $0.word.count > $1.word.count }
+        let sorted = valid.sorted { $0.word.count > $1.word.count }
         var map: [String: String] = [:]
         for entry in sorted {
             map[entry.word.lowercased()] = entry.spoken
@@ -2386,11 +2425,11 @@ final class PronunciationStore {
             loadFailed = false
             rebuildRegexCache()
         case .loaded(let items):
-            entries = items
+            entries = Self.sanitized(items)
             loadFailed = false
             rebuildRegexCache()
         case .recovered(let items, let notice):
-            entries = items
+            entries = Self.sanitized(items)
             loadFailed = false
             recoveryNotice = notice
             rebuildRegexCache()

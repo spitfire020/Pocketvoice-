@@ -1694,4 +1694,225 @@ final class AuditImprovementsTests: XCTestCase {
         XCTAssertEqual(appState.liveReaderClipID, clipB.id)
         XCTAssertFalse(appState.readerQueue.contains(clipA.id))
     }
+
+    // MARK: - Section 20: Audit Waves 3–6 Regression Tests
+
+    @MainActor
+    func testAudioOwnershipMutualExclusionAndInterruptionToken() {
+        let ownership = AudioOwnership.shared
+        let prevClear = ownership.clearNowPlayingHandler
+        let prevDeactivate = ownership.deactivateSessionHandler
+        var clears = 0
+        var deactivates = 0
+        ownership.resetForTesting()
+        ownership.clearNowPlayingHandler = { clears += 1 }
+        ownership.deactivateSessionHandler = { deactivates += 1 }
+        defer {
+            ownership.resetForTesting()
+            ownership.clearNowPlayingHandler = prevClear
+            ownership.deactivateSessionHandler = prevDeactivate
+        }
+
+        ownership.claim(.audioPlayer)
+        XCTAssertFalse(ownership.clearNowPlayingIfOwner(.liveReader))
+        XCTAssertFalse(ownership.deactivateSessionIfOwner(.liveStream))
+        XCTAssertFalse(ownership.release(.liveReader))
+        XCTAssertEqual(clears, 0)
+        XCTAssertEqual(deactivates, 0)
+
+        ownership.beginInterruption(for: .liveReader, wasPlaying: true)
+        XCTAssertFalse(ownership.consumeResumePermission(for: .liveReader, shouldResume: true))
+
+        ownership.beginInterruption(for: .audioPlayer, wasPlaying: true)
+        XCTAssertTrue(ownership.consumeResumePermission(for: .audioPlayer, shouldResume: true))
+        XCTAssertFalse(ownership.consumeResumePermission(for: .audioPlayer, shouldResume: true))
+
+        ownership.beginInterruption(for: .audioPlayer, wasPlaying: true)
+        ownership.claim(.liveReader)
+        XCTAssertFalse(ownership.consumeResumePermission(for: .audioPlayer, shouldResume: true))
+
+        XCTAssertTrue(ownership.release(.liveReader))
+        XCTAssertEqual(clears, 1)
+        XCTAssertEqual(deactivates, 1)
+    }
+
+    @MainActor
+    func testLiveStreamPlayerBoundedBufferDropsWhenPausedOrFull() {
+        let stream = LiveStreamPlayer()
+        stream.configureBufferStateForTesting(isActive: true, isPaused: true, inFlightBuffers: 0, bufferedSamples: 0)
+        stream.enqueue(samples: [0.1, 0.2, 0.3])
+        XCTAssertEqual(stream.droppedFrames, 1)
+
+        stream.configureBufferStateForTesting(
+            isActive: true,
+            isPaused: false,
+            inFlightBuffers: 0,
+            bufferedSamples: 24_000 * 120
+        )
+        XCTAssertFalse(stream.canAcceptFrame(sampleCount: 1920))
+        stream.enqueue(samples: [0.1, 0.2])
+        XCTAssertEqual(stream.droppedFrames, 2)
+    }
+
+    func testSpeechTextNormalizerSplitsOversizedParagraph() {
+        let sentence = "This is a deliberately long sentence meant to push a single paragraph past the synthesis chunk limit."
+        let giant = Array(repeating: sentence, count: 24).joined(separator: " ")
+        XCTAssertGreaterThan(giant.count, SpeechTextNormalizer.maxParagraphCharacters)
+
+        let parts = SpeechTextNormalizer.paragraphs(from: giant)
+        XCTAssertGreaterThan(parts.count, 1)
+        for part in parts {
+            XCTAssertFalse(part.isEmpty)
+            XCTAssertLessThanOrEqual(part.count, SpeechTextNormalizer.maxParagraphCharacters)
+        }
+    }
+
+    func testTTSEngineValidatesCachedWAVHeaderAndPersistsPrecision() throws {
+        let dir = try makeTempDir(prefix: "WAVCache")
+        let validURL = dir.appendingPathComponent("valid.wav")
+        var wav = Data()
+        wav.append(contentsOf: Array("RIFF".utf8))
+        let payloadLen: UInt32 = 100
+        var riffLen = UInt32(36 + payloadLen).littleEndian
+        wav.append(Data(bytes: &riffLen, count: 4))
+        wav.append(contentsOf: Array("WAVEfmt ".utf8))
+        var fmtLen = UInt32(16).littleEndian
+        wav.append(Data(bytes: &fmtLen, count: 4))
+        var audioFmt = UInt16(1).littleEndian
+        var channels = UInt16(1).littleEndian
+        var sampleRate = UInt32(24_000).littleEndian
+        var byteRate = UInt32(48_000).littleEndian
+        var blockAlign = UInt16(2).littleEndian
+        var bits = UInt16(16).littleEndian
+        wav.append(Data(bytes: &audioFmt, count: 2))
+        wav.append(Data(bytes: &channels, count: 2))
+        wav.append(Data(bytes: &sampleRate, count: 4))
+        wav.append(Data(bytes: &byteRate, count: 4))
+        wav.append(Data(bytes: &blockAlign, count: 2))
+        wav.append(Data(bytes: &bits, count: 2))
+        wav.append(contentsOf: Array("data".utf8))
+        var dataLen = payloadLen.littleEndian
+        wav.append(Data(bytes: &dataLen, count: 4))
+        wav.append(Data(repeating: 0, count: Int(payloadLen)))
+        try wav.write(to: validURL)
+        XCTAssertTrue(TTSEngine.isValidCachedWAV(at: validURL))
+
+        let truncatedURL = dir.appendingPathComponent("truncated.wav")
+        try wav.prefix(wav.count - 10).write(to: truncatedURL)
+        XCTAssertFalse(TTSEngine.isValidCachedWAV(at: truncatedURL))
+
+        let bogusURL = dir.appendingPathComponent("bogus.wav")
+        try Data(repeating: 0x41, count: 128).write(to: bogusURL)
+        XCTAssertFalse(TTSEngine.isValidCachedWAV(at: bogusURL))
+
+        let defaults = UserDefaults.standard
+        let key = "modelPrecision"
+        let previous = defaults.object(forKey: key)
+        defer {
+            if let previous { defaults.set(previous, forKey: key) } else { defaults.removeObject(forKey: key) }
+        }
+        defaults.set(TTSEngine.ModelPrecision.compact.rawValue, forKey: key)
+        let engine = TTSEngine()
+        XCTAssertEqual(engine.precision, .compact)
+    }
+
+    func testNetworkSecurityBlocksNonCanonicalIPsAndStripsCredentials() {
+        XCTAssertTrue(NetworkSecurity.isBlockedHost("0x7f000001"))
+        XCTAssertTrue(NetworkSecurity.isBlockedHost("2130706433"))
+        XCTAssertTrue(NetworkSecurity.isBlockedHost("100.64.0.1"))
+        XCTAssertTrue(NetworkSecurity.isBlockedHost("::ffff:127.0.0.1"))
+        XCTAssertTrue(NetworkSecurity.isBlockedHost("localhost."))
+        XCTAssertFalse(NetworkSecurity.isBlockedHost("example.com"))
+
+        let credURL = URL(string: "https://user:secret@example.com/feed.xml?a=1")!
+        XCTAssertEqual(NetworkSecurity.strippingCredentials(from: credURL).absoluteString, "https://example.com/feed.xml?a=1")
+        XCTAssertEqual(ClipboardSharePayload.strippingCredentials(from: credURL).absoluteString, "https://example.com/feed.xml?a=1")
+
+        let encoded = ClipboardSharePayload(
+            title: "T",
+            sourceURL: "https://alice:pw@example.com/post",
+            body: "Hello world",
+            expiresAt: Date().addingTimeInterval(600)
+        ).encodedString()
+        if case .valid(let parsed) = ClipboardSharePayload.parse(encoded) {
+            XCTAssertEqual(parsed.sourceURL, "https://example.com/post")
+        } else {
+            XCTFail("Expected valid ClipboardSharePayload")
+        }
+    }
+
+    @MainActor
+    func testReaderAppearanceBookmarksAndMarkdownExportResilience() throws {
+        let raw = Data(#"{"fontSize":22,"theme":"future-theme","sideMargin":14,"highlightMode":"unknown"}"#.utf8)
+        let decoded = try JSONDecoder().decode(ReaderAppearance.self, from: raw)
+        XCTAssertEqual(decoded.fontSize, 22)
+        XCTAssertEqual(decoded.sideMargin, 14)
+        XCTAssertEqual(decoded.theme, .system)
+        XCTAssertEqual(decoded.highlightMode, .word)
+
+        let dir = try makeTempDir(prefix: "ReaderBookmarks")
+        let store = ReaderBookmarkStore(fileURL: dir.appendingPathComponent("bookmarks.json"))
+        store.toggle(documentID: "book", sentenceIndex: 9, snippet: "Ch 0 later", chapterIndex: 0)
+        store.toggle(documentID: "book", sentenceIndex: 2, snippet: "Ch 1 early", chapterIndex: 1)
+        store.toggle(documentID: "book", sentenceIndex: 3, snippet: "Ch 0 early", chapterIndex: 0)
+        let sorted = store.bookmarks(for: "book")
+        XCTAssertEqual(sorted.map(\.sentenceIndex), [3, 9, 2])
+
+        let dupChapters = [
+            BookChapter(index: 0, title: "Intro *Raw*", characterCount: 10),
+            BookChapter(index: 0, title: "Duplicate", characterCount: 10),
+        ]
+        let md = ReaderExport.export(
+            title: "Test Book",
+            chapters: dupChapters,
+            bookmarks: [ReaderBookmark(sentenceIndex: 0, snippet: "Check #1 [link]", chapterIndex: 0, note: "_note_")],
+            highlights: []
+        )
+        XCTAssertTrue(md.contains("## Intro \\*Raw\\*"))
+        XCTAssertTrue(md.contains("> Check \\#1 \\[link\\]"))
+        XCTAssertTrue(md.contains("_Note:_ \\_note\\_"))
+    }
+
+    @MainActor
+    func testWave6SanitizationResilientDecodeQueuePauseAndPhraseSafety() throws {
+        let cleaned = PronunciationStore.sanitized([
+            PronunciationEntry(word: "   ", spoken: "blank"),
+            PronunciationEntry(word: "AI", spoken: "  "),
+            PronunciationEntry(word: "  API ", spoken: " A P I "),
+            PronunciationEntry(word: "api", spoken: "duplicate"),
+        ])
+        XCTAssertEqual(cleaned.count, 1)
+        XCTAssertEqual(cleaned.first?.word, "API")
+        XCTAssertEqual(cleaned.first?.spoken, "A P I")
+
+        XCTAssertEqual(try JSONDecoder().decode(BookSourceKind.self, from: Data(#""alien""#.utf8)), .document)
+        XCTAssertEqual(try JSONDecoder().decode(VoiceProfile.Kind.self, from: Data(#""alien""#.utf8)), .preset)
+        XCTAssertEqual(try JSONDecoder().decode(SpeechLanguage.self, from: Data(#""xx""#.utf8)), .english)
+
+        let dir = try makeTempDir(prefix: "Wave6")
+        let queueURL = dir.appendingPathComponent("queue.json")
+        let q1 = OfflineGenerationQueue(queueURL: queueURL)
+        q1.pauseAll(reason: "Battery low")
+        XCTAssertTrue(q1.isPaused)
+        let q2 = OfflineGenerationQueue(queueURL: queueURL)
+        XCTAssertTrue(q2.isPaused)
+        q2.resumeAll()
+        let q3 = OfflineGenerationQueue(queueURL: queueURL)
+        XCTAssertFalse(q3.isPaused)
+
+        let suiteName = "PhraseSafety-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let corrupt = Data("{not-json".utf8)
+        defaults.set(corrupt, forKey: "savedPhrases")
+        let phraseStore = PhraseStore(defaults: defaults, key: "savedPhrases")
+        XCTAssertTrue(phraseStore.loadFailed)
+        XCTAssertNotNil(phraseStore.errorMessage)
+        phraseStore.add(text: "Should not overwrite", category: "Test")
+        XCTAssertEqual(defaults.data(forKey: "savedPhrases"), corrupt)
+
+        XCTAssertNil(LibraryStore.containedFileURL(filename: "", under: dir))
+        XCTAssertNil(LibraryStore.containedFileURL(filename: "../escape.wav", under: dir))
+        XCTAssertNotNil(LibraryStore.containedFileURL(filename: "clip.wav", under: dir))
+    }
 }

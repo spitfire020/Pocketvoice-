@@ -6,24 +6,63 @@ struct SavedPhrase: Identifiable, Codable, Equatable {
     var id = UUID()
     var text: String
     var category: String
+
+    init(id: UUID = UUID(), text: String, category: String) {
+        self.id = id
+        self.text = text
+        self.category = category
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        text = try container.decode(String.self, forKey: .text)
+        category = try container.decodeIfPresent(String.self, forKey: .category) ?? "Everyday"
+    }
 }
 
 @Observable
 @MainActor
 final class PhraseStore {
     private(set) var phrases: [SavedPhrase] = []
-    private let key = "savedPhrases"
-    init() {
-        if let data = UserDefaults.standard.data(forKey: key),
-           let decoded = try? JSONDecoder().decode([SavedPhrase].self, from: data) {
-            phrases = decoded
+    private(set) var loadFailed = false
+    var errorMessage: String?
+
+    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private let key: String
+    private var backupKey: String { "\(key).corruptBackup" }
+
+    private static var defaultPhrases: [SavedPhrase] {
+        [
+            SavedPhrase(text: "Hello, nice to meet you.", category: "Greetings"),
+            SavedPhrase(text: "Please give me a moment.", category: "Everyday"),
+            SavedPhrase(text: "I need help, please.", category: "Help"),
+            SavedPhrase(text: "Thank you very much.", category: "Greetings"),
+        ]
+    }
+
+    init(defaults: UserDefaults = .standard, key: String = "savedPhrases") {
+        self.defaults = defaults
+        self.key = key
+        if let data = defaults.data(forKey: key) {
+            do {
+                phrases = try JSONDecoder().decode([SavedPhrase].self, from: data)
+                loadFailed = false
+            } catch {
+                loadFailed = true
+                if defaults.object(forKey: backupKey) == nil {
+                    defaults.set(data, forKey: backupKey)
+                }
+                phrases = Self.defaultPhrases
+                errorMessage = "Could not load saved phrases; existing data was preserved."
+            }
+        } else if defaults.object(forKey: key) != nil {
+            loadFailed = true
+            phrases = Self.defaultPhrases
+            errorMessage = "Could not load saved phrases; existing data was preserved."
         } else {
-            phrases = [
-                SavedPhrase(text: "Hello, nice to meet you.", category: "Greetings"),
-                SavedPhrase(text: "Please give me a moment.", category: "Everyday"),
-                SavedPhrase(text: "I need help, please.", category: "Help"),
-                SavedPhrase(text: "Thank you very much.", category: "Greetings"),
-            ]
+            phrases = Self.defaultPhrases
+            loadFailed = false
         }
     }
     static let maxCharacters = 500
@@ -47,7 +86,17 @@ final class PhraseStore {
     }
     func delete(_ phrase: SavedPhrase) { phrases.removeAll { $0.id == phrase.id }; save() }
     private func save() {
-        if let data = try? JSONEncoder().encode(phrases) { UserDefaults.standard.set(data, forKey: key) }
+        guard !loadFailed else {
+            errorMessage = "Could not load saved phrases; existing data was preserved and changes were not saved."
+            return
+        }
+        do {
+            let data = try JSONEncoder().encode(phrases)
+            defaults.set(data, forKey: key)
+            errorMessage = nil
+        } catch {
+            errorMessage = "Saved phrases could not be saved: \(error.localizedDescription)"
+        }
     }
 }
 
@@ -145,8 +194,8 @@ struct PhraseBoardView: View {
                 }
             }
 
-            if let errorMessage {
-                ErrorBanner(message: errorMessage)
+            if let message = errorMessage ?? store.errorMessage {
+                ErrorBanner(message: message)
             }
             if visiblePhrases.isEmpty {
                 EmptyStateView(
