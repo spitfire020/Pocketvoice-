@@ -475,7 +475,20 @@ struct LibraryView: View {
         let visible = visibleClips
         let books = visible.filter(\.isBook)
         let articles = visible.filter { !$0.isBook }
-        return NavigationStack {
+        // Split into content/lifecycle/presentation helpers: one
+        // 380-line body expression exceeded the type-checker budget
+        // (CI LibraryView.swift:840).
+        return libraryPresentations(
+            libraryLifecycle(
+                NavigationStack {
+                    libraryContent(accent: accent, visible: visible, books: books, articles: articles)
+                }
+            )
+        )
+    }
+
+    @ViewBuilder
+    private func libraryContent(accent: Color, visible: [LibraryClip], books: [LibraryClip], articles: [LibraryClip]) -> some View {
             ZStack {
                 AppBackground()
                 ScrollView {
@@ -628,6 +641,10 @@ struct LibraryView: View {
                 }
                 .scrollDismissesKeyboard(.interactively)
             }
+    }
+
+    private func libraryLifecycle<Content: View>(_ content: Content) -> some View {
+        content
             .onAppear {
                 consumePendingFilter()
                 bookmarkStore = ReaderBookmarkStore()
@@ -664,6 +681,10 @@ struct LibraryView: View {
             }
             .navigationTitle("Library")
             .toolbar(.hidden, for: .navigationBar)
+    }
+
+    private func libraryPresentations<Content: View>(_ content: Content) -> some View {
+        content
             .sheet(item: $notesSharePayload) { payload in
                 VStack(alignment: .leading, spacing: 14) {
                     Text(payload.title)
@@ -845,7 +866,6 @@ struct LibraryView: View {
                 }
                 activeFileExport = nil
             }
-        }
     }
 
     private func cancelBodySearches() {

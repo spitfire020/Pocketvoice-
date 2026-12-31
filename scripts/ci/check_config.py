@@ -169,6 +169,36 @@ self_shadow = re.findall(
 check(not self_shadow,
       f"no self-shadowing let/var calling same-named method {self_shadow}")
 
+# Type-checker budget (CI 2026-12-31): LibraryView:840, AboutView:129
+# and ImportCoordinator:752 were single huge expressions the compiler
+# could not type-check in reasonable time. Bodies stay split into
+# content/lifecycle/presentation helpers; no `var body` may grow back
+# into a mega-expression, and the import dispatch stays extracted.
+for path, helpers in [
+    ("PocketVoice/Views/LibraryView.swift",
+     ["libraryContent(", "libraryLifecycle(", "libraryPresentations("]),
+    ("PocketVoice/Views/AboutView.swift",
+     ["settingsContent", "settingsLifecycle(", "settingsPresentations("]),
+    ("PocketVoice/Services/ImportCoordinator.swift",
+     ["performDocumentImport("]),
+]:
+    src = read(path)
+    for helper in helpers:
+        check(helper in src, f"{path} keeps extracted helper {helper}")
+for swift_path in sorted(ROOT.glob("PocketVoice/**/*.swift")):
+    src_lines = swift_path.read_text().splitlines()
+    for i, line in enumerate(src_lines):
+        if re.search(r"\bvar body: some View \{", line):
+            depth = 0
+            for j in range(i, len(src_lines)):
+                depth += src_lines[j].count("{") - src_lines[j].count("}")
+                if j > i and depth <= 0:
+                    check(j - i + 1 <= 260,
+                          f"{swift_path.relative_to(ROOT)} body <= 260 lines "
+                          f"(found {j - i + 1}); split into helpers")
+                    break
+
+
 if failures:
     print(f"\n{len(failures)} config check(s) FAILED")
     sys.exit(1)
