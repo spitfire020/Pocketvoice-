@@ -173,6 +173,15 @@ for swift_path in sorted(ROOT.glob("PocketVoice/**/*.swift")):
                           f"(found {j - i + 1}); split into helpers")
                     break
 
+# Extracted-helper scope (CI 2026-12-31, LibraryView:708): `accent` was a
+# body local; libraryPresentations used it without taking it as a
+# parameter. Helpers extracted from a body must receive every body local
+# they reference explicitly.
+library = read("PocketVoice/Views/LibraryView.swift")
+check("libraryPresentations<Content: View>(accent: Color," in library
+      and "libraryPresentations(accent: accent," in library,
+      "libraryPresentations takes accent as a parameter (body local)")
+
 if failures:
     print(f"\n{len(failures)} config check(s) FAILED")
     sys.exit(1)
