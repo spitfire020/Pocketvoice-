@@ -245,8 +245,8 @@ enum CoverArt {
             guard let container = try? archive.readEntry(named: "META-INF/container.xml", maxOutputBytes: 64_000),
                   let containerXML = String(data: container, encoding: .utf8)
                     ?? String(data: container, encoding: .isoLatin1),
-                  let opfPath = opfPath(fromContainerXML: containerXML),
-                  let opfData = try? archive.readEntry(named: opfPath, maxOutputBytes: 1_000_000),
+                  let resolvedOPFPath = opfPath(fromContainerXML: containerXML),
+                  let opfData = try? archive.readEntry(named: resolvedOPFPath, maxOutputBytes: 1_000_000),
                   let opf = String(data: opfData, encoding: .utf8)
                     ?? String(data: opfData, encoding: .isoLatin1)
             else {
@@ -256,7 +256,7 @@ enum CoverArt {
             let coverHref = epubCoverHref(in: opf)
             var coverData: Data?
             if let coverHref {
-                let resolved = resolveEPUBPath(coverHref, relativeTo: opfPath)
+                let resolved = resolveEPUBPath(coverHref, relativeTo: resolvedOPFPath)
                 coverData = try? archive.readEntry(named: resolved, maxOutputBytes: maxCoverBytes)
                 if let extracted = coverData, !isDecodableCoverImage(extracted) {
                     // Some EPUBs wrap the cover in XHTML; pull the first image href.
@@ -298,14 +298,14 @@ enum CoverArt {
         }
         guard let container = containedData("META-INF/container.xml", maxBytes: 64_000),
               let containerXML = String(data: container, encoding: .utf8),
-              let opfPath = opfPath(fromContainerXML: containerXML),
-              let opfData = containedData(opfPath, maxBytes: 1_000_000),
+              let resolvedOPFPath = opfPath(fromContainerXML: containerXML),
+              let opfData = containedData(resolvedOPFPath, maxBytes: 1_000_000),
               let opf = String(data: opfData, encoding: .utf8)
         else { return Metadata() }
         let author = firstXMLTag("dc:creator", in: opf) ?? firstXMLTag("creator", in: opf)
         var coverData: Data?
         if let href = epubCoverHref(in: opf) {
-            let resolved = resolveEPUBPath(href, relativeTo: opfPath)
+            let resolved = resolveEPUBPath(href, relativeTo: resolvedOPFPath)
             if let data = containedData(resolved, maxBytes: maxCoverBytes),
                isDecodableCoverImage(data) {
                 coverData = data

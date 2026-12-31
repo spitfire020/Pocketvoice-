@@ -680,12 +680,12 @@ final class AppState {
         fallbackVoice: VoiceProfile,
         fallbackRate: Float
     ) -> LiveReaderSettings {
-        let voice = state?.voiceKey.flatMap { voice(forKey: $0) } ?? fallbackVoice
-        let second = state?.secondVoiceKey.flatMap { voice(forKey: $0) }
-            ?? PresetVoices.all.first { $0.presetID != voice.presetID }
+        let resolvedVoice = state?.voiceKey.flatMap { self.voice(forKey: $0) } ?? fallbackVoice
+        let second = state?.secondVoiceKey.flatMap { self.voice(forKey: $0) }
+            ?? PresetVoices.all.first { $0.presetID != resolvedVoice.presetID }
             ?? PresetVoices.defaultVoice
         return LiveReaderSettings(
-            voice: voice,
+            voice: resolvedVoice,
             secondVoice: second,
             controls: VoiceControls(
                 speed: state?.speed ?? Double(fallbackRate),
