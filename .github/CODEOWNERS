@@ -1,0 +1,8 @@
+# Area 6 P3: one owner per surface; CI/docs changes need owner review
+# once branch protection requires CODEOWNERS review (docs/QUALITY_SYSTEM.md).
+* @spitfire020
+/.github/ @spitfire020
+/docs/ @spitfire020
+/PocketVoiceTests/ @spitfire020
+/codemagic.yaml @spitfire020
+/project.yml @spitfire020

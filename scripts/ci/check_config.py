@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""Area 6 prevention gate: config/docs/test-isolation invariants.
+
+Run by GitHub Actions (docs/ci/build-ios.yml, pasted to
+.github/workflows/build-ios.yml) and by Codemagic before any build.
+Fails loudly on the exact drift classes the 2026-12-31 Area 6 audit
+found, so they cannot silently return. No third-party deps.
+"""
+import json
+import pathlib
+import plistlib
+import re
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+failures = []
+
+
+def check(condition, message):
+    if condition:
+        print(f"OK  {message}")
+    else:
+        failures.append(message)
+        print(f"FAIL {message}")
+
+
+def read(path):
+    return (ROOT / path).read_text()
+
+
+pbx = read("PocketVoice.xcodeproj/project.pbxproj")
+project_yml = read("project.yml")
+codemagic = read("codemagic.yaml")
+scheme = read("PocketVoice.xcodeproj/xcshareddata/xcschemes/PocketVoice.xcscheme")
+gitignore = read(".gitignore")
+quality = read("docs/QUALITY_SYSTEM.md")
+
+# FluidAudio exact pin agrees in all four places (P3 / verified-solid).
+resolved = json.loads(read(
+    "PocketVoice.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"))
+pins = {p["identity"]: p["state"].get("version") for p in resolved["pins"]}
+m = re.search(r"kind = exactVersion;\s*version = ([0-9.]+);", pbx)
+check(bool(m), "pbxproj pins FluidAudio exactVersion")
+if m:
+    pin = m.group(1)
+    check(pins.get("fluidaudio") == pin, f"Package.resolved == pbxproj pin ({pin})")
+    check(f"exactVersion: {pin}" in project_yml, "project.yml pin matches")
+    check(f'exact: "{pin}"' in codemagic, "codemagic preview-generator pin matches")
+
+# project.yml must not diverge on identity (P2-6).
+check("bundleIdPrefix: com.vignesh" in project_yml, "project.yml bundleIdPrefix is com.vignesh")
+for bundle_id in ["com.vignesh.pocketvoice",
+                  "com.vignesh.pocketvoice.ShareExtension",
+                  "com.vignesh.pocketvoice.Widgets",
+                  "com.vignesh.pocketvoice.tests"]:
+    check(bundle_id in pbx and bundle_id in project_yml, f"bundle ID {bundle_id} in pbxproj + project.yml")
+check('iOS: "18.0"' in project_yml and "IPHONEOS_DEPLOYMENT_TARGET = 18.0" in pbx,
+      "deployment target iOS 18.0 in both project files")
+
+# Test isolation / coverage (P1-1, P1-2).
+check('parallelizable="NO"' in scheme, "scheme parallel testing OFF until AppState seam exists")
+check('codeCoverageEnabled="YES"' in scheme, "scheme code coverage ON")
+
+# Codemagic gate hygiene (P1-4, P1-5, P2-3).
+check("-skip-testing:" not in codemagic,
+      "codemagic has no skip-by-name list (XCTSkipIf quarantine instead)")
+check("TEST_RUNNER_POCKETVOICE_HEADLESS_CODEC_SKIP" in codemagic,
+      "codemagic sets the headless-codec quarantine env var")
+for voice in ["estelle", "giovanni", "lola"]:
+    check(f'"{voice}"' in codemagic, f"voice-preview generator renders {voice} (22 presets)")
+
+# .gitignore covers CI outputs + signing material (P2-10).
+for entry in ["build-tests/", "build-screenshots/", "Payload/", "screenshots/",
+              "*.xcresult", "voice-previews/", ".swiftpm/",
+              "*.mobileprovision", ".env"]:
+    check(entry in gitignore, f".gitignore covers {entry}")
+
+# Info.plist contract (P2-8).
+info = plistlib.loads((ROOT / "PocketVoice/Info.plist").read_bytes())
+check(info.get("NSSupportsLiveActivities") is True, "Info.plist Live Activities on")
+check(info.get("NSSupportsLiveActivitiesFrequentUpdates") is True,
+      "Info.plist Live Activities frequent updates on")
+check(set(info.get("UIBackgroundModes", [])) >= {"audio", "processing"},
+      "Info.plist background modes audio+processing")
+check(info.get("BGTaskSchedulerPermittedIdentifiers") ==
+      ["com.vignesh.pocketvoice.generation"], "Info.plist BG identifier exact")
+
+# Localizable catalog: no case-insensitive duplicate keys (P2-9).
+catalog = json.loads(read("PocketVoice/Localizable.xcstrings"))
+keys = list(catalog.get("strings", {}))
+check(len(keys) == len({k.lower() for k in keys}),
+      f"xcstrings has no case-duplicate keys ({len(keys)} keys)")
+
+# Required-checks wording is single and correct (P2-4): require
+# unit-tests + screenshots; build is skipped on PRs, never required.
+check("mark all three required" not in quality,
+      "QUALITY_SYSTEM does not require the PR-skipped build check")
+check("`unit-tests` and `screenshots`" in quality,
+      "QUALITY_SYSTEM names unit-tests + screenshots as required checks")
+
+# Test suite cannot silently shrink to an empty bundle (P1-1), and
+# default-root stores cannot creep back into tests.
+test_sources = sorted((ROOT / "PocketVoiceTests").glob("*.swift"))
+all_tests = "\n".join(p.read_text() for p in test_sources)
+count = len(re.findall(r"func test\w+\s*\(", all_tests))
+check(count >= 287, f"test count >= 287 (found {count})")
+check("LibraryStore()" not in all_tests, "no test constructs LibraryStore() with the real root")
+check("VoiceStore()" not in all_tests, "no test constructs VoiceStore() with the real directory")
+
+if failures:
+    print(f"\n{len(failures)} config check(s) FAILED")
+    sys.exit(1)
+print("\nAll config checks passed")

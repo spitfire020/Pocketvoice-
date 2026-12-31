@@ -1,8 +1,12 @@
 # XcodeGen fallback: `xcodegen generate` recreates PocketVoice.xcodeproj.
-# The committed .xcodeproj is primary; use this only if it gets corrupted.
+# The committed .xcodeproj is primary and the ONLY source CI builds; use
+# this only if it gets corrupted, then diff the regenerated project
+# against git before committing (Area 6 P2-6). CI config checks assert
+# bundle IDs, deployment target and the FluidAudio pin agree between
+# this file, project.pbxproj, Package.resolved and codemagic.yaml.
 name: PocketVoice
 options:
-  bundleIdPrefix: com.example
+  bundleIdPrefix: com.vignesh
   deploymentTarget:
     iOS: "18.0"
 packages:
@@ -52,6 +56,7 @@ targets:
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         NSSupportsLiveActivities: true
+        NSSupportsLiveActivitiesFrequentUpdates: true
         UIAppFonts:
           - OpenDyslexic-Regular.otf
         UIBackgroundModes:
@@ -185,3 +190,13 @@ targets:
         CODE_SIGN_STYLE: Automatic
         DEVELOPMENT_TEAM: ""
 
+
+schemes:
+  PocketVoice:
+    build:
+      targets:
+        PocketVoice: all
+    test:
+      gatherCoverageData: true
+      targets:
+        - PocketVoiceTests
