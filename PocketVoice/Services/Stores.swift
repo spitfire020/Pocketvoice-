@@ -3176,11 +3176,8 @@ enum ICloudBookSync {
                         == (try? Data(contentsOf: destURL)) {
                         continue
                     }
-                    if let srcDate = values.contentModificationDate,
-                       let dstDate = destValues?.contentModificationDate,
-                       dstDate > srcDate {
-                        continue
-                    }
+                    // Differing bytes always copy, even when the
+                    // destination mtime is newer (clock skew / restore).
                 }
                 if !sameSize && destNewerOrEqual,
                    let srcDate = values.contentModificationDate,

@@ -219,7 +219,7 @@ final class Area2TTSRegressionTests: XCTestCase {
             chapters: [.init(title: "One", url: chapterURL)],
             title: "Book", disclosureVoiceName: "My Clone", to: outURL)
         let asset = AVURLAsset(url: outURL)
-        let common = try await asset.load(.commonMetadata)
+        let common = try await asset.load(.commonMetadata) + (try await asset.load(.metadata))
         var values: [String] = []
         for item in common {
             if let value = try? await item.load(.stringValue) {

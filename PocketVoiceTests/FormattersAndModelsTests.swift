@@ -766,16 +766,18 @@ final class SprintBReaderTests: XCTestCase {
 
         guardObj.acquireKeepAwake(reason: "batch", defaults: defaults)
         guardObj.acquireKeepAwake(reason: "batch", defaults: defaults)
-        XCTAssertEqual(guardObj.activeReasonCount, 1)
+        XCTAssertEqual(guardObj.activeReasonCount, 2)
         XCTAssertTrue(guardObj.isKeepAwakeActive)
 
         guardObj.acquireKeepAwake(reason: "chapter", defaults: defaults)
-        XCTAssertEqual(guardObj.activeReasonCount, 2)
+        XCTAssertEqual(guardObj.activeReasonCount, 3)
 
         guardObj.releaseKeepAwake(reason: "batch")
         XCTAssertTrue(guardObj.isKeepAwakeActive)
 
         guardObj.releaseKeepAwake(reason: "chapter")
+        XCTAssertTrue(guardObj.isKeepAwakeActive)
+        guardObj.releaseKeepAwake(reason: "batch")
         XCTAssertFalse(guardObj.isKeepAwakeActive)
         XCTAssertEqual(states, [true, false])
 
@@ -940,12 +942,12 @@ final class SprintBReaderTests: XCTestCase {
     }
 
     func testEstimatedRequiredBytesBounds() {
-        XCTAssertEqual(GenerationStorage.estimatedRequiredBytes(characterCount: -100), 150_000_000)
-        XCTAssertEqual(GenerationStorage.estimatedRequiredBytes(characterCount: 0), 150_000_000)
-        XCTAssertEqual(GenerationStorage.estimatedRequiredBytes(characterCount: 10_000), 350_000_000)
+        XCTAssertEqual(GenerationStorage.estimatedRequiredBytes(characterCount: -100), 50_000_000)
+        XCTAssertEqual(GenerationStorage.estimatedRequiredBytes(characterCount: 0), 50_000_000)
+        XCTAssertEqual(GenerationStorage.estimatedRequiredBytes(characterCount: 10_000), 170_000_000)
         XCTAssertEqual(
             GenerationStorage.estimatedRequiredBytes(characterCount: 1_000_000_000),
-            150_000_000 + 50_000_000 * 20_000
+            50_000_000 + 50_000_000 * 12_000
         )
     }
 
