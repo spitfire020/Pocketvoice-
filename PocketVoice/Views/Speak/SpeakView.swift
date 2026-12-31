@@ -54,6 +54,10 @@ struct SpeakView: View {
     @AppStorage("dialogueMode") private var dialogueMode = false
     @AppStorage("dialogueVoiceKey") private var dialogueVoiceKey = ""
     @AppStorage("voicePolishPreset") private var voicePolishRaw = VoicePolishPreset.natural.rawValue
+    /// Timestamp of the reader global-default snapshot Speak last
+    /// applied/saved, so a newer last-played reader voice is
+    /// adopted here but an explicit Speak change is not undone.
+    @AppStorage("readerGlobalDefaultAppliedAt") private var readerGlobalDefaultAppliedAt = 0.0
     private enum ActiveSheet: Identifiable {
         case controls
 
@@ -518,10 +522,106 @@ struct SpeakView: View {
             .onChange(of: importedSourceURL) { _, _ in
                 if !isEditingExistingClip { draftStore.scheduleSave(currentDraft) }
             }
+            .onChange(of: appState.selectedVoiceKey) { _, _ in
+                saveSpeakSettingsAsGlobalDefault()
+            }
+            .onChange(of: voiceSpeed) { _, _ in saveSpeakSettingsAsGlobalDefault() }
+            .onChange(of: voicePitch) { _, _ in saveSpeakSettingsAsGlobalDefault() }
+            .onChange(of: dialogueMode) { _, _ in saveSpeakSettingsAsGlobalDefault() }
+            .onChange(of: dialogueVoiceKey) { _, _ in saveSpeakSettingsAsGlobalDefault() }
             .sensoryFeedback(.success, trigger: savedToLibrary) { _, newValue in newValue }
     }
 
+    /// Last voice/settings played in the reader is the global
+    /// default: adopt it in Speak when it is newer than the
+    /// snapshot Speak last applied or explicitly saved. This is
+    /// what makes a reader voice change survive a force-close
+    /// even when the next session starts from Speak.
+    private func applyGlobalReaderDefaultIfNeeded() {
+        let store = ReaderResumeStore()
+        guard let global = store.globalDefaultSettings,
+              let updatedAt = store.globalDefaultUpdatedAt,
+              updatedAt.timeIntervalSince1970 > readerGlobalDefaultAppliedAt,
+              let resolved = global.resolvedSettings(
+                presetVoices: PresetVoices.all,
+                clonedVoices: appState.voiceStore.clonedVoices)
+        else { return }
+        readerGlobalDefaultAppliedAt = updatedAt.timeIntervalSince1970
+        appState.select(resolved.settings.voice)
+        voiceSpeed = resolved.settings.controls.speed
+        voicePitch = resolved.settings.controls.pitchSemitones
+        dialogueMode = resolved.settings.dialogue
+        dialogueVoiceKey = voiceKey(for: resolved.settings.secondVoice)
+        appState.engine.expressiveness = resolved.settings.expressiveness
+    }
+
+    /// An explicit Speak voice/settings change becomes the new
+    /// global default (newer than any reader snapshot), so
+    /// applying the reader default on appear never undoes it.
+    /// No-op when Speak already matches the stored default (e.g.
+    /// the change came from applying it above).
+    private func saveSpeakSettingsAsGlobalDefault() {
+        let snapshot = ReaderResumeSettings(
+            settings: LiveReaderSettings(
+                voice: appState.selectedVoice,
+                secondVoice: resolvedDialogueVoice,
+                controls: voiceControls,
+                expressiveness: appState.engine.expressiveness,
+                dialogue: dialogueMode),
+            playbackRate: appState.liveReader.playbackRate)
+        let store = ReaderResumeStore()
+        if let global = store.globalDefaultSettings,
+           global.voiceKey == snapshot.voiceKey,
+           global.secondVoiceKey == snapshot.secondVoiceKey,
+           global.speed == snapshot.speed,
+           global.pitchSemitones == snapshot.pitchSemitones,
+           global.dialogue == snapshot.dialogue,
+           global.expressivenessRaw == snapshot.expressivenessRaw {
+            return
+        }
+        if store.saveGlobalDefault(snapshot),
+           let updatedAt = store.globalDefaultUpdatedAt {
+            readerGlobalDefaultAppliedAt = updatedAt.timeIntervalSince1970
+        }
+    }
+
+    /// Explicit Speak settings are the newest intent for this
+    /// document: record them as the session's exact settings
+    /// (preserving its saved position) and as the global default,
+    /// then resume from the durable record's sentence when the
+    /// text still matches. Returns the resume sentence to open at.
+    private func speakResumeSentence(
+        clipID: UUID,
+        chapterIndex: Int?,
+        text: String,
+        fallback: Int,
+        settings: LiveReaderSettings
+    ) -> Int {
+        let store = ReaderResumeStore()
+        let key = GenerationStorage.liveReaderIdentity(
+            clipID: clipID, chapterIndex: chapterIndex, text: text)
+        let snapshot = ReaderResumeSettings(
+            settings: settings,
+            playbackRate: appState.liveReader.playbackRate)
+        let record = store.record(for: key)
+        if record != nil {
+            store.updateSettings(sessionKey: key, settings: snapshot)
+        } else {
+            store.saveGlobalDefault(snapshot)
+        }
+        if let updatedAt = store.globalDefaultUpdatedAt {
+            readerGlobalDefaultAppliedAt = updatedAt.timeIntervalSince1970
+        }
+        guard let record,
+              let saved = record.validatedPosition(
+                textHash: GenerationStorage.textHash(text),
+                sentenceCount: LiveReaderPlayer.sentences(for: text).count)
+        else { return fallback }
+        return saved.sentenceIndex
+    }
+
     private func handleAppear() {
+        applyGlobalReaderDefaultIfNeeded()
         if !isEditingExistingClip {
             restoreDraftIfNeeded()
         }
@@ -602,11 +702,24 @@ struct SpeakView: View {
     private var continueListeningCard: some View {
         if let last = appState.lastDocumentSummary, last.sentence > 0,
            !appState.hasLiveReaderSession {
-            // Smart resume: pick the book up exactly where it stopped.
+            // Smart resume: pick the book up exactly where it
+            // stopped, in the exact voice last played (durable
+            // resume record), not the global Speak voice.
+            let record = ReaderResumeStore().lastRecord
+            let matchesLastDocument = record.map {
+                $0.clipID != nil && $0.clipID == appState.lastDocumentClip?.id
+                    || $0.title == last.title
+            } ?? false
+            let resumable = (record?.finished == false && matchesLastDocument)
+                ? record : nil
             ResumeDocumentCard(
                 title: last.title,
-                sentence: last.sentence,
-                voiceName: appState.selectedVoice.name,
+                sentence: resumable?.sentenceIndex ?? last.sentence,
+                voiceName: resumable.flatMap { record in
+                    (PresetVoices.all + appState.voiceStore.clonedVoices).first {
+                        ($0.presetID ?? $0.id.uuidString) == record.settings.voiceKey
+                    }?.name
+                } ?? appState.selectedVoice.name,
                 onResume: { _ = appState.resumeLastDocumentIfNeeded(autoplay: true) }
             )
         } else if let clip = continueClip, appState.player.playingKey != clip.id.uuidString {
@@ -965,18 +1078,27 @@ struct SpeakView: View {
             appState.liveStream.stop()
             errorMessage = nil
             retryAction = nil
-            let clipToOpen: LibraryClip?
+            // Resolve the clip first and surface failures: the draft
+            // is only cleared once the reader actually opens, and an
+            // editing failure never opens the old text silently.
+            let clipToOpen: LibraryClip
             if let editingID = seed?.editingClipID {
-                _ = appState.libraryStore.updateText(clipID: editingID, text: trimmedText)
+                guard appState.libraryStore.updateText(clipID: editingID, text: trimmedText),
+                      let clip = appState.libraryStore.clips.first(where: { $0.id == editingID }) else {
+                    errorMessage = "Couldn't update that Library clip. Your text is still here."
+                    return
+                }
                 savedClipID = editingID
-                clipToOpen = appState.libraryStore.clips.first(where: { $0.id == editingID })
+                clipToOpen = clip
+            } else if let clip = autoAddToLibrary(
+                text: trimmedText,
+                title: activeSourceTitle,
+                sourceURL: activeSourceURLString
+            )?.clip {
+                clipToOpen = clip
             } else {
-                clipToOpen = autoAddToLibrary(
-                    text: trimmedText,
-                    title: activeSourceTitle,
-                    sourceURL: activeSourceURLString
-                )?.clip
-                draftStore.clear()
+                errorMessage = "Couldn't save to Library, so listening didn't start. Your draft is still here."
+                return
             }
             let readerSettings = LiveReaderSettings(
                 voice: appState.selectedVoice,
@@ -985,17 +1107,91 @@ struct SpeakView: View {
                 expressiveness: appState.engine.expressiveness,
                 dialogue: dialogueMode
             )
-            let openUnified: @MainActor () -> Void = { [appState] in
-                guard let clip = clipToOpen else { return }
-                if clip.isBook || (voiceControls.isDefault && !dialogueMode) {
-                    appState.openLibraryClip(clip)
+            let isEditing = seed?.editingClipID != nil
+            let draft = draftStore
+            // Durable resume + explicit-settings recording, resolved
+            // before opening so the reader's fresh-session restore
+            // sees Speak's explicit voice/settings and the exact
+            // last played sentence for this book/clip.
+            let speakResume: (chapterIndex: Int?, sentence: Int) = {
+                let clip = clipToOpen
+                if clip.isBook, let chapters = clip.chapters, !chapters.isEmpty {
+                    let chapterIndex = min(
+                        max(0, clip.currentChapterIndex ?? 0), chapters.count - 1)
+                    let chapterText = (try? appState.libraryStore.chapterText(
+                        clipID: clip.id, chapterIndex: chapterIndex)) ?? ""
+                    return (chapterIndex, speakResumeSentence(
+                        clipID: clip.id,
+                        chapterIndex: chapterIndex,
+                        text: chapterText,
+                        fallback: chapters[chapterIndex].lastSentence,
+                        settings: readerSettings))
+                }
+                let fallback: Int = {
+                    guard clip.lastPosition > 0,
+                          let duration = clip.durationSeconds, duration > 0 else { return 0 }
+                    return LiveReaderPlayer.sentenceIndex(
+                        forAudioFraction: min(1, clip.lastPosition / duration),
+                        in: LiveReaderPlayer.sentences(for: clip.text),
+                        paragraphTimings: clip.paragraphTimings
+                    )
+                }()
+                return (nil, speakResumeSentence(
+                    clipID: clip.id,
+                    chapterIndex: nil,
+                    text: clip.text,
+                    fallback: fallback,
+                    settings: readerSettings))
+            }()
+            // Always open through openLiveReader with the explicit
+            // Speak settings (voice, second voice, speed/pitch,
+            // dialogue, expressiveness) — including books and
+            // default controls. openLibraryClip would substitute the
+            // clip's preferred voice/rate/language and drop them.
+            // Polish, language, and pronunciation are engine/store
+            // globals read at generation/save time, so they carry
+            // over without a settings field.
+            let openUnified: @MainActor () -> Void = { [appState, speakResume] in
+                let clip = clipToOpen
+                let voiceForSave = readerSettings.voice
+                if clip.isBook, let chapters = clip.chapters, !chapters.isEmpty {
+                    let chapterIndex = min(
+                        max(0, clip.currentChapterIndex ?? 0), chapters.count - 1)
+                    let chapterText = (try? appState.libraryStore.chapterText(
+                        clipID: clip.id, chapterIndex: chapterIndex)) ?? ""
+                    appState.openLiveReader(
+                        text: chapterText,
+                        title: clip.displayTitle,
+                        settings: readerSettings,
+                        clipID: clip.id,
+                        chapterIndex: chapterIndex,
+                        resumeSentence: speakResume.sentence,
+                        onSave: { fileURL in
+                            Task { @MainActor [weak appState] in
+                                defer { try? FileManager.default.removeItem(at: fileURL) }
+                                guard let appState else { return }
+                                let activeIndex = appState.liveReaderChapterIndex ?? chapterIndex
+                                do {
+                                    _ = try await appState.libraryStore.saveChapterAudioAsM4AAsync(
+                                        wavFileURL: fileURL,
+                                        clipID: clip.id,
+                                        chapterIndex: activeIndex,
+                                        disclosureVoiceName: voiceForSave.isCloned ? voiceForSave.name : nil
+                                    )
+                                    appState.importCoordinator.notice = "Saved offline audio for Chapter \(activeIndex + 1)."
+                                } catch {
+                                    appState.importCoordinator.errorMessage = "Couldn't save chapter audio: \(error.localizedDescription)"
+                                }
+                            }
+                        }
+                    )
                 } else {
-                    let voiceForSave = readerSettings.voice
                     appState.openLiveReader(
                         text: clip.text,
                         title: clip.displayTitle,
                         settings: readerSettings,
                         clipID: clip.id,
+                        resumeSentence: speakResume.sentence,
                         onSave: { fileURL in
                             Task { @MainActor [weak appState] in
                                 defer { try? FileManager.default.removeItem(at: fileURL) }
@@ -1006,7 +1202,7 @@ struct SpeakView: View {
                                         wavFileURL: fileURL,
                                         voice: voiceForSave
                                     )
-                                    appState.importCoordinator.notice = "Saved offline audio for “\(clip.displayTitle)”."
+                                    appState.importCoordinator.notice = "Saved offline audio for \u{201C}\(clip.displayTitle)\u{201D}."
                                 } catch {
                                     appState.importCoordinator.errorMessage = "Couldn't save audio: \(error.localizedDescription)"
                                 }
@@ -1014,11 +1210,22 @@ struct SpeakView: View {
                         }
                     )
                 }
+                if !isEditing {
+                    draft.clear()
+                }
             }
             if presentation == .composer {
+                let state = appState
                 dismiss()
                 Task { @MainActor in
                     try? await Task.sleep(nanoseconds: 200_000_000)
+                    // Don't hijack an intervening presentation; the
+                    // clip is saved and the draft is kept.
+                    guard !state.presentLiveReader,
+                          state.importCoordinator.activeSheet == nil else {
+                        state.importCoordinator.notice = "Saved to Library. Open it there to listen."
+                        return
+                    }
                     openUnified()
                 }
             } else {
@@ -1027,7 +1234,10 @@ struct SpeakView: View {
             return
         }
         if let editingID = seed?.editingClipID {
-            _ = appState.libraryStore.updateText(clipID: editingID, text: trimmedText)
+            guard appState.libraryStore.updateText(clipID: editingID, text: trimmedText) else {
+                errorMessage = "Couldn't update that Library clip. Your text is still here."
+                return
+            }
             savedClipID = editingID
         }
         generationTask?.cancel()

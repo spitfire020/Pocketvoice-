@@ -197,6 +197,10 @@ struct ReaderSearchMatch: Identifiable, Equatable {
     let endOffset: Int
     /// Book chapter this match belongs to; nil for single-document reads.
     var chapterIndex: Int? = nil
+    /// The sentence the match was found in, captured at match time.
+    /// Whole-book results render this instead of indexing the
+    /// currently loaded chapter's sentences (wrong chapter's text).
+    var snippet: String = ""
 }
 
 enum ReaderSearch {
@@ -225,7 +229,8 @@ enum ReaderSearch {
                     id: out.count,
                     sentenceIndex: sentenceIndex,
                     startOffset: startOffset,
-                    endOffset: endOffset
+                    endOffset: endOffset,
+                    snippet: sentence
                 ))
                 // Advance past this match; guard against zero-width matches.
                 let next = found.upperBound > found.lowerBound
@@ -256,7 +261,8 @@ enum ReaderSearch {
                     sentenceIndex: match.sentenceIndex,
                     startOffset: match.startOffset,
                     endOffset: match.endOffset,
-                    chapterIndex: chapter.index
+                    chapterIndex: chapter.index,
+                    snippet: match.snippet
                 ))
             }
         }
@@ -476,21 +482,95 @@ struct ReaderHighlight: Identifiable, Codable, Equatable {
     }
 }
 
+/// Shared backing for `ReaderBookmarkStore`: every store instance
+/// for the same file (reader, Library, a second presentation) reads
+/// and writes one in-memory copy, so instances cannot clobber each
+/// other's additions with a stale whole-dictionary save.
+@Observable
+@MainActor
+private final class ReaderBookmarkBacking {
+    var bookmarksByDocument: [String: [ReaderBookmark]] = [:]
+    var errorMessage: String?
+    @ObservationIgnored var loadFailed = false
+    @ObservationIgnored let fileURL: URL
+
+    init(fileURL: URL) {
+        self.fileURL = fileURL
+        load()
+    }
+
+    private func load() {
+        // Main's resilient load (.bak recovery, future-schema
+        // preservation) on PR #105's shared backing: one in-memory
+        // copy per file, loaded the canonical way.
+        let result: ResilientJSONStore.LoadResult<[String: [ReaderBookmark]]> =
+            ResilientJSONStore.load(from: fileURL, label: "bookmarks")
+        switch result {
+        case .missing:
+            loadFailed = false
+        case .loaded(let decoded), .recovered(let decoded, _):
+            bookmarksByDocument = decoded
+            loadFailed = false
+        case .failed(let message):
+            loadFailed = true
+            errorMessage = message
+        }
+    }
+
+    /// Returns false (and sets `errorMessage`) when nothing was
+    /// persisted, so callers can roll back instead of announcing a
+    /// save that never reached disk.
+    @discardableResult
+    func save() -> Bool {
+        if loadFailed {
+            // Never overwrite a file we could not read.
+            errorMessage = "Bookmarks could not be saved because the existing file is unreadable."
+            return false
+        }
+        do {
+            try ResilientJSONStore.save(bookmarksByDocument, to: fileURL)
+            errorMessage = nil
+            return true
+        } catch {
+            errorMessage = "Bookmarks could not be saved: \(error.localizedDescription)"
+            return false
+        }
+    }
+}
+
 /// Bookmarks keyed by a stable document fingerprint (title + text), in
 /// Documents/reader-bookmarks.json. Same corrupt-file caution as the
 /// other stores: a failed load is never silently overwritten.
 @Observable
 @MainActor
 final class ReaderBookmarkStore {
-    private(set) var bookmarksByDocument: [String: [ReaderBookmark]] = [:]
-    var errorMessage: String?
-    @ObservationIgnored private var loadFailed = false
-    @ObservationIgnored private let fileURL: URL
+    private static var backings: [String: ReaderBookmarkBacking] = [:]
+    private let backing: ReaderBookmarkBacking
+
+    private(set) var bookmarksByDocument: [String: [ReaderBookmark]] {
+        get { backing.bookmarksByDocument }
+        set { backing.bookmarksByDocument = newValue }
+    }
+    var errorMessage: String? {
+        get { backing.errorMessage }
+        set { backing.errorMessage = newValue }
+    }
+    private var loadFailed: Bool {
+        get { backing.loadFailed }
+        set { backing.loadFailed = newValue }
+    }
+    private var fileURL: URL { backing.fileURL }
 
     init(fileURL: URL? = nil) {
-        self.fileURL = fileURL
+        let resolved = fileURL
             ?? AppDirectories.documents.appendingPathComponent("reader-bookmarks.json")
-        load()
+        if let existing = Self.backings[resolved.path] {
+            backing = existing
+        } else {
+            let created = ReaderBookmarkBacking(fileURL: resolved)
+            Self.backings[resolved.path] = created
+            backing = created
+        }
     }
 
     /// Stable, non-cryptographic fingerprint: FNV-1a over title + text.
@@ -541,7 +621,9 @@ final class ReaderBookmarkStore {
         bookmarksByDocument[documentID]?.contains { $0.sentenceIndex == sentenceIndex } ?? false
     }
 
-    /// Adds or removes the bookmark at a sentence. Returns true if added.
+    /// Adds or removes the bookmark at a sentence. Returns true if
+    /// added. On a save failure the change is rolled back and
+    /// `errorMessage` explains why.
     @discardableResult
     func toggle(
         documentID: String,
@@ -553,25 +635,28 @@ final class ReaderBookmarkStore {
         guard sentenceIndex >= 0, (chapterIndex ?? 0) >= 0 else { return false }
         let previous = bookmarksByDocument
         var list = bookmarksByDocument[documentID] ?? []
+        let added: Bool
         if let existing = list.firstIndex(where: {
             $0.sentenceIndex == sentenceIndex && $0.chapterIndex == chapterIndex
         }) {
             list.remove(at: existing)
             bookmarksByDocument[documentID] = list.isEmpty ? nil : list
-            if save() { return false }
-            bookmarksByDocument = previous
-            return true
+            added = false
+        } else {
+            list.append(ReaderBookmark(
+                sentenceIndex: sentenceIndex,
+                snippet: String(snippet.prefix(140)),
+                chapterIndex: chapterIndex,
+                note: note
+            ))
+            bookmarksByDocument[documentID] = list
+            added = true
         }
-        list.append(ReaderBookmark(
-            sentenceIndex: sentenceIndex,
-            snippet: String(snippet.prefix(140)),
-            chapterIndex: chapterIndex,
-            note: note
-        ))
-        bookmarksByDocument[documentID] = list
-        if save() { return true }
-        bookmarksByDocument = previous
-        return false
+        if !backing.save() {
+            bookmarksByDocument = previous
+            return !added
+        }
+        return added
     }
 
     /// Removes every bookmark for a document (clip deletion cleanup).
@@ -579,7 +664,7 @@ final class ReaderBookmarkStore {
         guard bookmarksByDocument[documentID] != nil else { return }
         let previous = bookmarksByDocument
         bookmarksByDocument[documentID] = nil
-        if !save() { bookmarksByDocument = previous }
+        if !backing.save() { bookmarksByDocument = previous }
     }
 
     /// Moves annotations from a legacy hash key to the clip-UUID key.
@@ -594,7 +679,7 @@ final class ReaderBookmarkStore {
         }
         bookmarksByDocument[newID] = merged
         bookmarksByDocument[legacyID] = nil
-        if !save() { bookmarksByDocument = previous }
+        if !backing.save() { bookmarksByDocument = previous }
     }
 
     func isBookmarked(documentID: String, sentenceIndex: Int, chapterIndex: Int?) -> Bool {
@@ -608,7 +693,9 @@ final class ReaderBookmarkStore {
         var list = bookmarksByDocument[documentID] ?? []
         list.removeAll { $0.id == bookmarkID }
         bookmarksByDocument[documentID] = list.isEmpty ? nil : list
-        if !save() { bookmarksByDocument = previous }
+        if !backing.save() {
+            bookmarksByDocument = previous
+        }
     }
 
     var hasLoadError: Bool { loadFailed }
@@ -636,17 +723,34 @@ final class ReaderBookmarkStore {
         bookmarksByDocument = [:]
         loadFailed = false
         errorMessage = nil
-        _ = save()
+        _ = backing.save()
+    }
+}
+
+/// Shared backing for `ReaderHighlightStore`, same rationale as
+/// `ReaderBookmarkBacking`: one in-memory copy per file across all
+/// store instances, loaded/saved through `ResilientJSONStore`.
+@Observable
+@MainActor
+private final class ReaderHighlightBacking {
+    var highlightsByDocument: [String: [ReaderHighlight]] = [:]
+    var errorMessage: String?
+    @ObservationIgnored var loadFailed = false
+    @ObservationIgnored let fileURL: URL
+
+    init(fileURL: URL) {
+        self.fileURL = fileURL
+        load()
     }
 
     private func load() {
-        let result: ResilientJSONStore.LoadResult<[String: [ReaderBookmark]]> =
-            ResilientJSONStore.load(from: fileURL, label: "bookmarks")
+        let result: ResilientJSONStore.LoadResult<[String: [ReaderHighlight]]> =
+            ResilientJSONStore.load(from: fileURL, label: "highlights")
         switch result {
         case .missing:
             loadFailed = false
         case .loaded(let decoded), .recovered(let decoded, _):
-            bookmarksByDocument = decoded
+            highlightsByDocument = decoded
             loadFailed = false
         case .failed(let message):
             loadFailed = true
@@ -654,18 +758,22 @@ final class ReaderBookmarkStore {
         }
     }
 
+    /// Returns false (and sets `errorMessage`) when nothing was
+    /// persisted, so callers can roll back instead of announcing a
+    /// save that never reached disk.
     @discardableResult
-    private func save() -> Bool {
+    func save() -> Bool {
         if loadFailed {
             // Never overwrite a file we could not read.
-            errorMessage = "Bookmarks could not be saved because the existing file is unreadable."
+            errorMessage = "Highlights could not be saved because the existing file is unreadable."
             return false
         }
         do {
-            try ResilientJSONStore.save(bookmarksByDocument, to: fileURL)
+            try ResilientJSONStore.save(highlightsByDocument, to: fileURL)
+            errorMessage = nil
             return true
         } catch {
-            errorMessage = "Bookmarks could not be saved: \(error.localizedDescription)"
+            errorMessage = "Highlights could not be saved: \(error.localizedDescription)"
             return false
         }
     }
@@ -675,15 +783,33 @@ final class ReaderBookmarkStore {
 @Observable
 @MainActor
 final class ReaderHighlightStore {
-    private(set) var highlightsByDocument: [String: [ReaderHighlight]] = [:]
-    var errorMessage: String?
-    @ObservationIgnored private var loadFailed = false
-    @ObservationIgnored private let fileURL: URL
+    private static var backings: [String: ReaderHighlightBacking] = [:]
+    private let backing: ReaderHighlightBacking
+
+    private(set) var highlightsByDocument: [String: [ReaderHighlight]] {
+        get { backing.highlightsByDocument }
+        set { backing.highlightsByDocument = newValue }
+    }
+    var errorMessage: String? {
+        get { backing.errorMessage }
+        set { backing.errorMessage = newValue }
+    }
+    private var loadFailed: Bool {
+        get { backing.loadFailed }
+        set { backing.loadFailed = newValue }
+    }
+    private var fileURL: URL { backing.fileURL }
 
     init(fileURL: URL? = nil) {
-        self.fileURL = fileURL
+        let resolved = fileURL
             ?? AppDirectories.documents.appendingPathComponent("reader-highlights.json")
-        load()
+        if let existing = Self.backings[resolved.path] {
+            backing = existing
+        } else {
+            let created = ReaderHighlightBacking(fileURL: resolved)
+            Self.backings[resolved.path] = created
+            backing = created
+        }
     }
 
     func allHighlights() -> [(documentID: String, highlight: ReaderHighlight)] {
@@ -708,6 +834,10 @@ final class ReaderHighlightStore {
         }
     }
 
+    /// On a save failure the change is rolled back and
+    /// `errorMessage` explains why. A failed update returns the
+    /// original highlight; a failed create returns the (unpersisted)
+    /// created value, matching main's contract.
     @discardableResult
     func upsert(
         documentID: String,
@@ -725,7 +855,7 @@ final class ReaderHighlightStore {
             list[idx].note = note
             list[idx].snippet = String(snippet.prefix(140))
             highlightsByDocument[documentID] = list
-            if save() { return list[idx] }
+            if backing.save() { return list[idx] }
             highlightsByDocument = previous
             return original
         }
@@ -737,7 +867,7 @@ final class ReaderHighlightStore {
         )
         list.append(created)
         highlightsByDocument[documentID] = list
-        if !save() { highlightsByDocument = previous }
+        if !backing.save() { highlightsByDocument = previous }
         return created
     }
 
@@ -746,7 +876,9 @@ final class ReaderHighlightStore {
         var list = highlightsByDocument[documentID] ?? []
         list.removeAll { $0.id == highlightID }
         highlightsByDocument[documentID] = list.isEmpty ? nil : list
-        if !save() { highlightsByDocument = previous }
+        if !backing.save() {
+            highlightsByDocument = previous
+        }
     }
 
     /// Removes every highlight for a document (clip deletion cleanup).
@@ -754,7 +886,7 @@ final class ReaderHighlightStore {
         guard highlightsByDocument[documentID] != nil else { return }
         let previous = highlightsByDocument
         highlightsByDocument[documentID] = nil
-        if !save() { highlightsByDocument = previous }
+        if !backing.save() { highlightsByDocument = previous }
     }
 
     /// Moves annotations from a legacy hash key to the clip-UUID key.
@@ -769,7 +901,7 @@ final class ReaderHighlightStore {
         }
         highlightsByDocument[newID] = merged
         highlightsByDocument[legacyID] = nil
-        if !save() { highlightsByDocument = previous }
+        if !backing.save() { highlightsByDocument = previous }
     }
 
     var hasLoadError: Bool { loadFailed }
@@ -795,37 +927,7 @@ final class ReaderHighlightStore {
         highlightsByDocument = [:]
         loadFailed = false
         errorMessage = nil
-        _ = save()
-    }
-
-    private func load() {
-        let result: ResilientJSONStore.LoadResult<[String: [ReaderHighlight]]> =
-            ResilientJSONStore.load(from: fileURL, label: "highlights")
-        switch result {
-        case .missing:
-            loadFailed = false
-        case .loaded(let decoded), .recovered(let decoded, _):
-            highlightsByDocument = decoded
-            loadFailed = false
-        case .failed(let message):
-            loadFailed = true
-            errorMessage = message
-        }
-    }
-
-    @discardableResult
-    private func save() -> Bool {
-        if loadFailed {
-            errorMessage = "Highlights could not be saved because the existing file is unreadable."
-            return false
-        }
-        do {
-            try ResilientJSONStore.save(highlightsByDocument, to: fileURL)
-            return true
-        } catch {
-            errorMessage = "Highlights could not be saved: \(error.localizedDescription)"
-            return false
-        }
+        _ = backing.save()
     }
 }
 
@@ -1331,25 +1433,63 @@ final class ReaderResumeStore {
     private(set) var recoveryNotice: String?
 
     @ObservationIgnored private let fileURL: URL
+    /// Modification stamps of primary/.bak/schema at last load, so
+    /// reads can notice another instance's commit (the visibility
+    /// PR #105's shared backing gave) without reloading on every
+    /// access or mutating observable state during a view update
+    /// when nothing changed on disk.
+    @ObservationIgnored private var lastLoadedStamp: [Date?] = []
 
     init(fileURL: URL = AppDirectories.readerResumeState) {
         self.fileURL = fileURL
         reload()
     }
 
-    var lastSession: ReaderResumeState? { envelope.lastSession }
-    var globalLastVoiceKey: String? { envelope.globalLastVoiceKey }
+    var lastSession: ReaderResumeState? {
+        reloadIfChanged()
+        return envelope.lastSession
+    }
+    var globalLastVoiceKey: String? {
+        reloadIfChanged()
+        return envelope.globalLastVoiceKey
+    }
 
     func state(forBook clipID: UUID) -> ReaderResumeState? {
-        envelope.perBook[clipID.uuidString]
+        reloadIfChanged()
+        return envelope.perBook[clipID.uuidString]
     }
 
     func state(forSessionKey sessionKey: String) -> ReaderResumeState? {
-        envelope.perSession[sessionKey]
+        reloadIfChanged()
+        return envelope.perSession[Self.normalizedKey(sessionKey)]
     }
 
     var globalSettings: ReaderResumeGlobalSettings? {
-        envelope.globalSettings
+        reloadIfChanged()
+        return envelope.globalSettings
+    }
+
+    /// Canonical key normalisation (trim + 200-char cap), matching
+    /// `ReaderResumeState`'s sanitised session/voice keys, so a
+    /// lookup key always matches the stored key.
+    nonisolated static func normalizedKey(_ key: String) -> String {
+        String(key.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
+    }
+
+    private func currentStamp() -> [Date?] {
+        [fileURL, ResilientJSONStore.backupURL(for: fileURL),
+         ResilientJSONStore.schemaURL(for: fileURL)].map { url in
+            (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate]
+                as? Date
+        }
+    }
+
+    /// Reloads only when another instance (or a relaunch restore)
+    /// changed the file since our last load/commit.
+    func reloadIfChanged() {
+        if currentStamp() != lastLoadedStamp {
+            reload()
+        }
     }
 
     /// Re-reads from disk (relaunch / another instance wrote).
@@ -1357,6 +1497,7 @@ final class ReaderResumeStore {
     /// preserved untouched.
     @discardableResult
     func reload() -> Bool {
+        lastLoadedStamp = currentStamp()
         let result: ResilientJSONStore.LoadResult<ReaderResumeEnvelope> =
             ResilientJSONStore.load(from: fileURL, label: "reader resume state")
         switch result {
@@ -1499,9 +1640,10 @@ final class ReaderResumeStore {
 
     @discardableResult
     func clearSession(sessionKey: String) -> Bool {
-        mutate { envelope in
-            envelope.perSession.removeValue(forKey: sessionKey)
-            if envelope.lastSession?.sessionKey == sessionKey {
+        let key = Self.normalizedKey(sessionKey)
+        return mutate { envelope in
+            envelope.perSession.removeValue(forKey: key)
+            if envelope.lastSession?.sessionKey == key {
                 envelope.lastSession = nil
             }
         }
@@ -1546,6 +1688,7 @@ final class ReaderResumeStore {
                     ResilientJSONStore.schemaURL(for: fileURL)] {
             try? FileManager.default.removeItem(at: url)
         }
+        lastLoadedStamp = currentStamp()
         return true
     }
 
@@ -1571,6 +1714,7 @@ final class ReaderResumeStore {
         }
         envelope = next
         lastSaveError = nil
+        lastLoadedStamp = currentStamp()
         return true
     }
 
@@ -1898,3 +2042,556 @@ enum SmartRewindPolicy {
     }
 }
 
+// MARK: - PR #105 player-facing resume API (canonical-backed)
+//
+// PR #105 shipped its own durable resume store
+// (its own Documents resume file, whole-archive shared backing,
+// exact `VoiceProfile` snapshots). Main's canonical store above
+// (reader-resume-state.json envelope via `ResilientJSONStore`:
+// atomic rename, `.bak` rotation, schema sidecar, reload-before-
+// write, rollback, per-book + per-session + global last voice) is
+// the single source of truth, so the duplicate store and its
+// archive type are rejected — there is exactly one resume file,
+// one commit path, and no second writer to diverge.
+//
+// What survives from PR #105 is its player-facing API, adapted to
+// the canonical model: `LiveReaderPlayer` still snapshots a
+// `ReaderResumeRecord` on every sentence change/seek/pause/
+// settings/rate change/backgrounding and calls `save(_:)`, the
+// reader/Speak still read `record(for:)`/`lastRecord`/
+// `globalDefaultSettings`, and validated-position / resolved-
+// settings invalidation semantics are unchanged. The one model
+// change is voices: settings carry canonical voice *keys*
+// (`presetID ?? id.uuidString`, the key every other surface uses)
+// instead of embedded profiles, so a deleted clone/preset
+// resolves to nil (caller fallback) instead of resurrecting a
+// stale profile — main's invariant. Every adapter write is a
+// single canonical `mutate` commit: last session, per-session,
+// per-book and global default can never be half-written, and a
+// failed save rolls back memory and disk together.
+
+/// Exact generation settings of a reader session, as voice keys +
+/// controls, persisted inside the canonical envelope so a relaunch
+/// restores the same voice(s) and controls instead of falling back
+/// to the global Speak voice / clip voice / defaults.
+struct ReaderResumeSettings: Codable, Equatable {
+    var voiceKey: String
+    var secondVoiceKey: String
+    var speed: Double
+    var pitchSemitones: Double
+    var expressivenessRaw: String
+    var dialogue: Bool
+    var playbackRate: Double
+
+    /// Canonical voice identity: preset ID for presets (their UUIDs
+    /// are rebuilt each launch), profile UUID for clones.
+    static func voiceKey(for voice: VoiceProfile) -> String {
+        voice.presetID ?? voice.id.uuidString
+    }
+
+    init(settings: LiveReaderSettings, playbackRate: Float) {
+        voiceKey = Self.voiceKey(for: settings.voice)
+        secondVoiceKey = Self.voiceKey(for: settings.secondVoice)
+        speed = settings.controls.speed
+        pitchSemitones = settings.controls.pitchSemitones
+        expressivenessRaw = settings.expressiveness.rawValue
+        dialogue = settings.dialogue
+        self.playbackRate = Double(playbackRate)
+    }
+
+    init(
+        voice: VoiceProfile,
+        secondVoice: VoiceProfile,
+        speed: Double = 1,
+        pitchSemitones: Double = 0,
+        expressivenessRaw: String = TTSEngine.Expressiveness.natural.rawValue,
+        dialogue: Bool = false,
+        playbackRate: Double = 1
+    ) {
+        self.init(
+            voiceKey: Self.voiceKey(for: voice),
+            secondVoiceKey: Self.voiceKey(for: secondVoice),
+            speed: speed,
+            pitchSemitones: pitchSemitones,
+            expressivenessRaw: expressivenessRaw,
+            dialogue: dialogue,
+            playbackRate: playbackRate
+        )
+    }
+
+    init(
+        voiceKey: String,
+        secondVoiceKey: String,
+        speed: Double = 1,
+        pitchSemitones: Double = 0,
+        expressivenessRaw: String = TTSEngine.Expressiveness.natural.rawValue,
+        dialogue: Bool = false,
+        playbackRate: Double = 1
+    ) {
+        self.voiceKey = voiceKey
+        self.secondVoiceKey = secondVoiceKey
+        self.speed = speed
+        self.pitchSemitones = pitchSemitones
+        self.expressivenessRaw = expressivenessRaw
+        self.dialogue = dialogue
+        self.playbackRate = playbackRate
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case voiceKey, secondVoiceKey, speed, pitchSemitones
+        case expressivenessRaw, dialogue, playbackRate
+        // Legacy PR #105 embedded profiles, decode-only: only the
+        // identity (presetID / UUID) is recovered, as a key.
+        case voice, secondVoice
+    }
+
+    private struct LegacyVoiceIdentity: Decodable {
+        var id: UUID?
+        var presetID: String?
+        var key: String? { presetID ?? id?.uuidString }
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let legacyVoice = (try? container.decodeIfPresent(
+            LegacyVoiceIdentity.self, forKey: .voice)) ?? nil
+        let legacySecond = (try? container.decodeIfPresent(
+            LegacyVoiceIdentity.self, forKey: .secondVoice)) ?? nil
+        voiceKey = (try? container.decodeIfPresent(String.self, forKey: .voiceKey))
+            ?? nil ?? legacyVoice?.key ?? ""
+        secondVoiceKey = (try? container.decodeIfPresent(String.self, forKey: .secondVoiceKey))
+            ?? nil ?? legacySecond?.key ?? voiceKey
+        speed = (try? container.decodeIfPresent(Double.self, forKey: .speed)) ?? nil ?? 1
+        pitchSemitones = (try? container.decodeIfPresent(
+            Double.self, forKey: .pitchSemitones)) ?? nil ?? 0
+        expressivenessRaw = (try? container.decodeIfPresent(
+            String.self, forKey: .expressivenessRaw)) ?? nil
+            ?? TTSEngine.Expressiveness.natural.rawValue
+        dialogue = (try? container.decodeIfPresent(Bool.self, forKey: .dialogue)) ?? nil ?? false
+        playbackRate = (try? container.decodeIfPresent(
+            Double.self, forKey: .playbackRate)) ?? nil ?? 1
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(voiceKey, forKey: .voiceKey)
+        try container.encode(secondVoiceKey, forKey: .secondVoiceKey)
+        try container.encode(speed, forKey: .speed)
+        try container.encode(pitchSemitones, forKey: .pitchSemitones)
+        try container.encode(expressivenessRaw, forKey: .expressivenessRaw)
+        try container.encode(dialogue, forKey: .dialogue)
+        try container.encode(playbackRate, forKey: .playbackRate)
+    }
+
+    /// Resolves the persisted voice keys against the voices that
+    /// still exist. Returns nil when either voice is gone (deleted
+    /// clone, removed preset) so the caller falls back instead of
+    /// trying to synthesise with missing voice data. Presets
+    /// resolve to the catalogue entry; clones resolve to the live
+    /// profile with the same ID, which carries the current
+    /// reference/recipe files.
+    func resolvedSettings(
+        presetVoices: [VoiceProfile],
+        clonedVoices: [VoiceProfile]
+    ) -> (settings: LiveReaderSettings, playbackRate: Float)? {
+        func resolve(_ key: String) -> VoiceProfile? {
+            let key = ReaderResumeStore.normalizedKey(key)
+            guard !key.isEmpty else { return nil }
+            if let preset = presetVoices.first(where: { $0.presetID == key }) {
+                return preset
+            }
+            return clonedVoices.first {
+                $0.id.uuidString.caseInsensitiveCompare(key) == .orderedSame
+            }
+        }
+        guard let resolvedVoice = resolve(voiceKey),
+              let resolvedSecond = resolve(secondVoiceKey) else { return nil }
+        let settings = LiveReaderSettings(
+            voice: resolvedVoice,
+            secondVoice: resolvedSecond,
+            controls: VoiceControls(
+                speed: speed.isFinite ? min(2.0, max(0.5, speed)) : 1,
+                pitchSemitones: pitchSemitones.isFinite
+                    ? min(6.0, max(-6.0, pitchSemitones)) : 0
+            ),
+            expressiveness: TTSEngine.Expressiveness(rawValue: expressivenessRaw) ?? .natural,
+            dialogue: dialogue
+        )
+        let rate = playbackRate.isFinite
+            ? Float(min(4.0, max(0.5, playbackRate))) : 1.0
+        return (settings, rate)
+    }
+}
+
+/// One book/session's last played position + exact settings: the
+/// player-facing snapshot, stored as a canonical
+/// `ReaderResumeState` (sessionKey/per-book/last-session) in the
+/// envelope. `textHash` maps to the state's `textFingerprint`,
+/// `offsetSeconds` to `sentenceOffsetSeconds`, `finished` to
+/// `isFinished`.
+struct ReaderResumeRecord: Codable, Equatable {
+    var version: Int = 1
+    /// `GenerationStorage.liveReaderIdentity(clipID:chapterIndex:text:)`
+    /// — clip+chapter for books, clip for library items, text hash
+    /// for ad-hoc documents. Stable across relaunches.
+    var sessionKey: String
+    var clipID: UUID?
+    var chapterIndex: Int?
+    var title: String
+    /// Hash of the exact session text the position belongs to.
+    var textHash: String
+    var sentenceCount: Int
+    var sentenceIndex: Int
+    /// Seconds into `sentenceIndex` when last persisted.
+    var offsetSeconds: Double
+    var finished: Bool
+    var settings: ReaderResumeSettings
+    var updatedAt: Date
+
+    private enum CodingKeys: String, CodingKey {
+        case version, sessionKey, clipID, chapterIndex, title, textHash
+        case sentenceCount, sentenceIndex, offsetSeconds, finished
+        case settings, updatedAt
+    }
+
+    init(
+        sessionKey: String,
+        clipID: UUID?,
+        chapterIndex: Int?,
+        title: String,
+        textHash: String,
+        sentenceCount: Int,
+        sentenceIndex: Int,
+        offsetSeconds: Double,
+        finished: Bool,
+        settings: ReaderResumeSettings,
+        updatedAt: Date = Date()
+    ) {
+        self.sessionKey = sessionKey
+        self.clipID = clipID
+        self.chapterIndex = chapterIndex
+        self.title = title
+        self.textHash = textHash
+        self.sentenceCount = sentenceCount
+        self.sentenceIndex = sentenceIndex
+        self.offsetSeconds = offsetSeconds
+        self.finished = finished
+        self.settings = settings
+        self.updatedAt = updatedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        version = (try? container.decodeIfPresent(Int.self, forKey: .version)) ?? nil ?? 1
+        sessionKey = try container.decode(String.self, forKey: .sessionKey)
+        clipID = try container.decodeIfPresent(UUID.self, forKey: .clipID)
+        chapterIndex = try container.decodeIfPresent(Int.self, forKey: .chapterIndex)
+        title = (try? container.decodeIfPresent(String.self, forKey: .title)) ?? nil ?? ""
+        textHash = try container.decode(String.self, forKey: .textHash)
+        sentenceCount = (try? container.decodeIfPresent(Int.self, forKey: .sentenceCount)) ?? nil ?? 0
+        sentenceIndex = (try? container.decodeIfPresent(Int.self, forKey: .sentenceIndex)) ?? nil ?? 0
+        offsetSeconds = (try? container.decodeIfPresent(Double.self, forKey: .offsetSeconds)) ?? nil ?? 0
+        finished = (try? container.decodeIfPresent(Bool.self, forKey: .finished)) ?? nil ?? false
+        settings = try container.decode(ReaderResumeSettings.self, forKey: .settings)
+        updatedAt = (try? container.decodeIfPresent(Date.self, forKey: .updatedAt)) ?? nil
+            ?? Date(timeIntervalSince1970: 0)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(version, forKey: .version)
+        try container.encode(sessionKey, forKey: .sessionKey)
+        try container.encodeIfPresent(clipID, forKey: .clipID)
+        try container.encodeIfPresent(chapterIndex, forKey: .chapterIndex)
+        try container.encode(title, forKey: .title)
+        try container.encode(textHash, forKey: .textHash)
+        try container.encode(sentenceCount, forKey: .sentenceCount)
+        try container.encode(sentenceIndex, forKey: .sentenceIndex)
+        try container.encode(offsetSeconds, forKey: .offsetSeconds)
+        try container.encode(finished, forKey: .finished)
+        try container.encode(settings, forKey: .settings)
+        try container.encode(updatedAt, forKey: .updatedAt)
+    }
+
+    /// The resumable position for the text about to be opened, or
+    /// nil when it must not be applied: the session finished, the
+    /// text changed since the position was saved (edited clip,
+    /// re-OCR'd chapter — sentence indices would point at the
+    /// wrong lines), or the sentence split changed. Settings are
+    /// validated separately and may still apply when this is nil.
+    func validatedPosition(
+        textHash: String,
+        sentenceCount: Int
+    ) -> (sentenceIndex: Int, offsetSeconds: Double)? {
+        guard !finished,
+              self.textHash == textHash,
+              self.sentenceCount == sentenceCount,
+              sentenceCount > 0 else { return nil }
+        let sentence = min(max(0, sentenceIndex), sentenceCount - 1)
+        let offset = offsetSeconds.isFinite ? max(0, offsetSeconds) : 0
+        return (sentence, offset)
+    }
+}
+
+extension ReaderResumeStore {
+    /// PR #105 bound name; the canonical bound is per-book and
+    /// per-session alike (oldest evicted, last session kept).
+    static var maxRecords: Int { maxPerBookStates }
+
+    var hasLoadError: Bool {
+        reloadIfChanged()
+        return loadFailed
+    }
+
+    func record(for sessionKey: String) -> ReaderResumeRecord? {
+        reloadIfChanged()
+        let key = Self.normalizedKey(sessionKey)
+        guard !key.isEmpty else { return nil }
+        if let state = envelope.perSession[key] {
+            return Self.record(from: state)
+        }
+        if let last = envelope.lastSession, last.sessionKey == key {
+            return Self.record(from: last)
+        }
+        return nil
+    }
+
+    var lastRecord: ReaderResumeRecord? {
+        reloadIfChanged()
+        guard let last = envelope.lastSession else { return nil }
+        return Self.record(from: last)
+    }
+
+    /// Last voice/settings used in any reader session — the global
+    /// default a new session (or Speak) starts from. Nil when no
+    /// global settings (or no voice) were ever recorded: a
+    /// voice-less default must not override Speak's own voice.
+    var globalDefaultSettings: ReaderResumeSettings? {
+        reloadIfChanged()
+        guard let global = envelope.globalSettings,
+              let voiceKey = global.voiceKey, !voiceKey.isEmpty
+        else { return nil }
+        return Self.settings(from: global)
+    }
+
+    /// When the global default last changed, so Speak can tell a
+    /// newer reader voice from one it already applied (and from a
+    /// voice the user then changed explicitly in Speak).
+    var globalDefaultUpdatedAt: Date? {
+        reloadIfChanged()
+        guard let updatedAt = envelope.globalSettings?.updatedAt,
+              updatedAt.timeIntervalSince1970 > 0
+        else { return nil }
+        return updatedAt
+    }
+
+    /// Saves a session record and, by default, promotes its exact
+    /// settings to the global last-used default — last session,
+    /// per-session, per-book, global settings and global last
+    /// voice in one atomic canonical commit. Canonical-only fields
+    /// a record cannot carry (character/audio offsets, language,
+    /// paused, session identity) are preserved from the existing
+    /// state for this session/book.
+    @discardableResult
+    func save(_ record: ReaderResumeRecord, makeGlobalDefault: Bool = true) -> Bool {
+        let key = Self.normalizedKey(record.sessionKey)
+        guard !key.isEmpty else { return false }
+        return mutate { envelope in
+            let base = envelope.perSession[key]
+                ?? record.clipID.flatMap { envelope.perBook[$0.uuidString] }
+                ?? (envelope.lastSession?.sessionKey == key
+                    ? envelope.lastSession : nil)
+            let state = Self.state(from: record, preserving: base)
+            envelope.lastSession = state
+            envelope.perSession[key] = state
+            if let clipID = state.clipID {
+                envelope.perBook[clipID.uuidString] = state
+            }
+            if makeGlobalDefault {
+                envelope.globalSettings = Self.globalSettings(
+                    from: record.settings, updatedAt: record.updatedAt)
+                envelope.globalLastVoiceKey = state.voiceKey
+            }
+        }
+    }
+
+    @discardableResult
+    func saveGlobalDefault(_ settings: ReaderResumeSettings) -> Bool {
+        guard !Self.normalizedKey(settings.voiceKey).isEmpty else { return false }
+        return mutate { envelope in
+            envelope.globalSettings = Self.globalSettings(
+                from: settings, updatedAt: Date())
+            envelope.globalLastVoiceKey = Self.normalizedKey(settings.voiceKey)
+        }
+    }
+
+    /// Replaces a session's exact settings while preserving its
+    /// saved position (explicit Speak voice/settings intent for a
+    /// document that already has a resume record). No-op when the
+    /// session has no record yet. One commit: the position read
+    /// and the settings write cannot straddle another instance's
+    /// position update, because `mutate` reloads first.
+    @discardableResult
+    func updateSettings(
+        sessionKey: String,
+        settings: ReaderResumeSettings,
+        makeGlobalDefault: Bool = true
+    ) -> Bool {
+        let key = Self.normalizedKey(sessionKey)
+        guard !key.isEmpty, record(for: key) != nil else { return false }
+        var found = false
+        let saved = mutate { envelope in
+            guard var state = envelope.perSession[key]
+                ?? (envelope.lastSession?.sessionKey == key
+                    ? envelope.lastSession : nil)
+            else { return }
+            found = true
+            Self.apply(settings, to: &state)
+            state.updatedAt = Date()
+            envelope.perSession[key] = state
+            envelope.lastSession = state
+            if let clipID = state.clipID {
+                envelope.perBook[clipID.uuidString] = state
+            }
+            if makeGlobalDefault {
+                envelope.globalSettings = Self.globalSettings(
+                    from: settings, updatedAt: state.updatedAt)
+                envelope.globalLastVoiceKey = state.voiceKey
+            }
+        }
+        return found && saved
+    }
+
+    /// Drops one session's record (and the last-session pointer if
+    /// it named it); the per-book state and global default stand,
+    /// as in PR #105.
+    func clear(sessionKey: String) {
+        _ = clearSession(sessionKey: Self.normalizedKey(sessionKey))
+    }
+
+    /// PR #105 simulated a relaunch by dropping its shared backing.
+    /// The canonical store has no shared backing to drop — a new
+    /// instance reads the envelope from disk and every write
+    /// reloads first — so this is a deliberate no-op kept for
+    /// call-site compatibility.
+    static func resetSharedBackingForTesting(fileURL: URL) {}
+
+    // MARK: - Record <-> canonical state mapping
+
+    private static func optionalKey(_ key: String) -> String? {
+        let normalized = normalizedKey(key)
+        return normalized.isEmpty ? nil : normalized
+    }
+
+    private static func record(from state: ReaderResumeState) -> ReaderResumeRecord? {
+        // A canonical last session recorded without a session key
+        // (book-only writers) still surfaces as the last record,
+        // keyed by its clip; `validatedPosition` stays nil for it
+        // (no fingerprint/count), so only its settings/position
+        // display can be used, never a blind seek.
+        guard let key = state.sessionKey ?? state.clipID?.uuidString
+        else { return nil }
+        return ReaderResumeRecord(
+            sessionKey: key,
+            clipID: state.clipID,
+            chapterIndex: state.chapterIndex,
+            title: state.title,
+            textHash: state.textFingerprint ?? "",
+            sentenceCount: state.sentenceCount ?? 0,
+            sentenceIndex: state.sentenceIndex,
+            offsetSeconds: state.sentenceOffsetSeconds,
+            finished: state.isFinished,
+            settings: ReaderResumeSettings(
+                voiceKey: state.voiceKey ?? "",
+                secondVoiceKey: state.secondVoiceKey ?? state.voiceKey ?? "",
+                speed: state.speed ?? 1,
+                pitchSemitones: state.pitchSemitones ?? 0,
+                expressivenessRaw: state.expressivenessRaw
+                    ?? TTSEngine.Expressiveness.natural.rawValue,
+                dialogue: state.dialogue,
+                playbackRate: state.playbackRate ?? 1
+            ),
+            updatedAt: state.updatedAt
+        )
+    }
+
+    private static func state(
+        from record: ReaderResumeRecord,
+        preserving base: ReaderResumeState?
+    ) -> ReaderResumeState {
+        ReaderResumeState(
+            sessionID: base?.sessionID ?? UUID(),
+            updatedAt: record.updatedAt,
+            clipID: record.clipID,
+            chapterIndex: record.chapterIndex,
+            title: record.title,
+            sentenceIndex: record.sentenceIndex,
+            sentenceOffsetSeconds: record.offsetSeconds,
+            characterOffset: base?.characterOffset ?? 0,
+            audioPositionSeconds: base?.audioPositionSeconds ?? 0,
+            voiceKey: normalizedKey(record.settings.voiceKey),
+            secondVoiceKey: normalizedKey(record.settings.secondVoiceKey),
+            speed: record.settings.speed,
+            pitchSemitones: record.settings.pitchSemitones,
+            expressivenessRaw: record.settings.expressivenessRaw,
+            dialogue: record.settings.dialogue,
+            languageRaw: base?.languageRaw,
+            textFingerprint: record.textHash,
+            isPaused: base?.isPaused ?? true,
+            sessionKey: normalizedKey(record.sessionKey),
+            sentenceCount: record.sentenceCount,
+            isFinished: record.finished,
+            playbackRate: record.settings.playbackRate
+        )
+    }
+
+    private static func apply(
+        _ settings: ReaderResumeSettings,
+        to state: inout ReaderResumeState
+    ) {
+        state.voiceKey = Self.optionalKey(settings.voiceKey)
+        state.secondVoiceKey = Self.optionalKey(settings.secondVoiceKey)
+        state.speed = settings.speed.isFinite
+            ? min(4, max(0.25, settings.speed)) : nil
+        state.pitchSemitones = settings.pitchSemitones.isFinite
+            ? min(12, max(-12, settings.pitchSemitones)) : nil
+        state.expressivenessRaw = Self.optionalKey(settings.expressivenessRaw)
+        state.dialogue = settings.dialogue
+        state.playbackRate = settings.playbackRate.isFinite
+            ? min(4, max(0.25, settings.playbackRate)) : nil
+    }
+
+    private static func settings(
+        from global: ReaderResumeGlobalSettings
+    ) -> ReaderResumeSettings {
+        ReaderResumeSettings(
+            voiceKey: global.voiceKey ?? "",
+            secondVoiceKey: global.secondVoiceKey ?? global.voiceKey ?? "",
+            speed: global.speed ?? 1,
+            pitchSemitones: global.pitchSemitones ?? 0,
+            expressivenessRaw: global.expressivenessRaw
+                ?? TTSEngine.Expressiveness.natural.rawValue,
+            dialogue: global.dialogue,
+            playbackRate: global.playbackRate ?? 1
+        )
+    }
+
+    private static func globalSettings(
+        from settings: ReaderResumeSettings,
+        updatedAt: Date
+    ) -> ReaderResumeGlobalSettings {
+        ReaderResumeGlobalSettings(
+            voiceKey: optionalKey(settings.voiceKey),
+            secondVoiceKey: optionalKey(settings.secondVoiceKey),
+            speed: settings.speed.isFinite
+                ? min(4, max(0.25, settings.speed)) : nil,
+            pitchSemitones: settings.pitchSemitones.isFinite
+                ? min(12, max(-12, settings.pitchSemitones)) : nil,
+            expressivenessRaw: optionalKey(settings.expressivenessRaw),
+            dialogue: settings.dialogue,
+            playbackRate: settings.playbackRate.isFinite
+                ? min(4, max(0.25, settings.playbackRate)) : nil,
+            updatedAt: updatedAt
+        )
+    }
+}
