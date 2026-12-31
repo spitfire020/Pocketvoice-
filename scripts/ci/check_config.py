@@ -107,6 +107,109 @@ check(count >= 287, f"test count >= 287 (found {count})")
 check("LibraryStore()" not in all_tests, "no test constructs LibraryStore() with the real root")
 check("VoiceStore()" not in all_tests, "no test constructs VoiceStore() with the real directory")
 
+# Compile-drift classes from CI runs 312/313 (2026-12-31): tuple-label
+# mismatch, MainActor-isolated pure statics called from nonisolated
+# tests, and voiceKey read off LiveReaderSettings (which carries
+# VoiceProfiles; voiceKey lives on the resume snapshot type).
+live_reader = read("PocketVoice/Views/LiveReaderView.swift")
+check("return (sentence: saved.sentenceIndex, offset: saved.offsetSeconds)" in live_reader,
+      "LiveReaderView resume tuple labels match (sentence:offset:)")
+check("systemImage: $0.systemImage)" not in live_reader,
+      "PaperSegmentedPicker options wrap systemImage as String?")
+stores = read("PocketVoice/Services/Stores.swift")
+tts = read("PocketVoice/Services/TTSEngine.swift")
+for decl, src, name in [
+    ("nonisolated static func favouriteKey", stores, "VoiceStore.favouriteKey"),
+    ("nonisolated static func legacyFavouriteKey", stores, "VoiceStore.legacyFavouriteKey"),
+    ("nonisolated static func isSafeModelPackPath", tts, "TTSEngine.isSafeModelPackPath"),
+    ("nonisolated static func friendlyMessage", tts, "TTSEngine.friendlyMessage"),
+    ("nonisolated static func isNonRetryableDownloadError", tts, "TTSEngine.isNonRetryableDownloadError"),
+    ("nonisolated static func freeStorageBytes", tts, "TTSEngine.freeStorageBytes"),
+]:
+    check(decl in src, f"{name} is nonisolated (pure static, test-callable)")
+check("resolved.settings.voiceKey" not in all_tests
+      and "resolved.settings.secondVoiceKey" not in all_tests,
+      "tests read voice.presetID off LiveReaderSettings, not voiceKey")
+
+# Self-shadowing locals (CI 2026-12-31, PocketVoiceApp:683): a local
+# named like the method it calls (`let voice = ... { voice(forKey:) }`)
+# shadows that method inside the closure and breaks compilation.
+# Rename the local (resolvedVoice / sentenceDuration / resolvedOPFPath /
+# confirmationKey); never reintroduce `let X = ... X(`.
+swift_sources = "\n".join(
+    p.read_text() for p in sorted(ROOT.glob("PocketVoice/**/*.swift")))
+self_shadow = re.findall(
+    r"\b(?:let|var)\s+(\w+)\s*=\s*[^\n]*?(?<![\w.])\1\s*\(",
+    swift_sources)
+check(not self_shadow,
+      f"no self-shadowing let/var calling same-named method {self_shadow}")
+
+# Type-checker budget (CI 2026-12-31): LibraryView:840, AboutView:129
+# and ImportCoordinator:752 were single huge expressions the compiler
+# could not type-check in reasonable time. Bodies stay split into
+# content/lifecycle/presentation helpers; no `var body` may grow back
+# into a mega-expression, and the import dispatch stays extracted.
+for path, helpers in [
+    ("PocketVoice/Views/LibraryView.swift",
+     ["libraryContent(", "libraryLifecycle(", "libraryPresentations("]),
+    ("PocketVoice/Views/AboutView.swift",
+     ["settingsContent", "settingsLifecycle(", "settingsPresentations("]),
+    ("PocketVoice/Services/ImportCoordinator.swift",
+     ["performDocumentImport("]),
+]:
+    src = read(path)
+    for helper in helpers:
+        check(helper in src, f"{path} keeps extracted helper {helper}")
+for swift_path in sorted(ROOT.glob("PocketVoice/**/*.swift")):
+    src_lines = swift_path.read_text().splitlines()
+    for i, line in enumerate(src_lines):
+        if re.search(r"\bvar body: some View \{", line):
+            depth = 0
+            for j in range(i, len(src_lines)):
+                depth += src_lines[j].count("{") - src_lines[j].count("}")
+                if j > i and depth <= 0:
+                    check(j - i + 1 <= 260,
+                          f"{swift_path.relative_to(ROOT)} body <= 260 lines "
+                          f"(found {j - i + 1}); split into helpers")
+                    break
+
+# Extracted-helper scope (CI 2026-12-31, LibraryView:708): `accent` was a
+# body local; libraryPresentations used it without taking it as a
+# parameter. Helpers extracted from a body must receive every body local
+# they reference explicitly.
+library = read("PocketVoice/Views/LibraryView.swift")
+check("libraryPresentations<Content: View>(accent: Color," in library
+      and "libraryPresentations(accent: accent," in library,
+      "libraryPresentations takes accent as a parameter (body local)")
+
+# Group A regressions (CI 2026-12-31 / 2027-01-01): M4B writer
+# container/cleanup and cached-WAV size. The audio-only M4A file type
+# completes but drops the chapterList (tref/chap) association, so
+# readback reports zero chapters (FigExport -12785); the earlier
+# MPEG-4 failures were the bare text format description
+# (TextDescBridge -12712), masked by staging-removal ENOENT.
+# cancelWriting/removing staging unconditionally double-removes
+# after failure or publish. NSURL-cached fileSize accepted truncated
+# cached WAVs rewritten in place at the same URL.
+audio_processing = read("PocketVoice/Services/AudioProcessing.swift")
+check('appendingPathComponent("staging.mp4")' in audio_processing
+      and "fileType: .mp4" in audio_processing
+      and 'appendingPathComponent("staging.m4a")' not in audio_processing
+      and "fileType: .m4a" not in audio_processing,
+      "M4B staging writer is MPEG-4 audio-only (chapters atom-injected)")
+check("if writer.status == .writing { writer.cancelWriting() }" in audio_processing,
+      "M4B cleanup cancels only a live writer (no double-remove)")
+check("injectChapterTrack" in audio_processing
+      and '"tx3g"' in audio_processing
+      and '"chap"' in audio_processing
+      and '"chpl"' in audio_processing
+      and "AVAssetWriterInput(mediaType: .text" not in audio_processing,
+      "M4B chapters are atom-injected tx3g+tref/chap (AVFoundation "
+      "reads but cannot author chapters; text writer input drops them)")
+check("attributesOfItem(atPath: url.path)" in tts
+      and "url.resourceValues(forKeys: [.fileSizeKey])" not in tts,
+      "TTSEngine.fileSize stats afresh (no NSURL-cached fileSize)")
+
 if failures:
     print(f"\n{len(failures)} config check(s) FAILED")
     sys.exit(1)

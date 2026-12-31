@@ -1333,7 +1333,7 @@ struct LiveReaderView: View {
         if autoplay, explicitSentence > saved.sentenceIndex {
             return (explicitSentence, 0)
         }
-        return saved
+        return (sentence: saved.sentenceIndex, offset: saved.offsetSeconds)
     }
 
     private func startReaderSession(
@@ -3406,7 +3406,7 @@ struct LiveReaderView: View {
                         PaperSheetSection(title: "Listening mode") {
                         PaperSegmentedPicker(
                             options: ListeningMode.allCases.map {
-                                (value: $0, title: $0.title, systemImage: $0.systemImage)
+                                (value: $0, title: $0.title, systemImage: String?.some($0.systemImage))
                             },
                             selection: Binding(
                                 get: { listeningMode },
@@ -3544,7 +3544,7 @@ struct LiveReaderView: View {
                         }
                         if settings.dialogue {
                             Picker("Second voice", selection: Binding(
-                                get: { settings.secondVoice.presetID ?? settings.secondVoice.id.uuidString },
+                                get: { VoiceStore.favouriteKey(for: settings.secondVoice) },
                                 set: { key in
                                     var updated = settings
                                     if let preset = PresetVoices.all.first(where: { $0.presetID == key }) {
@@ -3557,9 +3557,9 @@ struct LiveReaderView: View {
                                 }
                             )) {
                                 ForEach(PresetVoices.all.filter {
-                                    ($0.presetID ?? $0.id.uuidString) != (settings.voice.presetID ?? settings.voice.id.uuidString)
+                                    VoiceStore.favouriteKey(for: $0) != VoiceStore.favouriteKey(for: settings.voice)
                                 }) { voice in
-                                    Text(voice.name).tag(voice.presetID ?? voice.id.uuidString)
+                                    Text(voice.name).tag(VoiceStore.favouriteKey(for: voice))
                                 }
                                 ForEach(appState.voiceStore.clonedVoices.filter { $0.id != settings.voice.id }) { voice in
                                     Text(voice.name).tag(voice.id.uuidString)

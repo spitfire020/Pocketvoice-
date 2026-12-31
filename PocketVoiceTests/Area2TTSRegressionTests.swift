@@ -179,7 +179,9 @@ final class Area2TTSRegressionTests: XCTestCase {
     func testGenerationGuardIsTrueRefcount() throws {
         let suite = "Guard-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
         let guardInstance = GenerationGuard()
+        guardInstance.applyIdleTimerDisabled = { _ in }
         guardInstance.acquireKeepAwake(reason: "tts-long", defaults: defaults)
         guardInstance.acquireKeepAwake(reason: "tts-long", defaults: defaults)
         guardInstance.releaseKeepAwake(reason: "tts-long")
@@ -217,7 +219,7 @@ final class Area2TTSRegressionTests: XCTestCase {
             chapters: [.init(title: "One", url: chapterURL)],
             title: "Book", disclosureVoiceName: "My Clone", to: outURL)
         let asset = AVURLAsset(url: outURL)
-        let common = try await asset.load(.commonMetadata)
+        let common = try await asset.load(.commonMetadata) + (try await asset.load(.metadata))
         var values: [String] = []
         for item in common {
             if let value = try? await item.load(.stringValue) {

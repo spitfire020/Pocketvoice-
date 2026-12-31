@@ -593,9 +593,8 @@ final class LiveReaderPlayer {
         // and every reader (view, Speak, AppState) reads one file.
         let clipID = chapterContext?.clipID ?? UUID(uuidString: identity)
         let sentenceIndex = min(max(0, currentIndex), sentences.count - 1)
-        let voiceKey = settings.voice.presetID ?? settings.voice.id.uuidString
-        let secondVoiceKey = settings.secondVoice.presetID
-            ?? settings.secondVoice.id.uuidString
+        let voiceKey = VoiceStore.favouriteKey(for: settings.voice)
+        let secondVoiceKey = VoiceStore.favouriteKey(for: settings.secondVoice)
         // Preserve fields the player does not own (character/audio
         // offsets, language, session identity) instead of
         // clobbering a state the view/AppState recorded.
@@ -1181,7 +1180,7 @@ final class LiveReaderPlayer {
         var cursor = 0.0
         for (index, duration) in durations.enumerated() {
             let clampedDuration = max(0, duration)
-            if target < cursor + clampedDuration || index == durations.count - 1 {
+            if target <= cursor + clampedDuration || index == durations.count - 1 {
                 return (index, min(max(0, target - cursor),
                                     max(0, clampedDuration - 0.05)))
             }
@@ -1689,13 +1688,25 @@ final class LiveReaderPlayer {
             states[generatingIndex] = .pending
         }
         generatingIndex = nil
-        if wantsPlayback, !isPlaying,
-           sentences.indices.contains(currentIndex),
-           !isReady(currentIndex) {
+        if wantsPlayback, isBuffering, !isPlaying, !isFinished {
             // Buffering with generation explicitly stopped can never
-            // auto-resume: convert to a real pause (I2) instead of
-            // showing buffering forever. Resume/seek/voice-change
+            // auto-resume: no generation completion remains to call
+            // playCurrentIfReady, whatever the current sentence's
+            // ready flag says (a ready-but-unscheduled current is
+            // still only buffering). Convert to a real pause (I2)
+            // instead of showing buffering forever, with pause()'s
+            // bookkeeping so intent is fully cleared. Audible
+            // playback is untouched: banked audio plays out and
+            // playCurrentIfReady pauses honestly at the first
+            // ungenerated sentence. Resume/seek/voice-change
             // re-requests generation.
+            playIntentVersion += 1
+            if let ends = sleepTimerEndsAt, sleepRemainingWhenPaused == nil {
+                sleepRemainingWhenPaused = max(0, ends.timeIntervalSinceNow)
+            }
+            gapTask?.cancel()
+            gapTask = nil
+            pausedAt = Date()
             wantsPlayback = false
             isBuffering = false
             updateNowPlaying()
@@ -2895,11 +2906,11 @@ final class LiveReaderPlayer {
     private func publishPosition(_ position: Double) {
         let sentenceLength = sentences.indices.contains(currentIndex)
             ? max(1, sentences[currentIndex].text.count) : 1
-        let duration = duration(of: currentIndex)
-        let bucket = duration > 0
-            ? Int((position / duration) * Double(sentenceLength))
+        let sentenceDuration = duration(of: currentIndex)
+        let bucket = sentenceDuration > 0
+            ? Int((position / sentenceDuration) * Double(sentenceLength))
             : 0
-        if bucket != lastPublishedPositionBucket || position >= duration {
+        if bucket != lastPublishedPositionBucket || position >= sentenceDuration {
             lastPublishedPositionBucket = bucket
             positionInSentence = position
         }

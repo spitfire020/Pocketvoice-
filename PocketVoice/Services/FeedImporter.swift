@@ -681,6 +681,11 @@ struct FeedImporter {
             }
         }
         let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        // An explicit non-podcast entity (album, song, ...) is not a show ID.
+        if let entity = components?.queryItems?.first(where: { $0.name == "entity" })?.value,
+           entity.lowercased() != "podcast" {
+            return nil
+        }
         guard let raw = components?.queryItems?.first(where: { $0.name == "id" })?.value,
               !raw.isEmpty, raw.count <= 20,
               raw.allSatisfy({ $0.isASCII && $0.isNumber }) else {

@@ -76,13 +76,13 @@ final class VoiceStore {
     /// Cloned/designed voices key by UUID even when they carry a
     /// presetID (seed), so they cannot collide with the preset itself
     /// in favourite/tuning/selected keys.
-    static func favouriteKey(for voice: VoiceProfile) -> String {
+    nonisolated static func favouriteKey(for voice: VoiceProfile) -> String {
         voice.isCloned ? voice.id.uuidString : (voice.presetID ?? voice.id.uuidString)
     }
 
     /// Pre-fix key, read as a fallback so existing favourites/tunings
     /// for cloned voices with a presetID are not orphaned.
-    static func legacyFavouriteKey(for voice: VoiceProfile) -> String {
+    nonisolated static func legacyFavouriteKey(for voice: VoiceProfile) -> String {
         voice.presetID ?? voice.id.uuidString
     }
 
@@ -2322,29 +2322,17 @@ final class LibraryStore {
         return total
     }
 
+    /// Rebuilds the size caches from disk. This runs synchronously in
+    /// `load()` so a freshly loaded store never reports nil file sizes
+    /// or zero downloaded bytes for audio already on disk; the former
+    /// async refresh also dropped its result entirely when the clip
+    /// set changed before it landed, leaving the caches empty until
+    /// the next mutation.
     private func refreshFileSizes() {
         let computed = Self.computeFileSizes(clips: clips, libraryRoot: libraryRoot)
         fileSizes = computed.sizes
         bookAudioBytes = computed.bookSizes
         recomputeDownloadedBytes()
-    }
-
-    /// Stats every clip file off the main actor after load; sizes are
-    /// display-only, so a brief nil is preferable to launch jank.
-    private func refreshFileSizesAsync() {
-        let snapshot = clips
-        let root = libraryRoot
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let computed = Self.computeFileSizes(clips: snapshot, libraryRoot: root)
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                // Only apply if the clip set is unchanged since snapshot.
-                guard Set(self.clips.map(\.id)) == Set(snapshot.map(\.id)) else { return }
-                self.fileSizes = computed.sizes
-                self.bookAudioBytes = computed.bookSizes
-                self.recomputeDownloadedBytes()
-            }
-        }
     }
 
     private nonisolated static func computeFileSizes(
@@ -2464,7 +2452,7 @@ final class LibraryStore {
             hydrated.append(clip)
         }
         clips = hydrated.sorted { $0.createdAt > $1.createdAt }
-        refreshFileSizesAsync()
+        refreshFileSizes()
         if didMigrate {
             save()
         }
@@ -3048,13 +3036,13 @@ enum DocumentNavigation {
     static func search(_ query: String, in text: String) -> [(snippet: String, fraction: Double)] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 2, !text.isEmpty else { return [] }
-        var out: [(String, Double)] = []
+        var out: [(snippet: String, fraction: Double)] = []
         var start = text.startIndex
         while out.count < 20, let r = text.range(of: trimmed, options: .caseInsensitive, range: start..<text.endIndex) {
             let lo = text.index(r.lowerBound, offsetBy: -40, limitedBy: text.startIndex) ?? text.startIndex
             let hi = text.index(r.upperBound, offsetBy: 40, limitedBy: text.endIndex) ?? text.endIndex
             let fraction = min(1.0, max(0.0, Double(text.distance(from: text.startIndex, to: r.lowerBound)) / Double(text.count)))
-            out.append((String(text[lo..<hi]).replacingOccurrences(of: "\n", with: " "), fraction))
+            out.append((snippet: String(text[lo..<hi]).replacingOccurrences(of: "\n", with: " "), fraction: fraction))
             start = r.upperBound
         }
         return out
@@ -3176,11 +3164,8 @@ enum ICloudBookSync {
                         == (try? Data(contentsOf: destURL)) {
                         continue
                     }
-                    if let srcDate = values.contentModificationDate,
-                       let dstDate = destValues?.contentModificationDate,
-                       dstDate > srcDate {
-                        continue
-                    }
+                    // Differing bytes always copy, even when the
+                    // destination mtime is newer (clock skew / restore).
                 }
                 if !sameSize && destNewerOrEqual,
                    let srcDate = values.contentModificationDate,

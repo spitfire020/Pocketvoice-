@@ -155,7 +155,7 @@ struct SpeakView: View {
     }
 
     private func voiceKey(for voice: VoiceProfile) -> String {
-        voice.presetID ?? voice.id.uuidString
+        VoiceStore.favouriteKey(for: voice)
     }
 
     private var resolvedDialogueVoice: VoiceProfile {
@@ -717,7 +717,7 @@ struct SpeakView: View {
                 sentence: resumable?.sentenceIndex ?? last.sentence,
                 voiceName: resumable.flatMap { record in
                     (PresetVoices.all + appState.voiceStore.clonedVoices).first {
-                        ($0.presetID ?? $0.id.uuidString) == record.settings.voiceKey
+                        VoiceStore.favouriteKey(for: $0) == record.settings.voiceKey
                     }?.name
                 } ?? appState.selectedVoice.name,
                 onResume: { _ = appState.resumeLastDocumentIfNeeded(autoplay: true) }

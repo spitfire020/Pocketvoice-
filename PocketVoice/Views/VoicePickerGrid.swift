@@ -1084,7 +1084,7 @@ struct VoicePickerGrid: View {
     }
 
     private func previewKey(for voice: VoiceProfile) -> String {
-        let base = voice.presetID ?? voice.id.uuidString
+        let base = VoiceStore.favouriteKey(for: voice)
         let tuning = appState.voiceStore.tuning(for: voice)
         return "voice-preview-\(base)"
             + "-\(appState.engine.language.rawValue)"

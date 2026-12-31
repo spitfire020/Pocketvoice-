@@ -739,46 +739,7 @@ final class ImportCoordinator {
                 let isEPUBFile = DocumentImporter.isEPUB(picked) || sniffed == .epub
                 let isPDFFile = ext == "pdf" || sniffed == .pdf
 
-                if isEPUBFile {
-                    var book = try await DocumentImporter.extractEPUBBook(from: picked)
-                    try Task.checkCancellation()
-                    guard let self, self.activeImportID == importID else { return }
-                    let meta = await Task.detached(priority: .utility) {
-                        CoverArt.epubMetadata(from: picked)
-                    }.value
-                    book.author = meta.author
-                    book.coverImageData = meta.coverImageData
-                    try Task.checkCancellation()
-                    guard let self, self.activeImportID == importID else { return }
-                    self.acceptBook(book)
-                } else if isPDFFile {
-                    let book = try await AdvancedImporter.extractPDFBook(from: picked) { [weak self] done, total in
-                        // Throttle: one MainActor task per page flooded
-                        // the main actor on 5,000-page books.
-                        guard done == total || done % 25 == 0 else { return }
-                        Task { @MainActor [weak self] in
-                            guard let self, self.activeImportID == importID else { return }
-                            self.progressMessage = "Importing PDF (\(done)/\(total))…"
-                        }
-                    }
-                    try Task.checkCancellation()
-                    guard let self, self.activeImportID == importID else { return }
-                    self.acceptBook(book)
-                } else {
-                    let imported: ImportedText
-                    if ext == "docx" || sniffed == .docx {
-                        imported = try await AdvancedImporter.extractDOCXImportedText(from: picked)
-                    } else if ext == "pdf" {
-                        // Reached only if PDF book path above was not
-                        // taken (kept for safety).
-                        imported = try await AdvancedImporter.extractImportedText(from: picked)
-                    } else {
-                        imported = try await DocumentImporter.extractImportedText(from: picked)
-                    }
-                    try Task.checkCancellation()
-                    guard let self, self.activeImportID == importID else { return }
-                    self.accept(imported)
-                }
+                try await performDocumentImport(picked: picked, ext: ext, sniffed: sniffed, importID: importID)
             } catch is CancellationError {
                 return
             } catch {
@@ -787,6 +748,54 @@ final class ImportCoordinator {
                 self.errorMessage = error.localizedDescription
             }
         }
+    }
+
+    /// EPUB/PDF/text dispatch extracted from importDocument's Task
+    /// closure: the combined closure exceeded the type-checker
+    /// budget (CI ImportCoordinator.swift:752).
+    private func performDocumentImport(picked: URL, ext: String, sniffed: DocumentImporter.SniffedKind, importID: UUID) async throws {
+        let isEPUBFile = DocumentImporter.isEPUB(picked) || sniffed == .epub
+        let isPDFFile = ext == "pdf" || sniffed == .pdf
+            if isEPUBFile {
+                var book = try await DocumentImporter.extractEPUBBook(from: picked)
+                try Task.checkCancellation()
+                guard activeImportID == importID else { return }
+                let meta = await Task.detached(priority: .utility) {
+                    CoverArt.epubMetadata(from: picked)
+                }.value
+                book.author = meta.author
+                book.coverImageData = meta.coverImageData
+                try Task.checkCancellation()
+                guard activeImportID == importID else { return }
+                acceptBook(book)
+            } else if isPDFFile {
+                let book = try await AdvancedImporter.extractPDFBook(from: picked) { [weak self] done, total in
+                    // Throttle: one MainActor task per page flooded
+                    // the main actor on 5,000-page books.
+                    guard done == total || done % 25 == 0 else { return }
+                    Task { @MainActor [weak self] in
+                        guard let self, self.activeImportID == importID else { return }
+                        self.progressMessage = "Importing PDF (\(done)/\(total))…"
+                    }
+                }
+                try Task.checkCancellation()
+                guard activeImportID == importID else { return }
+                acceptBook(book)
+            } else {
+                let imported: ImportedText
+                if ext == "docx" || sniffed == .docx {
+                    imported = try await AdvancedImporter.extractDOCXImportedText(from: picked)
+                } else if ext == "pdf" {
+                    // Reached only if PDF book path above was not
+                    // taken (kept for safety).
+                    imported = try await AdvancedImporter.extractImportedText(from: picked)
+                } else {
+                    imported = try await DocumentImporter.extractImportedText(from: picked)
+                }
+                try Task.checkCancellation()
+                guard activeImportID == importID else { return }
+                accept(imported)
+            }
     }
 
     // MARK: - URL & feed extraction

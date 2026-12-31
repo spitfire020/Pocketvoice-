@@ -561,7 +561,7 @@ final class TTSEngine {
     /// Application Support or Caches and contain a model-tree component.
     /// A stored path that merely *contains* "pocket-tts" (or uses `..`
     /// to escape) must never delete outside the model tree.
-    static func isSafeModelPackPath(_ path: String) -> Bool {
+    nonisolated static func isSafeModelPackPath(_ path: String) -> Bool {
         let url = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath()
         let components = url.pathComponents
         let modelComponents: Set<String> = ["pocket-tts", "FluidAudio", "Models"]
@@ -861,8 +861,8 @@ final class TTSEngine {
             .map { url in
                 let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
                 let timingsSize = fileSize(at: timingsCacheURL(for: url))
-                return (url, Int64(vals?.fileSize ?? 0) + timingsSize,
-                        vals?.contentModificationDate ?? .distantPast)
+                return (url: url, size: Int64(vals?.fileSize ?? 0) + timingsSize,
+                        date: vals?.contentModificationDate ?? .distantPast)
             }
         // Orphan timings sidecars (WAV evicted/cleared by another
         // path) are dead weight and must not outlive their audio;
@@ -1178,7 +1178,15 @@ final class TTSEngine {
     }
 
     nonisolated private static func fileSize(at url: URL) -> Int64 {
-        Int64((try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+        // Never url.resourceValues here: NSURL caches resource values
+        // on the URL instance, so a file rewritten/truncated in place
+        // at the same URL keeps reporting its old size. That made
+        // isValidCachedWAV accept a truncated WAV (declared RIFF/data
+        // lengths still "fit" the cached size) in
+        // testCacheValidWAVWithLargeMetadataChunkBeforeData.
+        // attributesOfItem always stats the file afresh.
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        return (attrs?[.size] as? NSNumber)?.int64Value ?? 0
     }
 
     private static func estimatedCharsPerSecond() -> Double {
@@ -2294,7 +2302,7 @@ final class TTSEngine {
         }
     }
 
-    static func friendlyMessage(for error: Error) -> String {
+    nonisolated static func friendlyMessage(for error: Error) -> String {
         if let engineError = error as? EngineError { return engineError.localizedDescription }
         if let urlError = error as? URLError,
            [.notConnectedToInternet, .networkConnectionLost, .timedOut, .cannotFindHost, .cannotConnectToHost].contains(urlError.code) {
@@ -2317,7 +2325,7 @@ final class TTSEngine {
         return "Something went wrong generating speech. Please try again; if it keeps happening, enable Compatibility mode in Settings."
     }
 
-    static func isNonRetryableDownloadError(_ error: Error) -> Bool {
+    nonisolated static func isNonRetryableDownloadError(_ error: Error) -> Bool {
         var current: NSError? = error as NSError
         var depth = 0
         while let nsError = current, depth < 5 {
@@ -2348,7 +2356,7 @@ final class TTSEngine {
         return false
     }
 
-    static func freeStorageBytes() -> Int64? {
+    nonisolated static func freeStorageBytes() -> Int64? {
         let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         return (try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
