@@ -368,4 +368,95 @@ final class Area2TTSRegressionTests: XCTestCase {
         XCTAssertEqual(stream.droppedFrames, 1)
         XCTAssertTrue(stream.didDropAudio)
     }
+
+    // MARK: - Durable synthesis cache (all generated audio saved)
+
+    func testSynthesisCacheDirectoryIsDurableNotPurgeableCaches() {
+        let dir = TTSEngine.synthesisCacheDirectory
+        XCTAssertTrue(dir.path.contains("/Library/SynthesisCache"), dir.path)
+        XCTAssertFalse(dir.path.contains("/Caches/"), dir.path)
+        XCTAssertTrue(
+            TTSEngine.legacySynthesisCacheDirectory.path.contains("/Caches/"))
+    }
+
+    func testStoreAndAdoptDurableCacheRoundTripAndCorruptEviction() throws {
+        let dir = try makeTempDir("DurableCache")
+        let cacheURL = dir.appendingPathComponent("abc.wav")
+        let wav = makeWAV(samples: [Int16](repeating: 1_000, count: 2_400))
+        XCTAssertTrue(TTSEngine.storeInSynthesisCache(
+            wavData: wav, cacheURL: cacheURL))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: cacheURL.path))
+        XCTAssertTrue(TTSEngine.adoptAndValidateCachedWAV(at: cacheURL))
+        // Corrupt/truncated entry is removed, never replayed.
+        try Data("not a wav".utf8).write(to: cacheURL)
+        XCTAssertFalse(TTSEngine.adoptAndValidateCachedWAV(at: cacheURL))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cacheURL.path))
+        // Invalid audio is never stored.
+        XCTAssertFalse(TTSEngine.storeInSynthesisCache(
+            wavData: Data("junk".utf8), cacheURL: cacheURL))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cacheURL.path))
+    }
+
+    func testCachePruneIsLRUBoundedAndKeepsNewestAndProtected() throws {
+        let dir = try makeTempDir("CachePrune")
+        func writeWAV(_ name: String, samples: Int, ageDays: Double) throws -> URL {
+            let url = dir.appendingPathComponent(name)
+            try makeWAV(samples: [Int16](repeating: 500, count: samples))
+                .write(to: url)
+            try FileManager.default.setAttributes(
+                [.modificationDate: Date().addingTimeInterval(-ageDays * 86_400)],
+                ofItemAtPath: url.path)
+            return url
+        }
+        let oldest = try writeWAV("oldest.wav", samples: 24_000, ageDays: 10)
+        let protected = try writeWAV("protected.wav", samples: 24_000, ageDays: 9)
+        let newest = try writeWAV("newest.wav", samples: 24_000, ageDays: 0)
+        let timings = dir.appendingPathComponent("oldest.timings.json")
+        try Data("[]".utf8).write(to: timings)
+        // Cap fits roughly one file; oldest evicted (with timings),
+        // protected and newest survive even though total stays > cap.
+        TTSEngine.pruneSynthesisCache(
+            in: dir, maxBytes: 60_000, excluding: [protected])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: oldest.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: timings.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: protected.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: newest.path))
+    }
+
+    func testCacheKeyIncludesDesignedRecipeAndPrecision() {
+        func designed(pitch: Double) -> VoiceProfile {
+            VoiceProfile(
+                id: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!,
+                name: "Designed", kind: .cloned, presetID: "alba",
+                designedRecipe: DesignedVoiceRecipe(
+                    id: "r1", name: "R", character: "Warm",
+                    seedPresetID: "alba", seedName: "Alba", licence: "CC0",
+                    pitchSemitones: pitch, paceFactor: 1, brightness: 0))
+        }
+        let a = TTSEngine.synthesisCacheURL(
+            text: "hello", voice: designed(pitch: -1), precision: .full,
+            expressiveness: .natural, normalized: true)
+        let b = TTSEngine.synthesisCacheURL(
+            text: "hello", voice: designed(pitch: -2), precision: .full,
+            expressiveness: .natural, normalized: true)
+        let compact = TTSEngine.synthesisCacheURL(
+            text: "hello", voice: designed(pitch: -1), precision: .compact,
+            expressiveness: .natural, normalized: true)
+        XCTAssertNotEqual(a, b, "designedRecipe change must bust cache")
+        XCTAssertNotEqual(a, compact, "precision change must bust cache")
+        XCTAssertTrue(a.path.contains("/Library/SynthesisCache"))
+    }
+
+    func testAssembledRenderCacheKeyMaterialIsNamespaced() {
+        let short = TTSEngine.synthesisCacheURL(forKeyMaterial: "short-v1|x.wav")
+        let mixed = TTSEngine.synthesisCacheURL(forKeyMaterial: "mixed-v1|x.wav|a>b")
+        let controlled = TTSEngine.synthesisCacheURL(
+            forKeyMaterial: "controlled-v1|hello")
+        XCTAssertNotEqual(short, mixed)
+        XCTAssertNotEqual(short, controlled)
+        XCTAssertEqual(
+            short,
+            TTSEngine.synthesisCacheURL(forKeyMaterial: "short-v1|x.wav"),
+            "same fingerprint must hit the same durable file")
+    }
 }

@@ -693,60 +693,275 @@ final class TTSEngine {
         }
     }
 
+    /// Durable synthesis cache: every generated WAV (offline chapter,
+    /// live-lookahead sentence source, controlled/dialogue render, and
+    /// short preview alike) is saved here under Documents/Library so it
+    /// survives relaunch and replays instantly instead of regenerating.
+    /// It previously lived in Caches, which iOS may purge under storage
+    /// pressure — generated audio then silently vanished and the next
+    /// play (or offline retry) paid full synthesis again. The directory
+    /// is excluded from backup (regenerable, large); durability here
+    /// means on-device persistence, not iCloud. Bounded by
+    /// `maxCacheBytes` LRU eviction (see prune); audio the user
+    /// explicitly downloads is promoted by callers to Library chapter
+    /// files, which are never evicted by this cache.
     nonisolated static var synthesisCacheDirectory: URL {
+        AppDirectories.library
+            .appendingPathComponent("SynthesisCache", isDirectory: true)
+    }
+
+    /// Pre-fix cache location (purgeable). Entries are adopted into the
+    /// durable directory on first hit so upgrading does not orphan
+    /// already-generated audio.
+    nonisolated static var legacySynthesisCacheDirectory: URL {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("SynthesisCache", isDirectory: true)
     }
 
     nonisolated static func synthesisCacheBytes() -> Int64 {
-        let dir = synthesisCacheDirectory
-        guard let items = try? FileManager.default.contentsOfDirectory(
-            at: dir, includingPropertiesForKeys: [.fileSizeKey]
-        ) else { return 0 }
-        return items.reduce(0) { sum, item in
-            sum + Int64((try? item.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+        [synthesisCacheDirectory, legacySynthesisCacheDirectory].reduce(0) { sum, dir in
+            guard let items = try? FileManager.default.contentsOfDirectory(
+                at: dir, includingPropertiesForKeys: [.fileSizeKey]
+            ) else { return sum }
+            return sum + items.reduce(0) { inner, item in
+                inner + Int64((try? item.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+            }
         }
     }
 
     nonisolated static func clearSynthesisCache(excluding protectedURLs: Set<URL> = []) {
-        let dir = synthesisCacheDirectory
-        if protectedURLs.isEmpty {
-            try? FileManager.default.removeItem(at: dir)
-            return
-        }
-        let protectedPaths = Set(protectedURLs.map { $0.standardizedFileURL.path })
-        guard let items = try? FileManager.default.contentsOfDirectory(
-            at: dir, includingPropertiesForKeys: nil
-        ) else { return }
-        for item in items where !protectedPaths.contains(item.standardizedFileURL.path) {
-            try? FileManager.default.removeItem(at: item)
+        for dir in [synthesisCacheDirectory, legacySynthesisCacheDirectory] {
+            if protectedURLs.isEmpty {
+                try? FileManager.default.removeItem(at: dir)
+                continue
+            }
+            let protectedPaths = Set(protectedURLs.map { $0.standardizedFileURL.path })
+            guard let items = try? FileManager.default.contentsOfDirectory(
+                at: dir, includingPropertiesForKeys: nil
+            ) else { continue }
+            for item in items where !protectedPaths.contains(item.standardizedFileURL.path) {
+                try? FileManager.default.removeItem(at: item)
+            }
         }
     }
 
-    nonisolated private static func pruneSynthesisCacheIfNeeded(excluding protectedURLs: Set<URL> = []) {
-        let dir = synthesisCacheDirectory
+    /// LRU eviction to `maxCacheBytes`: least-recently-used first
+    /// (cache hits touch modification date, so a chapter replayed
+    /// daily is not evicted for being old), timings sidecars removed
+    /// with their WAV, protected/active files never evicted, and the
+    /// newest entry is kept even if it alone exceeds the cap (a single
+    /// long chapter must not evict itself the moment it is saved).
+    nonisolated static func pruneSynthesisCache(
+        in directory: URL,
+        maxBytes: Int64,
+        excluding protectedURLs: Set<URL> = []
+    ) {
         guard let items = try? FileManager.default.contentsOfDirectory(
-            at: dir, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey]
+            at: directory, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey]
         ) else { return }
-        var entries: [(url: URL, size: Int64, date: Date)] = items.map { url in
-            let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-            return (url, Int64(vals?.fileSize ?? 0), vals?.contentModificationDate ?? .distantPast)
-        }
+        var entries: [(url: URL, size: Int64, date: Date)] = items
+            .filter { $0.pathExtension.lowercased() == "wav" }
+            .map { url in
+                let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+                let timingsSize = fileSize(at: timingsCacheURL(for: url))
+                return (url, Int64(vals?.fileSize ?? 0) + timingsSize,
+                        vals?.contentModificationDate ?? .distantPast)
+            }
         var total = entries.reduce(0) { $0 + $1.size }
-        guard total > maxCacheBytes else { return }
+        guard total > maxBytes else { return }
         entries.sort { $0.date < $1.date }
         let protectedPaths = Set(protectedURLs.map { $0.standardizedFileURL.path })
+        let newestPath = entries.last?.url.standardizedFileURL.path
         for entry in entries {
-            guard total > maxCacheBytes else { break }
-            // Never prune a file that is playing/returned/active.
-            guard !protectedPaths.contains(entry.url.standardizedFileURL.path) else { continue }
+            guard total > maxBytes else { break }
+            let path = entry.url.standardizedFileURL.path
+            guard !protectedPaths.contains(path), path != newestPath else { continue }
             try? FileManager.default.removeItem(at: entry.url)
+            try? FileManager.default.removeItem(at: timingsCacheURL(for: entry.url))
             total -= entry.size
         }
     }
 
+    nonisolated private static func pruneSynthesisCacheIfNeeded(excluding protectedURLs: Set<URL> = []) {
+        pruneSynthesisCache(
+            in: synthesisCacheDirectory, maxBytes: maxCacheBytes,
+            excluding: protectedURLs)
+    }
+
+    /// Returns true when a valid cached WAV exists at `cacheURL`,
+    /// adopting a legacy Caches entry of the same name into the
+    /// durable directory first. Corrupt entries are removed so the
+    /// caller regenerates instead of replaying truncation. Hits touch
+    /// the file so LRU eviction is by last use, not creation.
+    nonisolated static func adoptAndValidateCachedWAV(at cacheURL: URL) -> Bool {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: cacheURL.path) {
+            let legacy = legacySynthesisCacheDirectory
+                .appendingPathComponent(cacheURL.lastPathComponent)
+            if fm.fileExists(atPath: legacy.path), isValidCachedWAV(at: legacy) {
+                try? fm.createDirectory(
+                    at: cacheURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true)
+                if (try? fm.moveItem(at: legacy, to: cacheURL)) == nil {
+                    try? fm.copyItem(at: legacy, to: cacheURL)
+                }
+                let legacyTimings = timingsCacheURL(for: legacy)
+                if fm.fileExists(atPath: legacyTimings.path) {
+                    try? fm.moveItem(at: legacyTimings, to: timingsCacheURL(for: cacheURL))
+                }
+            }
+        }
+        guard fm.fileExists(atPath: cacheURL.path) else { return false }
+        guard isValidCachedWAV(at: cacheURL) else {
+            try? fm.removeItem(at: cacheURL)
+            try? fm.removeItem(at: timingsCacheURL(for: cacheURL))
+            return false
+        }
+        try? fm.setAttributes(
+            [.modificationDate: Date()], ofItemAtPath: cacheURL.path)
+        return true
+    }
+
+    /// Atomically saves a generated WAV into the durable cache and
+    /// prunes to the storage bound. Returns false on any failure so
+    /// callers can keep their checkpoint/temp copy instead of
+    /// discarding the only remaining audio (the old best-effort
+    /// population silently swallowed failures and then deleted the
+    /// checkpoint, so a later save failure lost the whole chapter).
+    @discardableResult
+    nonisolated static func storeInSynthesisCache(
+        fileAt sourceURL: URL,
+        cacheURL: URL,
+        timings: [ParagraphTiming] = [],
+        excluding protectedURLs: Set<URL> = []
+    ) -> Bool {
+        let fm = FileManager.default
+        guard isValidCachedWAV(at: sourceURL) else { return false }
+        if sourceURL.standardizedFileURL.path == cacheURL.standardizedFileURL.path {
+            return true
+        }
+        let dir = cacheURL.deletingLastPathComponent()
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            AppDirectories.excludeFromBackup(dir)
+            let stagingURL = dir.appendingPathComponent(".\(UUID().uuidString).tmp")
+            defer { try? fm.removeItem(at: stagingURL) }
+            try fm.copyItem(at: sourceURL, to: stagingURL)
+            guard isValidCachedWAV(at: stagingURL) else { return false }
+            if fm.fileExists(atPath: cacheURL.path) {
+                _ = try fm.replaceItemAt(cacheURL, withItemAt: stagingURL)
+            } else {
+                try fm.moveItem(at: stagingURL, to: cacheURL)
+            }
+            if !timings.isEmpty {
+                saveTimings(timings, to: timingsCacheURL(for: cacheURL))
+            }
+            pruneSynthesisCacheIfNeeded(
+                excluding: protectedURLs.union([cacheURL]))
+            return fm.fileExists(atPath: cacheURL.path)
+        } catch {
+            return false
+        }
+    }
+
+    /// Data variant for short synthesis / previews, which previously
+    /// returned in-memory WAV data that was discarded after playback
+    /// and regenerated on every tap.
+    @discardableResult
+    nonisolated static func storeInSynthesisCache(
+        wavData: Data,
+        cacheURL: URL,
+        excluding protectedURLs: Set<URL> = []
+    ) -> Bool {
+        let fm = FileManager.default
+        let dir = cacheURL.deletingLastPathComponent()
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            AppDirectories.excludeFromBackup(dir)
+            let stagingURL = dir.appendingPathComponent(".\(UUID().uuidString).tmp")
+            defer { try? fm.removeItem(at: stagingURL) }
+            try wavData.write(to: stagingURL, options: .atomic)
+            guard isValidCachedWAV(at: stagingURL) else { return false }
+            if fm.fileExists(atPath: cacheURL.path) {
+                _ = try fm.replaceItemAt(cacheURL, withItemAt: stagingURL)
+            } else {
+                try fm.moveItem(at: stagingURL, to: cacheURL)
+            }
+            pruneSynthesisCacheIfNeeded(
+                excluding: protectedURLs.union([cacheURL]))
+            return fm.fileExists(atPath: cacheURL.path)
+        } catch {
+            return false
+        }
+    }
+
+    /// Cache URL for assembled renders whose identity is more than
+    /// (text, one voice) — controlled/dialogue output and mixed-voice
+    /// chapters. Callers supply complete key material (see
+    /// `voiceFingerprintKey`); the file lives in the same durable,
+    /// bounded cache as every other generated WAV.
+    nonisolated static func synthesisCacheURL(forKeyMaterial material: String) -> URL {
+        let digest = SHA256.hash(data: Data(material.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        let dir = synthesisCacheDirectory
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        AppDirectories.excludeFromBackup(dir)
+        return dir.appendingPathComponent("\(hex).wav")
+    }
+
     /// Model/runtime identity baked into cache + checkpoint fingerprints.
     static let modelVersionTag = "pocket-tts-fluid-0.18.8-v2"
+
+    /// Complete voice identity for cache keys: preset id, or for
+    /// cloned/designed voices the profile id, clone cache version,
+    /// designed recipe, and bounded content hashes of the voice-data
+    /// and reference files (same-size/same-mtime sample replacement
+    /// must not serve stale cached audio). A designed recipe is
+    /// included even if the profile also carries a preset id.
+    nonisolated static func voiceFingerprintKey(for voice: VoiceProfile) -> String {
+        if voice.isCloned || voice.designedRecipe != nil {
+            let parts = [voice.voiceDataFilename, voice.referenceFilename].compactMap { name -> String? in
+                guard let name, !name.isEmpty else { return nil }
+                let fileURL = AppDirectories.voices.appendingPathComponent(name)
+                let vals = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+                let size = vals?.fileSize ?? 0
+                if size > 0, size <= 8_000_000,
+                   let data = try? Data(contentsOf: fileURL) {
+                    let digest = SHA256.hash(data: data)
+                    let hex = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+                    return "\(name):\(size):\(hex)"
+                }
+                let mtime = Int(vals?.contentModificationDate?.timeIntervalSince1970 ?? 0)
+                return "\(name):\(size):\(mtime)"
+            }
+            return "\(voice.id.uuidString)|\(cloneCacheVersion)|\(voice.designedRecipe?.cacheKey ?? "")|\(parts.joined(separator: ","))"
+        }
+        return voice.presetID ?? voice.id.uuidString
+    }
+
+    /// Tag for user edits that change spoken output without changing
+    /// the input text or voice: pronunciation dictionary and voice
+    /// tunings. Empty when neither file exists, preserving legacy
+    /// cache keys for users who never edited them.
+    nonisolated static func spokenTextSettingsTag() -> String {
+        func tag(_ url: URL) -> String? {
+            guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
+            if data.count <= 4_000_000 {
+                let digest = SHA256.hash(data: data)
+                return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+            }
+            let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            return "\(vals?.fileSize ?? 0):\(Int(vals?.contentModificationDate?.timeIntervalSince1970 ?? 0))"
+        }
+        var parts: [String] = []
+        if let pron = tag(AppDirectories.documents.appendingPathComponent("pronunciations.json")) {
+            parts.append("pron=\(pron)")
+        }
+        if let tunings = tag(AppDirectories.voices.appendingPathComponent("voice_tunings.json")) {
+            parts.append("tunings=\(tunings)")
+        }
+        return parts.isEmpty ? "" : "|" + parts.joined(separator: "|")
+    }
 
     nonisolated static func synthesisCacheURL(
         text: String,
@@ -759,31 +974,17 @@ final class TTSEngine {
     ) -> URL {
         let temperature = effectiveTemperature(for: expressiveness, language: language, isCloned: voice.isCloned)
         let tempTag = String(format: "%.2f", temperature)
-        let voiceKey: String
-        if voice.isCloned {
-            let parts = [voice.voiceDataFilename, voice.referenceFilename].compactMap { name -> String? in
-                guard let name, !name.isEmpty else { return nil }
-                let fileURL = AppDirectories.voices.appendingPathComponent(name)
-                let vals = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-                let size = vals?.fileSize ?? 0
-                // Content hash (bounded): same-size/same-mtime sample
-                // replacement must not serve stale cached audio.
-                if size > 0, size <= 8_000_000,
-                   let data = try? Data(contentsOf: fileURL) {
-                    let digest = SHA256.hash(data: data)
-                    let hex = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
-                    return "\(name):\(size):\(hex)"
-                }
-                let mtime = Int(vals?.contentModificationDate?.timeIntervalSince1970 ?? 0)
-                return "\(name):\(size):\(mtime)"
-            }
-            voiceKey = "\(voice.id.uuidString)|\(cloneCacheVersion)|\(voice.designedRecipe?.cacheKey ?? "")|\(parts.joined(separator: ","))"
-        } else {
-            voiceKey = voice.presetID ?? voice.id.uuidString
-        }
+        let voiceKey = voiceFingerprintKey(for: voice)
         let langPrefix = language == .english ? "" : "\(language.rawValue)|"
         let prosody = ReaderProsodySettings.preferred
-        let digest = SHA256.hash(data: Data("\(modelVersionTag)|\(langPrefix)\(precision.rawValue)|compat=\(compatibilityComputeUnits)|pause=\(prosody.paragraphGapSeconds)|\(expressiveness.rawValue)|t\(tempTag)|\(normalized ? "n1" : "n0")|\(voiceKey)|\(text)".utf8))
+        // Pronunciation dictionary + voice tunings change the spoken
+        // text/voice but were missing from the cache key (they were
+        // only in the checkpoint fingerprint), so a cache hit could
+        // replay audio generated before the user's edit. Included
+        // only when the files exist and are non-empty, so users who
+        // never edited them keep their existing cache entries.
+        let pronTag = Self.spokenTextSettingsTag()
+        let digest = SHA256.hash(data: Data("\(modelVersionTag)|\(langPrefix)\(precision.rawValue)|compat=\(compatibilityComputeUnits)|pause=\(prosody.paragraphGapSeconds)|\(expressiveness.rawValue)|t\(tempTag)|\(normalized ? "n1" : "n0")\(pronTag)|\(voiceKey)|\(text)".utf8))
         let hex = digest.map { String(format: "%02x", $0) }.joined()
         let dir = synthesisCacheDirectory
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -1169,30 +1370,61 @@ final class TTSEngine {
         return base
     }
 
-    /// Synthesizes short speech (e.g. voice previews) and returns WAV data (24 kHz mono).
+    /// Synthesizes short speech (voice previews, live-reader
+    /// sentences, pronunciation audition) and returns WAV data
+    /// (24 kHz mono). Read-through/write-through the durable
+    /// synthesis cache: previews are generated audio too, so they
+    /// are saved under the same fingerprint (prepared text, voice
+    /// incl. designed recipe/clone content, precision, language,
+    /// expressiveness, compatibility units, pronunciation/tunings)
+    /// and replay instantly — including with the model unloaded —
+    /// instead of regenerating on every tap. The short-render key
+    /// is namespaced apart from `synthesizeLong`, whose paragraph
+    /// pauses/fades make its WAV a different render of the same text.
     func synthesize(
         text: String,
         voice: VoiceProfile,
         normalizeText: Bool = true,
         expressivenessOverride: Expressiveness? = nil
     ) async throws -> Data {
-        try await withInferenceGate {
+        let trimmed = prepareSpokenText(text, normalize: normalizeText, voice: voice)
+        guard !trimmed.isEmpty else { throw EngineError.emptyText }
+        let baseCacheURL = Self.synthesisCacheURL(
+            text: trimmed,
+            voice: voice,
+            precision: precision,
+            expressiveness: expressivenessOverride ?? expressiveness,
+            normalized: normalizeText,
+            language: language,
+            compatibilityComputeUnits: useCompatibilityComputeUnits
+        )
+        let cacheURL = Self.synthesisCacheURL(
+            forKeyMaterial: "short-v1|\(baseCacheURL.lastPathComponent)")
+        if Self.adoptAndValidateCachedWAV(at: cacheURL),
+           let cached = try? Data(contentsOf: cacheURL), !cached.isEmpty {
+            return cached
+        }
+        let wav = try await withInferenceGate {
             try await self.synthesizeLocked(
-                text: text,
+                preparedText: trimmed,
                 voice: voice,
-                normalizeText: normalizeText,
                 expressivenessOverride: expressivenessOverride
             )
         }
+        // Disclosure (cloned voices) is already embedded by
+        // synthesizeLocked, so the cached copy carries provenance.
+        if !Self.storeInSynthesisCache(
+            wavData: wav, cacheURL: cacheURL, excluding: activeTempURLs) {
+            Self.logError("Could not save generated audio to the durable cache; it will regenerate next time.")
+        }
+        return wav
     }
 
     private func synthesizeLocked(
-        text: String,
+        preparedText trimmed: String,
         voice: VoiceProfile,
-        normalizeText: Bool = true,
         expressivenessOverride: Expressiveness? = nil
     ) async throws -> Data {
-        let trimmed = prepareSpokenText(text, normalize: normalizeText, voice: voice)
         guard !trimmed.isEmpty else { throw EngineError.emptyText }
         let manager = try await requireManager()
         try Task.checkCancellation()
@@ -1237,8 +1469,9 @@ final class TTSEngine {
         onDetailedProgress: ((GenerationProgress) -> Void)?,
         onParagraphTimings: (([ParagraphTiming]) -> Void)?
     ) -> (url: URL, fromCache: Bool)? {
-        guard FileManager.default.fileExists(atPath: cacheURL.path) else { return nil }
-        if Self.isValidCachedWAV(at: cacheURL) {
+        // Adopts legacy Caches entries into the durable directory,
+        // removes corrupt entries, and touches LRU recency on hit.
+        if Self.adoptAndValidateCachedWAV(at: cacheURL) {
             if let cachedTimings = Self.loadTimings(from: Self.timingsCacheURL(for: cacheURL)) {
                 onParagraphTimings?(cachedTimings)
             }
@@ -1525,6 +1758,11 @@ final class TTSEngine {
         defer { GenerationGuard.shared.releaseKeepAwake(reason: "tts-long") }
 
         var mixedVoice = manifest.mixedVoice
+        // Ordered per-paragraph voice identity, including resumed
+        // chunks, so a mixed-voice render is cached under a key that
+        // describes the audio actually produced (see final cache save).
+        var paragraphVoiceKeys: [Int: String] = Dictionary(
+            uniqueKeysWithValues: manifest.chunks.map { ($0.index, $0.voiceKey) })
         var clonedVoiceNameUsed: String? = initialVoice.isCloned ? initialVoice.name : nil
         var clonedVoiceCache: [UUID: PocketTtsVoiceData] = [:]
         for index in resumeIndex..<paragraphs.count {
@@ -1552,6 +1790,7 @@ final class TTSEngine {
             if GenerationStorage.voiceKey(for: paragraphVoice) != GenerationStorage.voiceKey(for: initialVoice) {
                 mixedVoice = true
             }
+            paragraphVoiceKeys[index] = Self.voiceFingerprintKey(for: paragraphVoice)
             let paragraphTemp = Self.effectiveTemperature(
                 for: activeExpressiveness,
                 language: activeLanguage,
@@ -1688,8 +1927,31 @@ final class TTSEngine {
         let finalPeak = peak
         let finalSampleCount = sampleCount
         let timingsToCache = recordedTimings
-        let shouldCache = !mixedVoice && (voiceProvider == nil || GenerationStorage.voiceKey(for: voiceProvider?() ?? voice) == GenerationStorage.voiceKey(for: initialVoice))
-        let protectedCacheURLs = activeTempURLs.union([cacheURL])
+        // Every generated chapter is saved durably, including
+        // mixed-voice renders (voice changed mid-generation): those
+        // previously skipped the cache entirely, returned only a
+        // temp WAV that callers delete, and regenerated from scratch
+        // next time. A mixed render is keyed by its ordered
+        // per-paragraph voice sequence on top of the base fingerprint
+        // — never under the initial or final voice alone, which
+        // would mislabel the other paragraphs' audio. A later run
+        // whose voice is stable from the start uses the base key and
+        // regenerates once under that voice; the mixed copy remains
+        // saved (bounded LRU) rather than discarded.
+        let orderedVoiceKeys = (0..<paragraphs.count).map {
+            paragraphVoiceKeys[$0] ?? GenerationStorage.voiceKey(for: initialVoice)
+        }
+        let finalVoiceChanged = voiceProvider.map {
+            GenerationStorage.voiceKey(for: $0()) != GenerationStorage.voiceKey(for: initialVoice)
+        } ?? false
+        let durableCacheURL: URL
+        if mixedVoice || finalVoiceChanged {
+            durableCacheURL = Self.synthesisCacheURL(forKeyMaterial:
+                "mixed-v1|\(cacheURL.lastPathComponent)|\(orderedVoiceKeys.joined(separator: ">"))")
+        } else {
+            durableCacheURL = cacheURL
+        }
+        let protectedCacheURLs = activeTempURLs.union([durableCacheURL])
         let disclosureVoiceName = clonedVoiceNameUsed
         let wavURL = try await Task.detached(priority: .userInitiated) {
             let outURL = try Self.wavFile(
@@ -1705,30 +1967,23 @@ final class TTSEngine {
             if let disclosureVoiceName {
                 CloneSafety.addingDisclosure(toFileAt: outURL, voiceName: disclosureVoiceName)
             }
-            if shouldCache {
-                // Populate content-hash cache atomically (no RAM load), best-effort.
-                let stagingURL = cacheURL.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).tmp")
-                do {
-                    try FileManager.default.copyItem(at: outURL, to: stagingURL)
-                    if Self.isValidCachedWAV(at: stagingURL) {
-                        if FileManager.default.fileExists(atPath: cacheURL.path) {
-                            _ = try FileManager.default.replaceItemAt(cacheURL, withItemAt: stagingURL)
-                        } else {
-                            try FileManager.default.moveItem(at: stagingURL, to: cacheURL)
-                        }
-                        if !timingsToCache.isEmpty {
-                            Self.saveTimings(timingsToCache, to: Self.timingsCacheURL(for: cacheURL))
-                        }
-                        Self.pruneSynthesisCacheIfNeeded(excluding: protectedCacheURLs)
-                    } else {
-                        try? FileManager.default.removeItem(at: stagingURL)
-                    }
-                } catch {
-                    try? FileManager.default.removeItem(at: stagingURL)
+            let cachedDurably = Self.storeInSynthesisCache(
+                fileAt: outURL,
+                cacheURL: durableCacheURL,
+                timings: timingsToCache,
+                excluding: protectedCacheURLs)
+            if cachedDurably {
+                if discardCheckpointOnSuccess {
+                    checkpointStore.remove(identity: resolvedCheckpointID)
                 }
-            }
-            if discardCheckpointOnSuccess {
-                checkpointStore.remove(identity: resolvedCheckpointID)
+            } else {
+                // Never discard the checkpoint when the durable copy
+                // failed: it is the only remaining record of the
+                // generated paragraphs, and a retry restitches from
+                // it without re-synthesis. The temp WAV returned to
+                // the caller is still valid for immediate promotion
+                // (e.g. offline chapter M4A save).
+                Self.logError("Could not save generated audio to the durable cache; keeping generation checkpoint for instant retry.")
             }
             return outURL
         }.value
@@ -1930,9 +2185,9 @@ final class TTSEngine {
             .volumeAvailableCapacityForImportantUsage
     }
 
-    private static let logger = Logger(subsystem: "com.vignesh.pocketvoice", category: "TTSEngine")
+    nonisolated private static let logger = Logger(subsystem: "com.vignesh.pocketvoice", category: "TTSEngine")
 
-    static func logError(_ message: String) {
+    nonisolated static func logError(_ message: String) {
         logger.error("\(message, privacy: .private)")
         var log = UserDefaults.standard.stringArray(forKey: "recentErrors") ?? []
         log.append("\(Date().formatted(date: .abbreviated, time: .shortened)): \(message)")

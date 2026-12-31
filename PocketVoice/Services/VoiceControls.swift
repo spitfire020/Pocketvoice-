@@ -487,6 +487,27 @@ extension TTSEngine {
         progress: @escaping (Int, Int) -> Void,
         onDetailedProgress: ((GenerationProgress) -> Void)? = nil
     ) async throws -> (url: URL, fromCache: Bool) {
+        // Durable read-through cache for the assembled render.
+        // Segments were already cached individually, but the final
+        // controlled/dialogue WAV (speed/pitch/pauses applied) was
+        // temp-only and deleted by callers, so replaying the same
+        // Speak text regenerated and re-rendered everything. Key:
+        // raw text (markup included), every voice fingerprint in
+        // order, controls, dialogue mode, precision/language/
+        // expressiveness/compatibility, pronunciation/tunings, and
+        // model version.
+        let voiceKeys = voices.map { Self.voiceFingerprintKey(for: $0) }
+        let controlledCacheURL = Self.synthesisCacheURL(forKeyMaterial:
+            "controlled-v1|\(Self.modelVersionTag)|\(language.rawValue)|\(precision.rawValue)|compat=\(useCompatibilityComputeUnits)|exp=\(expressiveness.rawValue)|dialogue=\(dialogue)|speed=\(controls.speed)|pitch=\(controls.pitchSemitones)\(Self.spokenTextSettingsTag())|voices=\(voiceKeys.joined(separator: ">"))|\(text)")
+        if Self.adoptAndValidateCachedWAV(at: controlledCacheURL) {
+            progress(1, 1)
+            onDetailedProgress?(GenerationProgress(
+                fraction: 1, chunkDone: 1, chunkTotal: 1,
+                generatedAudioSeconds: 0, estimatedTotalAudioSeconds: 0,
+                elapsedSeconds: 0, etaSeconds: 0, speedRTFx: nil
+            ))
+            return (controlledCacheURL, true)
+        }
         let segments = SpeechMarkup.parse(text, dialogue: dialogue)
         let speechCount = segments.filter {
             if case .speech = $0 { return true }
@@ -702,6 +723,14 @@ extension TTSEngine {
         }.value
         if let clonedVoice = voices.first(where: { $0.isCloned }) {
             CloneSafety.addingDisclosure(toFileAt: outURL, voiceName: clonedVoice.name)
+        }
+        // Save the assembled render durably (after disclosure) for
+        // instant replay; the temp copy is still returned because
+        // callers delete non-cache results after promotion.
+        if !Self.storeInSynthesisCache(
+            fileAt: outURL, cacheURL: controlledCacheURL,
+            excluding: activeTempURLs) {
+            Self.logError("Could not save controlled render to the durable cache; it will regenerate next time.")
         }
         return (outURL, false)
     }

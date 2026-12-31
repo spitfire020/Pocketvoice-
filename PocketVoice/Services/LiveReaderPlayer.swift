@@ -465,7 +465,8 @@ final class LiveReaderPlayer {
         settings: LiveReaderSettings,
         engine: TTSEngine,
         persistenceIdentity: String? = nil,
-        diskStore: LiveReaderDiskStore? = nil
+        diskStore: LiveReaderDiskStore? = nil,
+        autoplay: Bool = true
     ) {
         let preservedChapter = chapterContext
         stop(deactivateSession: false)
@@ -515,11 +516,38 @@ final class LiveReaderPlayer {
             errorMessage = "There is no readable text to play."
             return
         }
-        wantsPlayback = true
-        ensureAudioEngine()
+        wantsPlayback = autoplay
+        if autoplay {
+            ensureAudioEngine()
+        }
+        // Generation (and durable per-sentence saving) starts either
+        // way; only playback waits for the user's tap.
         kickGeneration()
-        playCurrentIfReady()
+        if autoplay {
+            playCurrentIfReady()
+        }
         announceAllGeneratedIfNeeded()
+    }
+
+    /// Generates and durably saves the lookahead window without
+    /// starting playback, so opening a chapter (not only tapping
+    /// play) makes the first sentences instant. Whole-chapter
+    /// generation remains the offline queue's job; this is the
+    /// bounded live window. Reader UI hook: call on chapter display
+    /// with the same identity/settings a later `start` will use, so
+    /// the saved sentences restore instead of regenerating.
+    func prefetchAhead(
+        text: String,
+        title: String,
+        settings: LiveReaderSettings,
+        engine: TTSEngine,
+        persistenceIdentity: String? = nil,
+        diskStore: LiveReaderDiskStore? = nil
+    ) {
+        start(
+            text: text, title: title, settings: settings, engine: engine,
+            persistenceIdentity: persistenceIdentity, diskStore: diskStore,
+            autoplay: false)
     }
 
     /// Reloads durable sentence WAVs written by a previous session.
