@@ -459,4 +459,94 @@ final class Area2TTSRegressionTests: XCTestCase {
             TTSEngine.synthesisCacheURL(forKeyMaterial: "short-v1|x.wav"),
             "same fingerprint must hit the same durable file")
     }
+
+    // MARK: - Background GPU denial (2026-12-31 device screenshot)
+
+    func testBackgroundGPUErrorIsPauseNotModelFailure() {
+        let inner = NSError(
+            domain: "com.apple.CoreML", code: 0,
+            userInfo: [NSLocalizedDescriptionKey:
+                "E5RT: Submit Async failed for [4:33]: Insufficient Permission "
+                + "(to submit GPU work from background) "
+                + "(00000006:kIOGPUCommandBufferCallbackErrorBackgroundExecutionNotPermitted)"])
+        let outer = NSError(
+            domain: "com.apple.CoreML", code: 0,
+            userInfo: [
+                NSLocalizedDescriptionKey:
+                    "Unable to compute the asynchronous prediction using ML Program.",
+                NSUnderlyingErrorKey: inner,
+            ])
+        XCTAssertTrue(BackgroundSynthesisPolicy.isBackgroundGPUError(outer))
+        XCTAssertTrue(BackgroundSynthesisPolicy.isBackgroundGPUError(
+            TTSEngine.EngineError.backgroundPaused("paused")))
+        // Must not trip circuit breaker / manager recreation / int8 fallback.
+        XCTAssertFalse(ModelLevelFailure.isModelLevel(outer))
+        XCTAssertFalse(ModelLevelFailure.isModelLevel(
+            TTSEngine.EngineError.backgroundPaused("paused")))
+        // Friendly card: no raw CoreML/E5RT dump.
+        let message = TTSEngine.friendlyMessage(for: outer)
+        XCTAssertEqual(message, BackgroundSynthesisPolicy.pausedMessage)
+        XCTAssertFalse(message.contains("E5RT"))
+        XCTAssertFalse(message.contains("kIOGPU"))
+        XCTAssertFalse(message.contains("com.apple.CoreML"))
+    }
+
+    func testModelFailureMessageHasNoRawDiagnostic() {
+        let error = NSError(
+            domain: "com.apple.CoreML", code: 0,
+            userInfo: [NSLocalizedDescriptionKey:
+                "Unable to compute the asynchronous prediction using ML Program."])
+        XCTAssertTrue(ModelLevelFailure.isModelLevel(error))
+        let message = TTSEngine.friendlyMessage(for: error)
+        XCTAssertFalse(message.contains("ML Program"))
+        XCTAssertFalse(message.contains("com.apple.CoreML"))
+        XCTAssertTrue(message.contains("generated audio is saved"))
+    }
+
+    func testBackgroundSynthesisStateMachine() {
+        // Foreground: GPU/ANE manager may submit.
+        XCTAssertTrue(BackgroundSynthesisPolicy.canSubmitInference(
+            appIsActive: true, isBackgroundCPUMode: false))
+        // Background + GPU manager: never submit (the device bug).
+        XCTAssertFalse(BackgroundSynthesisPolicy.canSubmitInference(
+            appIsActive: false, isBackgroundCPUMode: false))
+        // Background + CPU-only BGProcessingTask manager: may submit.
+        XCTAssertTrue(BackgroundSynthesisPolicy.canSubmitInference(
+            appIsActive: false, isBackgroundCPUMode: true))
+        XCTAssertTrue(BackgroundSynthesisPolicy.canSubmitInference(
+            appIsActive: true, isBackgroundCPUMode: true))
+    }
+
+    func testBackgroundCPURefillWatermarkThermalBattery() {
+        typealias Policy = BackgroundSynthesisPolicy
+        XCTAssertTrue(Policy.shouldRefillInBackground(
+            bufferedAheadSeconds: 60, wantsPlayback: true,
+            thermalState: .nominal, lowPowerMode: false))
+        XCTAssertFalse(Policy.shouldRefillInBackground(
+            bufferedAheadSeconds: 150, wantsPlayback: true,
+            thermalState: .nominal, lowPowerMode: false))
+        XCTAssertFalse(Policy.shouldRefillInBackground(
+            bufferedAheadSeconds: 60, wantsPlayback: true,
+            thermalState: .nominal, lowPowerMode: true))
+        XCTAssertTrue(Policy.shouldRefillInBackground(
+            bufferedAheadSeconds: 20, wantsPlayback: true,
+            thermalState: .fair, lowPowerMode: true))
+        XCTAssertFalse(Policy.shouldRefillInBackground(
+            bufferedAheadSeconds: 0, wantsPlayback: true,
+            thermalState: .serious, lowPowerMode: false))
+        XCTAssertFalse(Policy.shouldRefillInBackground(
+            bufferedAheadSeconds: 0, wantsPlayback: false,
+            thermalState: .nominal, lowPowerMode: false))
+    }
+
+    func testPrebufferPolicyBanksMinutesAhead() {
+        XCTAssertEqual(BackgroundSynthesisPolicy.prebufferTargetSeconds, 180)
+        XCTAssertTrue(BackgroundSynthesisPolicy.shouldGenerateAhead(
+            bufferedAheadSeconds: 30, isCurrentReady: true))
+        XCTAssertFalse(BackgroundSynthesisPolicy.shouldGenerateAhead(
+            bufferedAheadSeconds: 180, isCurrentReady: true))
+        // Current sentence always generates, however much is banked.
+        XCTAssertTrue(BackgroundSynthesisPolicy.shouldGenerateAhead(
+            bufferedAheadSeconds: 600, isCurrentReady: false))
+    }
 }

@@ -521,6 +521,13 @@ final class TTSEngine {
     /// Downloads (first launch) and loads the active Pocket TTS language model.
     /// Safe to call repeatedly; concurrent calls await the same in-flight task.
     func prepare() async {
+        // Loading a GPU-eligible manager in the background can submit
+        // GPU work during initialize; only the CPU-only background
+        // manager may prepare there. Foreground resume re-prepares.
+        if (try? ensureInferenceAllowed()) == nil {
+            if modelState != .ready { modelState = .notPrepared }
+            return
+        }
         // Join any in-flight (even cancelling) prepare first, then
         // re-check: returning after awaiting a cancelled prepare left
         // the model unprepared, while starting a second prepare beside
@@ -1162,7 +1169,28 @@ final class TTSEngine {
         }
     }
 
+    /// Never submit GPU-eligible inference while inactive/backgrounded
+    /// unless the resident manager is the CPU-only background one.
+    /// Checked at every inference entry because a job that started in
+    /// the foreground crosses the boundary mid-flight (per-paragraph
+    /// in synthesizeLong via synthesizeParagraphSamples).
+    func ensureInferenceAllowed() throws {
+        #if canImport(UIKit)
+        let appIsActive = UIApplication.shared.applicationState == .active
+        #else
+        let appIsActive = true
+        #endif
+        guard BackgroundSynthesisPolicy.canSubmitInference(
+            appIsActive: appIsActive,
+            isBackgroundCPUMode: isBackgroundCPUMode
+        ) else {
+            throw EngineError.backgroundPaused(
+                BackgroundSynthesisPolicy.pausedMessage)
+        }
+    }
+
     private func requireManager() async throws -> PocketTtsManager {
+        try ensureInferenceAllowed()
         if let manager, isReady { return manager }
         await prepare()
         guard let manager, isReady else {
@@ -2004,6 +2032,10 @@ final class TTSEngine {
         estimatedAudioSeconds: Double,
         resolvedClonedVoiceData: PocketTtsVoiceData? = nil
     ) async throws -> [Float] {
+        // Per-paragraph boundary: a long chapter that started in the
+        // foreground must stop submitting GPU work once backgrounded;
+        // completed paragraphs are checkpointed and resume later.
+        try ensureInferenceAllowed()
         let firstFrameLimit = GenerationThermalPolicy.watchdogTimeoutSeconds(estimatedAudioSeconds: estimatedAudioSeconds)
         let stallLimit = GenerationThermalPolicy.stalledStreamSeconds
         let watchdogBox = StallClock()
@@ -2141,10 +2173,17 @@ final class TTSEngine {
         if nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileWriteOutOfSpaceError {
             return "Not enough free storage for the speech model. Free up space and try again."
         }
-        if ModelLevelFailure.isModelLevel(error) {
-            return "The on-device speech model failed to compute (\(ModelLevelFailure.diagnosticDescription(for: error))). Pocket Reader will retry with a fresh model, Compatibility mode, then Compact int8."
+        if BackgroundSynthesisPolicy.isBackgroundGPUError(error) {
+            return BackgroundSynthesisPolicy.pausedMessage
         }
-        return "\(error.localizedDescription) Please try again; if it keeps happening, enable Compatibility mode in Settings."
+        if ModelLevelFailure.isModelLevel(error) {
+            // Diagnostic chain goes to the log, never the error card:
+            // the raw E5RT dump filled the reader and told the user
+            // nothing actionable.
+            Self.logError(ModelLevelFailure.diagnosticDescription(for: error))
+            return "The speech model hit a problem. Pocket Reader will retry with a fresh model, then Compatibility mode, then Compact int8. Your generated audio is saved."
+        }
+        return "Something went wrong generating speech. Please try again; if it keeps happening, enable Compatibility mode in Settings."
     }
 
     static func isNonRetryableDownloadError(_ error: Error) -> Bool {
@@ -2345,6 +2384,7 @@ final class TTSEngine {
         case thermalPaused(String)
         case cloneFailed(String)
         case importFailed(String)
+        case backgroundPaused(String)
 
         var errorDescription: String? {
             switch self {
@@ -2370,6 +2410,8 @@ final class TTSEngine {
                 return "Import failed: \(message)"
             case .modelUnavailable(let message):
                 return "The on-device model isn't ready: \(message)"
+            case .backgroundPaused(let message):
+                return message
             }
         }
     }
@@ -2400,6 +2442,8 @@ extension TTSEngine.EngineError {
             return "Try a different file or link."
         case .modelUnavailable:
             return "Retry the model download on Wi-Fi, or enable Compatibility mode in Settings."
+        case .backgroundPaused:
+            return "Return to Pocket Reader to resume generation; saved audio keeps playing meanwhile."
         }
     }
 }

@@ -339,6 +339,108 @@ struct GenerationQueueJob: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+/// Background synthesis state machine (2026-12-31 device bug: switching
+/// app while playing, 37/318 generated, surfaced raw CoreML E5RT
+/// "Insufficient Permission (to submit GPU work from background)" and
+/// playback paused). Root cause: the resident manager is created with
+/// `.default` compute units (GPU-eligible stages) and lookahead kept
+/// submitting inference after backgrounding because generation was only
+/// paused when *not* playing. iOS forbids GPU submission from the
+/// background regardless of the audio background mode, so:
+/// - foreground: inference may submit (GPU/ANE as configured);
+/// - background + CPU-only manager (BGProcessingTask): may submit;
+/// - background/inactive otherwise: never submit — pause generation,
+///   keep playing already-saved audio, resume on foreground.
+/// A background-GPU denial that still races through is a pause signal,
+/// never a model failure: it must not mark sentences failed, trip the
+/// circuit breaker, or trigger manager recreation/precision fallback.
+enum BackgroundSynthesisPolicy {
+    static let pausedMessage =
+        "Generation is paused while Pocket Reader is in the background. "
+        + "Saved audio keeps playing, and generation resumes when you return."
+
+    static func canSubmitInference(
+        appIsActive: Bool,
+        isBackgroundCPUMode: Bool
+    ) -> Bool {
+        appIsActive || isBackgroundCPUMode
+    }
+
+    static func isBackgroundGPUError(_ error: Error) -> Bool {
+        if let engineError = error as? TTSEngine.EngineError,
+           case .backgroundPaused = engineError {
+            return true
+        }
+        var current: NSError? = error as NSError
+        var depth = 0
+        while let nsError = current, depth < 5 {
+            let text = (
+                nsError.localizedDescription + " "
+                + (nsError.userInfo[NSLocalizedFailureReasonErrorKey] as? String ?? "")
+            ).lowercased()
+            if text.contains("insufficient permission")
+                || text.contains("submit gpu work")
+                || text.contains("background execution not permitted")
+                || text.contains("backgroundexecutionnotpermitted")
+                || text.contains("kiogpucommandbuffercallbackerror") {
+                return true
+            }
+            current = nsError.userInfo[NSUnderlyingErrorKey] as? NSError
+            depth += 1
+        }
+        return false
+    }
+
+    /// Prebuffer target: generate/save this much audio ahead of the
+    /// playhead while foreground, so an app switch has minutes of
+    /// saved audio to play while generation is paused.
+    static let prebufferTargetSeconds: Double = 180
+    static let prebufferMaxSentences = 32
+
+    /// Background CPU refill watermark: only swap to the CPU-only
+    /// manager and refill when saved audio runs low, and only when
+    /// thermal/battery state allows. Refill then banks back up to
+    /// prebufferTargetSeconds (shouldGenerateAhead stops there), so
+    /// the swap cost is paid rarely, not per sentence. ANE is not
+    /// used in background: FluidAudio's ANE-eligible placement still
+    /// routes some stages to GPU, which is exactly what iOS denies.
+    static func refillWatermarkSeconds(
+        thermalState: ProcessInfo.ThermalState,
+        lowPowerMode: Bool
+    ) -> Double? {
+        switch thermalState {
+        case .nominal:
+            return lowPowerMode ? 45 : 120
+        case .fair:
+            return lowPowerMode ? 30 : 90
+        case .serious, .critical:
+            return nil
+        @unknown default:
+            return 60
+        }
+    }
+
+    static func shouldRefillInBackground(
+        bufferedAheadSeconds: Double,
+        wantsPlayback: Bool,
+        thermalState: ProcessInfo.ThermalState,
+        lowPowerMode: Bool
+    ) -> Bool {
+        guard wantsPlayback,
+              let watermark = refillWatermarkSeconds(
+                  thermalState: thermalState, lowPowerMode: lowPowerMode)
+        else { return false }
+        return bufferedAheadSeconds < watermark
+    }
+
+    static func shouldGenerateAhead(
+        bufferedAheadSeconds: Double,
+        isCurrentReady: Bool
+    ) -> Bool {
+        !isCurrentReady || bufferedAheadSeconds < prebufferTargetSeconds
+    }
+}
+
 /// Classification of synthesis failures that indict the model/runtime itself
 /// (CoreML/E5RT/ANE prediction), not the chapter being generated. Every queued
 /// job will fail identically until the manager/compute configuration changes,
@@ -346,6 +448,12 @@ struct GenerationQueueJob: Codable, Identifiable, Equatable, Sendable {
 /// (the 2026-12-30 "90 failed" incident: 90 chapters x 3 attempts, one cause).
 enum ModelLevelFailure {
     static func isModelLevel(_ error: Error) -> Bool {
+        // Background GPU denial indicts app state, not the model:
+        // recreating the manager / dropping to int8 cannot fix it and
+        // burning queue attempts on it recreates the 90-failed shape.
+        if BackgroundSynthesisPolicy.isBackgroundGPUError(error) {
+            return false
+        }
         // A hung (rather than erroring) CoreML model surfaces as an
         // engine timeout / poisoned-gate refusal. That indicts the model
         // exactly like an E5RT error: without this, every queued job

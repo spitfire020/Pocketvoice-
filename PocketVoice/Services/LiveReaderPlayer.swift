@@ -1122,12 +1122,35 @@ final class LiveReaderPlayer {
         return pauseSeconds > 0 ? pauseSeconds : 0.25
     }
 
+    /// Seconds of consecutive saved audio from the playhead. This is
+    /// what keeps playing after an app switch while generation is
+    /// paused, so foreground generation prebuffers minutes, not the
+    /// old 8-sentence window that ran dry and then hit the GPU ban.
+    var bufferedAheadSeconds: Double {
+        var total = 0.0
+        var index = currentIndex
+        while sentences.indices.contains(index), isReady(index), hasCachedAudio(index) {
+            total += duration(of: index)
+            index += 1
+        }
+        return max(0, total - positionInSentence)
+    }
+
     private func nextGenerationTarget() -> Int? {
-        // Bounded lookahead only: current sentence plus the next few.
-        // Earlier ungenerated sentences (skipped by a seek) wait until the
-        // playhead returns to them; the window slides as playback advances.
+        // Prebuffer window: up to prebufferMaxSentences ahead, stopping
+        // once prebufferTargetSeconds of saved audio is banked (the
+        // current sentence always generates). Earlier ungenerated
+        // sentences (skipped by a seek) wait until the playhead
+        // returns to them; the window slides as playback advances.
+        if priorityIndex == nil,
+           !BackgroundSynthesisPolicy.shouldGenerateAhead(
+               bufferedAheadSeconds: bufferedAheadSeconds,
+               isCurrentReady: isReady(currentIndex)) {
+            return nil
+        }
         let window = Self.generationWindow(
-            currentIndex: currentIndex, sentenceCount: sentences.count)
+            currentIndex: currentIndex, sentenceCount: sentences.count,
+            lookahead: BackgroundSynthesisPolicy.prebufferMaxSentences)
         // A sentence in the window marked ready whose cache file vanished
         // (temp purge) goes back to pending so it regenerates instead of
         // stalling. Scoped to the window so this stays O(lookahead).
@@ -1157,11 +1180,55 @@ final class LiveReaderPlayer {
         return false
     }
 
-    /// Pauses lookahead synthesis when entering background while not actively playing
-    /// so iOS does not kill the process for GPU use after expiration.
+    /// Entering background: always pause synthesis, playing or not.
+    /// The old `!isPlaying` guard was the device bug — while playing,
+    /// lookahead kept submitting GPU work, iOS denied it
+    /// (kIOGPU...BackgroundExecutionNotPermitted), the sentence was
+    /// marked failed and playback stalled. Playback itself is not
+    /// touched: saved/prebuffered audio keeps playing under the
+    /// .playback session + Now Playing, and generation resumes on
+    /// foreground (resumeGenerationIfNeeded).
     func pauseGenerationIfNotPlaying() {
-        guard !isOfflinePlayback, !isPlaying, generationTask != nil else { return }
+        guard !isOfflinePlayback else { return }
         pauseGenerationForBackground()
+        updateNowPlaying()
+        maybeStartBackgroundCPURefill()
+    }
+
+    /// Clever refill: saved audio plays first; only when the banked
+    /// buffer drops below the thermal/battery watermark do we swap
+    /// the GPU manager for the CPU-only one and generate ahead in
+    /// the background (no GPU submission, checkpointed per sentence
+    /// to disk, same voice/settings fingerprint). Playback is never
+    /// touched by the swap. Foreground swaps back (see
+    /// resumeGenerationIfNeeded).
+    private func maybeStartBackgroundCPURefill() {
+        guard !isOfflinePlayback, isGenerationPausedForBackground,
+              let engine, !engine.isBackgroundCPUMode,
+              BackgroundSynthesisPolicy.shouldRefillInBackground(
+                  bufferedAheadSeconds: bufferedAheadSeconds,
+                  wantsPlayback: wantsPlayback,
+                  thermalState: ProcessInfo.processInfo.thermalState,
+                  lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled)
+        else { return }
+        let token = sessionToken
+        Task { @MainActor [weak self] in
+            guard let self, self.sessionToken == token,
+                  UIApplication.shared.applicationState != .active
+            else { return }
+            await engine.setBackgroundCPUMode(true)
+            guard self.sessionToken == token,
+                  UIApplication.shared.applicationState != .active,
+                  engine.isBackgroundCPUMode else { return }
+            self.isGenerationPausedForBackground = false
+            if self.errorMessage == Self.backgroundPauseNotice {
+                self.errorMessage = nil
+            }
+            self.kickGeneration()
+            if self.wantsPlayback && !self.isPlaying && !self.isFinished {
+                self.playCurrentIfReady()
+            }
+        }
     }
 
     /// Cancels in-flight lookahead synthesis and marks it to resume on foreground.
@@ -1170,6 +1237,11 @@ final class LiveReaderPlayer {
         // Set the flag even with no task running, so seek/settings/
         // retry cannot restart lookahead synthesis in the background.
         isGenerationPausedForBackground = true
+        // Stop a GPU manager still loading; CPU-only background
+        // preparation (BGProcessingTask) is allowed to continue.
+        if let engine, !engine.isBackgroundCPUMode {
+            engine.cancelPrepare()
+        }
         guard generationTask != nil else { return }
         generationID += 1
         generationTask?.cancel()
@@ -1182,10 +1254,32 @@ final class LiveReaderPlayer {
         onGenerationIdle?()
     }
 
-    private static let backgroundPauseNotice = "Unlock Pocket Reader to continue generating ahead."
+    private static let backgroundPauseNotice = BackgroundSynthesisPolicy.pausedMessage
 
-    /// Resumes lookahead synthesis that was paused for backgrounding or expiration.
+    /// Foreground: swap CPU refill manager back to the fast
+    /// GPU/ANE manager (saved audio keeps playing through the swap),
+    /// then resume generation. Also plain resume when generation was
+    /// simply paused with enough buffer banked.
     func resumeGenerationIfNeeded() {
+        if let engine, engine.isBackgroundCPUMode {
+            pauseGenerationForBackground()
+            let token = sessionToken
+            Task { @MainActor [weak self] in
+                await engine.setBackgroundCPUMode(false)
+                guard let self, self.sessionToken == token,
+                      UIApplication.shared.applicationState == .active
+                else { return }
+                self.isGenerationPausedForBackground = false
+                if self.errorMessage == Self.backgroundPauseNotice {
+                    self.errorMessage = nil
+                }
+                self.kickGeneration()
+                if self.wantsPlayback && !self.isPlaying && !self.isFinished {
+                    self.playCurrentIfReady()
+                }
+            }
+            return
+        }
         guard isGenerationPausedForBackground else { return }
         isGenerationPausedForBackground = false
         if errorMessage == Self.backgroundPauseNotice {
@@ -1363,6 +1457,23 @@ final class LiveReaderPlayer {
             }
         } catch {
             guard sessionToken == token else { return }
+            if BackgroundSynthesisPolicy.isBackgroundGPUError(error) {
+                // App switched mid-inference: pause, never fail. The
+                // sentence stays pending, playback of saved audio
+                // continues, no raw CoreML card, and foreground
+                // resume regenerates exactly this sentence.
+                if case .generating = states[index] {
+                    states[index] = .pending
+                }
+                if priorityIndex == index { priorityIndex = nil }
+                pauseGenerationForBackground()
+                if index == currentIndex, wantsPlayback, !isPlaying {
+                    isBuffering = false
+                    errorMessage = Self.backgroundPauseNotice
+                }
+                updateNowPlaying()
+                return
+            }
             states[index] = .failed
             // A failed sentence must never stay the priority target:
             // nextGenerationTarget would retry it forever.
@@ -1813,6 +1924,9 @@ final class LiveReaderPlayer {
             positionTimer = nil
         }
         updateNowPlaying()
+        if UIApplication.shared.applicationState != .active {
+            maybeStartBackgroundCPURefill()
+        }
     }
 
     private func scheduleNextSentencePlay(after seconds: Double) {

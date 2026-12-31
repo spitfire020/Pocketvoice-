@@ -1999,6 +1999,14 @@ final class AppState {
     /// replaces the old behaviour where one poisoned manager failed every
     /// queued chapter three times ("90 failed", 2026-12-30).
     private func handleOfflineJobError(_ error: Error, job: GenerationQueueJob) async -> Bool {
+        if BackgroundSynthesisPolicy.isBackgroundGPUError(error) {
+            // App backgrounded mid-job: yield without consuming an
+            // attempt and stop draining; foreground resume (or the
+            // CPU-only BGProcessingTask) picks the same job up.
+            offlineQueue.yieldRunningJobToPending(job.id)
+            queuePausedForBackground = true
+            return true
+        }
         if ModelLevelFailure.isModelLevel(error) {
             consecutiveModelFailures += 1
             let diagnostic = ModelLevelFailure.diagnosticDescription(for: error)
@@ -2023,7 +2031,7 @@ final class AppState {
                 return false
             case .pauseQueue:
                 offlineQueue.pauseAll(
-                    reason: "Speech model keeps failing on-device (\(diagnostic)). Queue paused so chapters are not marked failed — restart Pocket Reader, then Resume."
+                    reason: "Speech model keeps failing on-device. Queue paused so chapters are not marked failed — restart Pocket Reader, then Resume."
                 )
                 return true
             }
@@ -2039,6 +2047,10 @@ final class AppState {
             case .emptyText, .missingVoiceData, .cloneFailed:
                 offlineQueue.markFailedOrRetry(job.id, error: err.localizedDescription, retryable: false)
                 return false
+            case .backgroundPaused:
+                offlineQueue.yieldRunningJobToPending(job.id)
+                queuePausedForBackground = true
+                return true
             case .timedOut, .emptyAudio, .generationFailed, .importFailed:
                 offlineQueue.markFailedOrRetry(
                     job.id,
@@ -2465,6 +2477,10 @@ struct PocketVoiceApp: App {
                             appState.scheduleBackgroundGenerationIfNeeded()
                             GenerationGuard.shared.releaseAllKeepAwake()
                         } else if phase == .inactive {
+                            // GPU submission is already unsafe while
+                            // transitioning out; pause synthesis now,
+                            // saved audio keeps playing. .active resumes.
+                            appState.liveReader.pauseGenerationIfNotPlaying()
                             appState.player.persistCurrentPosition()
                             appState.libraryStore.flushPendingSave()
                         }
