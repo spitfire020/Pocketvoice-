@@ -263,6 +263,10 @@ enum AudioProcessing {
             )
         }
 
+        try FileManager.default.createDirectory(
+            at: destination.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
         let staging = destination.deletingLastPathComponent()
             .appendingPathComponent(".\(UUID().uuidString).tmp.m4a")
         try? FileManager.default.removeItem(at: staging)
@@ -380,12 +384,11 @@ enum AudioProcessing {
         metadataInput.languageCode = "eng" // ISO 639-2/T; "en" throws
         metadataInput.extendedLanguageTag = "en" // BCP 47
         metadataInput.expectsMediaDataInRealTime = false
-        // Chapter tracks are not rendered directly; players surface
-        // them through the chapter list, so the track stays disabled.
-        metadataInput.marksOutputTrackAsEnabled = false
-        // All chapter groups are appended up front, before any audio;
-        // this is the layout Apple recommends for chapter name tracks.
-        metadataInput.mediaDataLocation = .beforeMainMediaDataNotInterleaved
+        // Do not disable the chapter track or force its media location:
+        // on the CI simulator that combination made AVAssetWriter fail
+        // during finishWriting and delete the staging file, surfacing
+        // as a no-such-file error on move/teardown. The chapterList
+        // association above is what makes chapters discoverable.
         guard writer.canAdd(metadataInput) else {
             throw NSError(
                 domain: "PocketVoice",
@@ -579,6 +582,14 @@ enum AudioProcessing {
                 )
             }
             let fm = FileManager.default
+            let stagingSize = (try? fm.attributesOfItem(atPath: staging.path)[.size] as? NSNumber)?.int64Value ?? 0
+            guard stagingSize > 0 else {
+                throw NSError(
+                    domain: "PocketVoice",
+                    code: 25,
+                    userInfo: [NSLocalizedDescriptionKey: "Audiobook export produced no file."]
+                )
+            }
             if fm.fileExists(atPath: destination.path) {
                 _ = try fm.replaceItemAt(destination, withItemAt: staging)
             } else {
