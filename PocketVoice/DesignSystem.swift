@@ -1189,7 +1189,10 @@ struct BookCoverArtwork: View {
         .frame(width: width, height: height)
         .clipShape(shape)
         .task(id: coverClip.map { "\($0.id.uuidString)-\($0.coverFilename ?? "")" } ?? "") {
-            guard image == nil, let coverClip else { return }
+            guard image == nil, let coverClip else {
+                loadedImage = nil
+                return
+            }
             if let cached = CoverArt.cachedImage(for: coverClip) {
                 loadedImage = cached
                 return

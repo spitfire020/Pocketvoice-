@@ -109,6 +109,7 @@ struct LiveReaderView: View {
     /// book into sentences synchronously on the main actor.
     private struct SearchCorpusChapter: Sendable {
         var index: Int
+        var fileStamp: String
         var sentences: [String]
     }
     @State private var bookSearchCorpus: [SearchCorpusChapter]?
@@ -2750,18 +2751,25 @@ struct LiveReaderView: View {
             let outcome = await Task.detached(priority: .userInitiated) {
                 () -> (matches: [ReaderSearchMatch], corpus: [SearchCorpusChapter]?) in
                 if bookMode, let clipID {
-                    let corpus: [SearchCorpusChapter]
-                    if let cachedCorpus {
-                        corpus = cachedCorpus
-                    } else {
-                        corpus = chapterIndices.map { index in
-                            let url = AppDirectories.chapterTextURL(clipID: clipID, index: index)
-                            let text = (try? Data(contentsOf: url))
-                                .flatMap { String(data: $0, encoding: .utf8) } ?? ""
-                            return SearchCorpusChapter(
-                                index: index,
-                                sentences: LiveReaderPlayer.sentences(for: text).map(\.text))
+                    let cachedByIndex = Dictionary(
+                        (cachedCorpus ?? []).map { ($0.index, $0) },
+                        uniquingKeysWith: { _, latest in latest }
+                    )
+                    let corpus: [SearchCorpusChapter] = chapterIndices.map { index in
+                        let url = AppDirectories.chapterTextURL(clipID: clipID, index: index)
+                        let attrs = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+                        let size = attrs?.fileSize ?? -1
+                        let mtime = attrs?.contentModificationDate?.timeIntervalSinceReferenceDate ?? -1
+                        let stamp = "\(size)|\(mtime)"
+                        if let existing = cachedByIndex[index], existing.fileStamp == stamp {
+                            return existing
                         }
+                        let text = (try? Data(contentsOf: url))
+                            .flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                        return SearchCorpusChapter(
+                            index: index,
+                            fileStamp: stamp,
+                            sentences: LiveReaderPlayer.sentences(for: text).map(\.text))
                     }
                     let matches = ReaderSearch.matches(
                         query: query,

@@ -1430,20 +1430,24 @@ struct StatsView: View {
     private var clips: [LibraryClip] { appState.libraryStore.clips }
 
     /// Memo box (reference type in @State, so filling it during body
-    /// does not invalidate the view). Keyed by clip identity + text
-    /// length; the count itself is a single allocation-free pass.
+    /// does not invalidate the view). Compares clip IDs and text directly
+    /// (O(1) per unchanged CoW String) so same-length edits never stay stale.
     private final class WordCountCache {
-        var key: String = ""
+        var entries: [(id: UUID, text: String)] = []
+        var hasValue = false
         var value: Int = 0
     }
     @State private var wordCountCache = WordCountCache()
 
     private var totalWords: Int {
         let current = clips
-        let key = current.map { "\($0.id.uuidString):\($0.text.count)" }.joined(separator: ",")
-        if wordCountCache.key == key { return wordCountCache.value }
+        let same = wordCountCache.hasValue
+            && wordCountCache.entries.count == current.count
+            && zip(wordCountCache.entries, current).allSatisfy { $0.0.id == $0.1.id && $0.0.text == $0.1.text }
+        if same { return wordCountCache.value }
         let value = TextWordCounter.count(in: current.map(\.text))
-        wordCountCache.key = key
+        wordCountCache.entries = current.map { ($0.id, $0.text) }
+        wordCountCache.hasValue = true
         wordCountCache.value = value
         return value
     }

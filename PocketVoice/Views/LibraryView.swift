@@ -574,6 +574,10 @@ struct LibraryView: View {
                 chapterSearchHits = []
                 noteHits = computeNoteSearchHits()
             }
+            .onChange(of: appState.libraryStore.clips.map { "\($0.id.uuidString)|\($0.title ?? "")|\($0.sourceTitle ?? "")" }) { _, _ in
+                guard !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+                noteHits = computeNoteSearchHits()
+            }
             .onDisappear {
                 chapterSearchTask?.cancel()
                 chapterSearchTask = nil
@@ -586,6 +590,9 @@ struct LibraryView: View {
             .onChange(of: appState.importCoordinator.activeSheet) { _, newSheet in
                 if newSheet == nil {
                     hasSavedDraft = SpeakDraftStore().load() != nil
+                    bookmarkStore = ReaderBookmarkStore()
+                    highlightStore = ReaderHighlightStore()
+                    noteHits = computeNoteSearchHits()
                 }
             }
             .navigationTitle("Library")
