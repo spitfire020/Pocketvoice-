@@ -494,10 +494,10 @@ final class OfflineGenerationQueue {
     }
 
     func markCompleted(_ id: UUID) {
-        // Pending -> completed is the drain's already-downloaded/deleted
-        // shortcut; completed/failed/paused must not silently flip.
+        // Pending/paused -> completed clears jobs whose audio is already
+        // downloaded or whose clip was deleted; completed/failed must not flip.
         guard let idx = jobs.firstIndex(where: { $0.id == id }),
-              jobs[idx].status == .running || jobs[idx].status == .pending else { return }
+              jobs[idx].status == .running || jobs[idx].status == .pending || jobs[idx].status == .paused else { return }
         jobs[idx].status = .completed
         jobs[idx].lastError = nil
         jobs[idx].nextAttemptAt = nil

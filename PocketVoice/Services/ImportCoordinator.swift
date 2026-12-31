@@ -565,17 +565,15 @@ final class ImportCoordinator {
                         self.progressMessage = nil
                     }
                 }
+                onTerminal?()
             }
             do {
                 let article = try await ArticleExtractor.extract(from: trimmed)
                 try Task.checkCancellation()
                 guard let self, self.activeExtractID == extractID else { return }
                 self.accept(article.importedText, shared: shared)
-                onTerminal?()
             } catch is CancellationError {
-                // Superseded by a newer import: release the share payload
-                // so the inbox guard cannot wedge on this URL forever.
-                onTerminal?()
+                // Defer releases the share payload so the inbox guard cannot wedge.
                 return
             } catch {
                 guard let self, !Task.isCancelled, self.activeExtractID == extractID else { return }
@@ -590,7 +588,6 @@ final class ImportCoordinator {
                             self?.activeSheet = .feed(initialURL: url.absoluteString)
                         }
                     }
-                    onTerminal?()
                     return
                 }
                 if let extractionError = error as? ArticleExtractionError {
@@ -605,7 +602,6 @@ final class ImportCoordinator {
                     self.retryAction = { [weak self] in self?.extractURL(trimmed, shared: shared) }
                     TTSEngine.logError(message)
                 }
-                onTerminal?()
             }
         }
     }
