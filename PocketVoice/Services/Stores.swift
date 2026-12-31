@@ -2322,29 +2322,17 @@ final class LibraryStore {
         return total
     }
 
+    /// Rebuilds the size caches from disk. This runs synchronously in
+    /// `load()` so a freshly loaded store never reports nil file sizes
+    /// or zero downloaded bytes for audio already on disk; the former
+    /// async refresh also dropped its result entirely when the clip
+    /// set changed before it landed, leaving the caches empty until
+    /// the next mutation.
     private func refreshFileSizes() {
         let computed = Self.computeFileSizes(clips: clips, libraryRoot: libraryRoot)
         fileSizes = computed.sizes
         bookAudioBytes = computed.bookSizes
         recomputeDownloadedBytes()
-    }
-
-    /// Stats every clip file off the main actor after load; sizes are
-    /// display-only, so a brief nil is preferable to launch jank.
-    private func refreshFileSizesAsync() {
-        let snapshot = clips
-        let root = libraryRoot
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let computed = Self.computeFileSizes(clips: snapshot, libraryRoot: root)
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                // Only apply if the clip set is unchanged since snapshot.
-                guard Set(self.clips.map(\.id)) == Set(snapshot.map(\.id)) else { return }
-                self.fileSizes = computed.sizes
-                self.bookAudioBytes = computed.bookSizes
-                self.recomputeDownloadedBytes()
-            }
-        }
     }
 
     private nonisolated static func computeFileSizes(
@@ -2464,7 +2452,7 @@ final class LibraryStore {
             hydrated.append(clip)
         }
         clips = hydrated.sorted { $0.createdAt > $1.createdAt }
-        refreshFileSizesAsync()
+        refreshFileSizes()
         if didMigrate {
             save()
         }

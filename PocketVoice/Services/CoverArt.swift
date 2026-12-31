@@ -397,6 +397,17 @@ enum CoverArt {
         return value
     }
 
+    /// Resolves a cover-image reference (absolute, protocol-relative,
+    /// or relative like `/img/cover.png`) against the article URL.
+    /// Extraction is pure parsing, so this only enforces the shape a
+    /// cover URL must have — HTTPS, a host, no credentials, default
+    /// port. SSRF host policy is enforced where the URL is actually
+    /// fetched: `ImportCoordinator.accept` re-sanitizes with
+    /// `NetworkSecurity.sanitizedHTTPSURL`, and `downloadImage` goes
+    /// through the bounded fetch, which re-checks blocked hosts and
+    /// DNS. Applying the fetch policy here dropped otherwise valid
+    /// relative covers whose host sits on a reserved suffix
+    /// (e.g. `https://news.example/story` + `/img/cover.png`).
     static func resolveURL(_ raw: String, against base: URL) -> URL? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -407,7 +418,13 @@ enum CoverArt {
             resolved = URL(string: trimmed, relativeTo: base)?.absoluteURL
         }
         guard let resolved else { return nil }
-        return NetworkSecurity.sanitizedHTTPSURL(resolved)
+        let stripped = NetworkSecurity.strippingCredentials(from: resolved)
+        guard stripped.scheme?.lowercased() == "https",
+              let host = stripped.host, !host.isEmpty,
+              stripped.port == nil || stripped.port == 443 else {
+            return nil
+        }
+        return stripped
     }
 
     static func opfPath(fromContainerXML xml: String) -> String? {

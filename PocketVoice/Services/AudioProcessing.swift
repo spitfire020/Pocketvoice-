@@ -344,6 +344,16 @@ enum AudioProcessing {
         }
         reader.add(readerOutput)
 
+        // Container is .m4a, published under the .m4b name: an .m4b
+        // audiobook is AAC + a QuickTime chapter text track (tref/chap)
+        // in the MPEG-4 audio container, which is exactly what
+        // AVFileType.m4a writes (M4A brand, chapter track included).
+        // Writing this audio+text pair as AVFileType.mp4 made the
+        // writer fail on CI; its own failure cleanup then tried to
+        // remove a staging file that was never created, so every M4B
+        // test threw the masking NSCocoaErrorDomain Code 4
+        // '"staging.mp4" couldn't be removed' (POSIX 2) instead of
+        // producing combined.m4b. Do not switch back to .mp4.
         let writer = try AVAssetWriter(outputURL: staging, fileType: .m4a)
         let outputSettings: [String: Any] = [
             AVFormatIDKey: kAudioFormatMPEG4AAC,
@@ -352,6 +362,8 @@ enum AudioProcessing {
             AVEncoderBitRateKey: 64_000,
         ]
         let audioInput = AVAssetWriterInput(mediaType: .audio, outputSettings: outputSettings)
+        audioInput.languageCode = "eng"
+        audioInput.extendedLanguageTag = "en"
         audioInput.expectsMediaDataInRealTime = false
         guard writer.canAdd(audioInput) else {
             throw NSError(
@@ -367,12 +379,14 @@ enum AudioProcessing {
         // Chapter/container language, in the three forms AVFoundation
         // uses in three different places — do not conflate them:
         //  * metadata items: Locale + BCP 47 extendedLanguageTag ("en")
-        //  * the chapter *track* (AVAssetWriterInput.languageCode):
-        //    ISO 639-2/T ("eng"). Setting "en" there throws an
-        //    NSException (invalid language code) and kills the export;
-        //    setting nothing leaves the track language undetermined,
-        //    so availableChapterLocales is empty and the chapters are
-        //    undiscoverable (CI testExportM4B...).
+        //  * the chapter *track*: BOTH forms are required.
+        //    languageCode is ISO 639-2/T ("eng"; "en" there throws an
+        //    NSException) and writes the mdhd packed language, while
+        //    extendedLanguageTag is BCP 47 ("en") and writes the elng
+        //    atom AVFoundation derives availableChapterLocales from.
+        //    Setting only languageCode left availableChapterLocales
+        //    empty, so the chapters were undiscoverable even when the
+        //    file was written (CI testExportM4B...).
         let metadataLocale = Locale(identifier: "en")
         let titleItem = AVMutableMetadataItem()
         titleItem.locale = metadataLocale
@@ -439,6 +453,7 @@ enum AudioProcessing {
         }
         let metadataInput = AVAssetWriterInput(mediaType: .text, outputSettings: nil, sourceFormatHint: formatDesc)
         metadataInput.languageCode = "eng"
+        metadataInput.extendedLanguageTag = "en"
         metadataInput.expectsMediaDataInRealTime = false
         metadataInput.marksOutputTrackAsEnabled = false
         metadataInput.mediaDataLocation = .beforeMainMediaDataNotInterleaved
@@ -453,7 +468,9 @@ enum AudioProcessing {
         audioInput.addTrackAssociation(withTrackOf: metadataInput, type: assocType)
 
         guard writer.startWriting() else {
-            try? FileManager.default.removeItem(at: staging)
+            if FileManager.default.fileExists(atPath: staging.path) {
+                try? FileManager.default.removeItem(at: staging)
+            }
             throw writer.error ?? NSError(
                 domain: "PocketVoice",
                 code: 15,
@@ -461,8 +478,13 @@ enum AudioProcessing {
             )
         }
         guard reader.startReading() else {
-            writer.cancelWriting()
-            try? FileManager.default.removeItem(at: staging)
+            // cancelWriting deletes the staging file itself; a second
+            // removeItem here is the double-remove that surfaced as
+            // '"staging.mp4" couldn't be removed' on CI.
+            if writer.status == .writing { writer.cancelWriting() }
+            if FileManager.default.fileExists(atPath: staging.path) {
+                try? FileManager.default.removeItem(at: staging)
+            }
             throw reader.error ?? NSError(
                 domain: "PocketVoice",
                 code: 16,
@@ -474,9 +496,17 @@ enum AudioProcessing {
         var exportCompleted = false
         defer {
             if !exportCompleted {
-                writer.cancelWriting()
+                // Single-owner, idempotent cleanup: cancelWriting
+                // deletes staging, and after a publish move staging no
+                // longer exists at this path. Cancelling a completed/
+                // failed/cancelled writer (or removing staging again)
+                // re-attempts that removal and overwrites writer.error
+                // with the ENOENT removal error, masking the real one.
+                if writer.status == .writing { writer.cancelWriting() }
                 reader.cancelReading()
-                try? FileManager.default.removeItem(at: staging)
+                if FileManager.default.fileExists(atPath: staging.path) {
+                    try? FileManager.default.removeItem(at: staging)
+                }
             }
         }
 
@@ -490,12 +520,19 @@ enum AudioProcessing {
                 try await Task.sleep(nanoseconds: 5_000_000)
                 try Task.checkCancellation()
             }
-            // QuickTime text sample: UInt16 BE length + UTF-8 bytes.
-            let titleBytes = Array(entry.title.utf8.prefix(65_535))
+            // QuickTime text sample: UInt16 BE length + UTF-8 bytes +
+            // 'encd' text-encoding modifier atom. Without encd the
+            // bytes are read as MacRoman, garbling non-ASCII chapter
+            // titles. Title is capped so length + encd fits the sample.
+            let titleBytes = Array(entry.title.utf8.prefix(65_535 - 12))
             var payload = Data()
             payload.append(UInt8((titleBytes.count >> 8) & 0xFF))
             payload.append(UInt8(titleBytes.count & 0xFF))
             payload.append(contentsOf: titleBytes)
+            // encd atom: size 12, type 'encd', encoding kCFStringEncodingUTF8.
+            payload.append(contentsOf: [0x00, 0x00, 0x00, 0x0C] as [UInt8])
+            payload.append(contentsOf: Array("encd".utf8))
+            payload.append(contentsOf: [0x08, 0x00, 0x01, 0x00] as [UInt8])
             var blockBuffer: CMBlockBuffer?
             var status = CMBlockBufferCreateWithMemoryBlock(
                 allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: payload.count,
@@ -578,7 +615,7 @@ enum AudioProcessing {
                         transferQueue.async {
                             audioInput.markAsFinished()
                             reader.cancelReading()
-                            writer.cancelWriting()
+                            if writer.status == .writing { writer.cancelWriting() }
                             transferState.finish(.failure(CancellationError()))
                         }
                         return
@@ -588,7 +625,7 @@ enum AudioProcessing {
                             if transferState.isCancelled {
                                 audioInput.markAsFinished()
                                 reader.cancelReading()
-                                writer.cancelWriting()
+                                if writer.status == .writing { writer.cancelWriting() }
                                 transferState.finish(.failure(CancellationError()))
                                 return
                             }
@@ -623,21 +660,24 @@ enum AudioProcessing {
                 transferQueue.async {
                     audioInput.markAsFinished()
                     reader.cancelReading()
-                    writer.cancelWriting()
+                    if writer.status == .writing { writer.cancelWriting() }
                     transferState.finish(.failure(CancellationError()))
                 }
             }
             try Task.checkCancellation()
-            metadataInput.markAsFinished()
+            // metadataInput was already marked finished after the
+            // chapter loop above; marking an input finished twice is
+            // not part of the writer contract.
             await writer.finishWriting()
             // finishWriting is not cancellation-responsive; honour a
             // cancellation that landed during it instead of committing.
             try Task.checkCancellation()
             guard writer.status == .completed else {
-                throw writer.error ?? NSError(
+                throw NSError(
                     domain: "PocketVoice",
                     code: 19,
-                    userInfo: [NSLocalizedDescriptionKey: "Audiobook export did not complete cleanly."]
+                    userInfo: [NSLocalizedDescriptionKey:
+                        "Audiobook export did not complete cleanly (writer status: \(writer.status.rawValue), staging exists: \(FileManager.default.fileExists(atPath: staging.path))): \(writer.error?.localizedDescription ?? "no writer error")"]
                 )
             }
             let fm = FileManager.default
@@ -665,6 +705,10 @@ enum AudioProcessing {
                         "Audiobook export could not publish \(destination.path) from staging \(staging.path) (staging exists: \(fm.fileExists(atPath: staging.path))): \(error.localizedDescription)"]
                 )
             }
+            // Staging has been moved/replaced onto the destination:
+            // from here cleanup must never cancel the writer or remove
+            // the staging path again (double-remove after move).
+            exportCompleted = true
             // Never report success without the destination on disk.
             let destinationSize = (try? fm.attributesOfItem(atPath: destination.path)[.size] as? NSNumber)?.int64Value ?? 0
             guard destinationSize > 0 else {
@@ -675,11 +719,12 @@ enum AudioProcessing {
                         "Audiobook export finished but destination \(destination.path) is missing or empty."]
                 )
             }
-            exportCompleted = true
         } catch {
-            writer.cancelWriting()
+            if writer.status == .writing { writer.cancelWriting() }
             reader.cancelReading()
-            try? FileManager.default.removeItem(at: staging)
+            if FileManager.default.fileExists(atPath: staging.path) {
+                try? FileManager.default.removeItem(at: staging)
+            }
             throw error
         }
     }

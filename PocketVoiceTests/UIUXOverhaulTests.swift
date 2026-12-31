@@ -584,7 +584,7 @@ final class ScreenshotSeedTests: XCTestCase {
 
     func testEnabledSeedBypassesOnboardingAndSeedsLibrary() throws {
         defaults.set("stale", forKey: "lastReaderText")
-        XCTAssertFalse(ScreenshotSeed.applyIfRequested(
+        XCTAssertTrue(ScreenshotSeed.applyIfRequested(
             enabled: true, defaults: defaults, libraryRoot: tempRoot))
 
         XCTAssertTrue(defaults.bool(forKey: "hasSeenOnboarding"))
@@ -622,7 +622,7 @@ final class ScreenshotSeedTests: XCTestCase {
         try encoder.encode(mine).write(to: clipsURL)
         let before = try Data(contentsOf: clipsURL)
 
-        XCTAssertTrue(ScreenshotSeed.applyIfRequested(
+        XCTAssertFalse(ScreenshotSeed.applyIfRequested(
             enabled: true, defaults: defaults, libraryRoot: tempRoot))
         XCTAssertEqual(try Data(contentsOf: clipsURL), before)
     }

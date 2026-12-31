@@ -1178,7 +1178,15 @@ final class TTSEngine {
     }
 
     nonisolated private static func fileSize(at url: URL) -> Int64 {
-        Int64((try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+        // Never url.resourceValues here: NSURL caches resource values
+        // on the URL instance, so a file rewritten/truncated in place
+        // at the same URL keeps reporting its old size. That made
+        // isValidCachedWAV accept a truncated WAV (declared RIFF/data
+        // lengths still "fit" the cached size) in
+        // testCacheValidWAVWithLargeMetadataChunkBeforeData.
+        // attributesOfItem always stats the file afresh.
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        return (attrs?[.size] as? NSNumber)?.int64Value ?? 0
     }
 
     private static func estimatedCharsPerSecond() -> Double {
