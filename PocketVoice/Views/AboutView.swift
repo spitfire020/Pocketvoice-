@@ -57,7 +57,20 @@ struct AboutView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        // Split into content/lifecycle/presentation helpers: one
+        // body expression exceeded the type-checker budget
+        // (CI AboutView.swift:129).
+        return settingsPresentations(
+            settingsLifecycle(
+                NavigationStack {
+                    settingsContent
+                }
+            )
+        )
+    }
+
+    @ViewBuilder
+    private var settingsContent: some View {
             ZStack {
                 AppBackground()
                 ScrollView {
@@ -100,6 +113,10 @@ struct AboutView: View {
                 }
                 .scrollDismissesKeyboard(.interactively)
             }
+    }
+
+    private func settingsLifecycle<Content: View>(_ content: Content) -> some View {
+        content
             .navigationTitle("Settings")
             .toolbar(.hidden, for: .navigationBar)
             .toolbar {
@@ -147,6 +164,10 @@ struct AboutView: View {
             .onChange(of: appState.libraryStore.downloadedBytes) { _, _ in
                 Task { await refreshStorage() }
             }
+    }
+
+    private func settingsPresentations<Content: View>(_ content: Content) -> some View {
+        content
             .confirmationDialog(
                 "Back up to iCloud?",
                 isPresented: $showICloudBackupConfirm,
@@ -236,7 +257,6 @@ struct AboutView: View {
                     .environment(appState)
                     .paperSheet()
             }
-        }
     }
 
     private static func readAutoCopyPreference() -> Bool {
