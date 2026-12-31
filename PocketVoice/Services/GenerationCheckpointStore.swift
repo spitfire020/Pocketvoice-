@@ -74,7 +74,7 @@ enum GenerationStorage {
         var cleaned = String(raw.unicodeScalars.map { allowed.contains($0) ? Character($0) : "-" })
         // Never allow `.`, `..`, leading dots (hidden files), or all-dot identities.
         if cleaned.isEmpty || cleaned.allSatisfy({ $0 == "." }) {
-            cleaned = "anonymous"
+            return "anonymous"
         } else if cleaned.hasPrefix(".") {
             cleaned = "-" + cleaned.drop(while: { $0 == "." })
         }

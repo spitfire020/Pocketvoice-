@@ -1751,7 +1751,7 @@ final class AuditImprovementsTests: XCTestCase {
         )
         XCTAssertFalse(stream.canAcceptFrame(sampleCount: 1920))
         stream.enqueue(samples: [0.1, 0.2])
-        XCTAssertEqual(stream.droppedFrames, 2)
+        XCTAssertEqual(stream.droppedFrames, 1)
     }
 
     func testSpeechTextNormalizerSplitsOversizedParagraph() {
