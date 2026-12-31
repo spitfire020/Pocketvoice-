@@ -354,11 +354,33 @@ struct NowPlayingBar: View {
     @Environment(\.colorScheme) private var colorScheme
     var onOpen: () -> Void
 
-    private enum Source { case reader, clip, live }
-    private var source: Source {
-        if appState.hasLiveReaderSession { return .reader }
-        if appState.player.playingKey != nil { return .clip }
+    enum Source { case reader, clip, live }
+
+    /// The mini-player follows what is actually playing, not a fixed
+    /// reader > clip > live priority (a paused reader session used to
+    /// hide a playing clip/live stream).
+    static func resolveSource(
+        readerActive: Bool, readerPlaying: Bool,
+        clipActive: Bool, clipPlaying: Bool,
+        liveActive: Bool, livePaused: Bool
+    ) -> Source {
+        if liveActive && !livePaused { return .live }
+        if readerActive && readerPlaying { return .reader }
+        if clipActive && clipPlaying { return .clip }
+        if readerActive { return .reader }
+        if clipActive { return .clip }
         return .live
+    }
+
+    private var source: Source {
+        Self.resolveSource(
+            readerActive: appState.hasLiveReaderSession,
+            readerPlaying: appState.liveReader.isPlaying,
+            clipActive: appState.player.playingKey != nil,
+            clipPlaying: appState.player.isPlaying,
+            liveActive: appState.liveStream.isActive,
+            livePaused: appState.liveStream.isPaused
+        )
     }
     private var isPlaying: Bool {
         switch source {

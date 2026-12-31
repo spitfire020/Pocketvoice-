@@ -761,9 +761,12 @@ final class AudioPlayer: NSObject {
         let ends = Date().addingTimeInterval(TimeInterval(minutes * 60))
         sleepTimerEndsAt = ends
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
-            guard Date() >= ends else { return }
             MainActor.assumeIsolated {
                 guard let self, self.sleepTimerEndsAt == ends else { return }
+                // Fade is driven here, not only by the UI progress timer
+                // (paused in background, which froze the fade).
+                self.updateSleepFade()
+                guard Date() >= ends else { return }
                 self.pause()
                 self.setSleepTimer(minutes: nil)
             }
@@ -994,7 +997,10 @@ final class AudioPlayer: NSObject {
             MPMediaItemPropertyArtist: nowPlayingSubtitle ?? "Pocket Reader",
             MPMediaItemPropertyPlaybackDuration: duration,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
-            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(playbackRate) : 0,
+            // AVAudioPlayer fallback caps at 2.0x; report the applied
+            // rate, not the requested one.
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying
+                ? Double(engine != nil ? playbackRate : min(playbackRate, 2.0)) : 0,
         ]
         info[MPNowPlayingInfoPropertyMediaType] = MPNowPlayingInfoMediaType.audio.rawValue
         if let key = playingKey, let uuid = UUID(uuidString: key),

@@ -143,7 +143,11 @@ final class TTSEngine {
     @ObservationIgnored private var inferenceTail: Task<Void, Never>?
     @ObservationIgnored private var pendingStreamCleanups: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private(set) var activeForegroundWaiters: Int = 0
-    @ObservationIgnored private var activeBackgroundCancel: (id: UUID, cancel: () -> Void)?
+    @ObservationIgnored private var backgroundCancels: [UUID: () -> Void] = [:]
+    /// Set when a previous inference could not be confirmed terminated.
+    /// While poisoned, `prepare()` must not create a second manager that
+    /// could run CoreML concurrently with the hung one (E5RT abort).
+    @ObservationIgnored private var inferencePoisoned = false
     @ObservationIgnored var onForegroundIdle: (() -> Void)?
     @ObservationIgnored private(set) var activeTempURLs: Set<URL> = []
     /// Unload the resident model after this long without synthesis.
@@ -216,7 +220,7 @@ final class TTSEngine {
             prepareTask.cancel()
             await prepareTask.value
         }
-        activeBackgroundCancel?.cancel()
+        cancelAllBackgroundJobs()
         await inferenceTail?.value
         let drained = await awaitPendingStreamCleanup(maxWaitSeconds: 4.0)
         guard generation == switchGeneration else { return }
@@ -246,7 +250,7 @@ final class TTSEngine {
             prepareTask.cancel()
             await prepareTask.value
         }
-        activeBackgroundCancel?.cancel()
+        cancelAllBackgroundJobs()
         await inferenceTail?.value
         let drained = await awaitPendingStreamCleanup(maxWaitSeconds: 4.0)
         guard generation == switchGeneration else { return }
@@ -302,7 +306,7 @@ final class TTSEngine {
             prepareTask.cancel()
             await prepareTask.value
         }
-        activeBackgroundCancel?.cancel()
+        cancelAllBackgroundJobs()
         await inferenceTail?.value
         let drained = await awaitPendingStreamCleanup(maxWaitSeconds: 4.0)
         guard generation == switchGeneration else { return }
@@ -356,7 +360,7 @@ final class TTSEngine {
             prepareTask.cancel()
             await prepareTask.value
         }
-        activeBackgroundCancel?.cancel()
+        cancelAllBackgroundJobs()
         await inferenceTail?.value
         let drained = await awaitPendingStreamCleanup(maxWaitSeconds: 4.0)
         guard generation == switchGeneration else { return }
@@ -402,6 +406,17 @@ final class TTSEngine {
     /// Safe to call repeatedly; concurrent calls await the same in-flight task.
     func prepare() async {
         if modelState == .ready { return }
+        if inferencePoisoned || !pendingStreamCleanups.isEmpty {
+            // A previous inference is still (possibly) running inside
+            // CoreML. Creating a second manager now risks concurrent
+            // inference and the E5RT abort; only proceed once the hung
+            // consumer has actually terminated.
+            let drained = await awaitPendingStreamCleanup(maxWaitSeconds: 4.0)
+            guard drained else {
+                modelState = .failed("The previous generation is still finishing on-device. Wait a moment and retry, or restart Pocket Reader.")
+                return
+            }
+        }
         if let prepareTask {
             await prepareTask.value
             return
@@ -581,7 +596,7 @@ final class TTSEngine {
         // so including it (plus cloneCacheVersion) busts stale garbled audio
         // cached under the same voice UUID.
         let voiceKey = voice.presetID
-            ?? "\(voice.id.uuidString)|\(voice.referenceFilename ?? "")|\(cloneCacheVersion)"
+            ?? "\(voice.id.uuidString)|\(voice.referenceFilename ?? "")|\(voice.voiceDataFilename ?? "")|\(cloneCacheVersion)"
         let langPrefix = language == .english ? "" : "\(language.rawValue)|"
         let digest = SHA256.hash(data: Data("\(langPrefix)\(precision.rawValue)|\(expressiveness.rawValue)|\(normalized ? "n1" : "n0")|\(voiceKey)|\(text)".utf8))
         let hex = digest.map { String(format: "%02x", $0) }.joined()
@@ -610,6 +625,30 @@ final class TTSEngine {
 
     nonisolated private static func fileSize(at url: URL) -> Int64 {
         Int64((try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+    }
+
+    /// A cache file is only served when it is a structurally valid WAV
+    /// whose data chunk fits inside the file. `fileSize > 44` alone
+    /// served truncated/corrupt audio as a successful generation.
+    nonisolated static func isValidCachedWAV(at url: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
+        guard let header = try? handle.read(upToCount: 44), header.count == 44,
+              header[0..<4] == Data("RIFF".utf8),
+              header[8..<12] == Data("WAVE".utf8)
+        else { return false }
+        func u32(_ offset: Int) -> UInt32 {
+            UInt32(header[offset]) | UInt32(header[offset + 1]) << 8
+                | UInt32(header[offset + 2]) << 16 | UInt32(header[offset + 3]) << 24
+        }
+        let riffSize = Int64(u32(4))
+        let dataSize = Int64(u32(40))
+        let total = fileSize(at: url)
+        return total > 44
+            && riffSize >= 36
+            && riffSize + 8 <= total
+            && dataSize > 0
+            && 44 + dataSize <= total
     }
 
     private static func estimatedCharsPerSecond() -> Double {
@@ -655,10 +694,18 @@ final class TTSEngine {
             }
             if !pendingStreamCleanups.isEmpty {
                 // Still stuck inside CoreML/E5RT — caller must not start another inference.
+                inferencePoisoned = true
                 return false
             }
         }
+        inferencePoisoned = false
         return true
+    }
+
+    private func cancelAllBackgroundJobs() {
+        let cancels = Array(backgroundCancels.values)
+        backgroundCancels.removeAll()
+        for cancel in cancels { cancel() }
     }
 
     func withInferenceGate<T>(
@@ -668,7 +715,10 @@ final class TTSEngine {
         try Task.checkCancellation()
         if !isBackgroundJob {
             activeForegroundWaiters += 1
-            activeBackgroundCancel?.cancel()
+            // Foreground preempts every queued/running background job,
+            // not just the most recent: earlier queued jobs would
+            // otherwise run ahead of the foreground request (starvation).
+            cancelAllBackgroundJobs()
         }
         defer {
             if !isBackgroundJob {
@@ -692,18 +742,73 @@ final class TTSEngine {
             return try await operation()
         }
         if let bgID {
-            activeBackgroundCancel = (bgID, { task.cancel() })
+            backgroundCancels[bgID] = { task.cancel() }
         }
         inferenceTail = Task { _ = try? await task.value }
         defer {
-            if let bgID, activeBackgroundCancel?.id == bgID {
-                activeBackgroundCancel = nil
+            if let bgID {
+                backgroundCancels.removeValue(forKey: bgID)
             }
         }
         return try await withTaskCancellationHandler {
             try await task.value
         } onCancel: {
             task.cancel()
+        }
+    }
+
+    /// Watchdog for non-streaming inference (short synthesis, cloning),
+    /// which previously had none: one hang wedged the gate forever with
+    /// the caller never returning. On timeout the caller unblocks with
+    /// `.timedOut`, but the abandoned operation is registered as a
+    /// pending cleanup so no later inference (or manager recreate) can
+    /// overlap it inside CoreML until it actually terminates.
+    private func withInferenceWatchdog<T: Sendable>(
+        timeoutSeconds: Double,
+        _ operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        let operationTask = Task { try await operation() }
+        let result: Result<T, Error> = await withTaskGroup(of: Result<T, Error>?.self) { group in
+            group.addTask {
+                do {
+                    return .success(try await operationTask.value)
+                } catch {
+                    return .failure(error)
+                }
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(max(1, timeoutSeconds) * 1_000_000_000))
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first ?? .failure(EngineError.timedOut(
+                "Generation stopped responding. Wait a moment and try again, or restart Pocket Reader."
+            ))
+        }
+        if Task.isCancelled {
+            operationTask.cancel()
+            let cleanupID = UUID()
+            pendingStreamCleanups[cleanupID] = Task { @MainActor [weak self] in
+                _ = try? await operationTask.value
+                self?.pendingStreamCleanups.removeValue(forKey: cleanupID)
+            }
+            throw CancellationError()
+        }
+        switch result {
+        case .success(let value):
+            return value
+        case .failure(let error):
+            if let engineError = error as? EngineError, case .timedOut = engineError {
+                operationTask.cancel()
+                let cleanupID = UUID()
+                pendingStreamCleanups[cleanupID] = Task { @MainActor [weak self] in
+                    _ = try? await operationTask.value
+                    self?.pendingStreamCleanups.removeValue(forKey: cleanupID)
+                }
+                inferencePoisoned = true
+            }
+            throw error
         }
     }
 
@@ -775,7 +880,9 @@ final class TTSEngine {
                         durationSeconds: 10
                     )
                 }.value
-                let fresh = try await manager.cloneVoice(from: tempURL)
+                let fresh = try await withInferenceWatchdog(timeoutSeconds: 120) {
+                    try await manager.cloneVoice(from: tempURL)
+                }
                 guard Self.isValidClonedVoiceData(fresh) else {
                     throw EngineError.cloneFailed("Voice encoding produced invalid audio data. Try recording or uploading a clearer 5–10 second sample.")
                 }
@@ -879,13 +986,19 @@ final class TTSEngine {
             }
         }
 
+        let estimatedAudio = max(1.0, Double(trimmed.count) / Self.estimatedCharsPerSecond())
+        let timeout = GenerationThermalPolicy.watchdogTimeoutSeconds(estimatedAudioSeconds: estimatedAudio)
         switch voice.kind {
         case .preset:
             let presetID = voice.presetID ?? PresetVoices.defaultVoice.presetID ?? "alba"
-            return try await manager.synthesize(text: trimmed, voice: presetID, temperature: temperature)
+            return try await withInferenceWatchdog(timeoutSeconds: timeout) {
+                try await manager.synthesize(text: trimmed, voice: presetID, temperature: temperature)
+            }
         case .cloned:
             let voiceData = try await resolveClonedVoiceData(for: voice, using: manager)
-            return try await manager.synthesize(text: trimmed, voiceData: voiceData, temperature: temperature)
+            return try await withInferenceWatchdog(timeoutSeconds: timeout) {
+                try await manager.synthesize(text: trimmed, voiceData: voiceData, temperature: temperature)
+            }
         }
     }
 
@@ -901,7 +1014,7 @@ final class TTSEngine {
         onDetailedProgress: ((GenerationProgress) -> Void)? = nil,
         normalizeText: Bool = true,
         onStreamStart: (() -> Bool)? = nil,
-        onFrame: (([Float]) -> Void)? = nil,
+        onFrame: (([Float]) async -> Void)? = nil,
         onParagraphTimings: (([ParagraphTiming]) -> Void)? = nil,
         checkpointID: String? = nil,
         voiceProvider: (() -> VoiceProfile)? = nil,
@@ -909,7 +1022,37 @@ final class TTSEngine {
         isBackgroundJob: Bool = false,
         expressivenessOverride: Expressiveness? = nil
     ) async throws -> (url: URL, fromCache: Bool) {
-        try await withInferenceGate(isBackgroundJob: isBackgroundJob) {
+        // Cache hits must not queue behind the inference gate: a hit
+        // needs no CoreML work and should return even while a long
+        // background generation holds the gate.
+        let initialVoice = voiceProvider?() ?? voice
+        let trimmed = prepareSpokenText(text, normalize: normalizeText, voice: initialVoice)
+        if !trimmed.isEmpty, Self.isSpeakableParagraph(trimmed) {
+            let cacheURL = Self.synthesisCacheURL(
+                text: trimmed,
+                voice: initialVoice,
+                precision: precision,
+                expressiveness: expressivenessOverride ?? expressiveness,
+                normalized: normalizeText,
+                language: language
+            )
+            if Self.isValidCachedWAV(at: cacheURL) {
+                if let cachedTimings = Self.loadTimings(from: Self.timingsCacheURL(for: cacheURL)) {
+                    onParagraphTimings?(cachedTimings)
+                }
+                progress(1, 1)
+                onDetailedProgress?(GenerationProgress(
+                    fraction: 1, chunkDone: 1, chunkTotal: 1,
+                    generatedAudioSeconds: 0, estimatedTotalAudioSeconds: 0,
+                    elapsedSeconds: 0, etaSeconds: 0, speedRTFx: nil
+                ))
+                let resolvedCheckpointID = checkpointID
+                    ?? GenerationStorage.checkpointIdentity(clipID: nil, chapterIndex: nil, text: trimmed)
+                GenerationCheckpointStore().remove(identity: resolvedCheckpointID)
+                return (cacheURL, true)
+            }
+        }
+        return try await withInferenceGate(isBackgroundJob: isBackgroundJob) {
             try await self.synthesizeLongLocked(
                 text: text, voice: voice, progress: progress,
                 onDetailedProgress: onDetailedProgress, normalizeText: normalizeText,
@@ -928,7 +1071,7 @@ final class TTSEngine {
         onDetailedProgress: ((GenerationProgress) -> Void)? = nil,
         normalizeText: Bool = true,
         onStreamStart: (() -> Bool)? = nil,
-        onFrame: (([Float]) -> Void)? = nil,
+        onFrame: (([Float]) async -> Void)? = nil,
         onParagraphTimings: (([ParagraphTiming]) -> Void)? = nil,
         checkpointID: String? = nil,
         voiceProvider: (() -> VoiceProfile)? = nil,
@@ -956,7 +1099,7 @@ final class TTSEngine {
         let textHash = GenerationStorage.textHash(trimmed)
         let checkpointStore = GenerationCheckpointStore()
         if FileManager.default.fileExists(atPath: initialCacheURL.path) {
-            if Self.fileSize(at: initialCacheURL) > 44 {
+            if Self.isValidCachedWAV(at: initialCacheURL) {
                 if let cachedTimings = Self.loadTimings(from: Self.timingsCacheURL(for: initialCacheURL)) {
                     onParagraphTimings?(cachedTimings)
                 }
@@ -987,7 +1130,7 @@ final class TTSEngine {
             language: activeLanguage
         )
         if FileManager.default.fileExists(atPath: cacheURL.path) {
-            if Self.fileSize(at: cacheURL) > 44 {
+            if Self.isValidCachedWAV(at: cacheURL) {
                 if let cachedTimings = Self.loadTimings(from: Self.timingsCacheURL(for: cacheURL)) {
                     onParagraphTimings?(cachedTimings)
                 }
@@ -1087,7 +1230,7 @@ final class TTSEngine {
             }
         }
 
-        func appendSamples(_ samples: [Float]) throws {
+        func appendSamples(_ samples: [Float]) async throws {
             guard !samples.isEmpty else { return }
             for sample in samples where sample.isFinite {
                 let mag = abs(sample)
@@ -1098,7 +1241,7 @@ final class TTSEngine {
                 try rawHandle.write(contentsOf: Data(buffer: buffer))
             }
             if streamEnabled {
-                Self.emitFrames(samples, onFrame: onFrame)
+                await Self.emitFrames(samples, onFrame: onFrame)
             }
         }
 
@@ -1122,10 +1265,10 @@ final class TTSEngine {
                     throw EngineError.generationFailed("A saved generation chunk could not be read. Retry to rebuild from the last intact paragraph.")
                 }
                 if index > 0 {
-                    try appendSamples(silenceSamples)
+                    try await appendSamples(silenceSamples)
                 }
                 let start = sampleCount
-                try appendSamples(samples)
+                try await appendSamples(samples)
                 paragraphSampleBounds.append((index: index, startSample: start, endSample: sampleCount))
                 emitProgress(done: index + 1, force: true)
             }
@@ -1176,7 +1319,7 @@ final class TTSEngine {
                 paragraphClonedData = nil
             }
             if index > 0 {
-                try appendSamples(silenceSamples)
+                try await appendSamples(silenceSamples)
             }
             let start = sampleCount
             let estimatedParagraphAudio = max(1.0, Double(paragraphs[index].count) / baseCPS)
@@ -1240,7 +1383,7 @@ final class TTSEngine {
                 )
             }.value
             completedRecords[index] = record
-            try appendSamples(paragraphSamples)
+            try await appendSamples(paragraphSamples)
             paragraphSampleBounds.append((index: index, startSample: start, endSample: sampleCount))
             emitProgress(done: index + 1, force: true)
         }
@@ -1303,7 +1446,7 @@ final class TTSEngine {
                 let stagingURL = cacheURL.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).tmp")
                 do {
                     try FileManager.default.copyItem(at: outURL, to: stagingURL)
-                    if Self.fileSize(at: stagingURL) > 44 {
+                    if Self.isValidCachedWAV(at: stagingURL) {
                         if FileManager.default.fileExists(atPath: cacheURL.path) {
                             _ = try FileManager.default.replaceItemAt(cacheURL, withItemAt: stagingURL)
                         } else {
@@ -1458,13 +1601,16 @@ final class TTSEngine {
         }
     }
 
-    nonisolated private static func emitFrames(_ samples: [Float], onFrame: (([Float]) -> Void)?) {
+    nonisolated private static func emitFrames(
+        _ samples: [Float],
+        onFrame: (([Float]) async -> Void)?
+    ) async {
         guard let onFrame, !samples.isEmpty else { return }
         let frameSize = max(1, PocketTtsConstants.samplesPerFrame)
         var offset = 0
         while offset < samples.count {
             let end = min(samples.count, offset + frameSize)
-            onFrame(Array(samples[offset..<end]))
+            await onFrame(Array(samples[offset..<end]))
             offset = end
         }
     }
@@ -1621,7 +1767,9 @@ final class TTSEngine {
                 scheduleIdleUnload()
             }
         }
-        let voiceData = try await manager.cloneVoice(from: referenceURL)
+        let voiceData = try await withInferenceWatchdog(timeoutSeconds: 120) {
+            try await manager.cloneVoice(from: referenceURL)
+        }
         guard Self.isValidClonedVoiceData(voiceData) else {
             throw EngineError.cloneFailed("Voice encoding produced invalid audio data. Try recording or uploading a clearer 5–10 second sample.")
         }

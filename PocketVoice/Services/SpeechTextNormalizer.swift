@@ -94,12 +94,47 @@ enum SpeechTextNormalizer {
         return output.joined(separator: "\n\n")
     }
 
+    /// Hard cap per synthesis paragraph. Without it, a document with no
+    /// blank lines becomes one giant paragraph whose samples are held
+    /// entirely in RAM (and one watchdog window covers the whole book).
+    static let maxParagraphCharacters = 1_200
+
     /// Splits normalized text into non-empty paragraphs for session enqueuing.
     static func paragraphs(from normalized: String) -> [String] {
         normalized
             .components(separatedBy: "\n\n")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
+            .flatMap { splitOversizedParagraph($0) }
+    }
+
+    private static func splitOversizedParagraph(_ paragraph: String) -> [String] {
+        guard paragraph.count > maxParagraphCharacters else { return [paragraph] }
+        var chunks: [String] = []
+        var remaining = paragraph[...]
+        while remaining.count > maxParagraphCharacters {
+            let limitIndex = remaining.index(remaining.startIndex, offsetBy: maxParagraphCharacters)
+            let window = remaining[..<limitIndex]
+            // Prefer the last sentence boundary, then last whitespace.
+            let cut: String.Index
+            if let sentenceEnd = window.lastIndex(where: { ".!?".contains($0) }),
+               remaining.distance(from: remaining.startIndex, to: sentenceEnd) > maxParagraphCharacters / 3 {
+                cut = remaining.index(after: sentenceEnd)
+            } else if let space = window.lastIndex(where: { $0.isWhitespace }) {
+                cut = space
+            } else {
+                cut = limitIndex
+            }
+            let chunk = remaining[..<cut].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !chunk.isEmpty { chunks.append(chunk) }
+            remaining = remaining[cut...]
+            while let first = remaining.first, first.isWhitespace {
+                remaining = remaining.dropFirst()
+            }
+        }
+        let tail = remaining.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tail.isEmpty { chunks.append(tail) }
+        return chunks.isEmpty ? [paragraph] : chunks
     }
 
     private static func isStandalonePageNumber(_ line: String) -> Bool {

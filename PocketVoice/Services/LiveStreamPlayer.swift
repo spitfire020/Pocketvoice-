@@ -161,6 +161,24 @@ final class LiveStreamPlayer {
         }
     }
 
+    /// Maximum scheduled-but-unplayed buffers (~80 ms each ≈ 30 s).
+    /// Generation is faster than playback; without backpressure a long
+    /// document (especially while paused) buffered entirely in RAM.
+    static let maxInFlightBuffers = 375
+
+    /// Appends one frame, waiting for playback to drain when the
+    /// in-flight cap is reached. Wakes immediately on stop/cancel.
+    func enqueueAsync(samples: [Float]) async {
+        let token = sessionToken
+        while isActive, sessionToken == token,
+              inFlightBuffers >= Self.maxInFlightBuffers {
+            if Task.isCancelled { return }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        guard isActive, sessionToken == token, !Task.isCancelled else { return }
+        enqueue(samples: samples)
+    }
+
     /// Appends one frame of 24 kHz mono Float32 samples.
     func enqueue(samples: [Float]) {
         guard isActive,

@@ -1181,7 +1181,7 @@ struct SpeakView: View {
                     } : nil,
                     onFrame: wantsStream ? { (samples: [Float]) in
                         guard activeGenerationID == runID, didStartStream else { return }
-                        appState.liveStream.enqueue(samples: samples)
+                        await appState.liveStream.enqueueAsync(samples: samples)
                     } : nil,
                     onParagraphTimings: { timings in
                         measuredParagraphTimings = timings

@@ -992,6 +992,22 @@ struct VoicePickerGrid: View {
         return dir.appendingPathComponent("\(key).wav")
     }
 
+    /// Preview cache identity: clone sample version, language, precision
+    /// and expressiveness all change the rendered preview, so all of
+    /// them belong in the cache filename. The old key (voice id only)
+    /// replayed stale previews after a sample replace or language switch.
+    private func previewCacheKey(for voice: VoiceProfile) -> String {
+        let engine = appState.engine
+        let voicePart = voice.presetID
+            ?? "\(voice.id.uuidString)|\(voice.referenceFilename ?? "")|\(voice.voiceDataFilename ?? "")"
+        let fingerprint = GenerationStorage.textHash(
+            [voicePart, engine.language.rawValue, engine.precision.rawValue,
+             engine.expressiveness.rawValue, TTSEngine.cloneCacheVersion]
+                .joined(separator: "|")
+        )
+        return "voice-preview-\(fingerprint.prefix(24))"
+    }
+
     private func startPreview(_ voice: VoiceProfile, key: String) {
         previewTask?.cancel()
         previewTask = nil
@@ -1004,7 +1020,7 @@ struct VoicePickerGrid: View {
                 return
             }
         }
-        let cachedURL = previewCacheURL(for: key)
+        let cachedURL = previewCacheURL(for: previewCacheKey(for: voice))
         if FileManager.default.fileExists(atPath: cachedURL.path) {
             appState.player.play(url: cachedURL, key: key, title: "\(voice.name) preview", text: previewSentence)
             if appState.player.playingKey == key && appState.player.isPlaying {
