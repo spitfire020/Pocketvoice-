@@ -182,6 +182,24 @@ check("libraryPresentations<Content: View>(accent: Color," in library
       and "libraryPresentations(accent: accent," in library,
       "libraryPresentations takes accent as a parameter (body local)")
 
+# Group A regressions (CI 2026-12-31): M4B writer container/cleanup and
+# cached-WAV size. AVFileType.mp4 for the audio+chapter-text pair made
+# the writer fail and its cleanup throw the masking staging-removal
+# ENOENT; cancelWriting/removing staging unconditionally double-removes
+# after failure or publish. NSURL-cached fileSize accepted truncated
+# cached WAVs rewritten in place at the same URL.
+audio_processing = read("PocketVoice/Services/AudioProcessing.swift")
+check('appendingPathComponent("staging.m4a")' in audio_processing
+      and "fileType: .m4a" in audio_processing
+      and 'appendingPathComponent("staging.mp4")' not in audio_processing
+      and "fileType: .mp4" not in audio_processing,
+      "M4B staging writer stays .m4a (not .mp4 audio+text)")
+check("if writer.status == .writing { writer.cancelWriting() }" in audio_processing,
+      "M4B cleanup cancels only a live writer (no double-remove)")
+check("attributesOfItem(atPath: url.path)" in tts
+      and "url.resourceValues(forKeys: [.fileSizeKey])" not in tts,
+      "TTSEngine.fileSize stats afresh (no NSURL-cached fileSize)")
+
 if failures:
     print(f"\n{len(failures)} config check(s) FAILED")
     sys.exit(1)
