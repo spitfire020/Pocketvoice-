@@ -132,6 +132,30 @@ if capture_tests.returncode != 0:
     print(capture_tests.stdout)
     print(capture_tests.stderr)
 
+# Compile-drift classes from CI runs 312/313 (2026-12-31): tuple-label
+# mismatch, MainActor-isolated pure statics called from nonisolated
+# tests, and voiceKey read off LiveReaderSettings (which carries
+# VoiceProfiles; voiceKey lives on the resume snapshot type).
+live_reader = read("PocketVoice/Views/LiveReaderView.swift")
+check("return (sentence: saved.sentenceIndex, offset: saved.offsetSeconds)" in live_reader,
+      "LiveReaderView resume tuple labels match (sentence:offset:)")
+check("systemImage: $0.systemImage)" not in live_reader,
+      "PaperSegmentedPicker options wrap systemImage as String?")
+stores = read("PocketVoice/Services/Stores.swift")
+tts = read("PocketVoice/Services/TTSEngine.swift")
+for decl, src, name in [
+    ("nonisolated static func favouriteKey", stores, "VoiceStore.favouriteKey"),
+    ("nonisolated static func legacyFavouriteKey", stores, "VoiceStore.legacyFavouriteKey"),
+    ("nonisolated static func isSafeModelPackPath", tts, "TTSEngine.isSafeModelPackPath"),
+    ("nonisolated static func friendlyMessage", tts, "TTSEngine.friendlyMessage"),
+    ("nonisolated static func isNonRetryableDownloadError", tts, "TTSEngine.isNonRetryableDownloadError"),
+    ("nonisolated static func freeStorageBytes", tts, "TTSEngine.freeStorageBytes"),
+]:
+    check(decl in src, f"{name} is nonisolated (pure static, test-callable)")
+check("resolved.settings.voiceKey" not in all_tests
+      and "resolved.settings.secondVoiceKey" not in all_tests,
+      "tests read voice.presetID off LiveReaderSettings, not voiceKey")
+
 if failures:
     print(f"\n{len(failures)} config check(s) FAILED")
     sys.exit(1)

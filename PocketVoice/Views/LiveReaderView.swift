@@ -1333,7 +1333,7 @@ struct LiveReaderView: View {
         if autoplay, explicitSentence > saved.sentenceIndex {
             return (explicitSentence, 0)
         }
-        return saved
+        return (sentence: saved.sentenceIndex, offset: saved.offsetSeconds)
     }
 
     private func startReaderSession(
@@ -3406,7 +3406,7 @@ struct LiveReaderView: View {
                         PaperSheetSection(title: "Listening mode") {
                         PaperSegmentedPicker(
                             options: ListeningMode.allCases.map {
-                                (value: $0, title: $0.title, systemImage: $0.systemImage)
+                                (value: $0, title: $0.title, systemImage: String?.some($0.systemImage))
                             },
                             selection: Binding(
                                 get: { listeningMode },
