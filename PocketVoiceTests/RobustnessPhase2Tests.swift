@@ -282,9 +282,88 @@ final class RobustnessPhase2Tests: XCTestCase {
     func testCloneImportExtensionSanitization() {
         XCTAssertEqual(CloneWizardLogic.sanitizedImportExtension("MP3"), "mp3")
         XCTAssertEqual(CloneWizardLogic.sanitizedImportExtension("mov"), "mov")
-        XCTAssertEqual(CloneWizardLogic.sanitizedImportExtension("exe"), "mov")
-        XCTAssertEqual(CloneWizardLogic.sanitizedImportExtension(""), "mov")
-        XCTAssertEqual(CloneWizardLogic.sanitizedImportExtension("../../etc"), "mov")
+        // Unknown types are rejected, never relabelled ".mov".
+        XCTAssertNil(CloneWizardLogic.sanitizedImportExtension("exe"))
+        XCTAssertNil(CloneWizardLogic.sanitizedImportExtension(""))
+        XCTAssertNil(CloneWizardLogic.sanitizedImportExtension("../../etc"))
+        XCTAssertNil(CloneWizardLogic.sanitizedImportExtension("wav.exe"))
+    }
+
+    // MARK: - Matrix verify: clone precedence/invariants (2026-12-31)
+
+    func testCloneNameStripsBidiAndZeroWidthSpoofing() {
+        XCTAssertEqual(CloneWizardLogic.normalizedVoiceName("Al\u{202E}ex\u{200B}"), "Alex")
+        XCTAssertEqual(CloneWizardLogic.normalizedVoiceName("\u{FEFF}Alex"), "Alex")
+    }
+
+    func testCloneWindowMathRejectsNonFinite() {
+        XCTAssertEqual(CloneWizardLogic.effectiveWindowDuration(target: .nan, total: 30), 0)
+        XCTAssertEqual(CloneWizardLogic.effectiveWindowDuration(target: 10, total: .infinity), 10)
+        XCTAssertEqual(CloneWizardLogic.clampedTrimStart(.nan, total: 30, window: 10), 0)
+        XCTAssertEqual(CloneWizardLogic.clampedTrimStart(5, total: .nan, window: 10), 0)
+        XCTAssertEqual(CloneWizardLogic.clampedTrimStart(5, total: 30, window: .infinity), 0)
+    }
+
+    func testCloneQualityIdentityBindsFileFingerprintNotJustPath() {
+        let url = URL(fileURLWithPath: "/tmp/sample.wav")
+        let fp = CloneWizardLogic.SampleFingerprint(size: 100, modified: 42)
+        let identity = CloneWizardLogic.WindowIdentity(
+            samplePath: url.path, start: 0, length: 10, fingerprint: fp)
+        XCTAssertTrue(identity.matches(sampleURL: url, start: 0, length: 10, fingerprint: fp))
+        // Same path, replaced bytes: stale report must not pass.
+        XCTAssertFalse(identity.matches(
+            sampleURL: url, start: 0, length: 10,
+            fingerprint: CloneWizardLogic.SampleFingerprint(size: 101, modified: 42)))
+        XCTAssertFalse(identity.matches(sampleURL: url, start: 0, length: 10, fingerprint: nil))
+    }
+
+    func testClonePendingUploadDefersInsteadOfDroppingOrDiscarding() {
+        XCTAssertEqual(
+            CloneWizardLogic.pendingUploadDecision(hasSample: false, isRecording: false, isBusy: false),
+            .openImporter)
+        XCTAssertEqual(
+            CloneWizardLogic.pendingUploadDecision(hasSample: true, isRecording: false, isBusy: false),
+            .confirmDiscard)
+        XCTAssertEqual(
+            CloneWizardLogic.pendingUploadDecision(hasSample: true, isRecording: true, isBusy: false),
+            .deferBusy)
+        XCTAssertEqual(
+            CloneWizardLogic.pendingUploadDecision(hasSample: false, isRecording: false, isBusy: true),
+            .deferBusy)
+    }
+
+    func testCloneCopyCappedRefusesExistingDestinationAndSameFile() throws {
+        let dir = try makeTempDir(prefix: "CloneCopyGuard")
+        let source = dir.appendingPathComponent("source.bin")
+        let existing = dir.appendingPathComponent("existing.bin")
+        try Data(repeating: 0x41, count: 64).write(to: source)
+        try Data(repeating: 0x42, count: 32).write(to: existing)
+        XCTAssertThrowsError(
+            try CloneWizardLogic.copyCapped(from: source, to: existing, maxBytes: 4_096))
+        // Existing destination is untouched, not truncated-then-deleted.
+        XCTAssertEqual(try Data(contentsOf: existing).count, 32)
+        XCTAssertThrowsError(
+            try CloneWizardLogic.copyCapped(from: source, to: source, maxBytes: 4_096))
+        XCTAssertEqual(try Data(contentsOf: source).count, 64)
+    }
+
+    func testCloneCopyCappedHonoursCancellationAndRemovesPartial() throws {
+        let dir = try makeTempDir(prefix: "CloneCopyCancel")
+        let source = dir.appendingPathComponent("source.bin")
+        let destination = dir.appendingPathComponent("dest.bin")
+        try Data(repeating: 0x41, count: 2_048).write(to: source)
+        let flag = CloneWizardLogic.CancellationFlag()
+        flag.cancel()
+        XCTAssertThrowsError(
+            try CloneWizardLogic.copyCapped(
+                from: source, to: destination, maxBytes: 4_096,
+                isCancelled: { flag.isCancelled })
+        ) { error in
+            guard case CloneWizardLogic.CopyError.cancelled = error else {
+                return XCTFail("expected cancelled, got \(error)")
+            }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
     }
 
     func testCloneCopyCappedEnforcesLimitDuringCopy() throws {

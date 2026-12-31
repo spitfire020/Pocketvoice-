@@ -152,3 +152,49 @@ are failing on its head.
 - No compile/device verification locally (no Mac): CI unit-tests on
   head + physical iPhone clone record/upload/preview/save, tab-leave
   cleanup, and replace-sample flows are VERIFY before merge.
+
+
+---
+
+## Matrix verify addendum — PR #109 clone (2026-12-31)
+
+Head before verify `a10aae8`. Precedence applied: delete/discard > lifecycle >
+explicit pause/audio ownership > storage rollback > settings/quality identity >
+play intent > confirmation-gated import (last, never discarding a sample).
+
+### Fixes in this verify pass
+- Discard/reset now cancels in-flight import (generation + detached-copy
+  cancellation flag): import-after-discard can no longer resurrect a sample.
+- Pending/deep-link upload defers while recording/cloning/extracting instead
+  of being silently dropped; retries when the blocker clears; discard
+  confirmation keeps the request until the user decides.
+- Quality identity binds file fingerprint (size+mtime), not path alone;
+  auto-pick/pick-clearest reports only bless their exact start — clamped
+  windows re-analyse; pick cancelling analysis reschedules it.
+- Analysis generation token (same-path sample replacement); replace/reset
+  stop created-voice preview; created preview does not play a deleted voice.
+- Save: rename compensated (renamed back) if replace-sample rolls back;
+  cached-voice-data copy failure surfaced honestly, voice still saved.
+- Import: unknown extension rejected (never relabelled .mov), busy import
+  surfaces an error, copy refuses existing destination/same-file (no
+  truncate-then-delete), honours cancellation and removes partials.
+- Name strips bidi/zero-width spoofing scalars; window math NaN/inf-safe;
+  preview stops do not persist a playback position.
+
+### Missed clone actions/states added
+| Row | Action/state | Verdict |
+|---|---|---|
+| CX1 | Header/back, source-mode record/upload switch | OK; tab-leave destruction + disappearance cleanup (V16) |
+| CX2 | Waveform scrub + VoiceOver adjustable, 5/8/10s chips, Jump to cleaner stretch | FIXED identity/re-analyse above |
+| CX3 | Consent toggle, default-narrator toggle, name field/keyboard | OK; consent resets on new sample; duplicate-name policy EXC (V19) |
+| CX4 | Success Done/Open Voices/test preview, replace/discard confirmations | FIXED deleted-voice preview guard |
+| CX5 | Recording auto-stop, mic route/level, permission failure | EXC-106/device; auto-stop during clone/import deletes take silently — device/product check owed |
+| CX6 | States: background/inactive mid-record/clone, interruption, low storage, model not ready, double-tap save/import, rapid tab switch | Partial: generation/cancel guards; lifecycle/device EXC-106 |
+| CX7 | File picker cancel, unsupported type, oversized/lying-size source, security-scoped access end | FIXED rejection/cap/cancel above |
+
+### Tests added
+RobustnessPhase2Tests: bidi/zero-width name, non-finite window math,
+fingerprint identity, pending-upload decision, copy destination/same-file
+guards, copy cancellation. Extension test updated to rejection semantics.
+Not compiled locally (no Mac); CI + physical iPhone clone flows are the gate.
+No merge.
