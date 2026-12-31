@@ -153,6 +153,27 @@ jobs:
           xcrun simctl boot "${{ steps.sim.outputs.id }}" || true
           xcrun simctl bootstatus "${{ steps.sim.outputs.id }}" -b
           xcrun simctl status_bar "${{ steps.sim.outputs.id }}" override --time "9:41" --batteryState charged --batteryLevel 100
+      - name: Assert FluidAudio pin matches Package.resolved
+        run: |
+          python3 - <<'PY'
+          import json, re
+          resolved = json.load(open(
+              "PocketVoice.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"))
+          pins = {p["identity"]: p["state"].get("version") for p in resolved["pins"]}
+          pbx = open("PocketVoice.xcodeproj/project.pbxproj").read()
+          m = re.search(r"kind = exactVersion;\s*version = ([0-9.]+);", pbx)
+          assert m, "project.pbxproj must pin FluidAudio with exactVersion"
+          assert pins.get("fluidaudio") == m.group(1), (
+              f"Package.resolved fluidaudio={pins.get('fluidaudio')} != pbxproj {m.group(1)}")
+          print(f"FluidAudio pin OK: {m.group(1)}")
+          PY
+      - name: Resolve Swift packages (committed Package.resolved)
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project PocketVoice.xcodeproj \
+            -scheme PocketVoice \
+            -derivedDataPath build-screenshots \
+            -clonedSourcePackagesDirPath build-screenshots/SourcePackages
       - name: Build for simulator
         run: |
           xcodebuild \
@@ -162,6 +183,7 @@ jobs:
             -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.id }}" \
             -derivedDataPath build-screenshots \
             -clonedSourcePackagesDirPath build-screenshots/SourcePackages \
+            -disableAutomaticPackageResolution \
             ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
             build
       - name: Install app
@@ -270,6 +292,27 @@ jobs:
           key: spm-${{ runner.os }}-${{ hashFiles('PocketVoice.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'PocketVoice.xcodeproj/project.pbxproj') }}
           restore-keys: |
             spm-${{ runner.os }}-
+      - name: Assert FluidAudio pin matches Package.resolved
+        run: |
+          python3 - <<'PY'
+          import json, re
+          resolved = json.load(open(
+              "PocketVoice.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"))
+          pins = {p["identity"]: p["state"].get("version") for p in resolved["pins"]}
+          pbx = open("PocketVoice.xcodeproj/project.pbxproj").read()
+          m = re.search(r"kind = exactVersion;\s*version = ([0-9.]+);", pbx)
+          assert m, "project.pbxproj must pin FluidAudio with exactVersion"
+          assert pins.get("fluidaudio") == m.group(1), (
+              f"Package.resolved fluidaudio={pins.get('fluidaudio')} != pbxproj {m.group(1)}")
+          print(f"FluidAudio pin OK: {m.group(1)}")
+          PY
+      - name: Resolve Swift packages (committed Package.resolved)
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project PocketVoice.xcodeproj \
+            -scheme PocketVoice \
+            -derivedDataPath build \
+            -clonedSourcePackagesDirPath build/SourcePackages
       - name: Build (unsigned, for real iPhones)
         run: |
           xcodebuild \
@@ -279,6 +322,7 @@ jobs:
             -destination 'generic/platform=iOS' \
             -derivedDataPath build \
             -clonedSourcePackagesDirPath build/SourcePackages \
+            -disableAutomaticPackageResolution \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
