@@ -440,14 +440,44 @@ enum AudioProcessing {
         // M4B chapters are a QuickTime TEXT track referenced via
         // chapterList, not timed metadata (mebx). Timed-metadata input
         // made the writer fail/delete staging on CI simulator.
-        var chapterFormatDesc: CMFormatDescription?
-        let fmtStatus = CMFormatDescriptionCreate(
-            allocator: kCFAllocatorDefault,
-            mediaType: kCMMediaType_Text,
-            mediaSubType: kCMTextFormatType_QTText,
-            extensions: nil,
-            formatDescriptionOut: &chapterFormatDesc
-        )
+        // The format description must carry a real QuickTime text
+        // sample description. A bare CMFormatDescriptionCreate
+        // (mediaType/subType, no extensions) has no text sample
+        // description for the writer to bridge into the container:
+        // CI 2026-12-31 logged "TextDescBridge signalled err=-12712"
+        // and the writer failed (status 3, code 19) on every M4B
+        // export. Build the 60-byte big-endian 'text' sample
+        // description (QTFF Text Sample Description) and create the
+        // description from it, the documented route for chapter
+        // text tracks.
+        let textSampleDescription: [UInt8] = [
+            0x00, 0x00, 0x00, 0x3C, // size: 60 bytes
+            0x74, 0x65, 0x78, 0x74, // type: 'text'
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // reserved
+            0x00, 0x01, // data reference index
+            0x00, 0x00, 0x00, 0x01, // display flags
+            0x00, 0x00, 0x00, 0x01, // text justification
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // background colour
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // default text box
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // reserved
+            0x00, 0x00, // font number
+            0x00, 0x00, // font face
+            0x00, // reserved
+            0x00, 0x00, // reserved
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // foreground colour
+            0x00, // null-terminated font name
+        ]
+        var chapterFormatDesc: CMTextFormatDescription?
+        let fmtStatus = textSampleDescription.withUnsafeBufferPointer { buffer in
+            CMTextFormatDescriptionCreateFromBigEndianTextDescriptionData(
+                allocator: kCFAllocatorDefault,
+                bigEndianTextDescriptionData: buffer.baseAddress!,
+                size: buffer.count,
+                flavor: nil,
+                mediaType: kCMMediaType_Text,
+                formatDescriptionOut: &chapterFormatDesc
+            )
+        }
         guard fmtStatus == noErr, let formatDesc = chapterFormatDesc else {
             throw NSError(domain: "PocketVoice", code: 20, userInfo: [NSLocalizedDescriptionKey: "Could not describe chapter text track."])
         }
