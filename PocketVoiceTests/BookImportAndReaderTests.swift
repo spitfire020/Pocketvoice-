@@ -596,10 +596,17 @@ final class BookImportAndReaderTests: XCTestCase {
         player.resumeGenerationIfNeeded()
         XCTAssertFalse(player.isGenerationPausedForBackgroundForTesting)
 
+        // Lifecycle safety outranks play intent: backgrounding pauses
+        // synthesis even while buffering (no GPU in background), but
+        // buffering intent is preserved, never converted to paused.
         player.simulateBufferingForTesting()
         player.pauseGenerationIfNotPlaying()
-        XCTAssertFalse(player.isGenerationPausedForBackgroundForTesting,
-                       "buffering keeps background generation feeding playback")
+        XCTAssertTrue(player.isGenerationPausedForBackgroundForTesting,
+                      "background pauses generation even while buffering")
+        XCTAssertEqual(player.playbackState, .buffering)
+        XCTAssertTrue(player.isPlaybackRequested)
+        player.resumeGenerationIfNeeded()
+        XCTAssertFalse(player.isGenerationPausedForBackgroundForTesting)
     }
 
     /// Voice change while the current sentence is mid-generation
@@ -619,6 +626,243 @@ final class BookImportAndReaderTests: XCTestCase {
         XCTAssertEqual(player.appliesFromIndex, 1)
         XCTAssertTrue(player.isPlaybackRequested, "buffering intent preserved")
         XCTAssertEqual(player.playbackState, .buffering)
+    }
+
+    // MARK: - Matrix invariants I1-I3/I11 + precedence (2026-12-31 verify)
+
+    /// I1: exactly one audio owner; release/clear/deactivate by a
+    /// non-owner is a no-op; interruption resume belongs only to
+    /// the interrupted owner.
+    @MainActor
+    func testInvariantI1AudioOwnershipSingleOwner() {
+        let ownership = AudioOwnership()
+        var cleared = 0
+        var deactivated = 0
+        ownership.clearNowPlayingHandler = { cleared += 1 }
+        ownership.deactivateSessionHandler = { deactivated += 1 }
+
+        ownership.claim(.none)
+        XCTAssertEqual(ownership.activeOwner, .none)
+        ownership.claim(.liveReader)
+        XCTAssertEqual(ownership.activeOwner, .liveReader)
+        // Non-owner release/clear/deactivate: no-ops, no side effects.
+        XCTAssertFalse(ownership.release(.audioPlayer))
+        XCTAssertFalse(ownership.clearNowPlayingIfOwner(.liveStream))
+        XCTAssertFalse(ownership.deactivateSessionIfOwner(.recorder))
+        XCTAssertEqual(ownership.activeOwner, .liveReader)
+        XCTAssertEqual(cleared, 0)
+        XCTAssertEqual(deactivated, 0)
+        // Interruption resume only for the interrupted owner.
+        ownership.beginInterruption(for: .audioPlayer, wasPlaying: true)
+        XCTAssertEqual(ownership.interruptedOwner, .none)
+        ownership.beginInterruption(for: .liveReader, wasPlaying: true)
+        XCTAssertFalse(ownership.consumeResumePermission(for: .audioPlayer, shouldResume: true))
+        XCTAssertTrue(ownership.consumeResumePermission(for: .liveReader, shouldResume: true))
+        XCTAssertFalse(ownership.consumeResumePermission(for: .liveReader, shouldResume: true),
+                       "resume permission is consumed once")
+        // A new claim replaces the single owner; old owner cannot release it.
+        ownership.claim(.audioPlayer)
+        XCTAssertFalse(ownership.release(.liveReader))
+        XCTAssertEqual(ownership.activeOwner, .audioPlayer)
+        XCTAssertTrue(ownership.release(.audioPlayer))
+        XCTAssertEqual(ownership.activeOwner, .none)
+        XCTAssertEqual(cleared, 1)
+        XCTAssertEqual(deactivated, 1)
+    }
+
+    /// I1/AxE: buffering claims ownership when free (so Now Playing
+    /// and interruption-resume are the reader's before audio is
+    /// audible) but never steals it from a playing clip/preview;
+    /// stop releases it.
+    @MainActor
+    func testInvariantI1BufferingClaimsOwnershipOnlyWhenFree() {
+        AudioOwnership.shared.resetForTesting()
+        defer { AudioOwnership.shared.resetForTesting() }
+        let player = LiveReaderPlayer()
+        player.configureLiveSessionForTesting(
+            text: "First sentence. Second sentence.",
+            settings: area3Settings(), currentIndex: 0, readyIndices: [])
+        player.resume()
+        XCTAssertEqual(player.playbackState, .buffering)
+        XCTAssertEqual(AudioOwnership.shared.activeOwner, .liveReader)
+        player.stop()
+        XCTAssertEqual(AudioOwnership.shared.activeOwner, .none)
+
+        AudioOwnership.shared.claim(.audioPlayer)
+        let other = LiveReaderPlayer()
+        other.configureLiveSessionForTesting(
+            text: "First sentence. Second sentence.",
+            settings: area3Settings(), currentIndex: 0, readyIndices: [])
+        other.resume()
+        XCTAssertEqual(other.playbackState, .buffering)
+        XCTAssertEqual(AudioOwnership.shared.activeOwner, .audioPlayer,
+                       "buffering must not steal ownership from a playing clip")
+        other.stop()
+        XCTAssertEqual(AudioOwnership.shared.activeOwner, .audioPlayer,
+                       "stopping a non-owner reader must not clear clip ownership")
+    }
+
+    /// I2: buffering implies play intent and not finished; paused
+    /// implies no intent; explicit generation cancel while
+    /// buffering is an honest pause, not eternal buffering.
+    @MainActor
+    func testInvariantI2BufferingPausedFinished() {
+        let player = LiveReaderPlayer()
+        player.configureLiveSessionForTesting(
+            text: "First sentence. Second sentence. Third sentence.",
+            settings: area3Settings(), currentIndex: 1, readyIndices: [0, 1])
+        player.simulateBufferingForTesting()
+        XCTAssertTrue(player.isBuffering && player.isPlaybackRequested && !player.isFinished)
+        player.cancelGeneration()
+        XCTAssertEqual(player.playbackState, .paused)
+        XCTAssertFalse(player.isBuffering)
+        XCTAssertFalse(player.isPlaybackRequested)
+        XCTAssertFalse(player.isGenerationRequested)
+
+        player.loadSentencesForTesting(["One.", "Two."])
+        player.advanceAfterSentence(0)
+        player.advanceAfterSentence(1)
+        XCTAssertEqual(player.playbackState, .finished)
+        XCTAssertFalse(player.isBuffering)
+        XCTAssertFalse(player.isPlaybackRequested)
+        player.seekPreservingPlayState(toSentence: 0)
+        XCTAssertFalse(player.isFinished, "seek clears finished")
+        XCTAssertEqual(player.playbackState, .paused)
+    }
+
+    /// I3: a mid-generated current sentence is unplayed even while
+    /// paused (paused prebuffering) — voice and pronunciation
+    /// changes discard it and regenerate ahead without autoplay.
+    @MainActor
+    func testInvariantI3PausedMidGeneratedCurrentRegenerates() {
+        let player = LiveReaderPlayer()
+        player.configureLiveSessionForTesting(
+            text: "First sentence. Second sentence. Third sentence.",
+            settings: area3Settings(), currentIndex: 1, readyIndices: [0, 2])
+        player.simulateGeneratingForTesting(index: 1)
+        player.pause()
+        XCTAssertEqual(player.playbackState, .paused)
+        var updated = area3Settings()
+        updated.voice = PresetVoices.all[2]
+        player.applySettings(updated)
+        XCTAssertEqual(player.states[1], .pending, "paused mid-generated current discarded")
+        XCTAssertEqual(player.states[2], .pending)
+        XCTAssertEqual(player.appliesFromIndex, 1)
+        XCTAssertEqual(player.playbackState, .paused, "regenerate ahead, no autoplay")
+        XCTAssertFalse(player.isBuffering)
+        XCTAssertTrue(player.isGenerationRequested)
+
+        let pron = LiveReaderPlayer()
+        pron.configureLiveSessionForTesting(
+            text: "First sentence. The zebra sleeps. Third sentence.",
+            settings: area3Settings(), currentIndex: 1, readyIndices: [0, 2])
+        pron.simulateGeneratingForTesting(index: 1)
+        pron.pause()
+        let invalidated = pron.invalidateUnplayedSentences(containingWords: ["zebra"])
+        XCTAssertEqual(invalidated, [1])
+        XCTAssertEqual(pron.states[1], .pending)
+        XCTAssertEqual(pron.playbackState, .paused)
+    }
+
+    /// I3 finished row: voice change on a finished session
+    /// invalidates every sentence, because restart replays all.
+    @MainActor
+    func testInvariantI3FinishedVoiceChangeInvalidatesAll() {
+        let player = LiveReaderPlayer()
+        player.configureLiveSessionForTesting(
+            text: "First sentence. Second sentence. Third sentence.",
+            settings: area3Settings(), currentIndex: 2)
+        player.advanceAfterSentence(2)
+        XCTAssertTrue(player.isFinished)
+        var updated = area3Settings()
+        updated.voice = PresetVoices.all[2]
+        player.applySettings(updated)
+        XCTAssertEqual(player.states[0], .pending)
+        XCTAssertEqual(player.states[1], .pending)
+        XCTAssertEqual(player.states[2], .pending)
+        XCTAssertFalse(player.isPlaybackRequested)
+    }
+
+    /// I11: cancel/seek/settings-discard each invalidate the
+    /// generation identity a stale result would be applied under.
+    @MainActor
+    func testInvariantI11GenerationIdentityInvalidation() {
+        let player = LiveReaderPlayer()
+        player.configureLiveSessionForTesting(
+            text: "First sentence. Second sentence. Third sentence.",
+            settings: area3Settings(), currentIndex: 1, readyIndices: [0, 2])
+        var session = player.currentSessionTokenForTesting
+        var generation = player.currentGenerationIDForTesting
+        XCTAssertTrue(player.isCurrentGeneration(sessionToken: session, generationID: generation))
+        player.cancelGeneration()
+        XCTAssertFalse(player.isCurrentGeneration(sessionToken: session, generationID: generation),
+                       "cancel invalidates in-flight generation")
+
+        session = player.currentSessionTokenForTesting
+        generation = player.currentGenerationIDForTesting
+        player.seekPreservingPlayState(toSentence: 2)
+        XCTAssertFalse(player.isCurrentGeneration(sessionToken: session, generationID: generation),
+                       "seek invalidates previous session generation")
+
+        player.simulateGeneratingForTesting(index: 2)
+        session = player.currentSessionTokenForTesting
+        generation = player.currentGenerationIDForTesting
+        var updated = area3Settings()
+        updated.voice = PresetVoices.all[2]
+        player.applySettings(updated)
+        XCTAssertFalse(player.isCurrentGeneration(sessionToken: session, generationID: generation),
+                       "settings discard invalidates stale generation")
+    }
+
+    /// Precedence: remote chapter jumps preserve play state
+    /// (paused stays paused, buffering keeps playing).
+    @MainActor
+    func testRemoteChapterJumpPreservesPlayState() {
+        let player = LiveReaderPlayer()
+        player.configureLiveSessionForTesting(
+            text: "First sentence. Second sentence.",
+            settings: area3Settings(), currentIndex: 0,
+            chapterContext: .init(clipID: UUID(), chapterIndex: 0, chapterCount: 3))
+        var autoplayValues: [Bool] = []
+        player.onRemoteNextChapter = { autoplayValues.append($0) }
+        player.onRemotePreviousChapter = { autoplayValues.append($0) }
+        XCTAssertTrue(player.handleRemoteCommand(.nextTrack))
+        player.simulateBufferingForTesting()
+        XCTAssertTrue(player.handleRemoteCommand(.previousTrack))
+        XCTAssertEqual(autoplayValues, [false, true])
+    }
+
+    /// Missed failed-state row: tap/seek-to-play on a failed
+    /// sentence is an explicit retry, not a silent pause.
+    @MainActor
+    func testSeekAutoplayToFailedSentenceRetries() {
+        let player = LiveReaderPlayer()
+        player.configureLiveSessionForTesting(
+            text: "First sentence. Second sentence. Third sentence.",
+            settings: area3Settings(), currentIndex: 0, readyIndices: [0, 2])
+        player.simulateFailedForTesting(index: 1)
+        player.seek(toSentence: 1)
+        XCTAssertEqual(player.states[1], .pending)
+        XCTAssertTrue(player.isPlaybackRequested)
+        XCTAssertEqual(player.playbackState, .buffering)
+    }
+
+    /// Async autoplay capture: explicit transport bumps the intent
+    /// version; natural sentence advance does not.
+    @MainActor
+    func testPlayIntentVersionExplicitTransportOnly() {
+        let player = LiveReaderPlayer()
+        player.loadSentencesForTesting(["One.", "Two.", "Three."])
+        let initial = player.playIntentVersion
+        player.advanceAfterSentence(0)
+        XCTAssertEqual(player.playIntentVersion, initial)
+        player.simulateBufferingForTesting()
+        player.pause()
+        XCTAssertEqual(player.playIntentVersion, initial + 1)
+        player.resume()
+        XCTAssertEqual(player.playIntentVersion, initial + 2)
+        player.seekPreservingPlayState(toSentence: 2)
+        XCTAssertEqual(player.playIntentVersion, initial + 3)
     }
 
     /// Lock-screen remote actions preserve paused state; rate is

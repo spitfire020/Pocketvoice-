@@ -279,7 +279,11 @@ struct LiveReaderView: View {
             snapBackTask = nil
             searchTask?.cancel()
             searchTask = nil
-            stopQuickVoicePreview()
+            // Minimising/closing during a quick preview stops the
+            // preview and clears the resume flag: the reader stays
+            // paused, and a later preview cannot resurrect play
+            // intent the user has since superseded.
+            finishQuickVoicePreview(resumeReader: false)
         }
         .onChange(of: searchQuery) { _, _ in recomputeSearchMatches(debounced: true) }
         .onChange(of: skipBoilerplate) { _, _ in
@@ -1553,16 +1557,19 @@ struct LiveReaderView: View {
             }
             applyPendingListeningModeIfNeeded()
             let readerRef = reader
-            reader.onRemoteNextChapter = { [self] in
+            // Remote chapter jumps preserve play state (paused stays
+            // paused, buffering/playing keeps playing), like
+            // next/previous sentence.
+            reader.onRemoteNextChapter = { [self] autoplay in
                 let idx = readerRef.chapterContext?.chapterIndex ?? currentChapterIndex
                 if idx + 1 < bookChapters.count {
-                    loadAndStartBookChapter(idx + 1, autoplay: true)
+                    loadAndStartBookChapter(idx + 1, autoplay: autoplay)
                 }
             }
-            reader.onRemotePreviousChapter = { [self] in
+            reader.onRemotePreviousChapter = { [self] autoplay in
                 let idx = readerRef.chapterContext?.chapterIndex ?? currentChapterIndex
                 if idx > 0 {
-                    loadAndStartBookChapter(idx - 1, autoplay: true)
+                    loadAndStartBookChapter(idx - 1, autoplay: autoplay)
                 }
             }
             reader.nowPlayingArtwork = bookClip.flatMap { CoverArt.image(for: $0) }
@@ -1721,6 +1728,9 @@ struct LiveReaderView: View {
                 try? await Task.sleep(nanoseconds: UInt64(chapterGap * 1_000_000_000))
                 guard !Task.isCancelled else { return }
                 chapterGapTask = nil
+                // Explicit user action during the gap (resume/seek
+                // back into this chapter) wins over auto-advance.
+                guard !reader.isPlaybackRequested, !reader.isPlaying else { return }
                 loadAndStartBookChapter(nextIndex, resumeSentence: 0, autoplay: autoplay)
             }
         } else {
@@ -1757,6 +1767,7 @@ struct LiveReaderView: View {
             let pdfURL = appState.libraryStore.bookSourcePDFURL(for: bookClipID)
             if FileManager.default.fileExists(atPath: pdfURL.path) {
                 isRunningLazyOCR = true
+                let intentVersionAtStart = reader.playIntentVersion
                 lazyOCRTask = Task { @MainActor in
                     defer { isRunningLazyOCR = false }
                     do {
@@ -1776,7 +1787,12 @@ struct LiveReaderView: View {
                             chapterIndex: index,
                             chapterText: ocrText,
                             targetSentence: targetSentence,
-                            autoplay: autoplay,
+                            // Explicit pause during OCR wins over the
+                            // autoplay captured when the jump began;
+                            // a natural chapter finish (no intent
+                            // change) still auto-advances.
+                            autoplay: autoplay && (reader.isPlaybackRequested
+                                || reader.playIntentVersion == intentVersionAtStart),
                             onlyIfNewSession: onlyIfNewSession
                         )
                     } catch is CancellationError {
