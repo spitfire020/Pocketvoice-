@@ -2,6 +2,24 @@
      Per-risk-area checks: docs/REVIEW_CHECKLIST.md
      Rule zero: never merge red, never merge pending. -->
 
+## CI evidence (required — no CI link, no merge)
+
+<!-- Robustness Phase 1 gate: paste the GitHub Actions run link for the
+     CURRENT head commit. A PR without a CI link, with a link to an older
+     commit, or with red/pending required checks is not mergeable
+     (docs/QUALITY_SYSTEM.md section 3). If CI did not run, say why here
+     and under Exceptions — silently missing CI is the bug. -->
+
+CI run (current head): <!-- https://github.com/spitfire020/Pocketvoice-/actions/runs/... -->
+Head commit:
+- [ ] `unit-tests` green on head commit
+- [ ] `screenshots` green on head commit (14 seeded PNGs, light + dark),
+      artifact viewed — or "no visual change" stated under Mockup below
+- [ ] `build` green, or skipped because this is a PR (IPA builds on
+      push to main / dispatch only, after unit-tests + screenshots)
+- [ ] Codemagic: IPA claimed only from a green `ios-unsigned-ipa` run
+      (tests run first in that workflow) — link, or "no IPA claimed":
+
 ## What & why
 
 <!-- One surface only (reader/player, Speak/generation, Library/stores,

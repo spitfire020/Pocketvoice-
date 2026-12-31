@@ -471,3 +471,86 @@ private enum StoredZip {
         ]
     }
 }
+
+// MARK: - Screenshot seed (Robustness Phase 1 CI gating)
+
+final class ScreenshotSeedTests: XCTestCase {
+    private var tempRoot: URL!
+    private var defaults: UserDefaults!
+    private var suiteName: String!
+
+    override func setUpWithError() throws {
+        tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ScreenshotSeedTests-\(UUID().uuidString)", isDirectory: true)
+        suiteName = "ScreenshotSeedTests-\(UUID().uuidString)"
+        defaults = UserDefaults(suiteName: suiteName)
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(at: tempRoot)
+        defaults.removePersistentDomain(forName: suiteName)
+    }
+
+    func testSeedEnabledOnlyByExplicitFlag() {
+        XCTAssertFalse(ScreenshotSeed.isEnabled(arguments: ["PocketVoice"], environment: [:]))
+        XCTAssertTrue(ScreenshotSeed.isEnabled(
+            arguments: ["PocketVoice", ScreenshotSeed.launchArgument], environment: [:]))
+        XCTAssertTrue(ScreenshotSeed.isEnabled(
+            arguments: ["PocketVoice"], environment: [ScreenshotSeed.environmentKey: "1"]))
+        XCTAssertFalse(ScreenshotSeed.isEnabled(
+            arguments: ["PocketVoice"], environment: [ScreenshotSeed.environmentKey: "0"]))
+    }
+
+    func testDisabledSeedWritesNothing() {
+        XCTAssertFalse(ScreenshotSeed.applyIfRequested(
+            enabled: false, defaults: defaults, libraryRoot: tempRoot))
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: tempRoot.appendingPathComponent("clips.json").path))
+        XCTAssertFalse(defaults.bool(forKey: "hasSeenOnboarding"))
+    }
+
+    func testEnabledSeedBypassesOnboardingAndSeedsLibrary() throws {
+        defaults.set("stale", forKey: "lastReaderText")
+        XCTAssertTrue(ScreenshotSeed.applyIfRequested(
+            enabled: true, defaults: defaults, libraryRoot: tempRoot))
+
+        XCTAssertTrue(defaults.bool(forKey: "hasSeenOnboarding"))
+        XCTAssertNil(defaults.string(forKey: "lastReaderText"))
+        XCTAssertEqual(defaults.stringArray(forKey: "listeningDays")?.count, 5)
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let clips = try decoder.decode(
+            [LibraryClip].self,
+            from: Data(contentsOf: tempRoot.appendingPathComponent("clips.json")))
+        XCTAssertEqual(clips.count, 3)
+        XCTAssertTrue(clips.contains { $0.id == ScreenshotSeed.articleClipID && $0.text == ScreenshotSeed.readerText })
+        let book = try XCTUnwrap(clips.first { $0.id == ScreenshotSeed.bookClipID })
+        XCTAssertEqual(book.chapters?.count, 2)
+        for index in 0..<2 {
+            let chapterURL = AppDirectories.chapterTextURL(
+                clipID: ScreenshotSeed.bookClipID, index: index, under: tempRoot)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: chapterURL.path))
+        }
+        let collections = try decoder.decode(
+            [LibraryCollection].self,
+            from: Data(contentsOf: tempRoot.appendingPathComponent("collections.json")))
+        XCTAssertEqual(collections.map(\.id), [ScreenshotSeed.collectionID])
+    }
+
+    func testSeedNeverOverwritesNonEmptyLibrary() throws {
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let mine = [LibraryClip(
+            id: UUID(), text: "Mine", voiceName: "Alba",
+            filename: "mine.wav", createdAt: Date())]
+        let clipsURL = tempRoot.appendingPathComponent("clips.json")
+        try encoder.encode(mine).write(to: clipsURL)
+        let before = try Data(contentsOf: clipsURL)
+
+        XCTAssertTrue(ScreenshotSeed.applyIfRequested(
+            enabled: true, defaults: defaults, libraryRoot: tempRoot))
+        XCTAssertEqual(try Data(contentsOf: clipsURL), before)
+    }
+}

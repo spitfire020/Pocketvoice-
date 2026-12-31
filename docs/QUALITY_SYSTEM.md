@@ -3,8 +3,8 @@
 Why bugs kept shipping, and the gates that stop the same classes recurring.
 Companion files: [`REVIEW_CHECKLIST.md`](REVIEW_CHECKLIST.md) (per-risk-area
 checks), [`.github/pull_request_template.md`](../.github/pull_request_template.md)
-(evidence required on every PR), [`screenshots-job.yml`](screenshots-job.yml)
-(the exact CI screenshot job, ready to append — see §4 before appending).
+(evidence required on every PR), [`ci/build-ios.yml`](ci/build-ios.yml)
+(the exact workflow replacement — see §4 before applying).
 
 ## 1. Root-cause analysis
 
@@ -60,12 +60,18 @@ Rules:
 
 ## 3. Tests gate — red means stop
 
-Current state (verified against main `8ac7a75` on GitHub, 2026-12-26):
-`.github/workflows/build-ios.yml` has two jobs — `build` (unsigned IPA) and
-`unit-tests` (`PocketVoiceTests` on a simulator). The `screenshots` job
-exists only as the prepared draft in `docs/screenshots-job.yml`; it has not
-landed on main yet (§4). What was missing is that nothing *required* the
-checks that do exist. A check nobody must pass is decoration.
+Current state (verified against main `43b1982` on GitHub, 2026-12-31):
+`.github/workflows/build-ios.yml` is `workflow_dispatch`-only, so PRs get
+no checks at all; its `screenshots` job photographs stale tabs
+(today/capture/voice/insights/settings) with no seed and no assertions.
+Codemagic publishes an IPA on every main push with tests manual-only and
+no dependency. Phase 1 fixes are prepared in `docs/ci/build-ios.yml`
+(PR/push triggers, `build` needs `unit-tests` + `screenshots`, seeded
+light/dark screenshots with PNG-difference assertions, pinned actions)
+and in `codemagic.yaml` (IPA workflow runs the unit tests first). The
+workflow file itself must be applied via the GitHub web editor (§4);
+until then, and until branch protection below is set, nothing *requires*
+the checks. A check nobody must pass is decoration.
 
 Required, one-time, in GitHub → Settings → Branches → branch protection for
 `main` (or Settings → Rules → Rulesets):
@@ -96,20 +102,23 @@ Working rules that make the gate meaningful:
 
 Revyl minutes are not the bottleneck anymore: the repo is public, the
 `macos-26` runners are free, and the app already supports
-`pocketvoice://tab/<speak|library|add|stats|about|clone|voices>` deep links
-(`AppState.handleIncomingURL`), `hasSeenOnboarding` and `appearanceMode`
-seeding. The job in [`screenshots-job.yml`](screenshots-job.yml) builds Debug
-for the simulator, boots it, seeds onboarding/appearance, screenshots all
-7 tabs in light and dark (14 PNGs), asserts the count, and uploads them as the
-`pocketvoice-screenshots` artifact.
+`pocketvoice://screenshot/<home|library|voices|clone|stats|about|reader>`
+deep links (`AppState.handleIncomingURL`) and the
+`--pocketvoice-screenshot-seed` launch flag (`ScreenshotSeed`: onboarding
+bypass + seeded book/article/note/collection/stats, never overwriting a
+non-empty library). The job in [`ci/build-ios.yml`](ci/build-ios.yml)
+builds Debug for the simulator, boots it seeded, screenshots all 7
+screens in light and dark (14 PNGs), asserts every PNG is real, distinct
+within its mode and different between light/dark, and uploads them as
+the `pocketvoice-screenshots` artifact.
 
-> ⚠️ **Status.** Verified 2026-12-26: main's workflow does **not** contain
-> a `screenshots` job yet (a local snapshot had it appended but never
-> pushed). Append `docs/screenshots-job.yml` to
-> `.github/workflows/build-ios.yml` via the GitHub web editor, confirm a
-> green run + 14-PNG artifact on a real PR, then make it a required check
-> (§3). Check for an existing `screenshots:` key first so it is never
-> appended twice.
+> ⚠️ **Status.** Verified 2026-12-31 against main `43b1982`: main's
+> workflow is dispatch-only with a stale, unseeded, unasserted
+> screenshots job. Replace `.github/workflows/build-ios.yml` wholesale
+> with `docs/ci/build-ios.yml` via the GitHub web editor (never append —
+> a second `screenshots:` key breaks the workflow), confirm a green PR
+> run + 14-PNG artifact, then make `unit-tests` and `screenshots`
+> required checks (§3) and delete the docs copy.
 
 Workflow files cannot be pushed through the GitHub connector (403); workflow
 edits go through the GitHub web editor in the browser. That is a routing fact,
@@ -117,9 +126,9 @@ not a reason to skip the gate — batch workflow edits into one browser session.
 
 Honest limits of the screenshot job (state them, don't oversell):
 
-- Fresh simulator = empty Library/Stats states. Seeding demo data behind a
-  DEBUG launch argument is phase 2.
-- No reader/highlight shot yet (needs a seeded reader session) — phase 2.
+- Seeded Library/Stats/reader are demo data (`ScreenshotSeed`), not a
+  real user library; seeded clips have no audio (`isDownloaded == false`)
+  and the reader shot is paused, so no synthesis/highlight motion is proven.
 - Screenshots prove layout/skeleton/colour/contrast, not taps or audio.
   Manual/physical QA (tap flows, scrubbing, highlight sync, interruptions)
   still applies; scripted checks alone are not enough.

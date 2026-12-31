@@ -36,6 +36,227 @@ final class BGTaskCompletionGate: @unchecked Sendable {
     }
 }
 
+/// Deterministic demo data for CI screenshots (Robustness Phase 1).
+///
+/// Enabled only by an explicit launch argument / environment variable, so a
+/// normal launch is untouched:
+///   xcrun simctl launch <sim> com.vignesh.pocketvoice --pocketvoice-screenshot-seed
+///   SIMCTL_CHILD_POCKETVOICE_SCREENSHOT_SEED=1 xcrun simctl launch <sim> com.vignesh.pocketvoice
+///
+/// When enabled it bypasses onboarding, clears any last-document resume (the
+/// app must land on Home; the reader is opened explicitly via
+/// `pocketvoice://screenshot/reader`), seeds listening stats, and — only if
+/// the library is missing/empty — writes seeded clips/collection/chapter
+/// text. It never overwrites a non-empty library, so accidentally passing
+/// the flag on a real device cannot destroy user data. Seeded clips are
+/// `isDownloaded == false` with no audio file: screenshots prove layout and
+/// text, never audio. Dates are fixed offsets from a fixed epoch so the
+/// seeded library is byte-stable across runs.
+enum ScreenshotSeed {
+    static let launchArgument = "--pocketvoice-screenshot-seed"
+    static let environmentKey = "POCKETVOICE_SCREENSHOT_SEED"
+
+    static var isEnabled: Bool {
+        isEnabled(
+            arguments: ProcessInfo.processInfo.arguments,
+            environment: ProcessInfo.processInfo.environment
+        )
+    }
+
+    static func isEnabled(arguments: [String], environment: [String: String]) -> Bool {
+        arguments.contains(launchArgument) || environment[environmentKey] == "1"
+    }
+
+    // Deterministic IDs (5EED = seed) so deep links and tests are stable.
+    static let bookClipID = UUID(uuidString: "5EED0001-0000-4000-8000-000000000001")!
+    static let articleClipID = UUID(uuidString: "5EED0002-0000-4000-8000-000000000002")!
+    static let noteClipID = UUID(uuidString: "5EED0003-0000-4000-8000-000000000003")!
+    static let collectionID = UUID(uuidString: "5EED0004-0000-4000-8000-000000000004")!
+
+    static let readerTitle = "The Quiet Craft of Listening"
+    static let readerText = """
+    Listening is a craft. A good reader gives every sentence room to land, \
+    and a good listener lets the words arrive at their own pace.
+
+    Pocket Reader keeps your place on warm paper, highlights each sentence \
+    as it is spoken, and lets you tap any line to hear it again. Books, \
+    articles, and notes all live in one calm library.
+
+    When you are ready, close your eyes. The story will keep reading, and \
+    your place will be waiting when you come back.
+    """
+
+    private static let chapterOneText = """
+    Chapter One. The house at the end of the lane had stood empty for a \
+    hundred years, and everyone in the village had a story about why.
+
+    Mara had heard them all. She had also heard the one thing nobody else \
+    seemed to notice: on quiet nights, the house hummed, very softly, like \
+    a kettle just before it sings.
+    """
+
+    private static let chapterTwoText = """
+    Chapter Two. Inside, the rooms were smaller than Mara expected, and \
+    warmer. Every wall held a shelf, and every shelf held a book with its \
+    spine turned inward, titles hidden.
+
+    She reached for the nearest one. It opened by itself, to a page that \
+    began with her name.
+    """
+
+    /// Fixed epoch (2026-01-01T00:00:00Z) minus per-clip offsets: stable
+    /// ordering and ages in screenshots regardless of when CI runs.
+    private static let epoch = Date(timeIntervalSince1970: 1_767_225_600)
+
+    static var clips: [LibraryClip] {
+        [
+            LibraryClip(
+                id: bookClipID,
+                text: "",
+                voiceName: "Alba",
+                voicePresetID: "alba",
+                filename: "\(bookClipID.uuidString).wav",
+                createdAt: epoch.addingTimeInterval(-86_400),
+                title: "The House at the End of the Lane",
+                isFavourite: true,
+                isDownloaded: false,
+                chapters: [
+                    BookChapter(index: 0, title: "Chapter One",
+                                characterCount: chapterOneText.count, lastSentence: 2),
+                    BookChapter(index: 1, title: "Chapter Two",
+                                characterCount: chapterTwoText.count),
+                ],
+                bookSourceKind: .epub,
+                currentChapterIndex: 0,
+                author: "A. Example",
+                hasCustomVoice: true
+            ),
+            LibraryClip(
+                id: articleClipID,
+                text: readerText,
+                voiceName: "Alba",
+                voicePresetID: "alba",
+                filename: "\(articleClipID.uuidString).wav",
+                createdAt: epoch.addingTimeInterval(-3_600),
+                sourceURL: "https://example.com/quiet-craft-of-listening",
+                sourceTitle: readerTitle,
+                title: readerTitle,
+                isFavourite: true,
+                isDownloaded: false,
+                collectionID: collectionID,
+                author: "Pocket Reader Journal",
+                hasCustomVoice: true
+            ),
+            LibraryClip(
+                id: noteClipID,
+                text: "Ideas for the weekend: finish chapter two, record a short voice sample, and export the article for the train ride.",
+                voiceName: "Alba",
+                voicePresetID: "alba",
+                filename: "\(noteClipID.uuidString).wav",
+                createdAt: epoch.addingTimeInterval(-1_800),
+                title: "Weekend notes",
+                isDownloaded: false,
+                hasCustomVoice: true
+            ),
+        ]
+    }
+
+    static var collections: [LibraryCollection] {
+        [
+            LibraryCollection(
+                id: collectionID,
+                name: "Reading List",
+                icon: "bookmark.fill",
+                createdAt: epoch.addingTimeInterval(-172_800),
+                preferredVoicePresetID: "alba",
+                preferredVoiceName: "Alba"
+            ),
+        ]
+    }
+
+    /// Applies the seed if (and only if) it was requested. Must run before
+    /// `LibraryStore` loads, hence the hook in `AppState.libraryStore`'s
+    /// initializer. Returns true when the seed was applied.
+    @discardableResult
+    static func applyIfRequested(
+        enabled: Bool? = nil,
+        defaults: UserDefaults = .standard,
+        libraryRoot: URL = AppDirectories.library,
+        now: Date = Date()
+    ) -> Bool {
+        guard enabled ?? isEnabled else { return false }
+
+        // Onboarding bypass + land on Home (no last-document auto-resume).
+        // Keys mirror AppState's last-document keys in this file.
+        defaults.set(true, forKey: "hasSeenOnboarding")
+        for key in ["lastReaderClipID", "lastReaderChapter", "lastReaderText",
+                    "lastReaderTitle", "lastReaderSentence", "lastReaderVoiceKey",
+                    "lastReaderResumePending"] {
+            defaults.removeObject(forKey: key)
+        }
+
+        // Listening stats: a 5-day streak ending today (relative to `now`,
+        // so Stats never shows an empty/expired streak in screenshots).
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        var days: [String] = []
+        var seconds: [String: Double] = [:]
+        for offset in 0..<5 {
+            guard let day = Calendar.current.date(byAdding: .day, value: -offset, to: now) else { continue }
+            let key = formatter.string(from: day)
+            days.append(key)
+            seconds[key] = Double(1_800 - offset * 300)
+        }
+        defaults.set(days.sorted(), forKey: "listeningDays")
+        defaults.set(seconds, forKey: "listeningSecondsByDay")
+
+        seedLibraryIfEmpty(libraryRoot: libraryRoot)
+        return true
+    }
+
+    @MainActor
+    static func makeLibraryStore() -> LibraryStore {
+        applyIfRequested()
+        return LibraryStore()
+    }
+
+    private static func seedLibraryIfEmpty(libraryRoot: URL) {
+        let fm = FileManager.default
+        let clipsURL = libraryRoot.appendingPathComponent("clips.json")
+        if let data = try? Data(contentsOf: clipsURL), !data.isEmpty {
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            if let existing = try? decoder.decode([LibraryClip].self, from: data),
+               !existing.isEmpty {
+                return // Never overwrite a real library.
+            }
+        }
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys]
+        do {
+            try fm.createDirectory(at: libraryRoot, withIntermediateDirectories: true)
+            try encoder.encode(clips).write(to: clipsURL, options: .atomic)
+            let collectionsURL = libraryRoot.appendingPathComponent("collections.json")
+            if !fm.fileExists(atPath: collectionsURL.path) {
+                try encoder.encode(collections).write(to: collectionsURL, options: .atomic)
+            }
+            // Chapter text sidecars so the seeded book actually opens.
+            for (index, text) in [chapterOneText, chapterTwoText].enumerated() {
+                let url = AppDirectories.chapterTextURL(
+                    clipID: bookClipID, index: index, under: libraryRoot)
+                try fm.createDirectory(
+                    at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data(text.utf8).write(to: url, options: .atomic)
+            }
+        } catch {
+            // Screenshots then show the empty state and the PNG-difference
+            // assertions in CI fail loudly; never crash launch over seed data.
+            NSLog("ScreenshotSeed failed: %@", error.localizedDescription)
+        }
+    }
+}
+
 enum AppTab: Hashable {
     case home
     case library
@@ -56,7 +277,8 @@ final class AppState {
 
     let engine = TTSEngine()
     let voiceStore = VoiceStore()
-    let libraryStore = LibraryStore()
+    // Screenshot seed must write clips.json before LibraryStore loads it.
+    let libraryStore = ScreenshotSeed.makeLibraryStore()
     let player = AudioPlayer()
     let liveStream = LiveStreamPlayer()
     let pronunciationStore = PronunciationStore()
@@ -693,6 +915,29 @@ final class AppState {
     Tap any sentence to play from there. When you are ready, add something of your own from Home or Library.
     """
 
+    /// CI screenshot route: seeded article in the reader, paused in place
+    /// (resumePaused, so no synthesis/model download is needed to render).
+    func openScreenshotReader() {
+        let clip = libraryStore.clips.first { $0.id == ScreenshotSeed.articleClipID }
+        let second = PresetVoices.all.first { $0.presetID != selectedVoice.presetID }
+            ?? PresetVoices.defaultVoice
+        openLiveReader(
+            text: clip?.text ?? ScreenshotSeed.readerText,
+            title: clip?.displayTitle ?? ScreenshotSeed.readerTitle,
+            settings: LiveReaderSettings(
+                voice: selectedVoice,
+                secondVoice: second,
+                controls: VoiceControls(speed: 1.0, pitchSemitones: 0),
+                expressiveness: engine.expressiveness,
+                dialogue: false
+            ),
+            clipID: clip?.id,
+            resumeSentence: 0,
+            resumePaused: true,
+            onSave: { _ in }
+        )
+    }
+
     /// After first-run, land in the reader on a short sample, paused.
     func openOnboardingSample() {
         let second = PresetVoices.all.first { $0.presetID != selectedVoice.presetID }
@@ -1207,6 +1452,15 @@ final class AppState {
             case "about", "settings":
                 importCoordinator.dismissAllPresentations()
                 selectedTab = .about
+            case "reader":
+                // Screenshot-only: open the seeded article paused (no TTS /
+                // model load). Without the seed flag this is just Library.
+                importCoordinator.dismissAllPresentations()
+                if ScreenshotSeed.isEnabled {
+                    openScreenshotReader()
+                } else {
+                    selectedTab = .library
+                }
             default: break
             }
         } else if host == "continue" {
