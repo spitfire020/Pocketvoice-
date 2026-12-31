@@ -132,7 +132,7 @@ final class TTSEngine {
     /// LiveReader background refill). The mode is shared: one owner
     /// finishing must not swap the GPU manager back under the other
     /// owner's in-flight background generation.
-    @ObservationIgnored private var backgroundCPUModeOwners = 0
+    @ObservationIgnored private var backgroundCPUModeOwners = BackgroundCPUModeOwners()
 
     @ObservationIgnored private var manager: PocketTtsManager?
     @ObservationIgnored private var prepareTask: Task<Void, Never>?
@@ -336,25 +336,54 @@ final class TTSEngine {
 
     /// Temporarily forces CPU-only compute units for `BGProcessingTask` runs
     /// without persisting the setting, avoiding background Metal GPU denials.
+    /// Legacy unnamed hold; production callers use the named-owner
+    /// API below so one owner can never release another's hold.
     func setBackgroundCPUMode(_ enabled: Bool) async {
         if enabled {
-            backgroundCPUModeOwners += 1
-            guard !isBackgroundCPUMode else { return }
+            await acquireBackgroundCPUMode(owner: "legacy")
         } else {
-            backgroundCPUModeOwners = max(0, backgroundCPUModeOwners - 1)
-            // Another owner (queue drain / reader refill) still needs
-            // the CPU-only manager; do not swap under it.
-            guard backgroundCPUModeOwners == 0, isBackgroundCPUMode else { return }
+            await releaseBackgroundCPUMode(owner: "legacy")
         }
-        // Roll the owner count back if the swap cannot complete, so a
-        // failed enable does not leak an owner that pins CPU mode
-        // forever (and a failed disable can be retried by foreground).
-        let ownersBeforeSwap = backgroundCPUModeOwners
-        func rollbackOwners() {
-            backgroundCPUModeOwners = enabled
-                ? max(0, ownersBeforeSwap - 1)
-                : ownersBeforeSwap + 1
+    }
+
+    func backgroundCPUModeIsHeld(by owner: String) -> Bool {
+        backgroundCPUModeOwners.holds(owner: owner)
+    }
+
+    /// Acquires this owner's hold on the CPU-only manager, swapping
+    /// managers only for the first hold overall. Returns whether
+    /// CPU mode is actually on afterwards (a swap that cannot drain
+    /// the inference tail rolls this owner's hold back and returns
+    /// false — the caller must not submit inference in background).
+    @discardableResult
+    func acquireBackgroundCPUMode(owner: String) async -> Bool {
+        let isFirstHold = backgroundCPUModeOwners.acquire(owner: owner)
+        guard isFirstHold, !isBackgroundCPUMode else {
+            return isBackgroundCPUMode
         }
+        let swapped = await swapBackgroundCPUMode(to: true)
+        if !swapped {
+            backgroundCPUModeOwners.release(owner: owner)
+        }
+        return isBackgroundCPUMode
+    }
+
+    /// Releases only this owner's hold; swaps back to the fast
+    /// manager only when the last hold overall is dropped. A
+    /// release without a matching acquire is a no-op.
+    func releaseBackgroundCPUMode(owner: String) async {
+        guard backgroundCPUModeOwners.holds(owner: owner) else { return }
+        let wasLastHold = backgroundCPUModeOwners.release(owner: owner)
+        guard wasLastHold, isBackgroundCPUMode else { return }
+        let swapped = await swapBackgroundCPUMode(to: false)
+        if !swapped {
+            // Keep the hold so a later foreground resume can retry
+            // the swap instead of stranding CPU mode ownerless.
+            backgroundCPUModeOwners.acquire(owner: owner)
+        }
+    }
+
+    private func swapBackgroundCPUMode(to enabled: Bool) async -> Bool {
         switchGeneration += 1
         let generation = switchGeneration
         if let prepareTask {
@@ -362,13 +391,12 @@ final class TTSEngine {
             await prepareTask.value
         }
         cancelAllBackgroundJobs()
-        guard await awaitInferenceTail() else { rollbackOwners(); return }
+        guard await awaitInferenceTail() else { return false }
         let drained = await awaitPendingStreamCleanup(maxWaitSeconds: 4.0)
-        guard generation == switchGeneration else { rollbackOwners(); return }
+        guard generation == switchGeneration else { return false }
         guard drained else {
-            rollbackOwners()
             modelState = .failed("The previous generation is still finishing on-device. Wait a moment and retry, or restart Pocket Reader.")
-            return
+            return false
         }
         isBackgroundCPUMode = enabled
         isSwitchingModel = true
@@ -377,6 +405,7 @@ final class TTSEngine {
         downloadProgress = nil
         downloadPhaseText = "Preparing download…"
         modelState = .notPrepared
+        return true
     }
 
     private func cancelAllBackgroundJobs() {
@@ -496,6 +525,9 @@ final class TTSEngine {
         if language == target {
             // Deleting the active (English) pack: drain inference and
             // drop the resident manager before touching its files.
+            // Hold the model-switch gate through file deletion so a
+            // concurrent generation cannot re-prepare (and
+            // re-download/resurrect) the pack mid-delete.
             switchGeneration += 1
             if let prepareTask {
                 prepareTask.cancel()
@@ -508,6 +540,14 @@ final class TTSEngine {
             }
             manager = nil
             modelState = .notPrepared
+            isSwitchingModel = true
+            defer { isSwitchingModel = false }
+            if let storedPath, Self.isSafeModelPackPath(storedPath) {
+                try? FileManager.default.removeItem(at: URL(fileURLWithPath: storedPath))
+            }
+            UserDefaults.standard.removeObject(forKey: key)
+            refreshDownloadedLanguages()
+            return
         }
         if let storedPath, Self.isSafeModelPackPath(storedPath) {
             try? FileManager.default.removeItem(at: URL(fileURLWithPath: storedPath))
@@ -676,6 +716,9 @@ final class TTSEngine {
                 self.downloadProgress = nil
                 self.downloadPhaseText = "Getting voice ready…"
                 self.modelState = .loading
+                // The app may have backgrounded during the download:
+                // never initialize a GPU-eligible manager there.
+                try self.ensureInferenceAllowed()
                 // Watchdog + poison tracking: a hung initialize must not
                 // wedge every later prepare/switch forever.
                 try await self.runInferenceWithTimeout(
@@ -821,6 +864,18 @@ final class TTSEngine {
                 return (url, Int64(vals?.fileSize ?? 0) + timingsSize,
                         vals?.contentModificationDate ?? .distantPast)
             }
+        // Orphan timings sidecars (WAV evicted/cleared by another
+        // path) are dead weight and must not outlive their audio;
+        // a later same-key render would otherwise inherit timings
+        // that do not describe it.
+        let wavPaths = Set(entries.map { $0.url.standardizedFileURL.path })
+        for item in items where item.lastPathComponent.hasSuffix(".timings.json") {
+            let wavPath = item.deletingPathExtension().deletingPathExtension()
+                .appendingPathExtension("wav").standardizedFileURL.path
+            if !wavPaths.contains(wavPath) {
+                try? FileManager.default.removeItem(at: item)
+            }
+        }
         var total = entries.reduce(0) { $0 + $1.size }
         guard total > maxBytes else { return }
         entries.sort { $0.date < $1.date }
@@ -909,6 +964,11 @@ final class TTSEngine {
             }
             if !timings.isEmpty {
                 saveTimings(timings, to: timingsCacheURL(for: cacheURL))
+            } else {
+                // A re-render under the same key with no timings
+                // (single paragraph) must not keep a stale sidecar
+                // describing a different render.
+                try? fm.removeItem(at: timingsCacheURL(for: cacheURL))
             }
             pruneSynthesisCacheIfNeeded(
                 excluding: protectedURLs.union([cacheURL]))
@@ -941,6 +1001,7 @@ final class TTSEngine {
             } else {
                 try fm.moveItem(at: stagingURL, to: cacheURL)
             }
+            try? fm.removeItem(at: timingsCacheURL(for: cacheURL))
             pruneSynthesisCacheIfNeeded(
                 excluding: protectedURLs.union([cacheURL]))
             return fm.fileExists(atPath: cacheURL.path)
@@ -1053,32 +1114,48 @@ final class TTSEngine {
         guard totalSize > 44,
               let handle = try? FileHandle(forReadingFrom: url) else { return false }
         defer { try? handle.close() }
-        guard let header = try? handle.read(upToCount: 4096), header.count >= 44 else { return false }
+        guard let header = try? handle.read(upToCount: 12), header.count == 12 else {
+            return false
+        }
         let bytes = [UInt8](header)
         guard bytes[0] == 0x52, bytes[1] == 0x49, bytes[2] == 0x46, bytes[3] == 0x46, // "RIFF"
               bytes[8] == 0x57, bytes[9] == 0x41, bytes[10] == 0x56, bytes[11] == 0x45 // "WAVE"
         else { return false }
-        func readUInt32LE(at offset: Int) -> UInt32 {
-            UInt32(bytes[offset])
-                | (UInt32(bytes[offset + 1]) << 8)
-                | (UInt32(bytes[offset + 2]) << 16)
-                | (UInt32(bytes[offset + 3]) << 24)
+        func readUInt32LE(_ chunk: [UInt8], at offset: Int) -> UInt32 {
+            UInt32(chunk[offset])
+                | (UInt32(chunk[offset + 1]) << 8)
+                | (UInt32(chunk[offset + 2]) << 16)
+                | (UInt32(chunk[offset + 3]) << 24)
         }
-        let riffSize = Int64(readUInt32LE(at: 4))
+        let riffSize = Int64(readUInt32LE(bytes, at: 4))
         if riffSize > 0 && totalSize < riffSize + 8 {
             return false
         }
-        var offset = 12
-        while offset + 8 <= bytes.count {
-            let isData = bytes[offset] == 0x64 && bytes[offset + 1] == 0x61
-                && bytes[offset + 2] == 0x74 && bytes[offset + 3] == 0x61
-            let chunkSize = Int64(readUInt32LE(at: offset + 4))
-            if isData {
-                return chunkSize > 0 && totalSize >= Int64(offset + 8) + chunkSize
+        // Walk chunk headers by seeking, not by scanning a fixed
+        // header window: a disclosure LIST chunk (or any metadata)
+        // larger than the window pushed `data` past it and valid
+        // saved audio was rejected and deleted from the cache.
+        var offset: Int64 = 12
+        var iterations = 0
+        while offset + 8 <= totalSize, iterations < 1024 {
+            iterations += 1
+            do {
+                try handle.seek(toOffset: UInt64(offset))
+            } catch {
+                return false
             }
-            let step = Int64(offset) + 8 + chunkSize + (chunkSize & 1)
-            if step <= Int64(offset) || step > Int64(Int.max) { return false }
-            offset = Int(step)
+            guard let chunkHeader = try? handle.read(upToCount: 8),
+                  chunkHeader.count == 8 else { return false }
+            let chunkBytes = [UInt8](chunkHeader)
+            let chunkSize = Int64(readUInt32LE(chunkBytes, at: 4))
+            let isData = chunkBytes[0] == 0x64 && chunkBytes[1] == 0x61
+                && chunkBytes[2] == 0x74 && chunkBytes[3] == 0x61
+            if isData {
+                return chunkSize > 0 && totalSize >= offset + 8 + chunkSize
+            }
+            let step = offset + 8 + chunkSize + (chunkSize & 1)
+            guard step > offset, step <= totalSize else { return false }
+            offset = step
         }
         return false
     }
@@ -1339,6 +1416,7 @@ final class TTSEngine {
                 // Same watchdog + poison tracking as the direct clone
                 // path: a hung Mimi encode inside the gate must not wedge
                 // all later synthesis.
+                try ensureInferenceAllowed()
                 let fresh = try await runInferenceWithTimeout(
                     seconds: 60,
                     timeoutMessage: "Voice encoding stopped responding after 60s. Try a shorter, clearer 5–10 second sample."
@@ -1517,6 +1595,9 @@ final class TTSEngine {
         switch voice.kind {
         case .preset:
             let presetID = voice.presetID ?? PresetVoices.defaultVoice.presetID ?? "alba"
+            // Recheck at submission: requireManager may have awaited
+            // a prepare that crossed into inactive/background.
+            try ensureInferenceAllowed()
             return try await runInferenceWithTimeout(
                 seconds: timeoutSeconds,
                 timeoutMessage: "Speech synthesis stopped responding after \(Int(timeoutSeconds))s. Try again or enable Compatibility mode in Settings."
@@ -1525,6 +1606,7 @@ final class TTSEngine {
             }
         case .cloned:
             let voiceData = try await resolveClonedVoiceData(for: voice, using: manager)
+            try ensureInferenceAllowed()
             let wav = try await runInferenceWithTimeout(
                 seconds: timeoutSeconds,
                 timeoutMessage: "Speech synthesis stopped responding after \(Int(timeoutSeconds))s. Try again or enable Compatibility mode in Settings."
@@ -2115,6 +2197,7 @@ final class TTSEngine {
                             switch voice.kind {
                             case .preset:
                                 let presetID = voice.presetID ?? PresetVoices.defaultVoice.presetID ?? "alba"
+                                try self.ensureInferenceAllowed()
                                 stream = try await manager.synthesizeStreaming(
                                     text: text,
                                     voice: presetID,
@@ -2135,6 +2218,7 @@ final class TTSEngine {
                                     voiceData = loaded
                                 }
                                 try Task.checkCancellation()
+                                try self.ensureInferenceAllowed()
                                 stream = try await manager.synthesizeStreaming(
                                     text: text,
                                     voiceData: voiceData,
@@ -2405,6 +2489,7 @@ final class TTSEngine {
                 scheduleIdleUnload()
             }
         }
+        try ensureInferenceAllowed()
         let voiceData = try await runInferenceWithTimeout(
             seconds: 60.0,
             timeoutMessage: "Voice cloning stopped responding after 60s. Try a shorter, clearer 5–10 second sample."

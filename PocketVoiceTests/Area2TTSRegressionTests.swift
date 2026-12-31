@@ -642,17 +642,248 @@ final class Area2TTSRegressionTests: XCTestCase {
     func testBackgroundCPUModeIsRefcountedAcrossOwners() async {
         let engine = TTSEngine()
         XCTAssertFalse(engine.isBackgroundCPUMode)
-        await engine.setBackgroundCPUMode(true)   // reader refill
-        await engine.setBackgroundCPUMode(true)   // BG queue drain
+        await engine.acquireBackgroundCPUMode(owner: "live-reader-refill")
+        await engine.acquireBackgroundCPUMode(owner: "offline-queue")
         XCTAssertTrue(engine.isBackgroundCPUMode)
-        await engine.setBackgroundCPUMode(false)  // drain finishes
+        await engine.releaseBackgroundCPUMode(owner: "offline-queue")
         XCTAssertTrue(
             engine.isBackgroundCPUMode,
             "one owner finishing must not swap GPU back under the other")
-        await engine.setBackgroundCPUMode(false)  // foreground resume
+        // A release by an owner holding nothing must not steal the
+        // reader's hold (foreground resume vs BG drain race).
+        await engine.releaseBackgroundCPUMode(owner: "offline-queue")
+        XCTAssertTrue(engine.isBackgroundCPUMode)
+        await engine.releaseBackgroundCPUMode(owner: "live-reader-refill")
         XCTAssertFalse(engine.isBackgroundCPUMode)
-        await engine.setBackgroundCPUMode(false)  // unbalanced: no-op
+        await engine.releaseBackgroundCPUMode(owner: "live-reader-refill")
         XCTAssertFalse(engine.isBackgroundCPUMode)
+    }
+
+    func testBackgroundCPUModeOwnersPerOwnerRelease() {
+        var owners = BackgroundCPUModeOwners()
+        XCTAssertTrue(owners.acquire(owner: "reader"))
+        XCTAssertFalse(owners.acquire(owner: "queue"))
+        XCTAssertFalse(owners.release(owner: "queue"))
+        XCTAssertFalse(owners.release(owner: "queue"))
+        XCTAssertTrue(owners.holds(owner: "reader"))
+        XCTAssertTrue(owners.release(owner: "reader"))
+        XCTAssertTrue(owners.isEmpty)
+    }
+
+    func testBackgroundQueueThermalContinueGate() {
+        XCTAssertTrue(BackgroundSynthesisPolicy.canContinueBackgroundQueue(
+            thermalState: .nominal))
+        XCTAssertTrue(BackgroundSynthesisPolicy.canContinueBackgroundQueue(
+            thermalState: .fair))
+        XCTAssertFalse(BackgroundSynthesisPolicy.canContinueBackgroundQueue(
+            thermalState: .serious))
+        XCTAssertFalse(BackgroundSynthesisPolicy.canContinueBackgroundQueue(
+            thermalState: .critical))
+    }
+
+    // MARK: - Invariants I4-I7 (generation/offline/background matrix)
+
+    @MainActor
+    func testQueueSingleRunningAndPausedNeverRuns() throws {
+        let dir = try makeTempDir("QueueSingleRunning")
+        let queue = OfflineGenerationQueue(
+            queueURL: dir.appendingPathComponent("generation-queue.json"))
+        let clipA = UUID()
+        let clipB = UUID()
+        XCTAssertTrue(queue.enqueue(
+            clipID: clipA, chapterIndex: nil, title: "A",
+            voice: PresetVoices.defaultVoice))
+        XCTAssertTrue(queue.enqueue(
+            clipID: clipB, chapterIndex: nil, title: "B",
+            voice: PresetVoices.defaultVoice))
+        let idA = try XCTUnwrap(queue.jobs.first { $0.clipID == clipA }?.id)
+        let idB = try XCTUnwrap(queue.jobs.first { $0.clipID == clipB }?.id)
+        XCTAssertTrue(queue.markRunning(idA))
+        XCTAssertFalse(queue.markRunning(idB), "I5: at most one running job")
+        XCTAssertEqual(queue.jobs.filter { $0.status == .running }.count, 1)
+        queue.pauseAll(reason: "User pause")
+        XCTAssertFalse(queue.markRunning(idB), "I5: paused queue never runs")
+        XCTAssertEqual(queue.runningJob, nil)
+    }
+
+    @MainActor
+    func testQueueAttemptRefundedExactlyOnceAcrossPauseAndYield() throws {
+        let dir = try makeTempDir("QueueRefundOnce")
+        let queue = OfflineGenerationQueue(
+            queueURL: dir.appendingPathComponent("generation-queue.json"))
+        let clipID = UUID()
+        XCTAssertTrue(queue.enqueue(
+            clipID: clipID, chapterIndex: nil, title: "A",
+            voice: PresetVoices.defaultVoice))
+        let id = try XCTUnwrap(queue.jobs.first?.id)
+        XCTAssertTrue(queue.markRunning(id))
+        XCTAssertEqual(queue.jobs.first?.attempts, 1)
+        queue.pauseAll(reason: "User pause")
+        XCTAssertEqual(queue.jobs.first?.attempts, 0, "I6: pause refunds")
+        queue.yieldRunningJobToPending(id)
+        XCTAssertEqual(queue.jobs.first?.attempts, 0, "I6: yield after pause must not refund twice")
+        queue.resumeAll()
+        XCTAssertTrue(queue.markRunning(id))
+        XCTAssertEqual(queue.jobs.first?.attempts, 1)
+        queue.yieldRunningJobToPending(id)
+        XCTAssertEqual(queue.jobs.first?.attempts, 0, "I6: yield refunds once")
+        queue.yieldRunningJobToPending(id)
+        XCTAssertEqual(queue.jobs.first?.attempts, 0)
+        // Real failure never refunds.
+        XCTAssertTrue(queue.markRunning(id))
+        queue.markFailedOrRetry(id, error: "boom", retryable: true, backoffSeconds: 10)
+        XCTAssertEqual(queue.jobs.first?.attempts, 1)
+        XCTAssertEqual(queue.jobs.first?.status, .pending)
+        XCTAssertNotNil(queue.jobs.first?.nextAttemptAt)
+    }
+
+    @MainActor
+    func testQueueTerminalJobsNeverResurrectedExceptRetryOrReenqueue() throws {
+        let dir = try makeTempDir("QueueTerminal")
+        let queue = OfflineGenerationQueue(
+            queueURL: dir.appendingPathComponent("generation-queue.json"))
+        let clipA = UUID()
+        let clipB = UUID()
+        XCTAssertTrue(queue.enqueue(
+            clipID: clipA, chapterIndex: nil, title: "A",
+            voice: PresetVoices.defaultVoice))
+        XCTAssertTrue(queue.enqueue(
+            clipID: clipB, chapterIndex: nil, title: "B",
+            voice: PresetVoices.defaultVoice))
+        let idA = try XCTUnwrap(queue.jobs.first { $0.clipID == clipA }?.id)
+        let idB = try XCTUnwrap(queue.jobs.first { $0.clipID == clipB }?.id)
+        XCTAssertTrue(queue.markRunning(idA))
+        queue.markCompleted(idA)
+        queue.markFailedOrRetry(idB, error: "nope", retryable: false)
+        XCTAssertEqual(queue.jobs.first { $0.id == idB }?.status, .failed)
+        queue.pauseAll()
+        queue.resumeAll()
+        XCTAssertFalse(queue.markRunning(idA), "I7: completed never runs again")
+        XCTAssertFalse(queue.markRunning(idB), "I7: failed never runs without retry")
+        XCTAssertEqual(queue.jobs.first { $0.id == idA }?.status, .completed)
+        XCTAssertEqual(queue.jobs.first { $0.id == idB }?.status, .failed)
+        XCTAssertEqual(queue.retryFailed(), 1, "explicit retry resurrects failed only")
+        XCTAssertEqual(queue.jobs.first { $0.id == idA }?.status, .completed)
+        XCTAssertEqual(queue.jobs.first { $0.id == idB }?.status, .pending)
+        XCTAssertEqual(queue.jobs.first { $0.id == idB }?.attempts, 0)
+    }
+
+    @MainActor
+    func testQueuePendingFailureBacksOffInsteadOfTightLoop() throws {
+        let dir = try makeTempDir("QueuePendingBackoff")
+        let queue = OfflineGenerationQueue(
+            queueURL: dir.appendingPathComponent("generation-queue.json"))
+        let clipA = UUID()
+        let clipB = UUID()
+        XCTAssertTrue(queue.enqueue(
+            clipID: clipA, chapterIndex: nil, title: "A",
+            voice: PresetVoices.defaultVoice))
+        XCTAssertTrue(queue.enqueue(
+            clipID: clipB, chapterIndex: nil, title: "B",
+            voice: PresetVoices.defaultVoice))
+        let idA = try XCTUnwrap(queue.jobs.first { $0.clipID == clipA }?.id)
+        queue.markFailedOrRetry(idA, error: "transient", retryable: true)
+        let jobA = try XCTUnwrap(queue.jobs.first { $0.id == idA })
+        XCTAssertEqual(jobA.status, .pending)
+        XCTAssertEqual(jobA.attempts, 0, "never ran: no attempt consumed")
+        XCTAssertNotNil(jobA.nextAttemptAt, "but must back off, not tight-loop")
+        XCTAssertEqual(queue.nextPendingJob(respectBackoff: true)?.clipID, clipB)
+    }
+
+    @MainActor
+    func testQueueReenqueuePendingUpdatesVoiceSnapshot() throws {
+        let dir = try makeTempDir("QueueReenqueueVoice")
+        let queue = OfflineGenerationQueue(
+            queueURL: dir.appendingPathComponent("generation-queue.json"))
+        let clipID = UUID()
+        XCTAssertTrue(queue.enqueue(
+            clipID: clipID, chapterIndex: 0, title: "Ch",
+            voice: PresetVoices.defaultVoice))
+        XCTAssertFalse(queue.enqueue(
+            clipID: clipID, chapterIndex: 0, title: "Ch",
+            voice: PresetVoices.defaultVoice), "identical re-enqueue dedupes")
+        let other = try XCTUnwrap(PresetVoices.all.first {
+            $0.presetID != PresetVoices.defaultVoice.presetID
+        })
+        XCTAssertTrue(queue.enqueue(
+            clipID: clipID, chapterIndex: 0, title: "Ch", voice: other),
+            "changed voice updates the pending job")
+        XCTAssertEqual(queue.jobs.count, 1)
+        XCTAssertEqual(queue.jobs.first?.voicePresetID, other.presetID)
+        XCTAssertEqual(queue.jobs.first?.status, .pending)
+    }
+
+    func testCheckpointLegacyManifestCannotAdoptFingerprint() throws {
+        let root = try makeTempDir("CheckpointLegacyAdopt")
+        let store = GenerationCheckpointStore(root: root)
+        let hash = GenerationStorage.textHash("Chapter text.")
+        // Legacy manifest: chunks with no fingerprint.
+        _ = try store.saveChunk(
+            identity: "legacy", index: 0, samples: [0.1, 0.2], peak: 0.2,
+            voiceKey: "alba", textHash: hash, chunkTotal: 2)
+        XCTAssertThrowsError(try store.saveChunk(
+            identity: "legacy", index: 1, samples: [0.1], peak: 0.1,
+            voiceKey: "anna", textHash: hash, chunkTotal: 2,
+            fingerprint: "voice-b"),
+            "I4: unknown-voice chunks must not adopt a fingerprint")
+        XCTAssertThrowsError(try store.saveChunk(
+            identity: "legacy", index: 5, samples: [0.1], peak: 0.1,
+            voiceKey: "alba", textHash: hash, chunkTotal: 2),
+            "I4: index beyond chunkTotal rejected")
+        let manifest = try XCTUnwrap(store.loadValidManifest(
+            identity: "legacy", textHash: hash, chunkTotal: 2))
+        XCTAssertEqual(manifest.chunks.count, 1)
+        XCTAssertNil(manifest.fingerprint)
+    }
+
+    func testCacheValidWAVWithLargeMetadataChunkBeforeData() throws {
+        let dir = try makeTempDir("CacheLargeList")
+        // RIFF with a >4 KB LIST chunk before data: the old fixed
+        // header-window scan rejected and deleted such saved audio.
+        var wav = Data()
+        func append32(_ value: UInt32) {
+            var little = value.littleEndian
+            withUnsafeBytes(of: &little) { wav.append(contentsOf: $0) }
+        }
+        func append16(_ value: UInt16) {
+            var little = value.littleEndian
+            withUnsafeBytes(of: &little) { wav.append(contentsOf: $0) }
+        }
+        let listPayload = 8192
+        let dataBytes = 480
+        wav.append(Data("RIFF".utf8))
+        append32(UInt32(4 + (8 + listPayload) + (8 + 16) + (8 + dataBytes)))
+        wav.append(Data("WAVE".utf8))
+        wav.append(Data("LIST".utf8))
+        append32(UInt32(listPayload))
+        wav.append(Data(count: listPayload))
+        wav.append(Data("fmt ".utf8))
+        append32(16)
+        append16(1); append16(1); append32(24_000); append32(48_000)
+        append16(2); append16(16)
+        wav.append(Data("data".utf8))
+        append32(UInt32(dataBytes))
+        wav.append(Data(count: dataBytes))
+        let url = dir.appendingPathComponent("disclosed.wav")
+        try wav.write(to: url)
+        XCTAssertTrue(TTSEngine.isValidCachedWAV(at: url))
+        // Truncated data payload still rejected.
+        try wav.dropLast(100).write(to: url)
+        XCTAssertFalse(TTSEngine.isValidCachedWAV(at: url))
+    }
+
+    func testCacheStoreWithoutTimingsRemovesStaleSidecar() throws {
+        let dir = try makeTempDir("CacheStaleTimings")
+        let cacheURL = dir.appendingPathComponent("render.wav")
+        let timingsURL = dir.appendingPathComponent("render.timings.json")
+        let source = dir.appendingPathComponent("source.wav")
+        try makeWAV(samples: [Int16](repeating: 100, count: 240)).write(to: source)
+        try Data("[]".utf8).write(to: timingsURL)
+        XCTAssertTrue(TTSEngine.storeInSynthesisCache(
+            fileAt: source, cacheURL: cacheURL, timings: []))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: cacheURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: timingsURL.path),
+                       "stale timings must not describe a new render")
     }
 
     func testClearSynthesisCacheKeepsProtectedWAVAndTimings() throws {

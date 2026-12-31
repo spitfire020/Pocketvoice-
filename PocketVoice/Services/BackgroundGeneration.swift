@@ -439,6 +439,57 @@ enum BackgroundSynthesisPolicy {
     ) -> Bool {
         !isCurrentReady || bufferedAheadSeconds < prebufferTargetSeconds
     }
+
+    /// A BGProcessingTask drain that started cool must not keep
+    /// starting new CPU chapters once the device is serious/critical:
+    /// the start-of-task thermal check alone let a long drain heat
+    /// the device for its whole window. The current paragraph
+    /// checkpoints; the next job waits for a cooler BG window.
+    static func canContinueBackgroundQueue(
+        thermalState: ProcessInfo.ThermalState
+    ) -> Bool {
+        thermalState != .serious && thermalState != .critical
+    }
+}
+
+/// Per-owner refcount for the shared CPU-only background manager.
+/// A plain integer count let one owner release another owner's hold
+/// (foreground reader resume decrementing the BG queue drain's
+/// acquisition, swapping the GPU manager back under it) and let a
+/// duplicated refill acquisition pin CPU mode for an extra
+/// foreground cycle. Releases only ever drop the caller's own hold.
+struct BackgroundCPUModeOwners: Equatable {
+    private(set) var counts: [String: Int] = [:]
+
+    var total: Int { counts.values.reduce(0, +) }
+    var isEmpty: Bool { total == 0 }
+
+    /// Returns true when this acquisition is the first hold overall
+    /// (the caller must swap to the CPU-only manager).
+    @discardableResult
+    mutating func acquire(owner: String) -> Bool {
+        let wasEmpty = isEmpty
+        counts[owner, default: 0] += 1
+        return wasEmpty
+    }
+
+    /// Returns true when this release dropped the last hold overall
+    /// (the caller must swap back). Releasing a hold the owner does
+    /// not have is a no-op and never steals another owner's hold.
+    @discardableResult
+    mutating func release(owner: String) -> Bool {
+        guard let count = counts[owner], count > 0 else { return false }
+        if count == 1 {
+            counts.removeValue(forKey: owner)
+        } else {
+            counts[owner] = count - 1
+        }
+        return isEmpty
+    }
+
+    func holds(owner: String) -> Bool {
+        (counts[owner] ?? 0) > 0
+    }
 }
 
 /// Classification of synthesis failures that indict the model/runtime itself
@@ -693,15 +744,25 @@ final class OfflineGenerationQueue {
         }
     }
 
-    func markRunning(_ id: UUID) {
-        guard let idx = jobs.firstIndex(where: { $0.id == id }),
-              jobs[idx].status == .pending else { return }
+    /// I5: at most one running job, and never while globally
+    /// paused. Enforced here, not only by drain-loop discipline, so
+    /// a second drain / stale caller cannot start parallel
+    /// generation or run through a user/breaker pause. Returns
+    /// whether the job actually transitioned; callers must not
+    /// synthesize when it returns false (job deleted/paused while
+    /// the drain was switching language, etc.).
+    @discardableResult
+    func markRunning(_ id: UUID) -> Bool {
+        guard !isPaused, runningJob == nil,
+              let idx = jobs.firstIndex(where: { $0.id == id }),
+              jobs[idx].status == .pending else { return false }
         jobs[idx].status = .running
         jobs[idx].attempts = min(jobs[idx].attempts + 1, GenerationQueuePolicy.maxAttempts + 1)
         jobs[idx].lastError = nil
         jobs[idx].nextAttemptAt = nil
         jobs[idx].updatedAt = Date()
         save()
+        return true
     }
 
     func markCompleted(_ id: UUID) {
@@ -762,17 +823,21 @@ final class OfflineGenerationQueue {
         let willRetry = retryable && jobs[idx].attempts < GenerationQueuePolicy.maxAttempts
         if willRetry {
             jobs[idx].status = .pending
-            // A job that never ran must not be rotated/backed-off as if
-            // it had failed an attempt.
-            jobs[idx].nextAttemptAt = (wasRunning && safeBackoff > 0)
-                ? now.addingTimeInterval(safeBackoff) : nil
+            // A retryable failure recorded against a job that never
+            // ran (attempts untouched) must still back off and
+            // rotate: leaving it immediately eligible made the drain
+            // re-pick the same job in a tight loop. A minimum backoff
+            // applies when the caller supplied none.
+            let effectiveBackoff = wasRunning ? safeBackoff : max(safeBackoff, 10)
+            jobs[idx].nextAttemptAt = effectiveBackoff > 0
+                ? now.addingTimeInterval(effectiveBackoff) : nil
         } else {
             jobs[idx].status = .failed
             jobs[idx].nextAttemptAt = nil
         }
         jobs[idx].lastError = error
         jobs[idx].updatedAt = now
-        if willRetry && wasRunning && !preserveAttempt && idx < jobs.count - 1 {
+        if willRetry && !preserveAttempt && idx < jobs.count - 1 {
             // Rotate retried jobs to the tail so healthy pending chapters finish first.
             let rotated = jobs.remove(at: idx)
             jobs.append(rotated)
@@ -944,8 +1009,44 @@ final class OfflineGenerationQueue {
         let now = Date()
         if let idx = jobs.firstIndex(where: { $0.clipID == clipID && $0.chapterIndex == chapterIndex }) {
             switch jobs[idx].status {
-            case .pending, .running:
+            case .running:
+                // In-flight generation keeps its snapshot; the drain's
+                // identity guards decide what gets saved.
                 return false
+            case .pending:
+                // Not started yet: a re-enqueue with a different
+                // voice/language/settings snapshot must update the
+                // job instead of silently generating in the old
+                // voice. Identical re-enqueue is a dedupe no-op so
+                // added-counts stay truthful.
+                let expressiveness = UserDefaults.standard.string(forKey: "voiceExpressiveness")
+                let voiceID = voice.isCloned ? voice.id : nil
+                let generationChanged = jobs[idx].voicePresetID != voice.presetID
+                    || jobs[idx].voiceID != voiceID
+                    || jobs[idx].languageRaw != languageRaw
+                    || jobs[idx].expressivenessRaw != expressiveness
+                guard generationChanged else {
+                    // Title/voice-name refresh only: persist it, but
+                    // it is not a newly added job.
+                    if jobs[idx].title != title || jobs[idx].voiceName != voice.name {
+                        jobs[idx].title = title
+                        jobs[idx].voiceName = voice.name
+                        jobs[idx].updatedAt = now
+                        save()
+                    }
+                    return false
+                }
+                jobs[idx].title = title
+                jobs[idx].voicePresetID = voice.presetID
+                jobs[idx].voiceID = voiceID
+                jobs[idx].voiceName = voice.name
+                jobs[idx].languageRaw = languageRaw
+                jobs[idx].expressivenessRaw = expressiveness
+                jobs[idx].status = isPaused ? .paused : .pending
+                jobs[idx].lastError = nil
+                jobs[idx].nextAttemptAt = nil
+                jobs[idx].updatedAt = now
+                return true
             case .paused, .failed, .completed:
                 jobs[idx].title = title
                 jobs[idx].voicePresetID = voice.presetID

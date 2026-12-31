@@ -301,18 +301,35 @@ final class GenerationCheckpointStore: @unchecked Sendable {
                 fingerprint: fingerprint
             )
         }
+        // I4: a manifest with finished chunks but no fingerprint /
+        // text hash (legacy or tampered) must never adopt the new
+        // writer's identity — that would relabel unknown-voice
+        // chunks as current-settings audio and stitch them on
+        // resume. Adoption is only safe with no chunks to mislabel;
+        // prepare() wipes such manifests before a real run.
         if let fingerprint {
-            if let existingFingerprint = manifest.fingerprint,
-               existingFingerprint != fingerprint {
-                throw CocoaError(.fileWriteUnknown)
+            if let existingFingerprint = manifest.fingerprint {
+                guard existingFingerprint == fingerprint else {
+                    throw CocoaError(.fileWriteUnknown)
+                }
+            } else {
+                guard manifest.chunks.isEmpty else {
+                    throw CocoaError(.fileWriteUnknown)
+                }
+                manifest.fingerprint = fingerprint
             }
-            manifest.fingerprint = fingerprint
         }
         if let textHash, !textHash.isEmpty {
-            if !manifest.textHash.isEmpty && manifest.textHash != textHash {
-                throw CocoaError(.fileWriteUnknown)
+            if !manifest.textHash.isEmpty {
+                guard manifest.textHash == textHash else {
+                    throw CocoaError(.fileWriteUnknown)
+                }
+            } else {
+                guard manifest.chunks.isEmpty else {
+                    throw CocoaError(.fileWriteUnknown)
+                }
+                manifest.textHash = textHash
             }
-            manifest.textHash = textHash
         }
         if let chunkTotal {
             if !manifest.chunks.isEmpty && manifest.chunkTotal != chunkTotal {
