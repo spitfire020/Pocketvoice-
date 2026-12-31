@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UserNotifications
 
 /// App shell: Paper Reader system everywhere. Phone gets content
 /// above a floating mini-player + tab bar; iPad gets a split view.
@@ -381,6 +382,9 @@ struct NowPlayingBar: View {
 
     private enum Source { case reader, clip, live }
     private var source: Source {
+        if appState.hasLiveReaderSession && appState.liveReader.isPlaying { return .reader }
+        if appState.player.playingKey != nil && appState.player.isPlaying { return .clip }
+        if appState.liveStream.isActive && !appState.liveStream.isPaused { return .live }
         if appState.hasLiveReaderSession { return .reader }
         if appState.player.playingKey != nil { return .clip }
         return .live
@@ -488,7 +492,7 @@ struct NowPlayingBar: View {
 
             if source == .reader || source == .clip {
                 Button {
-                    appState.skipActivePlayback(by: -15)
+                    skip(by: -15)
                 } label: {
                     Image(systemName: "gobackward.15")
                         .font(.system(size: 16, weight: .semibold))
@@ -526,16 +530,24 @@ struct NowPlayingBar: View {
         .accessibilityHint("Opens the reader. Drag up to expand.")
         .contextMenu {
             if source == .reader || source == .clip {
-                Button { appState.skipActivePlayback(by: -15) } label: {
+                Button { skip(by: -15) } label: {
                     Label("Back 15 seconds", systemImage: "gobackward.15")
                 }
-                Button { appState.skipActivePlayback(by: 15) } label: {
+                Button { skip(by: 15) } label: {
                     Label("Forward 15 seconds", systemImage: "goforward.15")
                 }
             }
             Button(role: .destructive) { stop() } label: {
                 Label("Stop and close", systemImage: "xmark.circle")
             }
+        }
+    }
+
+    private func skip(by seconds: Double) {
+        switch source {
+        case .reader: appState.liveReader.skip(bySeconds: seconds)
+        case .clip: appState.player.skip(by: seconds)
+        case .live: break
         }
     }
 
@@ -1763,7 +1775,7 @@ struct OnboardingView: View {
     private enum SampleState { case idle, preparing, failed }
 
     private var sampleIsPlaying: Bool {
-        appState.player.playingKey == "onboarding-sample" && appState.player.isPlaying
+        appState.player.playingKey == onboardingSampleKey && appState.player.isPlaying
     }
 
     var body: some View {
@@ -2070,11 +2082,16 @@ struct OnboardingView: View {
         .padding(.bottom, 16)
     }
 
+    private var onboardingSampleKey: String {
+        "onboarding-sample-\(appState.selectedVoice.presetID ?? appState.selectedVoice.id.uuidString)"
+    }
+
     private func stopOnboardingSample() {
         sampleTask?.cancel()
         sampleTask = nil
         sampleState = .idle
         if appState.player.playingKey == "onboarding-sample"
+            || appState.player.playingKey?.hasPrefix("onboarding-sample-") == true
             || appState.player.playingKey?.hasPrefix("onboarding-voice-") == true {
             appState.player.stop(persistPosition: false)
         }
@@ -2192,25 +2209,40 @@ struct OnboardingView: View {
                         .font(.subheadline).foregroundStyle(Theme.textSecondary)
                 }
                 Spacer(minLength: 0)
-                Button(notificationsAsked ? "Done" : "Notify me") {
+                Button(notificationsAsked ? "Enabled" : "Notify me") {
                     BackgroundGeneration.shared.requestNotificationPermission()
-                    notificationsAsked = true
+                    Task {
+                        try? await Task.sleep(nanoseconds: 500_000_000)
+                        let settings = await UNUserNotificationCenter.current().notificationSettings()
+                        await MainActor.run {
+                            notificationsAsked = settings.authorizationStatus == .authorized
+                                || settings.authorizationStatus == .provisional
+                                || settings.authorizationStatus == .ephemeral
+                        }
+                    }
                 }
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(notificationsAsked ? Theme.textSecondary : Theme.accentText)
                 .frame(minWidth: 64, minHeight: Theme.minTouchTarget)
                 .disabled(notificationsAsked)
-                .accessibilityLabel(notificationsAsked ? "Notifications choice saved" : "Allow notifications when speech is ready")
+                .accessibilityLabel(notificationsAsked ? "Notifications enabled" : "Allow notifications when speech is ready")
             }
+        }
+        .task {
+            let settings = await UNUserNotificationCenter.current().notificationSettings()
+            notificationsAsked = settings.authorizationStatus == .authorized
+                || settings.authorizationStatus == .provisional
+                || settings.authorizationStatus == .ephemeral
         }
     }
 
     private func playSample() {
+        let key = onboardingSampleKey
         if sampleIsPlaying {
             appState.player.pause()
             return
         }
-        if appState.player.playingKey == "onboarding-sample" {
+        if appState.player.playingKey == key {
             appState.player.resume()
             return
         }
@@ -2221,7 +2253,7 @@ struct OnboardingView: View {
                 sampleState = .idle
                 appState.player.play(
                     url: bundledURL,
-                    key: "onboarding-sample",
+                    key: key,
                     title: "Pocket Reader sample",
                     subtitle: appState.selectedVoice.name
                 )
@@ -2236,6 +2268,8 @@ struct OnboardingView: View {
     private func startSampleSynthesis() {
         sampleTask?.cancel()
         sampleState = .preparing
+        let voice = appState.selectedVoice
+        let key = onboardingSampleKey
         sampleTask = Task { @MainActor in
             defer { sampleTask = nil }
             await appState.engine.prepare()
@@ -2244,20 +2278,19 @@ struct OnboardingView: View {
                 return
             }
             do {
-                let voice = appState.selectedVoice
                 let data = try await appState.engine.synthesize(
                     text: "The mind that comes to rest grows still, like a quiet shore.",
                     voice: voice)
                 try Task.checkCancellation()
                 let url = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("onboarding-sample.wav")
+                    .appendingPathComponent("\(key).wav")
                 try data.write(to: url, options: .atomic)
                 guard !Task.isCancelled else {
                     sampleState = .idle
                     return
                 }
                 sampleState = .idle
-                appState.player.play(url: url, key: "onboarding-sample",
+                appState.player.play(url: url, key: key,
                                      title: "Pocket Reader sample", subtitle: voice.name)
             } catch is CancellationError {
                 sampleState = .idle

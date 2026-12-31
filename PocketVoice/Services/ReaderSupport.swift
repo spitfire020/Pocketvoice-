@@ -118,13 +118,16 @@ extension ReaderAppearance: Codable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        fontSize = try container.decodeIfPresent(Double.self, forKey: .fontSize) ?? 20
-        lineSpacingFactor = try container.decodeIfPresent(Double.self, forKey: .lineSpacingFactor) ?? 1.32
-        fontDesign = try container.decodeIfPresent(FontDesign.self, forKey: .fontDesign) ?? .serif
-        theme = try container.decodeIfPresent(ReaderTheme.self, forKey: .theme) ?? .system
-        highlightMode = try container.decodeIfPresent(HighlightMode.self, forKey: .highlightMode) ?? .word
-        dimPlayedSentences = try container.decodeIfPresent(Bool.self, forKey: .dimPlayedSentences) ?? true
-        sideMargin = try container.decodeIfPresent(Double.self, forKey: .sideMargin) ?? 24
+        let decodedFontSize = (try? container.decodeIfPresent(Double.self, forKey: .fontSize)) ?? 20
+        let decodedLineSpacing = (try? container.decodeIfPresent(Double.self, forKey: .lineSpacingFactor)) ?? 1.38
+        let decodedSideMargin = (try? container.decodeIfPresent(Double.self, forKey: .sideMargin)) ?? 24
+        fontSize = decodedFontSize.isFinite ? min(30, max(16, decodedFontSize)) : 20
+        lineSpacingFactor = decodedLineSpacing.isFinite ? min(2.0, max(1.1, decodedLineSpacing)) : 1.38
+        fontDesign = (try? container.decodeIfPresent(FontDesign.self, forKey: .fontDesign)) ?? .serif
+        theme = (try? container.decodeIfPresent(ReaderTheme.self, forKey: .theme)) ?? .system
+        highlightMode = (try? container.decodeIfPresent(HighlightMode.self, forKey: .highlightMode)) ?? .word
+        dimPlayedSentences = (try? container.decodeIfPresent(Bool.self, forKey: .dimPlayedSentences)) ?? true
+        sideMargin = decodedSideMargin.isFinite ? min(48, max(12, decodedSideMargin)) : 24
     }
 
     func encode(to encoder: Encoder) throws {
@@ -451,7 +454,12 @@ final class ReaderBookmarkStore {
 
     func bookmarks(for documentID: String) -> [ReaderBookmark] {
         (bookmarksByDocument[documentID] ?? [])
-            .sorted { $0.sentenceIndex < $1.sentenceIndex }
+            .sorted { lhs, rhs in
+                if lhs.chapterIndex != rhs.chapterIndex {
+                    return (lhs.chapterIndex ?? 0) < (rhs.chapterIndex ?? 0)
+                }
+                return lhs.sentenceIndex < rhs.sentenceIndex
+            }
     }
 
     func isBookmarked(documentID: String, sentenceIndex: Int) -> Bool {
@@ -980,7 +988,8 @@ enum ReaderMarkdownExporter {
         let hasChapters = entries.contains { $0.chapterIndex != nil }
         if hasChapters {
             let chapterTitleByIndex: [Int: String] = Dictionary(
-                uniqueKeysWithValues: (chapters ?? []).map { ($0.index, $0.title) }
+                (chapters ?? []).map { ($0.index, $0.title) },
+                uniquingKeysWith: { first, _ in first }
             )
             var currentChapter: Int? = -999
             for entry in entries {
@@ -988,7 +997,7 @@ enum ReaderMarkdownExporter {
                     currentChapter = entry.chapterIndex
                     lines.append("")
                     if let idx = entry.chapterIndex {
-                        let chTitle = chapterTitleByIndex[idx] ?? "Chapter \(idx + 1)"
+                        let chTitle = escapeMarkdown(chapterTitleByIndex[idx] ?? "Chapter \(idx + 1)")
                         lines.append("## \(chTitle)")
                     } else {
                         lines.append("## General")
@@ -1014,17 +1023,32 @@ enum ReaderMarkdownExporter {
         return lines.joined(separator: "\n") + "\n"
     }
 
+    private static func escapeMarkdown(_ text: String) -> String {
+        var result = ""
+        result.reserveCapacity(text.count)
+        for char in text {
+            switch char {
+            case "\\", "`", "*", "_", "[", "]", "<", ">", "#":
+                result.append("\\")
+                result.append(char)
+            default:
+                result.append(char)
+            }
+        }
+        return result
+    }
+
     private static func append(_ entry: Entry, to lines: inout [String]) {
         let quoted = entry.snippet
             .components(separatedBy: "\n")
-            .map { "> \($0)" }
+            .map { "> \(escapeMarkdown($0))" }
             .joined(separator: "\n")
         lines.append("")
         lines.append("**\(entry.kind)** · Sentence \(entry.sentenceIndex + 1)")
         lines.append(quoted)
         if let note = entry.note, !note.isEmpty {
             lines.append("")
-            lines.append("_Note:_ \(note)")
+            lines.append("_Note:_ \(escapeMarkdown(note))")
         }
     }
 }

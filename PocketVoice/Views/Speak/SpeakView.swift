@@ -67,6 +67,9 @@ struct SpeakView: View {
         let pitch: Double
         let dialogue: Bool
         let expressiveness: TTSEngine.Expressiveness
+        let polish: VoicePolishPreset
+        let language: SpeechLanguage
+        let pronunciationRules: [String]
     }
     @State private var activeSheet: ActiveSheet?
     @State private var generatedSignature: GenerationSignature?
@@ -116,14 +119,20 @@ struct SpeakView: View {
     }
 
     private var currentGenerationSignature: GenerationSignature {
-        GenerationSignature(
+        let voiceRules = appState.voiceStore.tuning(for: appState.selectedVoice).pronunciations
+        let globalRules = appState.pronunciationStore.entries
+        let combinedRules = (globalRules + voiceRules).map { "\($0.word)=\($0.spoken)" }
+        return GenerationSignature(
             text: trimmedText,
             voiceKey: voiceKey(for: appState.selectedVoice),
             secondVoiceKey: dialogueMode ? voiceKey(for: resolvedDialogueVoice) : "",
             speed: voiceSpeed,
             pitch: voicePitch,
             dialogue: dialogueMode,
-            expressiveness: appState.engine.expressiveness
+            expressiveness: appState.engine.expressiveness,
+            polish: selectedPolish,
+            language: appState.engine.language,
+            pronunciationRules: combinedRules
         )
     }
 
@@ -517,7 +526,7 @@ struct SpeakView: View {
             restoreDraftIfNeeded()
         }
         appState.onSaveActiveSpeak = {
-            guard let url = generatedURL else { return nil }
+            guard isResultMatchingCurrentInputs, let url = generatedURL else { return nil }
             return await saveToLibraryAsync(url: url)
         }
         if UserDefaults.standard.bool(forKey: "hasSeenOnboarding"),
@@ -1189,7 +1198,7 @@ struct SpeakView: View {
                     checkpointID: GenerationStorage.checkpointIdentity(
                         clipID: nil, chapterIndex: nil, text: inputText
                     ),
-                    voiceProvider: { appState.selectedVoice }
+                    voiceProvider: { voice }
                 )
             }
             var moved = false
@@ -1238,6 +1247,10 @@ struct SpeakView: View {
             } catch {
                 try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
                 throw error
+            }
+            guard !Task.isCancelled, activeGenerationID == runID else {
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                throw CancellationError()
             }
             if didStartStream {
                 appState.liveStream.finishScheduling()

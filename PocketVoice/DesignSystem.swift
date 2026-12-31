@@ -1613,6 +1613,10 @@ struct RoundedHighlightRenderer: TextRenderer {
                 if run[WordHighlightAttribute.self] != nil {
                     fill(run, color: wordColor, insetX: 2.5, insetY: 1, radiusScale: 0.24, maxRadius: 5, in: &context)
                 }
+            }
+        }
+        for line in layout {
+            for run in line {
                 context.draw(run)
             }
         }

@@ -1325,20 +1325,22 @@ struct LiveReaderView: View {
                 autoplay: !resumePaused,
                 onlyIfNewSession: true
             )
+            let readerRef = reader
             reader.onRemoteNextChapter = { [self] in
-                if currentChapterIndex + 1 < bookChapters.count {
-                    loadAndStartBookChapter(currentChapterIndex + 1, autoplay: true)
+                let idx = readerRef.chapterContext?.chapterIndex ?? currentChapterIndex
+                if idx + 1 < bookChapters.count {
+                    loadAndStartBookChapter(idx + 1, autoplay: true)
                 }
             }
             reader.onRemotePreviousChapter = { [self] in
-                if currentChapterIndex > 0 {
-                    loadAndStartBookChapter(currentChapterIndex - 1, autoplay: true)
+                let idx = readerRef.chapterContext?.chapterIndex ?? currentChapterIndex
+                if idx > 0 {
+                    loadAndStartBookChapter(idx - 1, autoplay: true)
                 }
             }
             reader.nowPlayingArtwork = bookClip.flatMap { CoverArt.image(for: $0) }
             reader.nowPlayingAuthor = bookClip?.author
             // Keep remote command & chrome setup below.
-            let readerRef = reader
             appState.player.readerRemoteHandler = { action in
                 readerRef.handleRemoteCommand(action)
             }
@@ -1492,9 +1494,6 @@ struct LiveReaderView: View {
             )
         }
 
-        currentChapterIndex = index
-        appState.liveReaderClipID = bookClipID
-        appState.liveReaderChapterIndex = index
         let chapterMeta = bookChapters[index]
         let targetSentence = resumeSentence ?? chapterMeta.lastSentence
 
@@ -1557,6 +1556,9 @@ struct LiveReaderView: View {
         autoplay: Bool,
         onlyIfNewSession: Bool
     ) {
+        currentChapterIndex = chapterIndex
+        appState.liveReaderClipID = clipID
+        appState.liveReaderChapterIndex = chapterIndex
         activeChapterText = chapterText
         appState.liveReaderText = chapterText
         let chapterTitle = bookChapters.indices.contains(chapterIndex)
@@ -1936,7 +1938,7 @@ struct LiveReaderView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, max(26, pageMargin))
+                .padding(.horizontal, pageMargin)
                 .padding(.vertical, 12)
                 .padding(.bottom, compactDock ? 128 : 216)
             }
@@ -2021,7 +2023,7 @@ struct LiveReaderView: View {
             }
             paragraphText(sentences)
                 .font(paragraphFont(for: sentences.first?.blockKind ?? .paragraph))
-                .padding(.horizontal, sentences.contains(where: { highlightedIndices.contains($0.id) }) ? 4 : 0)
+                .padding(.horizontal, 4)
                 .padding(.vertical, sentences.first?.blockKind == .code ? 8 : 0)
                 .background(
                     paragraphBackground(for: sentences),
@@ -2556,17 +2558,30 @@ struct LiveReaderView: View {
         .overlay(alignment: .bottom) {
             if compactDock {
                 GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(Color.clear)
+                    ZStack(alignment: .bottomLeading) {
+                        Color.clear
                         Capsule()
                             .fill(Theme.accentColor.opacity(0.75))
                             .frame(width: max(0, geo.size.width * played), height: 2.5)
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onEnded { value in
+                                guard geo.size.width > 0, !reader.sentences.isEmpty else { return }
+                                let fraction = min(1, max(0, Double(value.location.x / geo.size.width)))
+                                let target = reader.sentenceIndex(forFraction: fraction)
+                                reader.seekPreservingPlayState(toSentence: target)
+                                haptic()
+                            }
+                    )
                 }
-                .frame(height: 2.5)
+                .frame(height: 16)
                 .padding(.horizontal, 34)
                 .padding(.bottom, 1)
-                .allowsHitTesting(false)
+                .accessibilityLabel("Reading progress scrubber")
+                .accessibilityValue("\(Int((played * 100).rounded())) percent")
             }
         }
         .padding(.horizontal, 4)
@@ -2825,9 +2840,12 @@ struct LiveReaderView: View {
         haptic()
         followPlayback = true
         if let chapter = match.chapterIndex, chapter != currentChapterIndex {
+            // loadAndStartBookChapter passes resumeSentence directly to the new chapter session
+            // so we do not seek against the previous chapter's sentence indices.
             loadAndStartBookChapter(chapter, resumeSentence: match.sentenceIndex, autoplay: reader.isPlaying, onlyIfNewSession: false)
+        } else {
+            reader.seekPreservingPlayState(toSentence: match.sentenceIndex)
         }
-        reader.seekPreservingPlayState(toSentence: match.sentenceIndex)
         scrollRequest = match.sentenceIndex
         AccessibilityAnnouncer.announce(
             "Match \(ordinal + 1) of \(searchMatches.count), sentence \(match.sentenceIndex + 1)")
