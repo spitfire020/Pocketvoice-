@@ -891,7 +891,7 @@ final class TTSEngine {
         text.unicodeScalars.contains { CharacterSet.alphanumerics.contains($0) }
     }
 
-    static func effectiveTemperature(
+    nonisolated static func effectiveTemperature(
         for expressiveness: Expressiveness,
         language: SpeechLanguage,
         isCloned: Bool = false

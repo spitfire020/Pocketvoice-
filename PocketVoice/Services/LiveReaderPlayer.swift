@@ -17,6 +17,7 @@ struct LiveReaderSettings: Equatable {
 
     /// Identity of everything that changes generated sentence audio.
     /// Persisted reader cache is only restored when this matches.
+    @MainActor
     func cacheFingerprint(engine: TTSEngine?) -> String {
         func voiceKey(_ voice: VoiceProfile) -> String {
             voice.presetID
