@@ -263,13 +263,29 @@ enum AudioProcessing {
             )
         }
 
+        // Destination/staging root (CI run 287: the combined .m4b
+        // "doesn't exist" after export): never stage as a hidden file
+        // directly in the destination's parent. Callers pass a
+        // destination in the shared temporaryDirectory root, where a
+        // hidden staging file can vanish between finishWriting and the
+        // move (tmp-root cleanup / other writers), surfacing only as a
+        // bare NSCocoa "file doesn't exist" with no paths. Stage inside
+        // a dedicated, owned subdirectory of the destination parent
+        // (same volume, so the final move/replace stays atomic), with a
+        // plain non-hidden filename, and always remove that directory.
+        let destinationParent = destination.deletingLastPathComponent()
         try FileManager.default.createDirectory(
-            at: destination.deletingLastPathComponent(),
+            at: destinationParent,
             withIntermediateDirectories: true
         )
-        let staging = destination.deletingLastPathComponent()
-            .appendingPathComponent(".\(UUID().uuidString).tmp.m4a")
-        try? FileManager.default.removeItem(at: staging)
+        let stagingDirectory = destinationParent
+            .appendingPathComponent(".pocketvoice-m4b-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: stagingDirectory,
+            withIntermediateDirectories: false
+        )
+        defer { try? FileManager.default.removeItem(at: stagingDirectory) }
+        let staging = stagingDirectory.appendingPathComponent("staging.m4a")
 
         let reader = try AVAssetReader(asset: composition)
         let readerSettings: [String: Any] = [
@@ -578,10 +594,31 @@ enum AudioProcessing {
                     userInfo: [NSLocalizedDescriptionKey: "Audiobook export produced no file."]
                 )
             }
-            if fm.fileExists(atPath: destination.path) {
-                _ = try fm.replaceItemAt(destination, withItemAt: staging)
-            } else {
-                try fm.moveItem(at: staging, to: destination)
+            do {
+                if fm.fileExists(atPath: destination.path) {
+                    _ = try fm.replaceItemAt(destination, withItemAt: staging)
+                } else {
+                    try fm.moveItem(at: staging, to: destination)
+                }
+            } catch {
+                // Name both paths: a bare "file doesn't exist" here is
+                // undiagnosable (CI run 287).
+                throw NSError(
+                    domain: "PocketVoice",
+                    code: 27,
+                    userInfo: [NSLocalizedDescriptionKey:
+                        "Audiobook export could not publish \(destination.path) from staging \(staging.path) (staging exists: \(fm.fileExists(atPath: staging.path))): \(error.localizedDescription)"]
+                )
+            }
+            // Never report success without the destination on disk.
+            let destinationSize = (try? fm.attributesOfItem(atPath: destination.path)[.size] as? NSNumber)?.int64Value ?? 0
+            guard destinationSize > 0 else {
+                throw NSError(
+                    domain: "PocketVoice",
+                    code: 26,
+                    userInfo: [NSLocalizedDescriptionKey:
+                        "Audiobook export finished but destination \(destination.path) is missing or empty."]
+                )
             }
             exportCompleted = true
         } catch {

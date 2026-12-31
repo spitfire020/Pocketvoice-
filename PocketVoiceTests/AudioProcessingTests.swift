@@ -346,15 +346,16 @@ final class AudioProcessingTests: XCTestCase {
         let ch2Samples = (0..<rate).map { idx -> Int16 in
             Int16(sin(2.0 * Double.pi * 554.0 * Double(idx) / Double(rate)) * 8_000.0)
         }
+        // Dedicated subdirectory, never the shared temporaryDirectory
+        // root (CI run 287: combined.m4b "doesn't exist" — root-level
+        // files are exposed to tmp cleanup/other writers mid-export).
         let dir = FileManager.default.temporaryDirectory
-        let ch1URL = dir.appendingPathComponent("m4b-ch1-\(UUID().uuidString).wav")
-        let ch2URL = dir.appendingPathComponent("m4b-ch2-\(UUID().uuidString).wav")
-        let outURL = dir.appendingPathComponent("m4b-out-\(UUID().uuidString).m4b")
-        defer {
-            try? FileManager.default.removeItem(at: ch1URL)
-            try? FileManager.default.removeItem(at: ch2URL)
-            try? FileManager.default.removeItem(at: outURL)
-        }
+            .appendingPathComponent("M4BExport-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        let ch1URL = dir.appendingPathComponent("m4b-ch1.wav")
+        let ch2URL = dir.appendingPathComponent("m4b-ch2.wav")
+        let outURL = dir.appendingPathComponent("combined.m4b")
         try makePCM16WAV(samples: ch1Samples, sampleRate: rate).write(to: ch1URL)
         try makePCM16WAV(samples: ch2Samples, sampleRate: rate).write(to: ch2URL)
 
@@ -368,6 +369,11 @@ final class AudioProcessingTests: XCTestCase {
             to: outURL
         )
 
+        let dirContents = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outURL.path),
+                      "combined.m4b missing after export; dir contains: \(dirContents)")
+        XCTAssertTrue(dirContents.allSatisfy { !$0.hasPrefix(".pocketvoice-m4b-") },
+                      "staging directory leaked: \(dirContents)")
         let attrs = try FileManager.default.attributesOfItem(atPath: outURL.path)
         XCTAssertGreaterThan((attrs[.size] as? NSNumber)?.int64Value ?? 0, 0)
 
@@ -403,6 +409,41 @@ final class AudioProcessingTests: XCTestCase {
             }
         }
         XCTAssertEqual(chapterTitles, ["Chapter One", "Chapter Two"])
+    }
+
+    /// Regression (CI run 287): destination parent chain does not exist
+    /// yet — export must create it and publish combined.m4b there, with
+    /// no staging directory left behind.
+    func testExportM4BCreatesNestedDestinationDirectory() async throws {
+        try skipIfHeadlessCodecEnvironment()
+        let rate = 24_000
+        let samples = (0..<rate).map { idx -> Int16 in
+            Int16(sin(2.0 * Double.pi * 440.0 * Double(idx) / Double(rate)) * 8_000.0)
+        }
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("M4BNested-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        let chapterURL = dir.appendingPathComponent("chapter.wav")
+        try makePCM16WAV(samples: samples, sampleRate: rate).write(to: chapterURL)
+        let outURL = dir.appendingPathComponent("nested/deeper/combined.m4b")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: outURL.deletingLastPathComponent().path))
+
+        try await AudioProcessing.exportM4B(
+            chapters: [.init(title: "Only Chapter", url: chapterURL)],
+            title: "Nested Audiobook",
+            author: "Pocket Author",
+            to: outURL
+        )
+
+        let parentContents = (try? FileManager.default.contentsOfDirectory(
+            atPath: outURL.deletingLastPathComponent().path)) ?? []
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outURL.path),
+                      "combined.m4b missing in nested destination; contains: \(parentContents)")
+        XCTAssertTrue(parentContents.allSatisfy { !$0.hasPrefix(".pocketvoice-m4b-") },
+                      "staging directory leaked: \(parentContents)")
+        let attrs = try FileManager.default.attributesOfItem(atPath: outURL.path)
+        XCTAssertGreaterThan((attrs[.size] as? NSNumber)?.int64Value ?? 0, 0)
     }
 
     // MARK: - Clone capture / conditioning regressions (garbled raw preview, 2026-12-30)
