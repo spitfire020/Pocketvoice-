@@ -1265,6 +1265,15 @@ final class AppState {
         }
         importCoordinator.appState = self
         Self.shared = self
+        // CI screenshots: apply the seed route synchronously, before the
+        // first frame. Applying it later from the scene's `.task` raced
+        // the capture loop's capture-until-stable polling: on a slow
+        // runner two identical pre-route (Home) frames could be accepted
+        // as "stable" for a routed tab, failing the distinctness/OCR
+        // assertions intermittently (run 287; green on 284/285). The
+        // scene `.task` call remains as an idempotent no-op. No-op
+        // unless the screenshot seed is explicitly enabled.
+        applyScreenshotRouteIfRequested()
     }
 
     deinit {
@@ -1450,6 +1459,9 @@ final class AppState {
     /// CI screenshots: apply `--pocketvoice-screenshot-route=<tab>` at
     /// launch instead of `simctl openurl` (system prompt blocks delivery).
     /// Seed-gated and once-only; reuses the deep-link route table.
+    /// Called synchronously from `init` so the first rendered frame is
+    /// already the routed screen (see init); the scene `.task` re-call
+    /// is a no-op.
     @ObservationIgnored private var didApplyScreenshotRoute = false
     func applyScreenshotRouteIfRequested() {
         guard !didApplyScreenshotRoute, ScreenshotSeed.isEnabled,
@@ -2400,6 +2412,13 @@ final class AppState {
 @main
 struct PocketVoiceApp: App {
     init() {
+        if ScreenshotSeed.isEnabled {
+            // CI screenshots must photograph settled screens, never a
+            // presentation/tab transition frame that happened to repeat
+            // for two captures. Seed launches only; normal launches
+            // keep every animation.
+            UIView.setAnimationsEnabled(false)
+        }
         // New York navigation titles on the Paper Reader canvas.
         // Dynamic colours keep light/dark identical in layout.
         let appearance = UINavigationBarAppearance()

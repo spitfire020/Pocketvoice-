@@ -10,12 +10,18 @@ clone/stats/about/reader in light+dark (14 PNGs):
     (Paper Reader cream vs charcoal, decoded with stdlib zlib);
   - OCR text (scripts/ci/ocr_screenshots.swift -> screenshots/ocr.json)
     contains a seeded/expected token for that screen, and never the
-    onboarding call to action.
+    onboarding call to action. OCR matching is normalised (see
+    `normalize`): Vision line breaks, punctuation and common glyph
+    confusions must not fail a correct screen — that was an
+    intermittent failure mode (run 287; green on 284/285), because a
+    title wrapping as "The Quiet\\nCraft" does not contain the literal
+    substring "quiet craft".
 Usage: assert_screenshots.py [screenshots-dir]
 """
 import hashlib
 import json
 import os
+import re
 import struct
 import sys
 import zlib
@@ -34,6 +40,40 @@ EXPECTED = {
     "reader": ["quiet craft", "listening is a craft", "good reader"],
 }
 FORBIDDEN = ["get started", "continue while it downloads", "open in \"pocket reader\"", "open in pocket reader"]
+
+
+def normalize(text):
+    """Canonical form for OCR token matching, applied to BOTH the OCR
+    text and every expected/forbidden token so the gate is neither
+    weakened nor brittle:
+
+    - lowercase; curly quotes/apostrophes folded to straight;
+    - every run of non-alphanumerics (Vision line breaks, punctuation,
+      ellipsis truncation, hyphenation) becomes one space, so a phrase
+      split across OCR lines still matches;
+    - classic OCR glyph confusions folded (0->o, 1/i->l, rn->m), so
+      "C1one"/"Cione" still prove the Clone screen rendered. Folding
+      both sides means a wrong screen gains no new way to pass beyond
+      a one-glyph misread of the right word, and forbidden text is
+      caught through the same folds.
+    """
+    text = text.lower()
+    text = text.replace("\u2018", "'").replace("\u2019", "'")
+    text = text.replace("\u201c", '"').replace("\u201d", '"')
+    text = re.sub(r"[^a-z0-9]+", " ", text)
+    text = text.replace("rn", "m")
+    text = text.translate(str.maketrans({"0": "o", "1": "l", "i": "l"}))
+    return " " + " ".join(text.split()) + " "
+
+
+def contains_token(normalized_text, token):
+    """Phrase match on normalised text, plus a compact (space-free)
+    match so OCR splitting a word ("read er") or joining words
+    ("PocketReader") still counts as the seeded text being visible."""
+    needle = normalize(token)
+    if needle in normalized_text:
+        return True
+    return needle.replace(" ", "") in normalized_text.replace(" ", "")
 
 
 def mean_luminance(data):
@@ -138,15 +178,16 @@ def main():
         ocr = json.load(open(ocr_path))
         for mode in MODES:
             for tab in TABS:
-                text = ocr.get(f"{mode}-{tab}.png", "").lower()
-                if len(text) < 8:
-                    failures.append(f"{mode}-{tab}: OCR found almost no text ({len(text)} chars)")
+                raw = ocr.get(f"{mode}-{tab}.png", "")
+                if len(raw.strip()) < 8:
+                    failures.append(f"{mode}-{tab}: OCR found almost no text ({len(raw.strip())} chars)")
                     continue
-                if not any(token in text for token in EXPECTED[tab]):
+                text = normalize(raw)
+                if not any(contains_token(text, token) for token in EXPECTED[tab]):
                     failures.append(
-                        f"{mode}-{tab}: OCR has none of {EXPECTED[tab]}; saw: {text[:200]!r}")
+                        f"{mode}-{tab}: OCR has none of {EXPECTED[tab]}; saw: {raw[:400]!r}")
                 for bad in FORBIDDEN:
-                    if bad in text:
+                    if contains_token(text, bad):
                         failures.append(f"{mode}-{tab}: forbidden text {bad!r} visible (seed/route failed?)")
     if failures:
         print("Screenshot assertions FAILED:")
