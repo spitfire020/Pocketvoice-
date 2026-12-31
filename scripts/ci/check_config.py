@@ -196,6 +196,10 @@ check('appendingPathComponent("staging.m4a")' in audio_processing
       "M4B staging writer stays .m4a (not .mp4 audio+text)")
 check("if writer.status == .writing { writer.cancelWriting() }" in audio_processing,
       "M4B cleanup cancels only a live writer (no double-remove)")
+check("CMTextFormatDescriptionCreateFromBigEndianTextDescriptionData" in audio_processing
+      and "mediaSubType: kCMTextFormatType_QTText" not in audio_processing,
+      "M4B chapter track uses a real QT text sample description "
+      "(bare CMFormatDescriptionCreate -> TextDescBridge -12712)")
 check("attributesOfItem(atPath: url.path)" in tts
       and "url.resourceValues(forKeys: [.fileSizeKey])" not in tts,
       "TTSEngine.fileSize stats afresh (no NSURL-cached fileSize)")
