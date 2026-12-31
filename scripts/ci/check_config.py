@@ -10,6 +10,7 @@ import json
 import pathlib
 import plistlib
 import re
+import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -106,6 +107,30 @@ count = len(re.findall(r"func test\w+\s*\(", all_tests))
 check(count >= 287, f"test count >= 287 (found {count})")
 check("LibraryStore()" not in all_tests, "no test constructs LibraryStore() with the real root")
 check("VoiceStore()" not in all_tests, "no test constructs VoiceStore() with the real directory")
+
+# Screenshot capture must gate on OCR-proven content, never on frame
+# stability alone: a stable blank launch frame (light-voices, OCR
+# "9:41") passed the old inline capture_stable loop and failed the
+# assert downstream. The capture logic lives in
+# scripts/ci/capture_screenshots.py so it is unit-tested; the
+# workflow only calls it. (Workflow edits are browser-only -- the
+# connector cannot push .github/workflows/** -- so this check is
+# what proves the browser edit actually landed.)
+workflow = read(".github/workflows/build-ios.yml")
+check("scripts/ci/capture_screenshots.py" in workflow,
+      "workflow captures via scripts/ci/capture_screenshots.py "
+      "(content-gated, not stability-only)")
+check("capture_stable" not in workflow,
+      "workflow has no inline stability-only capture loop")
+capture_tests = subprocess.run(
+    [sys.executable, "scripts/ci/test_capture_screenshots.py"],
+    cwd=ROOT, capture_output=True, text=True)
+check(capture_tests.returncode == 0,
+      "capture_screenshots regression tests pass "
+      "(stable blank/wrong/onboarding frames rejected)")
+if capture_tests.returncode != 0:
+    print(capture_tests.stdout)
+    print(capture_tests.stderr)
 
 if failures:
     print(f"\n{len(failures)} config check(s) FAILED")

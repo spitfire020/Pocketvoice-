@@ -19,7 +19,8 @@ import Vision
 let customWords = [
     "Alba", "Pocket Reader", "Quiet Craft", "Weekend notes",
     "House at the End of the Lane", "Reading List", "Library",
-    "Voices", "Clone", "Stats", "Streak", "Listening", "About",
+    "Voices", "Narrators", "Designed Voices", "Clone", "Stats",
+    "Streak", "Listening", "About",
     "Storage", "Get Started",
 ]
 
