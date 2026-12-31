@@ -570,4 +570,255 @@ final class BookImportAndReaderTests: XCTestCase {
         XCTAssertEqual(second.highlights(for: "doc").count, 1)
         XCTAssertEqual(second.highlight(documentID: "doc", sentenceIndex: 1, chapterIndex: nil)?.note, "Note")
     }
+
+    // MARK: - 8. Force-close resume: exact sentence + voice/settings
+
+    private func resumeSettings(
+        voiceIndex: Int = 2, secondIndex: Int = 3
+    ) -> LiveReaderSettings {
+        LiveReaderSettings(
+            voice: PresetVoices.all[voiceIndex],
+            secondVoice: PresetVoices.all[secondIndex],
+            controls: VoiceControls(speed: 1.25, pitchSemitones: 2),
+            expressiveness: .expressive,
+            dialogue: true
+        )
+    }
+
+    /// Simulated relaunch: save through one store, drop the shared
+    /// backing (as a fresh process would), decode from disk with a
+    /// new store, and restore exact sentence/offset/chapter/voice.
+    @MainActor
+    func testResumeRecordSurvivesSimulatedRelaunchDecode() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("resume-relaunch-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("reader-resume.json")
+        let clipID = UUID()
+        let text = "First sentence. Second sentence. Third sentence. Fourth sentence."
+        let key = GenerationStorage.liveReaderIdentity(
+            clipID: clipID, chapterIndex: 4, text: text)
+
+        let store = ReaderResumeStore(fileURL: file)
+        let record = ReaderResumeRecord(
+            sessionKey: key,
+            clipID: clipID,
+            chapterIndex: 4,
+            title: "Book — Chapter 5",
+            textHash: GenerationStorage.textHash(text),
+            sentenceCount: 4,
+            sentenceIndex: 2,
+            offsetSeconds: 1.75,
+            finished: false,
+            settings: ReaderResumeSettings(
+                settings: resumeSettings(), playbackRate: 1.5)
+        )
+        XCTAssertTrue(store.save(record))
+
+        // Relaunch: no in-memory backing, decode from disk only.
+        ReaderResumeStore.resetSharedBackingForTesting(fileURL: file)
+        let relaunched = ReaderResumeStore(fileURL: file)
+        let decoded = try XCTUnwrap(relaunched.record(for: key))
+        XCTAssertEqual(decoded.clipID, clipID)
+        XCTAssertEqual(decoded.chapterIndex, 4)
+        XCTAssertEqual(decoded.sentenceIndex, 2)
+        XCTAssertEqual(decoded.offsetSeconds, 1.75, accuracy: 0.001)
+        XCTAssertFalse(decoded.finished)
+        XCTAssertEqual(relaunched.lastRecord?.sessionKey, key)
+
+        let position = try XCTUnwrap(decoded.validatedPosition(
+            textHash: GenerationStorage.textHash(text), sentenceCount: 4))
+        XCTAssertEqual(position.sentenceIndex, 2)
+        XCTAssertEqual(position.offsetSeconds, 1.75, accuracy: 0.001)
+
+        // Exact voice/settings, incl. second voice + rate, and the
+        // same snapshot promoted to the global default.
+        let resolved = try XCTUnwrap(decoded.settings.resolvedSettings(
+            presetVoices: PresetVoices.all, clonedVoices: []))
+        XCTAssertEqual(resolved.settings.voice.presetID,
+                       PresetVoices.all[2].presetID)
+        XCTAssertEqual(resolved.settings.secondVoice.presetID,
+                       PresetVoices.all[3].presetID)
+        XCTAssertEqual(resolved.settings.controls.speed, 1.25, accuracy: 0.001)
+        XCTAssertEqual(resolved.settings.controls.pitchSemitones, 2, accuracy: 0.001)
+        XCTAssertEqual(resolved.settings.expressiveness, .expressive)
+        XCTAssertTrue(resolved.settings.dialogue)
+        XCTAssertEqual(resolved.playbackRate, 1.5, accuracy: 0.001)
+        XCTAssertEqual(relaunched.globalDefaultSettings?.voice.presetID,
+                       PresetVoices.all[2].presetID)
+        XCTAssertNotNil(relaunched.globalDefaultUpdatedAt)
+    }
+
+    /// Player writes the record itself on sentence change, seek,
+    /// pause, settings and rate change — with no view on screen
+    /// (minimised/backgrounded playback) and no clean exit.
+    @MainActor
+    func testPlayerPersistsResumeOnSentencePauseSettingsAndRate() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("resume-player-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("reader-resume.json")
+        let clipID = UUID()
+        let text = "First sentence. Second sentence. Third sentence."
+        let key = GenerationStorage.liveReaderIdentity(
+            clipID: clipID, chapterIndex: 1, text: text)
+        let store = ReaderResumeStore(fileURL: file)
+
+        let player = LiveReaderPlayer()
+        player.configureLiveSessionForTesting(
+            text: text,
+            settings: area3Settings(),
+            currentIndex: 0,
+            persistenceIdentity: key,
+            resumeStore: store,
+            chapterContext: .init(clipID: clipID, chapterIndex: 1, chapterCount: 3)
+        )
+        // Sentence advance alone (no view, no pause, no exit).
+        player.advanceAfterSentence(0)
+        XCTAssertEqual(store.record(for: key)?.sentenceIndex, 1)
+
+        // Voice/settings change persists immediately, exact.
+        player.applySettings(resumeSettings())
+        var saved = try XCTUnwrap(store.record(for: key))
+        XCTAssertEqual(saved.settings.voice.presetID, PresetVoices.all[2].presetID)
+        XCTAssertEqual(saved.settings.secondVoice.presetID, PresetVoices.all[3].presetID)
+        XCTAssertEqual(saved.sentenceIndex, 1)
+
+        // Seek with offset, then pause: offset is exact.
+        player.seek(toSentence: 2, offset: 0.4, autoplay: false)
+        player.pause()
+        saved = try XCTUnwrap(store.record(for: key))
+        XCTAssertEqual(saved.sentenceIndex, 2)
+        XCTAssertEqual(saved.offsetSeconds, 0.4, accuracy: 0.001)
+        XCTAssertEqual(saved.chapterIndex, 1)
+        XCTAssertEqual(saved.clipID, clipID)
+
+        // Playback rate persists too.
+        player.playbackRate = 1.75
+        saved = try XCTUnwrap(store.record(for: key))
+        XCTAssertEqual(saved.settings.playbackRate, 1.75, accuracy: 0.001)
+
+        // Background snapshot keeps the same exact state.
+        player.persistResumeStateForBackground()
+        saved = try XCTUnwrap(store.record(for: key))
+        XCTAssertEqual(saved.sentenceIndex, 2)
+        XCTAssertEqual(saved.offsetSeconds, 0.4, accuracy: 0.001)
+
+        // Simulated relaunch decode of what the player wrote.
+        ReaderResumeStore.resetSharedBackingForTesting(fileURL: file)
+        let relaunched = ReaderResumeStore(fileURL: file)
+        let decoded = try XCTUnwrap(relaunched.record(for: key))
+        XCTAssertEqual(decoded.sentenceIndex, 2)
+        XCTAssertEqual(decoded.settings.voice.presetID, PresetVoices.all[2].presetID)
+    }
+
+    /// Changed text / finished session / deleted voice invalidate
+    /// the saved position or settings instead of restoring wrongly.
+    @MainActor
+    func testResumeInvalidationForChangedTextFinishedAndDeletedVoice() throws {
+        let text = "First sentence. Second sentence."
+        let record = ReaderResumeRecord(
+            sessionKey: "clip-ch0",
+            clipID: UUID(),
+            chapterIndex: 0,
+            title: "Book",
+            textHash: GenerationStorage.textHash(text),
+            sentenceCount: 2,
+            sentenceIndex: 1,
+            offsetSeconds: 0.5,
+            finished: false,
+            settings: ReaderResumeSettings(
+                settings: resumeSettings(), playbackRate: 1)
+        )
+        // Edited/re-OCR'd text: position invalid.
+        XCTAssertNil(record.validatedPosition(
+            textHash: GenerationStorage.textHash("Edited text. Entirely new."),
+            sentenceCount: 2))
+        // Sentence split changed: position invalid.
+        XCTAssertNil(record.validatedPosition(
+            textHash: GenerationStorage.textHash(text), sentenceCount: 3))
+        // Finished: no resume position (settings may still apply).
+        var finished = record
+        finished.finished = true
+        XCTAssertNil(finished.validatedPosition(
+            textHash: GenerationStorage.textHash(text), sentenceCount: 2))
+        // Out-of-range sentence clamps instead of crashing.
+        var outOfRange = record
+        outOfRange.sentenceIndex = 99
+        XCTAssertEqual(outOfRange.validatedPosition(
+            textHash: GenerationStorage.textHash(text),
+            sentenceCount: 2)?.sentenceIndex, 1)
+
+        // Deleted cloned voice: whole snapshot invalid.
+        let deletedClone = VoiceProfile(
+            id: UUID(), name: "Gone", kind: .cloned,
+            referenceFilename: "gone.wav")
+        let cloneSettings = ReaderResumeSettings(
+            voice: deletedClone,
+            secondVoice: PresetVoices.all[1])
+        XCTAssertNil(cloneSettings.resolvedSettings(
+            presetVoices: PresetVoices.all, clonedVoices: []))
+        // Same clone still present: resolves to the live profile.
+        let liveClone = VoiceProfile(
+            id: deletedClone.id, name: "Gone", kind: .cloned,
+            referenceFilename: "gone-v2.wav")
+        let resolved = try XCTUnwrap(cloneSettings.resolvedSettings(
+            presetVoices: PresetVoices.all, clonedVoices: [liveClone]))
+        XCTAssertEqual(resolved.settings.voice.referenceFilename, "gone-v2.wav")
+    }
+
+    /// Per-session records are independent; the global default is
+    /// the last played session's settings; explicit settings
+    /// updates preserve the saved position.
+    @MainActor
+    func testResumePerSessionAndGlobalDefault() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("resume-sessions-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("reader-resume.json")
+        let store = ReaderResumeStore(fileURL: file)
+
+        func makeRecord(key: String, sentence: Int, voiceIndex: Int) -> ReaderResumeRecord {
+            ReaderResumeRecord(
+                sessionKey: key, clipID: nil, chapterIndex: nil, title: key,
+                textHash: "hash-\(key)", sentenceCount: 10,
+                sentenceIndex: sentence, offsetSeconds: 0, finished: false,
+                settings: ReaderResumeSettings(
+                    settings: resumeSettings(voiceIndex: voiceIndex),
+                    playbackRate: 1))
+        }
+        XCTAssertTrue(store.save(makeRecord(key: "book-a", sentence: 3, voiceIndex: 2)))
+        XCTAssertTrue(store.save(makeRecord(key: "book-b", sentence: 7, voiceIndex: 4)))
+        XCTAssertEqual(store.record(for: "book-a")?.sentenceIndex, 3)
+        XCTAssertEqual(store.record(for: "book-b")?.sentenceIndex, 7)
+        XCTAssertEqual(store.globalDefaultSettings?.voice.presetID,
+                       PresetVoices.all[4].presetID)
+        XCTAssertEqual(store.lastRecord?.sessionKey, "book-b")
+
+        // Explicit settings intent preserves position.
+        XCTAssertTrue(store.updateSettings(
+            sessionKey: "book-a",
+            settings: ReaderResumeSettings(
+                settings: resumeSettings(voiceIndex: 5), playbackRate: 2)))
+        XCTAssertEqual(store.record(for: "book-a")?.sentenceIndex, 3)
+        XCTAssertEqual(store.record(for: "book-a")?.settings.voice.presetID,
+                       PresetVoices.all[5].presetID)
+        XCTAssertEqual(store.globalDefaultSettings?.voice.presetID,
+                       PresetVoices.all[5].presetID)
+
+        // Legacy/partial JSON still decodes (resilient init).
+        let legacy = """
+        {"records":{"x":{"sessionKey":"x","textHash":"h","settings":\
+        {"voice":{"id":"11111111-1111-1111-1111-111111111111","name":"Alba",\
+        "kind":"preset","presetID":"alba"}}}}}
+        """
+        let archive = try JSONDecoder().decode(
+            ReaderResumeArchive.self, from: Data(legacy.utf8))
+        XCTAssertEqual(archive.records["x"]?.sentenceIndex, 0)
+        XCTAssertEqual(archive.records["x"]?.settings.secondVoice.presetID, "alba")
+        XCTAssertEqual(archive.records["x"]?.settings.playbackRate, 1)
+    }
 }

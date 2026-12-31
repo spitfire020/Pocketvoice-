@@ -1281,3 +1281,410 @@ enum SmartRewindPolicy {
     }
 }
 
+
+// MARK: - Durable reader resume (position + exact voice/settings)
+//
+// Force-close safety net for the live reader. The previous resume
+// path only kept (clip, chapter, sentence, global Speak voice key)
+// in UserDefaults, written from `LiveReaderView.onChange` — so a
+// voice/settings change made inside the reader (which updates the
+// reader session, not the global Speak voice) was lost, the exact
+// controls/second voice/playback rate were rebuilt as defaults,
+// sentence advances while the reader was minimised/backgrounded
+// were never saved, and chapter progress saves are throttled/
+// debounced in the library store. This store is written by
+// `LiveReaderPlayer` itself on every sentence change, seek, pause,
+// settings/rate change and backgrounding, to an atomically-replaced
+// JSON file (fsync'd), keyed per book/session, plus a global
+// last-used default for brand-new sessions.
+//
+// NOTE (PR #108 overlap): this section is purely additive — no
+// existing ReaderSupport API is changed — so it should merge
+// cleanly alongside that PR's bookmark/highlight/search changes.
+
+/// Exact generation settings of a reader session, persisted so a
+/// relaunch restores the same voice(s) and controls instead of
+/// falling back to the global Speak voice / clip voice / defaults.
+struct ReaderResumeSettings: Codable, Equatable {
+    var voice: VoiceProfile
+    var secondVoice: VoiceProfile
+    var speed: Double
+    var pitchSemitones: Double
+    var expressivenessRaw: String
+    var dialogue: Bool
+    var playbackRate: Double
+
+    init(settings: LiveReaderSettings, playbackRate: Float) {
+        voice = settings.voice
+        secondVoice = settings.secondVoice
+        speed = settings.controls.speed
+        pitchSemitones = settings.controls.pitchSemitones
+        expressivenessRaw = settings.expressiveness.rawValue
+        dialogue = settings.dialogue
+        self.playbackRate = Double(playbackRate)
+    }
+
+    init(
+        voice: VoiceProfile,
+        secondVoice: VoiceProfile,
+        speed: Double = 1,
+        pitchSemitones: Double = 0,
+        expressivenessRaw: String = TTSEngine.Expressiveness.natural.rawValue,
+        dialogue: Bool = false,
+        playbackRate: Double = 1
+    ) {
+        self.voice = voice
+        self.secondVoice = secondVoice
+        self.speed = speed
+        self.pitchSemitones = pitchSemitones
+        self.expressivenessRaw = expressivenessRaw
+        self.dialogue = dialogue
+        self.playbackRate = playbackRate
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case voice, secondVoice, speed, pitchSemitones
+        case expressivenessRaw, dialogue, playbackRate
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        voice = try container.decode(VoiceProfile.self, forKey: .voice)
+        secondVoice = (try? container.decodeIfPresent(VoiceProfile.self, forKey: .secondVoice)) ?? voice
+        speed = (try? container.decodeIfPresent(Double.self, forKey: .speed)) ?? 1
+        pitchSemitones = (try? container.decodeIfPresent(Double.self, forKey: .pitchSemitones)) ?? 0
+        expressivenessRaw = (try? container.decodeIfPresent(String.self, forKey: .expressivenessRaw))
+            ?? TTSEngine.Expressiveness.natural.rawValue
+        dialogue = (try? container.decodeIfPresent(Bool.self, forKey: .dialogue)) ?? false
+        playbackRate = (try? container.decodeIfPresent(Double.self, forKey: .playbackRate)) ?? 1
+    }
+
+    /// Resolves the persisted voices against the voices that still
+    /// exist. Returns nil when either voice is gone (deleted clone,
+    /// removed preset) so the caller falls back instead of trying
+    /// to synthesise with missing voice data. Presets resolve to
+    /// the catalogue entry (their UUIDs are rebuilt each launch);
+    /// clones resolve to the live profile with the same ID, which
+    /// carries the current reference/recipe files.
+    func resolvedSettings(
+        presetVoices: [VoiceProfile],
+        clonedVoices: [VoiceProfile]
+    ) -> (settings: LiveReaderSettings, playbackRate: Float)? {
+        func resolve(_ persisted: VoiceProfile) -> VoiceProfile? {
+            if let presetID = persisted.presetID {
+                return presetVoices.first { $0.presetID == presetID }
+            }
+            return clonedVoices.first { $0.id == persisted.id }
+        }
+        guard let resolvedVoice = resolve(voice),
+              let resolvedSecond = resolve(secondVoice) else { return nil }
+        let settings = LiveReaderSettings(
+            voice: resolvedVoice,
+            secondVoice: resolvedSecond,
+            controls: VoiceControls(
+                speed: speed.isFinite ? min(2.0, max(0.5, speed)) : 1,
+                pitchSemitones: pitchSemitones.isFinite
+                    ? min(6.0, max(-6.0, pitchSemitones)) : 0
+            ),
+            expressiveness: TTSEngine.Expressiveness(rawValue: expressivenessRaw) ?? .natural,
+            dialogue: dialogue
+        )
+        let rate = playbackRate.isFinite
+            ? Float(min(4.0, max(0.5, playbackRate))) : 1.0
+        return (settings, rate)
+    }
+}
+
+/// One book/session's last played position + exact settings.
+struct ReaderResumeRecord: Codable, Equatable {
+    var version: Int = 1
+    /// `GenerationStorage.liveReaderIdentity(clipID:chapterIndex:text:)`
+    /// — clip+chapter for books, clip for library items, text hash
+    /// for ad-hoc documents. Stable across relaunches.
+    var sessionKey: String
+    var clipID: UUID?
+    var chapterIndex: Int?
+    var title: String
+    /// Hash of the exact session text the position belongs to.
+    var textHash: String
+    var sentenceCount: Int
+    var sentenceIndex: Int
+    /// Seconds into `sentenceIndex` when last persisted.
+    var offsetSeconds: Double
+    var finished: Bool
+    var settings: ReaderResumeSettings
+    var updatedAt: Date
+
+    private enum CodingKeys: String, CodingKey {
+        case version, sessionKey, clipID, chapterIndex, title, textHash
+        case sentenceCount, sentenceIndex, offsetSeconds, finished
+        case settings, updatedAt
+    }
+
+    init(
+        sessionKey: String,
+        clipID: UUID?,
+        chapterIndex: Int?,
+        title: String,
+        textHash: String,
+        sentenceCount: Int,
+        sentenceIndex: Int,
+        offsetSeconds: Double,
+        finished: Bool,
+        settings: ReaderResumeSettings,
+        updatedAt: Date = Date()
+    ) {
+        self.sessionKey = sessionKey
+        self.clipID = clipID
+        self.chapterIndex = chapterIndex
+        self.title = title
+        self.textHash = textHash
+        self.sentenceCount = sentenceCount
+        self.sentenceIndex = sentenceIndex
+        self.offsetSeconds = offsetSeconds
+        self.finished = finished
+        self.settings = settings
+        self.updatedAt = updatedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        version = (try? container.decodeIfPresent(Int.self, forKey: .version)) ?? 1
+        sessionKey = try container.decode(String.self, forKey: .sessionKey)
+        clipID = try container.decodeIfPresent(UUID.self, forKey: .clipID)
+        chapterIndex = try container.decodeIfPresent(Int.self, forKey: .chapterIndex)
+        title = (try? container.decodeIfPresent(String.self, forKey: .title)) ?? ""
+        textHash = try container.decode(String.self, forKey: .textHash)
+        sentenceCount = (try? container.decodeIfPresent(Int.self, forKey: .sentenceCount)) ?? 0
+        sentenceIndex = (try? container.decodeIfPresent(Int.self, forKey: .sentenceIndex)) ?? 0
+        offsetSeconds = (try? container.decodeIfPresent(Double.self, forKey: .offsetSeconds)) ?? 0
+        finished = (try? container.decodeIfPresent(Bool.self, forKey: .finished)) ?? false
+        settings = try container.decode(ReaderResumeSettings.self, forKey: .settings)
+        updatedAt = (try? container.decodeIfPresent(Date.self, forKey: .updatedAt))
+            ?? Date(timeIntervalSince1970: 0)
+    }
+
+    /// The resumable position for the text about to be opened, or
+    /// nil when it must not be applied: the session finished, the
+    /// text changed since the position was saved (edited clip,
+    /// re-OCR'd chapter — sentence indices would point at the
+    /// wrong lines), or the sentence split changed. Settings are
+    /// validated separately and may still apply when this is nil.
+    func validatedPosition(
+        textHash: String,
+        sentenceCount: Int
+    ) -> (sentenceIndex: Int, offsetSeconds: Double)? {
+        guard !finished,
+              self.textHash == textHash,
+              self.sentenceCount == sentenceCount,
+              sentenceCount > 0 else { return nil }
+        let sentence = min(max(0, sentenceIndex), sentenceCount - 1)
+        let offset = offsetSeconds.isFinite ? max(0, offsetSeconds) : 0
+        return (sentence, offset)
+    }
+}
+
+/// On-disk archive: per-session records + the global last-used
+/// settings (the default a brand-new session starts from) + which
+/// session was played last.
+struct ReaderResumeArchive: Codable, Equatable {
+    var records: [String: ReaderResumeRecord] = [:]
+    var globalSettings: ReaderResumeSettings?
+    /// When the global default last changed, so Speak can tell a
+    /// newer reader voice from one it already applied (and from a
+    /// voice the user then changed explicitly in Speak).
+    var globalSettingsUpdatedAt: Date?
+    var lastSessionKey: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case records, globalSettings, globalSettingsUpdatedAt, lastSessionKey
+    }
+
+    init(
+        records: [String: ReaderResumeRecord] = [:],
+        globalSettings: ReaderResumeSettings? = nil,
+        lastSessionKey: String? = nil
+    ) {
+        self.records = records
+        self.globalSettings = globalSettings
+        self.lastSessionKey = lastSessionKey
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        records = (try? container.decodeIfPresent(
+            [String: ReaderResumeRecord].self, forKey: .records)) ?? [:]
+        globalSettings = try container.decodeIfPresent(
+            ReaderResumeSettings.self, forKey: .globalSettings)
+        globalSettingsUpdatedAt = try container.decodeIfPresent(
+            Date.self, forKey: .globalSettingsUpdatedAt)
+        lastSessionKey = try container.decodeIfPresent(String.self, forKey: .lastSessionKey)
+    }
+}
+
+/// Shared backing per file, same rationale as the bookmark store:
+/// the player, reader view and Speak must not clobber each other
+/// with stale whole-archive saves.
+@MainActor
+private final class ReaderResumeBacking {
+    var archive = ReaderResumeArchive()
+    var loadFailed = false
+    let fileURL: URL
+
+    init(fileURL: URL) {
+        self.fileURL = fileURL
+        load()
+    }
+
+    private func load() {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
+        do {
+            let data = try Data(contentsOf: fileURL)
+            archive = try JSONDecoder().decode(ReaderResumeArchive.self, from: data)
+            loadFailed = false
+        } catch {
+            loadFailed = true
+        }
+    }
+
+    /// Atomic replace + fsync: a force-close (or crash) immediately
+    /// after a sentence advance must not lose the record to a
+    /// buffered write. Never overwrites a file we could not read.
+    @discardableResult
+    func save() -> Bool {
+        guard !loadFailed else { return false }
+        do {
+            let data = try JSONEncoder().encode(archive)
+            try data.write(to: fileURL, options: .atomic)
+            if let handle = try? FileHandle(forWritingTo: fileURL) {
+                try? handle.synchronize()
+                try? handle.close()
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+}
+
+/// Durable per-session reader resume store
+/// (Documents/reader-resume.json).
+@MainActor
+final class ReaderResumeStore {
+    private static var backings: [String: ReaderResumeBacking] = [:]
+    private let backing: ReaderResumeBacking
+    /// Bound the archive; oldest sessions drop first (the last
+    /// played session is always kept).
+    static let maxRecords = 200
+
+    init(fileURL: URL? = nil) {
+        let resolved = fileURL
+            ?? AppDirectories.documents.appendingPathComponent("reader-resume.json")
+        if let existing = Self.backings[resolved.path] {
+            backing = existing
+        } else {
+            let created = ReaderResumeBacking(fileURL: resolved)
+            Self.backings[resolved.path] = created
+            backing = created
+        }
+    }
+
+    var hasLoadError: Bool { backing.loadFailed }
+
+    func record(for sessionKey: String) -> ReaderResumeRecord? {
+        backing.archive.records[sessionKey]
+    }
+
+    var lastRecord: ReaderResumeRecord? {
+        guard let key = backing.archive.lastSessionKey else { return nil }
+        return backing.archive.records[key]
+    }
+
+    /// Last voice/settings used in any reader session — the global
+    /// default a new session (or Speak) starts from.
+    var globalDefaultSettings: ReaderResumeSettings? {
+        backing.archive.globalSettings
+    }
+
+    var globalDefaultUpdatedAt: Date? {
+        backing.archive.globalSettingsUpdatedAt
+    }
+
+    /// Saves a session record and, by default, promotes its exact
+    /// settings to the global last-used default.
+    @discardableResult
+    func save(_ record: ReaderResumeRecord, makeGlobalDefault: Bool = true) -> Bool {
+        let previous = backing.archive
+        backing.archive.records[record.sessionKey] = record
+        backing.archive.lastSessionKey = record.sessionKey
+        if makeGlobalDefault {
+            backing.archive.globalSettings = record.settings
+            backing.archive.globalSettingsUpdatedAt = record.updatedAt
+        }
+        prune()
+        if !backing.save() {
+            backing.archive = previous
+            return false
+        }
+        return true
+    }
+
+    @discardableResult
+    func saveGlobalDefault(_ settings: ReaderResumeSettings) -> Bool {
+        let previous = backing.archive
+        backing.archive.globalSettings = settings
+        backing.archive.globalSettingsUpdatedAt = Date()
+        if !backing.save() {
+            backing.archive = previous
+            return false
+        }
+        return true
+    }
+
+    /// Replaces a session's exact settings while preserving its
+    /// saved position (explicit Speak voice/settings intent for a
+    /// document that already has a resume record). No-op when the
+    /// session has no record yet.
+    @discardableResult
+    func updateSettings(
+        sessionKey: String,
+        settings: ReaderResumeSettings,
+        makeGlobalDefault: Bool = true
+    ) -> Bool {
+        guard var record = backing.archive.records[sessionKey] else { return false }
+        record.settings = settings
+        record.updatedAt = Date()
+        return save(record, makeGlobalDefault: makeGlobalDefault)
+    }
+
+    /// Drops the shared in-memory backing for a file so the next
+    /// store instance re-reads it from disk — simulates a relaunch
+    /// in tests (a real relaunch starts with no backing).
+    static func resetSharedBackingForTesting(fileURL: URL) {
+        backings[fileURL.path] = nil
+    }
+
+    func clear(sessionKey: String) {
+        let previous = backing.archive
+        backing.archive.records[sessionKey] = nil
+        if backing.archive.lastSessionKey == sessionKey {
+            backing.archive.lastSessionKey = nil
+        }
+        if !backing.save() {
+            backing.archive = previous
+        }
+    }
+
+    private func prune() {
+        let excess = backing.archive.records.count - Self.maxRecords
+        guard excess > 0 else { return }
+        let keep = backing.archive.lastSessionKey
+        let oldest = backing.archive.records.values
+            .filter { $0.sessionKey != keep }
+            .sorted { $0.updatedAt < $1.updatedAt }
+            .prefix(excess)
+        for record in oldest {
+            backing.archive.records[record.sessionKey] = nil
+        }
+    }
+}

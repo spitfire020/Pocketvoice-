@@ -81,7 +81,19 @@ final class LiveReaderPlayer {
         didSet { derivedCacheVersion &+= 1 }
     }
     private(set) var currentIndex = 0 {
-        didSet { if currentIndex != oldValue { lastPublishedPositionBucket = nil } }
+        didSet {
+            if currentIndex != oldValue {
+                lastPublishedPositionBucket = nil
+                // Every sentence advance/seek durably records the
+                // resume position here, in the player — not only
+                // from the reader view's onChange, which stops
+                // firing once the reader is minimised/backgrounded
+                // (the force-close resume bug). Callers that also
+                // move the intra-sentence offset persist again once
+                // the offset has settled.
+                persistResumeState()
+            }
+        }
     }
     /// Seconds played inside the current sentence (sample-accurate).
     private(set) var positionInSentence: Double = 0
@@ -130,6 +142,7 @@ final class LiveReaderPlayer {
             positionAnchorDate = isPlaying ? Date() : nil
             applyEffectivePlaybackRate()
             updateNowPlaying()
+            persistResumeState()
         }
     }
 
@@ -280,6 +293,23 @@ final class LiveReaderPlayer {
     @ObservationIgnored private var sampleCounts: [Int: Int] = [:]
     @ObservationIgnored private var cacheDirectory: URL?
     @ObservationIgnored private var persistenceIdentity: String?
+    /// Durable per-session resume (sentence/offset/chapter/exact
+    /// voice+settings), written on every sentence change, seek,
+    /// pause, settings/rate change and backgrounding so a
+    /// force-close/relaunch resumes exactly. Injectable for tests.
+    @ObservationIgnored var resumeStore = ReaderResumeStore()
+    /// Suppresses resume writes while a session is being set up or
+    /// torn down: `start` resets the playhead to sentence 0 before
+    /// the caller seeks to the resume target, and that transient 0
+    /// must never overwrite the saved position.
+    @ObservationIgnored private var suppressResumePersist = false
+    @ObservationIgnored private var isPersistingResume = false
+    /// Mirror sentence + exact voice key into the AppState
+    /// last-document UserDefaults keys, so its launch/continue
+    /// resume (which reads those keys) also sees the true last
+    /// played sentence/voice instead of the stale values written
+    /// when the document was opened. Disabled in unit tests.
+    @ObservationIgnored var mirrorsToLastDocumentDefaults = true
     @ObservationIgnored private var diskStore = LiveReaderDiskStore()
     @ObservationIgnored private var didAnnounceAllGenerated = false
     @ObservationIgnored private var settingsVersion = 0
@@ -448,6 +478,68 @@ final class LiveReaderPlayer {
         return low
     }
 
+    // MARK: - Durable resume persistence
+
+    /// Writes the exact resume state for the current session:
+    /// sentence index, intra-sentence offset, chapter, and the
+    /// full voice/settings/playback-rate snapshot (also promoted
+    /// to the global last-used default). No-op without a live
+    /// session identity, or while setup/teardown is resetting the
+    /// playhead. Called on every sentence change (didSet), seek,
+    /// pause, settings/rate change, finish and backgrounding —
+    /// never only on exit, which a force-close skips entirely.
+    func persistResumeState() {
+        guard !suppressResumePersist, !isPersistingResume,
+              !sentences.isEmpty,
+              let settings,
+              let identity = persistenceIdentity else { return }
+        isPersistingResume = true
+        defer { isPersistingResume = false }
+        if isOfflinePlayback {
+            // Keep the sentence/offset in step with the file
+            // playhead before snapshotting.
+            if let player = offlinePlayer {
+                applyOfflineTime(player.currentTime)
+            }
+        }
+        let record = ReaderResumeRecord(
+            sessionKey: identity,
+            clipID: chapterContext?.clipID ?? UUID(uuidString: identity),
+            chapterIndex: chapterContext?.chapterIndex,
+            title: title,
+            textHash: GenerationStorage.textHash(sessionText),
+            sentenceCount: sentences.count,
+            sentenceIndex: min(max(0, currentIndex), sentences.count - 1),
+            offsetSeconds: positionInSentence.isFinite
+                ? max(0, positionInSentence) : 0,
+            finished: isFinished,
+            settings: ReaderResumeSettings(
+                settings: settings, playbackRate: playbackRate)
+        )
+        resumeStore.save(record)
+        if mirrorsToLastDocumentDefaults {
+            // Keys owned by AppState (`lastDocSentenceKey` /
+            // `lastDocVoiceKey`); identity keys stay AppState's.
+            let defaults = UserDefaults.standard
+            defaults.set(record.sentenceIndex, forKey: "lastReaderSentence")
+            defaults.set(
+                settings.voice.presetID ?? settings.voice.id.uuidString,
+                forKey: "lastReaderVoiceKey")
+        }
+    }
+
+    /// Backgrounding / resigning active: snapshot the exact
+    /// position (including intra-sentence offset) before iOS can
+    /// suspend or kill the process.
+    func persistResumeStateForBackground() {
+        if isOfflinePlayback {
+            syncOfflinePosition()
+        } else {
+            updatePositionFromNode()
+        }
+        persistResumeState()
+    }
+
     // MARK: - Lifecycle
 
     func start(
@@ -460,6 +552,8 @@ final class LiveReaderPlayer {
     ) {
         let preservedChapter = chapterContext
         stop(deactivateSession: false)
+        suppressResumePersist = true
+        defer { suppressResumePersist = false }
         chapterContext = preservedChapter
         errorMessage = nil
         isOfflinePlayback = false
@@ -543,6 +637,8 @@ final class LiveReaderPlayer {
     ) {
         let preservedChapter = chapterContext
         stop(deactivateSession: false)
+        suppressResumePersist = true
+        defer { suppressResumePersist = false }
         chapterContext = preservedChapter
         self.engine = engine
         self.sessionText = text
@@ -579,6 +675,13 @@ final class LiveReaderPlayer {
     }
 
     func stop(deactivateSession: Bool = true) {
+        // Snapshot before teardown clears the session, so stopping
+        // (or a fresh session replacing this one) never loses the
+        // last played sentence/voice. The record is kept, not
+        // cleared: reopening the book resumes where it stopped.
+        persistResumeState()
+        suppressResumePersist = true
+        defer { suppressResumePersist = false }
         pausedAt = nil
         flushListeningClock(keepRunning: false)
         let hadActiveSession = !sentences.isEmpty || audioEngine != nil || offlinePlayer != nil
@@ -668,6 +771,7 @@ final class LiveReaderPlayer {
             offlineTimer?.invalidate()
             offlineTimer = nil
             updateNowPlaying()
+            persistResumeState()
             return
         }
         updatePositionFromNode()
@@ -681,6 +785,7 @@ final class LiveReaderPlayer {
         positionAnchorSeconds = positionInSentence
         positionAnchorDate = nil
         updateNowPlaying()
+        persistResumeState()
     }
 
     func resume() {
@@ -785,6 +890,7 @@ final class LiveReaderPlayer {
         kickGeneration()
         playCurrentIfReady()
         updateNowPlaying()
+        persistResumeState()
     }
 
     /// Next sentence without changing play state; a no-op on the last
@@ -1039,19 +1145,27 @@ final class LiveReaderPlayer {
         pendingStartOffset = resumeOffset
         isPlaying = shouldPlay
         wantsPlayback = shouldPlay
+        persistResumeState()
         return true
     }
 
     // MARK: - Settings (apply to unplayed sentences only)
 
     func applySettings(_ newSettings: LiveReaderSettings) {
-        guard let current = settings, newSettings != current else { return }
+        guard let current = settings else { return }
+        if newSettings == current {
+            // Still record it: choosing this voice/settings is the
+            // last-used state a relaunch must restore.
+            persistResumeState()
+            return
+        }
         if isOfflinePlayback {
             if engine != nil {
                 _ = transitionOfflineToLive(newSettings: newSettings, startHardware: true)
             } else {
                 settings = newSettings
             }
+            persistResumeState()
             return
         }
         settings = newSettings
@@ -1068,6 +1182,7 @@ final class LiveReaderPlayer {
             errorMessage = nil
         }
         kickGeneration()
+        persistResumeState()
     }
 
     /// A generation input that lives outside `LiveReaderSettings`
@@ -1612,7 +1727,25 @@ final class LiveReaderPlayer {
                 }
             }
         }
-        sessionObservers = [interruption, routeChange, engineConfigChange]
+        // Force-close/background safety: snapshot the exact
+        // sentence/offset/settings as soon as the app leaves the
+        // foreground, not only on a clean exit.
+        let background = center.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.persistResumeStateForBackground() }
+        }
+        let resignActive = center.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.persistResumeStateForBackground() }
+        }
+        sessionObservers = [interruption, routeChange, engineConfigChange,
+                            background, resignActive]
     }
 
     @discardableResult
@@ -1746,6 +1879,7 @@ final class LiveReaderPlayer {
             positionTimer?.invalidate()
             positionTimer = nil
             updateNowPlaying()
+            persistResumeState()
             return
         }
         if index + 1 < sentences.count {
@@ -1771,6 +1905,7 @@ final class LiveReaderPlayer {
             positionTimer?.invalidate()
             positionTimer = nil
             updateNowPlaying()
+            persistResumeState()
             onChapterFinished()
             return
         } else {
@@ -1783,6 +1918,9 @@ final class LiveReaderPlayer {
             positionTimer = nil
         }
         updateNowPlaying()
+        // Offset/finished have settled (the currentIndex didSet
+        // fired before positionInSentence was reset).
+        persistResumeState()
     }
 
     private func scheduleNextSentencePlay(after seconds: Double) {
@@ -1836,6 +1974,7 @@ final class LiveReaderPlayer {
     /// Configures a lightweight sentence list for unit testing chapter-boundary
     /// advance and sleep-timer behavior without requiring AVAudioEngine hardware.
     func loadSentencesForTesting(_ rawSentences: [String], chapterContext: ChapterContext? = nil) {
+        suppressResumePersist = true
         sentences = rawSentences.enumerated().map { idx, text in
             Sentence(id: idx, text: text, paragraphIndex: idx, estimatedDuration: 1.0)
         }
@@ -1845,9 +1984,12 @@ final class LiveReaderPlayer {
         isFinished = false
         isPlaying = true
         wantsPlayback = true
+        suppressResumePersist = false
     }
 
     func configureOfflineSessionForTesting(text: String, settings: LiveReaderSettings, currentIndex: Int = 0, positionInSentence: Double = 0) {
+        suppressResumePersist = true
+        defer { suppressResumePersist = false }
         let spans = SentenceTiming.spans(for: text)
         sessionText = text
         self.settings = settings
@@ -1871,8 +2013,19 @@ final class LiveReaderPlayer {
         text: String,
         settings: LiveReaderSettings,
         currentIndex: Int = 0,
-        readyIndices: [Int]? = nil
+        readyIndices: [Int]? = nil,
+        persistenceIdentity: String? = nil,
+        resumeStore: ReaderResumeStore? = nil,
+        chapterContext: ChapterContext? = nil
     ) {
+        suppressResumePersist = true
+        defer { suppressResumePersist = false }
+        if let resumeStore {
+            self.resumeStore = resumeStore
+            mirrorsToLastDocumentDefaults = false
+        }
+        self.persistenceIdentity = persistenceIdentity
+        self.chapterContext = chapterContext
         let spans = SentenceTiming.spans(for: text)
         sessionText = text
         self.settings = settings
@@ -2078,6 +2231,7 @@ final class LiveReaderPlayer {
             isPlaying = false
         }
         updateNowPlaying()
+        persistResumeState()
     }
 
     private func startOfflineTimer() {
@@ -2101,6 +2255,7 @@ final class LiveReaderPlayer {
             wantsPlayback = false
             offlineTimer?.invalidate()
             offlineTimer = nil
+            persistResumeState()
             onChapterFinished?()
         }
         updateNowPlaying(throttled: true)

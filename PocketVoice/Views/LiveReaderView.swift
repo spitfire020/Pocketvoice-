@@ -27,6 +27,7 @@ struct LiveReaderView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.scenePhase) private var scenePhase
     @ScaledMetric(relativeTo: .body) private var bodySize: CGFloat = 20
     @AppStorage("readerHintSeen") private var hintSeen = false
     /// Persisted reader appearance (JSON via RawRepresentable).
@@ -265,6 +266,7 @@ struct LiveReaderView: View {
             if !appState.engine.isReady { modelDownloadStartedAt = Date() }
         }
         .onDisappear {
+            reader.persistResumeState()
             chromeTask?.cancel()
             chromeTask = nil
             lazyOCRTask?.cancel()
@@ -295,6 +297,11 @@ struct LiveReaderView: View {
         }
         .onChange(of: reader.currentIndex) { _, index in
             handleCurrentIndexChange(index)
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active {
+                reader.persistResumeStateForBackground()
+            }
         }
         .onChange(of: reader.sentences.count) { _, _ in
             rebuildCachedParagraphs()
@@ -1275,7 +1282,60 @@ struct LiveReaderView: View {
         }
     }
 
-    private func startReaderSession(text: String, title: String, resumeSentence: Int, autoplay: Bool) {
+    /// Durable resume record for a session, if one was saved.
+    private func resumeRecord(
+        clipID: UUID?, chapterIndex: Int?, text: String
+    ) -> ReaderResumeRecord? {
+        ReaderResumeStore().record(for: GenerationStorage.liveReaderIdentity(
+            clipID: clipID, chapterIndex: chapterIndex, text: text))
+    }
+
+    /// Applies a saved record's exact voice/settings (when both
+    /// voices still exist) to this view + AppState, returning the
+    /// saved playback rate. A deleted voice invalidates the whole
+    /// snapshot: the caller's settings stand instead of synthesis
+    /// failing on missing voice data.
+    @discardableResult
+    private func applyResumeSettings(_ record: ReaderResumeRecord?) -> Float? {
+        guard let record,
+              let resolved = record.settings.resolvedSettings(
+                presetVoices: PresetVoices.all,
+                clonedVoices: appState.voiceStore.clonedVoices)
+        else { return nil }
+        settings = resolved.settings
+        appState.liveReaderSettings = resolved.settings
+        return resolved.playbackRate
+    }
+
+    /// Chooses the fresh-session resume position. The durable
+    /// record (written on every sentence change) beats the
+    /// throttled chapter progress / last-document sentence the
+    /// caller derived, except that an explicit autoplay jump
+    /// ahead of the saved position (library search hit) is
+    /// honoured. A changed text invalidates the saved position
+    /// (settings may still apply) via `validatedPosition`.
+    private func resolvedResumePosition(
+        record: ReaderResumeRecord?,
+        text: String,
+        explicitSentence: Int,
+        autoplay: Bool
+    ) -> (sentence: Int, offset: Double) {
+        let sentenceCount = LiveReaderPlayer.sentences(for: text).count
+        guard let record,
+              let saved = record.validatedPosition(
+                textHash: GenerationStorage.textHash(text),
+                sentenceCount: sentenceCount)
+        else { return (max(0, explicitSentence), 0) }
+        if autoplay, explicitSentence > saved.sentenceIndex {
+            return (explicitSentence, 0)
+        }
+        return saved
+    }
+
+    private func startReaderSession(
+        text: String, title: String, resumeSentence: Int, autoplay: Bool,
+        resumeOffset: Double = 0, resumePlaybackRate: Float? = nil
+    ) {
         reader.nowPlayingArtwork = bookClip.flatMap { CoverArt.image(for: $0) }
         reader.nowPlayingAuthor = bookClip?.author ?? matchingOfflineClip?.author
         if let url = offlineAudioURL {
@@ -1287,14 +1347,15 @@ struct LiveReaderView: View {
                 return clip?.paragraphTimings
             }()
             let startAt: Double = {
-                if resumeSentence > 0, let duration = clip?.durationSeconds, duration > 0 {
+                if resumeSentence > 0 || resumeOffset > 0,
+                   let duration = clip?.durationSeconds, duration > 0 {
                     let sentences = LiveReaderPlayer.sentences(for: text)
                     let frac = LiveReaderPlayer.audioFraction(
                         forSentenceIndex: resumeSentence,
                         in: sentences,
                         paragraphTimings: resolvedTimings
                     )
-                    return frac * duration
+                    return frac * duration + resumeOffset
                 }
                 return isBookMode ? 0 : (clip?.lastPosition ?? 0)
             }()
@@ -1313,12 +1374,22 @@ struct LiveReaderView: View {
                     text: text
                 )
             )
-            if resumeSentence > 0, reader.currentIndex != resumeSentence {
+            // Always land exactly (sentence + offset, paused when
+            // reopening), including sentence 0: the old
+            // `resumeSentence > 0` guard let a reopen autoplay
+            // from the start or sit at a stale offline position.
+            if !reader.sentences.isEmpty {
                 reader.seek(
-                    toSentence: min(resumeSentence, max(0, reader.sentences.count - 1)),
+                    toSentence: min(max(0, resumeSentence),
+                                    max(0, reader.sentences.count - 1)),
+                    offset: resumeOffset,
                     autoplay: autoplay
                 )
             }
+            if let resumePlaybackRate {
+                reader.playbackRate = resumePlaybackRate
+            }
+            reader.persistResumeState()
             installReaderRemoteHandler()
             return
         }
@@ -1333,14 +1404,24 @@ struct LiveReaderView: View {
                 text: text
             )
         )
-        if resumeSentence > 0 {
+        if resumeSentence == 0 && resumeOffset == 0 {
+            // Already at the start from `start`; just honour a
+            // paused reopen without restarting generation.
+            if !autoplay { reader.pause() }
+        } else if !reader.sentences.isEmpty {
             reader.seek(
-                toSentence: min(resumeSentence, max(0, reader.sentences.count - 1)),
+                toSentence: min(max(0, resumeSentence),
+                                max(0, reader.sentences.count - 1)),
+                offset: resumeOffset,
                 autoplay: autoplay
             )
         } else if !autoplay {
             reader.pause()
         }
+        if let resumePlaybackRate {
+            reader.playbackRate = resumePlaybackRate
+        }
+        reader.persistResumeState()
         installReaderRemoteHandler()
     }
 
@@ -1435,6 +1516,9 @@ struct LiveReaderView: View {
                 advanceToNextChapter(autoplay: true)
             }
             let targetIndex = min(max(0, initialChapterIndex ?? currentChapterIndex), bookChapters.count - 1)
+            let hadExistingSession = !reader.sentences.isEmpty && !reader.isFinished
+                && reader.chapterContext?.clipID == bookClipID
+                && reader.chapterContext?.chapterIndex == targetIndex
             let resumeSentence = appState.liveReaderResumeSentence
             let resumePaused = appState.liveReaderResumePaused
             appState.liveReaderResumeSentence = 0
@@ -1460,7 +1544,13 @@ struct LiveReaderView: View {
                     reader.resume()
                 }
             }
-            applyExternalSettingsIfNeeded()
+            // Only a pre-existing session takes outside settings;
+            // a fresh session just restored its exact saved
+            // voice/settings and must not be overwritten by the
+            // (possibly stale) initial settings.
+            if hadExistingSession {
+                applyExternalSettingsIfNeeded()
+            }
             applyPendingListeningModeIfNeeded()
             let readerRef = reader
             reader.onRemoteNextChapter = { [self] in
@@ -1495,11 +1585,27 @@ struct LiveReaderView: View {
         if isNewSession {
             appState.player.stop()
             appState.liveStream.stop()
+            // Fresh session (incl. relaunch after force-close):
+            // restore the exact last played sentence/offset and
+            // voice/settings for this document, paused when the
+            // caller asked for a paused reopen.
+            let record = resumeRecord(
+                clipID: appState.liveReaderClipID ?? bookClipID,
+                chapterIndex: appState.liveReaderChapterIndex,
+                text: text)
+            let resumeRate = applyResumeSettings(record)
+            let position = resolvedResumePosition(
+                record: record,
+                text: text,
+                explicitSentence: appState.liveReaderResumeSentence,
+                autoplay: !appState.liveReaderResumePaused)
             startReaderSession(
                 text: text,
                 title: title,
-                resumeSentence: appState.liveReaderResumeSentence,
-                autoplay: !appState.liveReaderResumePaused
+                resumeSentence: position.sentence,
+                autoplay: !appState.liveReaderResumePaused,
+                resumeOffset: position.offset,
+                resumePlaybackRate: resumeRate
             )
             appState.liveReaderResumeSentence = 0
             appState.liveReaderResumePaused = false
@@ -1570,6 +1676,10 @@ struct LiveReaderView: View {
 
     private func handleCurrentIndexChange(_ index: Int) {
         appState.persistLastDocument(sentence: index)
+        // After persistLastDocument, so the mirrored voice key is
+        // the reader's exact voice, not the global Speak voice
+        // persistLastDocument writes.
+        reader.persistResumeState()
         if let bookClipID, isBookMode {
             appState.libraryStore.updateChapterProgress(
                 clipID: bookClipID,
@@ -1667,7 +1777,7 @@ struct LiveReaderView: View {
                             chapterText: ocrText,
                             targetSentence: targetSentence,
                             autoplay: autoplay,
-                            onlyIfNewSession: false
+                            onlyIfNewSession: onlyIfNewSession
                         )
                     } catch is CancellationError {
                         return
@@ -1736,13 +1846,34 @@ struct LiveReaderView: View {
         if isNewSession {
             appState.player.stop()
             appState.liveStream.stop()
+            // Reopening the book (not an internal chapter advance,
+            // which passes onlyIfNewSession: false and must keep
+            // the current voice): restore this chapter's exact
+            // last played sentence/offset and voice/settings.
+            var resumeSentence = targetSentence
+            var resumeOffset = 0.0
+            var resumeRate: Float?
+            if onlyIfNewSession {
+                let record = resumeRecord(
+                    clipID: clipID, chapterIndex: chapterIndex, text: chapterText)
+                resumeRate = applyResumeSettings(record)
+                let position = resolvedResumePosition(
+                    record: record,
+                    text: chapterText,
+                    explicitSentence: targetSentence,
+                    autoplay: autoplay)
+                resumeSentence = position.sentence
+                resumeOffset = position.offset
+            }
             startReaderSession(
                 text: chapterText,
                 title: sessionTitle,
-                resumeSentence: targetSentence,
-                autoplay: autoplay
+                resumeSentence: resumeSentence,
+                autoplay: autoplay,
+                resumeOffset: resumeOffset,
+                resumePlaybackRate: resumeRate
             )
-            let clampedSentence = min(max(0, targetSentence), max(0, reader.sentences.count - 1))
+            let clampedSentence = min(max(0, resumeSentence), max(0, reader.sentences.count - 1))
             appState.persistLastDocument(sentence: clampedSentence)
             appState.libraryStore.updateChapterProgress(
                 clipID: clipID,
