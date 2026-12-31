@@ -478,7 +478,7 @@ struct LibraryView: View {
         // Split into content/lifecycle/presentation helpers: one
         // 380-line body expression exceeded the type-checker budget
         // (CI LibraryView.swift:840).
-        return libraryPresentations(
+        return libraryPresentations(accent: accent,
             libraryLifecycle(
                 NavigationStack {
                     libraryContent(accent: accent, visible: visible, books: books, articles: articles)
@@ -683,7 +683,7 @@ struct LibraryView: View {
             .toolbar(.hidden, for: .navigationBar)
     }
 
-    private func libraryPresentations<Content: View>(_ content: Content) -> some View {
+    private func libraryPresentations<Content: View>(accent: Color, _ content: Content) -> some View {
         content
             .sheet(item: $notesSharePayload) { payload in
                 VStack(alignment: .leading, spacing: 14) {
