@@ -965,18 +965,27 @@ struct SpeakView: View {
             appState.liveStream.stop()
             errorMessage = nil
             retryAction = nil
-            let clipToOpen: LibraryClip?
+            // Resolve the clip first and surface failures: the draft
+            // is only cleared once the reader actually opens, and an
+            // editing failure never opens the old text silently.
+            let clipToOpen: LibraryClip
             if let editingID = seed?.editingClipID {
-                _ = appState.libraryStore.updateText(clipID: editingID, text: trimmedText)
+                guard appState.libraryStore.updateText(clipID: editingID, text: trimmedText),
+                      let clip = appState.libraryStore.clips.first(where: { $0.id == editingID }) else {
+                    errorMessage = "Couldn't update that Library clip. Your text is still here."
+                    return
+                }
                 savedClipID = editingID
-                clipToOpen = appState.libraryStore.clips.first(where: { $0.id == editingID })
+                clipToOpen = clip
+            } else if let clip = autoAddToLibrary(
+                text: trimmedText,
+                title: activeSourceTitle,
+                sourceURL: activeSourceURLString
+            )?.clip {
+                clipToOpen = clip
             } else {
-                clipToOpen = autoAddToLibrary(
-                    text: trimmedText,
-                    title: activeSourceTitle,
-                    sourceURL: activeSourceURLString
-                )?.clip
-                draftStore.clear()
+                errorMessage = "Couldn't save to Library, so listening didn't start. Your draft is still here."
+                return
             }
             let readerSettings = LiveReaderSettings(
                 voice: appState.selectedVoice,
@@ -985,17 +994,66 @@ struct SpeakView: View {
                 expressiveness: appState.engine.expressiveness,
                 dialogue: dialogueMode
             )
+            let isEditing = seed?.editingClipID != nil
+            let draft = draftStore
+            // Always open through openLiveReader with the explicit
+            // Speak settings (voice, second voice, speed/pitch,
+            // dialogue, expressiveness) — including books and
+            // default controls. openLibraryClip would substitute the
+            // clip's preferred voice/rate/language and drop them.
+            // Polish, language, and pronunciation are engine/store
+            // globals read at generation/save time, so they carry
+            // over without a settings field.
             let openUnified: @MainActor () -> Void = { [appState] in
-                guard let clip = clipToOpen else { return }
-                if clip.isBook || (voiceControls.isDefault && !dialogueMode) {
-                    appState.openLibraryClip(clip)
+                let clip = clipToOpen
+                let voiceForSave = readerSettings.voice
+                if clip.isBook, let chapters = clip.chapters, !chapters.isEmpty {
+                    let chapterIndex = min(
+                        max(0, clip.currentChapterIndex ?? 0), chapters.count - 1)
+                    let chapterText = (try? appState.libraryStore.chapterText(
+                        clipID: clip.id, chapterIndex: chapterIndex)) ?? ""
+                    appState.openLiveReader(
+                        text: chapterText,
+                        title: clip.displayTitle,
+                        settings: readerSettings,
+                        clipID: clip.id,
+                        chapterIndex: chapterIndex,
+                        resumeSentence: chapters[chapterIndex].lastSentence,
+                        onSave: { fileURL in
+                            Task { @MainActor [weak appState] in
+                                defer { try? FileManager.default.removeItem(at: fileURL) }
+                                guard let appState else { return }
+                                let activeIndex = appState.liveReaderChapterIndex ?? chapterIndex
+                                do {
+                                    _ = try await appState.libraryStore.saveChapterAudioAsM4AAsync(
+                                        wavFileURL: fileURL,
+                                        clipID: clip.id,
+                                        chapterIndex: activeIndex,
+                                        disclosureVoiceName: voiceForSave.isCloned ? voiceForSave.name : nil
+                                    )
+                                    appState.importCoordinator.notice = "Saved offline audio for Chapter \(activeIndex + 1)."
+                                } catch {
+                                    appState.importCoordinator.errorMessage = "Couldn't save chapter audio: \(error.localizedDescription)"
+                                }
+                            }
+                        }
+                    )
                 } else {
-                    let voiceForSave = readerSettings.voice
+                    let resumeSentence: Int = {
+                        guard clip.lastPosition > 0,
+                              let duration = clip.durationSeconds, duration > 0 else { return 0 }
+                        return LiveReaderPlayer.sentenceIndex(
+                            forAudioFraction: min(1, clip.lastPosition / duration),
+                            in: LiveReaderPlayer.sentences(for: clip.text),
+                            paragraphTimings: clip.paragraphTimings
+                        )
+                    }()
                     appState.openLiveReader(
                         text: clip.text,
                         title: clip.displayTitle,
                         settings: readerSettings,
                         clipID: clip.id,
+                        resumeSentence: resumeSentence,
                         onSave: { fileURL in
                             Task { @MainActor [weak appState] in
                                 defer { try? FileManager.default.removeItem(at: fileURL) }
@@ -1006,7 +1064,7 @@ struct SpeakView: View {
                                         wavFileURL: fileURL,
                                         voice: voiceForSave
                                     )
-                                    appState.importCoordinator.notice = "Saved offline audio for “\(clip.displayTitle)”."
+                                    appState.importCoordinator.notice = "Saved offline audio for \u{201C}\(clip.displayTitle)\u{201D}."
                                 } catch {
                                     appState.importCoordinator.errorMessage = "Couldn't save audio: \(error.localizedDescription)"
                                 }
@@ -1014,11 +1072,22 @@ struct SpeakView: View {
                         }
                     )
                 }
+                if !isEditing {
+                    draft.clear()
+                }
             }
             if presentation == .composer {
+                let state = appState
                 dismiss()
                 Task { @MainActor in
                     try? await Task.sleep(nanoseconds: 200_000_000)
+                    // Don't hijack an intervening presentation; the
+                    // clip is saved and the draft is kept.
+                    guard !state.presentLiveReader,
+                          state.importCoordinator.activeSheet == nil else {
+                        state.importCoordinator.notice = "Saved to Library. Open it there to listen."
+                        return
+                    }
                     openUnified()
                 }
             } else {
@@ -1027,7 +1096,10 @@ struct SpeakView: View {
             return
         }
         if let editingID = seed?.editingClipID {
-            _ = appState.libraryStore.updateText(clipID: editingID, text: trimmedText)
+            guard appState.libraryStore.updateText(clipID: editingID, text: trimmedText) else {
+                errorMessage = "Couldn't update that Library clip. Your text is still here."
+                return
+            }
             savedClipID = editingID
         }
         generationTask?.cancel()

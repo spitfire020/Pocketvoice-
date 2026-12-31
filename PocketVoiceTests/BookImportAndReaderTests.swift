@@ -356,4 +356,218 @@ final class BookImportAndReaderTests: XCTestCase {
         XCTAssertFalse(advanced)
         XCTAssertTrue(player.isFinished)
     }
+
+    // MARK: - 7. Area 3 reader/player P1 regressions (2026-12-31 audit)
+
+    private func area3Settings(voiceIndex: Int = 0, secondIndex: Int = 1) -> LiveReaderSettings {
+        LiveReaderSettings(
+            voice: PresetVoices.all[voiceIndex],
+            secondVoice: PresetVoices.all[secondIndex],
+            controls: VoiceControls(speed: 1.0, pitchSemitones: 0),
+            expressiveness: .natural,
+            dialogue: false
+        )
+    }
+
+    /// P1-1: a voice-only change invalidates ready lookahead past the
+    /// current sentence instead of playing it in the old voice.
+    @MainActor
+    func testVoiceChangeInvalidatesReadyUnplayedLookahead() {
+        let player = LiveReaderPlayer()
+        player.configureLiveSessionForTesting(
+            text: "First sentence. Second sentence. Third sentence. Fourth sentence.",
+            settings: area3Settings(),
+            currentIndex: 1
+        )
+        XCTAssertEqual(player.states[2], .ready(duration: 1.0))
+
+        var updated = area3Settings()
+        updated.voice = PresetVoices.all[2]
+        player.applySettings(updated)
+
+        XCTAssertEqual(player.states[0], .ready(duration: 1.0), "played sentence untouched")
+        XCTAssertEqual(player.states[1], .ready(duration: 1.0), "current sentence untouched")
+        XCTAssertEqual(player.states[2], .pending, "ready lookahead regenerates in new voice")
+        XCTAssertEqual(player.states[3], .pending)
+        XCTAssertEqual(player.appliesFromIndex, 2)
+    }
+
+    /// P1-1/P1-7: second-voice change and external-input invalidation
+    /// (language / skip-noise) also rebuild unplayed sentences only.
+    @MainActor
+    func testSecondVoiceChangeAndInvalidateAllUnplayed() {
+        let player = LiveReaderPlayer()
+        var dialogue = area3Settings()
+        dialogue.dialogue = true
+        player.configureLiveSessionForTesting(
+            text: "First sentence. Second sentence. Third sentence.",
+            settings: dialogue,
+            currentIndex: 0
+        )
+        var updated = dialogue
+        updated.secondVoice = PresetVoices.all[2]
+        player.applySettings(updated)
+        XCTAssertEqual(player.states[0], .ready(duration: 1.0))
+        XCTAssertEqual(player.states[1], .pending)
+        XCTAssertEqual(player.states[2], .pending)
+
+        player.configureLiveSessionForTesting(
+            text: "First sentence. Second sentence. Third sentence.",
+            settings: area3Settings(),
+            currentIndex: 1
+        )
+        let invalidated = player.invalidateAllUnplayedSentences()
+        XCTAssertEqual(invalidated, [2])
+        XCTAssertEqual(player.states[1], .ready(duration: 1.0))
+        XCTAssertEqual(player.states[2], .pending)
+    }
+
+    /// P1-2: scrub/next/previous while paused stay paused, and
+    /// next/previous at the ends are no-ops instead of restarts.
+    @MainActor
+    func testNextPreviousPreservePausedStateAndNoOpAtEnds() {
+        let player = LiveReaderPlayer()
+        player.loadSentencesForTesting(["One.", "Two.", "Three."])
+        player.pause()
+        XCTAssertFalse(player.isPlaying)
+        XCTAssertFalse(player.isPlaybackRequested)
+
+        player.previous()
+        XCTAssertEqual(player.currentIndex, 0, "previous on first sentence is a no-op")
+
+        player.next()
+        XCTAssertEqual(player.currentIndex, 1)
+        XCTAssertFalse(player.isPlaying, "next while paused must not autoplay")
+        XCTAssertFalse(player.isPlaybackRequested)
+
+        player.seekPreservingPlayState(toSentence: 2)
+        XCTAssertEqual(player.currentIndex, 2)
+        XCTAssertFalse(player.isPlaying, "scrub while paused must not autoplay")
+
+        player.next()
+        XCTAssertEqual(player.currentIndex, 2, "next on last sentence is a no-op")
+        XCTAssertFalse(player.isPlaying)
+
+        player.previous()
+        XCTAssertEqual(player.currentIndex, 1)
+        XCTAssertFalse(player.isPlaying)
+    }
+
+    /// P1-3: ±15 s landing maths — forward skip inside a long
+    /// sentence moves forward within it, never backwards.
+    func testSkipTargetLandsInsideSentence() {
+        let durations = [40.0, 10.0, 10.0]
+        var target = LiveReaderPlayer.skipTarget(elapsed: 5, bySeconds: 15, durations: durations)
+        XCTAssertEqual(target.index, 0)
+        XCTAssertEqual(target.offset, 20, accuracy: 0.001)
+
+        target = LiveReaderPlayer.skipTarget(elapsed: 35, bySeconds: 15, durations: durations)
+        XCTAssertEqual(target.index, 1)
+        XCTAssertEqual(target.offset, 10 - 0.05, accuracy: 0.001)
+
+        target = LiveReaderPlayer.skipTarget(elapsed: 45, bySeconds: -15, durations: durations)
+        XCTAssertEqual(target.index, 0)
+        XCTAssertEqual(target.offset, 30, accuracy: 0.001)
+
+        target = LiveReaderPlayer.skipTarget(elapsed: 5, bySeconds: -15, durations: durations)
+        XCTAssertEqual(target.index, 0)
+        XCTAssertEqual(target.offset, 0, accuracy: 0.001)
+
+        target = LiveReaderPlayer.skipTarget(elapsed: 55, bySeconds: 15, durations: durations)
+        XCTAssertEqual(target.index, 2)
+        XCTAssertLessThan(target.offset, 10)
+    }
+
+    /// P1-3/P1-2: a paused offset seek keeps the intra-sentence
+    /// position for resume instead of restarting the sentence.
+    @MainActor
+    func testPausedOffsetSeekKeepsPosition() {
+        let player = LiveReaderPlayer()
+        player.loadSentencesForTesting(["One sentence here.", "Two sentence here."])
+        player.pause()
+        player.seek(toSentence: 1, offset: 0.4, autoplay: false)
+        XCTAssertEqual(player.currentIndex, 1)
+        XCTAssertEqual(player.positionInSentence, 0.4, accuracy: 0.001)
+        XCTAssertFalse(player.isPlaying)
+    }
+
+    /// P1-4: whole-book search matches carry their own chapter's
+    /// sentence as the snippet.
+    func testCrossChapterSearchSnippetComesFromMatchChapter() {
+        let matches = ReaderSearch.matches(
+            query: "needle",
+            chapters: [
+                (index: 0, sentences: ["Alpha opening.", "Nothing here."]),
+                (index: 1, sentences: ["Beta opening.", "The needle hides here."]),
+            ]
+        )
+        XCTAssertEqual(matches.count, 1)
+        XCTAssertEqual(matches.first?.chapterIndex, 1)
+        XCTAssertEqual(matches.first?.sentenceIndex, 1)
+        XCTAssertEqual(matches.first?.snippet, "The needle hides here.")
+    }
+
+    /// P1-9: offline-to-live transition preserves the intra-sentence
+    /// position instead of restarting the current sentence.
+    @MainActor
+    func testOfflineToLivePreservesSentencePosition() {
+        let player = LiveReaderPlayer()
+        player.configureOfflineSessionForTesting(
+            text: "First sentence. Second sentence. Third sentence.",
+            settings: area3Settings(),
+            currentIndex: 1,
+            positionInSentence: 0.6
+        )
+        var updated = area3Settings()
+        updated.voice = PresetVoices.all[2]
+        XCTAssertTrue(player.transitionOfflineToLive(newSettings: updated, startHardware: false))
+        XCTAssertEqual(player.currentIndex, 1)
+        XCTAssertEqual(player.positionInSentence, 0.6, accuracy: 0.001)
+    }
+
+    /// P1-11: bookmark store instances for the same file share one
+    /// backing copy, and a save failure rolls back with an error.
+    @MainActor
+    func testBookmarkStoreInstancesShareBackingAndRollBackOnFailure() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("area3-bookmarks-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("bookmarks.json")
+
+        let first = ReaderBookmarkStore(fileURL: file)
+        let second = ReaderBookmarkStore(fileURL: file)
+        XCTAssertTrue(first.toggle(documentID: "doc", sentenceIndex: 3, snippet: "Snippet"))
+        XCTAssertNil(first.errorMessage)
+        XCTAssertEqual(second.bookmarks(for: "doc").count, 1,
+                       "second instance sees the first instance's bookmark")
+        XCTAssertTrue(second.isBookmarked(documentID: "doc", sentenceIndex: 3))
+
+        // Corrupt file: load fails, toggle must roll back and report.
+        let corruptFile = dir.appendingPathComponent("corrupt.json")
+        try Data("not json".utf8).write(to: corruptFile)
+        let corrupt = ReaderBookmarkStore(fileURL: corruptFile)
+        XCTAssertNotNil(corrupt.errorMessage)
+        _ = corrupt.toggle(documentID: "doc", sentenceIndex: 0, snippet: "Nope")
+        XCTAssertTrue(corrupt.bookmarks(for: "doc").isEmpty,
+                      "failed save rolls the bookmark back")
+        XCTAssertNotNil(corrupt.errorMessage)
+    }
+
+    /// P1-11: highlight store instances share backing too.
+    @MainActor
+    func testHighlightStoreInstancesShareBacking() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("area3-highlights-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("highlights.json")
+
+        let first = ReaderHighlightStore(fileURL: file)
+        let second = ReaderHighlightStore(fileURL: file)
+        first.upsert(documentID: "doc", sentenceIndex: 1, snippet: "Line", note: "Note")
+        XCTAssertNil(first.errorMessage)
+        XCTAssertEqual(second.highlights(for: "doc").count, 1)
+        XCTAssertEqual(second.highlight(documentID: "doc", sentenceIndex: 1, chapterIndex: nil)?.note, "Note")
+    }
 }

@@ -197,6 +197,10 @@ struct ReaderSearchMatch: Identifiable, Equatable {
     let endOffset: Int
     /// Book chapter this match belongs to; nil for single-document reads.
     var chapterIndex: Int? = nil
+    /// The sentence the match was found in, captured at match time.
+    /// Whole-book results render this instead of indexing the
+    /// currently loaded chapter's sentences (wrong chapter's text).
+    var snippet: String = ""
 }
 
 enum ReaderSearch {
@@ -217,7 +221,8 @@ enum ReaderSearch {
                     id: out.count,
                     sentenceIndex: sentenceIndex,
                     startOffset: sentence.distance(from: sentence.startIndex, to: found.lowerBound),
-                    endOffset: sentence.distance(from: sentence.startIndex, to: found.upperBound)
+                    endOffset: sentence.distance(from: sentence.startIndex, to: found.upperBound),
+                    snippet: sentence
                 ))
                 // Advance past this match; guard against zero-width matches.
                 let next = found.upperBound > found.lowerBound
@@ -245,7 +250,8 @@ enum ReaderSearch {
                     sentenceIndex: match.sentenceIndex,
                     startOffset: match.startOffset,
                     endOffset: match.endOffset,
-                    chapterIndex: chapter.index
+                    chapterIndex: chapter.index,
+                    snippet: match.snippet
                 ))
             }
         }
@@ -409,21 +415,91 @@ struct ReaderHighlight: Identifiable, Codable, Equatable {
     var chapterIndex: Int? = nil
 }
 
+/// Shared backing for `ReaderBookmarkStore`: every store instance
+/// for the same file (reader, Library, a second presentation) reads
+/// and writes one in-memory copy, so instances cannot clobber each
+/// other's additions with a stale whole-dictionary save.
+@Observable
+@MainActor
+private final class ReaderBookmarkBacking {
+    var bookmarksByDocument: [String: [ReaderBookmark]] = [:]
+    var errorMessage: String?
+    @ObservationIgnored var loadFailed = false
+    @ObservationIgnored let fileURL: URL
+
+    init(fileURL: URL) {
+        self.fileURL = fileURL
+        load()
+    }
+
+    private func load() {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
+        do {
+            let data = try Data(contentsOf: fileURL)
+            bookmarksByDocument = try JSONDecoder()
+                .decode([String: [ReaderBookmark]].self, from: data)
+            loadFailed = false
+        } catch {
+            loadFailed = true
+            errorMessage = "Bookmarks could not be loaded: \(error.localizedDescription)"
+        }
+    }
+
+    /// Returns false (and sets `errorMessage`) when nothing was
+    /// persisted, so callers can roll back instead of announcing a
+    /// save that never reached disk.
+    @discardableResult
+    func save() -> Bool {
+        if loadFailed {
+            // Never overwrite a file we could not read.
+            errorMessage = "Bookmarks could not be saved because the existing file is unreadable."
+            return false
+        }
+        do {
+            try JSONEncoder().encode(bookmarksByDocument)
+                .write(to: fileURL, options: .atomic)
+            errorMessage = nil
+            return true
+        } catch {
+            errorMessage = "Bookmarks could not be saved: \(error.localizedDescription)"
+            return false
+        }
+    }
+}
+
 /// Bookmarks keyed by a stable document fingerprint (title + text), in
 /// Documents/reader-bookmarks.json. Same corrupt-file caution as the
 /// other stores: a failed load is never silently overwritten.
 @Observable
 @MainActor
 final class ReaderBookmarkStore {
-    private(set) var bookmarksByDocument: [String: [ReaderBookmark]] = [:]
-    var errorMessage: String?
-    @ObservationIgnored private var loadFailed = false
-    @ObservationIgnored private let fileURL: URL
+    private static var backings: [String: ReaderBookmarkBacking] = [:]
+    private let backing: ReaderBookmarkBacking
+
+    private(set) var bookmarksByDocument: [String: [ReaderBookmark]] {
+        get { backing.bookmarksByDocument }
+        set { backing.bookmarksByDocument = newValue }
+    }
+    var errorMessage: String? {
+        get { backing.errorMessage }
+        set { backing.errorMessage = newValue }
+    }
+    private var loadFailed: Bool {
+        get { backing.loadFailed }
+        set { backing.loadFailed = newValue }
+    }
+    private var fileURL: URL { backing.fileURL }
 
     init(fileURL: URL? = nil) {
-        self.fileURL = fileURL
+        let resolved = fileURL
             ?? AppDirectories.documents.appendingPathComponent("reader-bookmarks.json")
-        load()
+        if let existing = Self.backings[resolved.path] {
+            backing = existing
+        } else {
+            let created = ReaderBookmarkBacking(fileURL: resolved)
+            Self.backings[resolved.path] = created
+            backing = created
+        }
     }
 
     /// Stable, non-cryptographic fingerprint: FNV-1a over title + text.
@@ -466,7 +542,9 @@ final class ReaderBookmarkStore {
         bookmarksByDocument[documentID]?.contains { $0.sentenceIndex == sentenceIndex } ?? false
     }
 
-    /// Adds or removes the bookmark at a sentence. Returns true if added.
+    /// Adds or removes the bookmark at a sentence. Returns true if
+    /// added. On a save failure the change is rolled back and
+    /// `errorMessage` explains why.
     @discardableResult
     func toggle(
         documentID: String,
@@ -475,24 +553,30 @@ final class ReaderBookmarkStore {
         chapterIndex: Int? = nil,
         note: String? = nil
     ) -> Bool {
+        let previous = bookmarksByDocument
         var list = bookmarksByDocument[documentID] ?? []
+        let added: Bool
         if let existing = list.firstIndex(where: {
             $0.sentenceIndex == sentenceIndex && $0.chapterIndex == chapterIndex
         }) {
             list.remove(at: existing)
             bookmarksByDocument[documentID] = list.isEmpty ? nil : list
-            save()
-            return false
+            added = false
+        } else {
+            list.append(ReaderBookmark(
+                sentenceIndex: sentenceIndex,
+                snippet: String(snippet.prefix(140)),
+                chapterIndex: chapterIndex,
+                note: note
+            ))
+            bookmarksByDocument[documentID] = list
+            added = true
         }
-        list.append(ReaderBookmark(
-            sentenceIndex: sentenceIndex,
-            snippet: String(snippet.prefix(140)),
-            chapterIndex: chapterIndex,
-            note: note
-        ))
-        bookmarksByDocument[documentID] = list
-        save()
-        return true
+        if !backing.save() {
+            bookmarksByDocument = previous
+            return !added
+        }
+        return added
     }
 
     func isBookmarked(documentID: String, sentenceIndex: Int, chapterIndex: Int?) -> Bool {
@@ -502,10 +586,13 @@ final class ReaderBookmarkStore {
     }
 
     func remove(documentID: String, bookmarkID: UUID) {
+        let previous = bookmarksByDocument
         var list = bookmarksByDocument[documentID] ?? []
         list.removeAll { $0.id == bookmarkID }
         bookmarksByDocument[documentID] = list.isEmpty ? nil : list
-        save()
+        if !backing.save() {
+            bookmarksByDocument = previous
+        }
     }
 
     var hasLoadError: Bool { loadFailed }
@@ -519,33 +606,53 @@ final class ReaderBookmarkStore {
         bookmarksByDocument = [:]
         loadFailed = false
         errorMessage = nil
-        save()
+        backing.save()
+    }
+}
+
+/// Shared backing for `ReaderHighlightStore`, same rationale as
+/// `ReaderBookmarkBacking`: one in-memory copy per file across all
+/// store instances.
+@Observable
+@MainActor
+private final class ReaderHighlightBacking {
+    var highlightsByDocument: [String: [ReaderHighlight]] = [:]
+    var errorMessage: String?
+    @ObservationIgnored var loadFailed = false
+    @ObservationIgnored let fileURL: URL
+
+    init(fileURL: URL) {
+        self.fileURL = fileURL
+        load()
     }
 
     private func load() {
         guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
         do {
             let data = try Data(contentsOf: fileURL)
-            bookmarksByDocument = try JSONDecoder()
-                .decode([String: [ReaderBookmark]].self, from: data)
+            highlightsByDocument = try JSONDecoder()
+                .decode([String: [ReaderHighlight]].self, from: data)
             loadFailed = false
         } catch {
             loadFailed = true
-            errorMessage = "Bookmarks could not be loaded: \(error.localizedDescription)"
+            errorMessage = "Highlights could not be loaded: \(error.localizedDescription)"
         }
     }
 
-    private func save() {
+    @discardableResult
+    func save() -> Bool {
         if loadFailed {
-            // Never overwrite a file we could not read.
-            errorMessage = "Bookmarks could not be saved because the existing file is unreadable."
-            return
+            errorMessage = "Highlights could not be saved because the existing file is unreadable."
+            return false
         }
         do {
-            try JSONEncoder().encode(bookmarksByDocument)
+            try JSONEncoder().encode(highlightsByDocument)
                 .write(to: fileURL, options: .atomic)
+            errorMessage = nil
+            return true
         } catch {
-            errorMessage = "Bookmarks could not be saved: \(error.localizedDescription)"
+            errorMessage = "Highlights could not be saved: \(error.localizedDescription)"
+            return false
         }
     }
 }
@@ -554,15 +661,28 @@ final class ReaderBookmarkStore {
 @Observable
 @MainActor
 final class ReaderHighlightStore {
-    private(set) var highlightsByDocument: [String: [ReaderHighlight]] = [:]
-    var errorMessage: String?
-    @ObservationIgnored private var loadFailed = false
-    @ObservationIgnored private let fileURL: URL
+    private static var backings: [String: ReaderHighlightBacking] = [:]
+    private let backing: ReaderHighlightBacking
+
+    private(set) var highlightsByDocument: [String: [ReaderHighlight]] {
+        get { backing.highlightsByDocument }
+        set { backing.highlightsByDocument = newValue }
+    }
+    var errorMessage: String? {
+        get { backing.errorMessage }
+        set { backing.errorMessage = newValue }
+    }
 
     init(fileURL: URL? = nil) {
-        self.fileURL = fileURL
+        let resolved = fileURL
             ?? AppDirectories.documents.appendingPathComponent("reader-highlights.json")
-        load()
+        if let existing = Self.backings[resolved.path] {
+            backing = existing
+        } else {
+            let created = ReaderHighlightBacking(fileURL: resolved)
+            Self.backings[resolved.path] = created
+            backing = created
+        }
     }
 
     func allHighlights() -> [(documentID: String, highlight: ReaderHighlight)] {
@@ -587,6 +707,8 @@ final class ReaderHighlightStore {
         }
     }
 
+    /// On a save failure the change is rolled back and
+    /// `errorMessage` explains why.
     @discardableResult
     func upsert(
         documentID: String,
@@ -595,58 +717,40 @@ final class ReaderHighlightStore {
         note: String,
         chapterIndex: Int? = nil
     ) -> ReaderHighlight {
+        let previous = highlightsByDocument
         var list = highlightsByDocument[documentID] ?? []
+        let result: ReaderHighlight
         if let idx = list.firstIndex(where: {
             $0.sentenceIndex == sentenceIndex && $0.chapterIndex == chapterIndex
         }) {
             list[idx].note = note
             list[idx].snippet = String(snippet.prefix(140))
             highlightsByDocument[documentID] = list
-            save()
-            return list[idx]
+            result = list[idx]
+        } else {
+            let created = ReaderHighlight(
+                sentenceIndex: sentenceIndex,
+                snippet: String(snippet.prefix(140)),
+                note: note,
+                chapterIndex: chapterIndex
+            )
+            list.append(created)
+            highlightsByDocument[documentID] = list
+            result = created
         }
-        let created = ReaderHighlight(
-            sentenceIndex: sentenceIndex,
-            snippet: String(snippet.prefix(140)),
-            note: note,
-            chapterIndex: chapterIndex
-        )
-        list.append(created)
-        highlightsByDocument[documentID] = list
-        save()
-        return created
+        if !backing.save() {
+            highlightsByDocument = previous
+        }
+        return result
     }
 
     func remove(documentID: String, highlightID: UUID) {
+        let previous = highlightsByDocument
         var list = highlightsByDocument[documentID] ?? []
         list.removeAll { $0.id == highlightID }
         highlightsByDocument[documentID] = list.isEmpty ? nil : list
-        save()
-    }
-
-    private func load() {
-        guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
-        do {
-            let data = try Data(contentsOf: fileURL)
-            highlightsByDocument = try JSONDecoder()
-                .decode([String: [ReaderHighlight]].self, from: data)
-            loadFailed = false
-        } catch {
-            loadFailed = true
-            errorMessage = "Highlights could not be loaded: \(error.localizedDescription)"
-        }
-    }
-
-    private func save() {
-        if loadFailed {
-            errorMessage = "Highlights could not be saved because the existing file is unreadable."
-            return
-        }
-        do {
-            try JSONEncoder().encode(highlightsByDocument)
-                .write(to: fileURL, options: .atomic)
-        } catch {
-            errorMessage = "Highlights could not be saved: \(error.localizedDescription)"
+        if !backing.save() {
+            highlightsByDocument = previous
         }
     }
 }
