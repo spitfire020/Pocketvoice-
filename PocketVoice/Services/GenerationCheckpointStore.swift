@@ -66,7 +66,16 @@ enum GenerationStorage {
     }
 
     static func voiceKey(for voice: VoiceProfile) -> String {
-        voice.presetID ?? voice.id.uuidString
+        // Cloned/designed voices key by identity *and* sample/recipe:
+        // replacing a clone's sample keeps its UUID, and audio cached
+        // from the old sample must not resume as the new voice.
+        if voice.isCloned || voice.designedRecipe != nil {
+            let sample = [voice.referenceFilename, voice.voiceDataFilename]
+                .compactMap { $0 }.joined(separator: "+")
+            let recipe = voice.designedRecipe?.cacheKey ?? ""
+            return "clone:\(voice.id.uuidString):\(sample):\(recipe)"
+        }
+        return voice.presetID ?? voice.id.uuidString
     }
 
     static func sanitizedIdentity(_ raw: String) -> String {
@@ -130,11 +139,15 @@ enum GenerationStorage {
     /// Peak free bytes required for a sequential batch of items/chapters where each item
     /// deletes its transient WAV/checkpoints after committing compressed M4A audio.
     static func estimatedBatchQueueRequiredBytes(itemCharacterCounts: [Int]) -> Int64 {
-        let positive = itemCharacterCounts.map { max(0, $0) }.filter { $0 > 0 }
+        let positive = itemCharacterCounts.map { min(50_000_000, max(0, $0)) }.filter { $0 > 0 }
         guard let largest = positive.max() else { return 0 }
-        let totalChars = positive.reduce(0, +)
-        return estimatedCompressedAudioBytes(characterCount: totalChars)
-            + estimatedRequiredBytes(characterCount: largest)
+        let totalChars = positive.reduce(0) { total, count in
+            let (sum, overflow) = total.addingReportingOverflow(count)
+            return overflow ? 50_000_000 : min(50_000_000, sum)
+        }
+        let (bytes, overflow) = estimatedCompressedAudioBytes(characterCount: totalChars)
+            .addingReportingOverflow(estimatedRequiredBytes(characterCount: largest))
+        return overflow ? Int64.max : bytes
     }
 }
 
@@ -180,6 +193,9 @@ final class GenerationCheckpointStore: @unchecked Sendable {
               var manifest = try? JSONDecoder().decode(GenerationCheckpointManifest.self, from: data)
         else { return nil }
 
+        // A copied/mismatched or future-version manifest is never
+        // adopted (and never wiped: it may belong to a newer build).
+        guard manifest.identity == identity, manifest.version == 1 else { return nil }
         if manifest.textHash != textHash || manifest.chunkTotal != chunkTotal {
             if removeOnMismatch {
                 remove(identity: identity)
@@ -240,16 +256,30 @@ final class GenerationCheckpointStore: @unchecked Sendable {
         guard index >= 0, !samples.isEmpty, peak.isFinite else {
             throw CocoaError(.fileWriteInvalidFileName)
         }
+        if let chunkTotal, index >= chunkTotal {
+            throw CocoaError(.fileWriteInvalidFileName)
+        }
+        let dir = directory(for: identity)
+        try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+        let filename = String(format: "%04d.f32", index)
+        let destination = dir.appendingPathComponent(filename)
+        let staging = dir.appendingPathComponent(".\(filename).\(UUID().uuidString).tmp")
+        defer { try? fileManager.removeItem(at: staging) }
+        // Multi-MB chunk IO happens outside the manifest lock so it
+        // cannot serialise every checkpoint/live-reader/prune caller.
+        try writeFloats(samples, to: staging)
+
         Self.manifestLock.lock()
         defer { Self.manifestLock.unlock() }
-
-        let dir = directory(for: identity)
         var manifest = loadManifestIgnoringValidation(identity: identity) ?? GenerationCheckpointManifest(
             identity: identity,
             textHash: textHash ?? "",
             chunkTotal: chunkTotal ?? max(index + 1, 1),
             chunks: []
         )
+        guard manifest.identity == identity, manifest.version == 1 else {
+            throw CocoaError(.fileWriteUnknown)
+        }
         if let textHash, !textHash.isEmpty {
             if !manifest.textHash.isEmpty && manifest.textHash != textHash {
                 throw CocoaError(.fileWriteUnknown)
@@ -257,27 +287,16 @@ final class GenerationCheckpointStore: @unchecked Sendable {
             manifest.textHash = textHash
         }
         if let chunkTotal {
-            guard index < chunkTotal else {
-                throw CocoaError(.fileWriteInvalidFileName)
-            }
             if !manifest.chunks.isEmpty && manifest.chunkTotal != chunkTotal {
                 throw CocoaError(.fileWriteUnknown)
             }
             manifest.chunkTotal = chunkTotal
         }
-
-        try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
-        let filename = String(format: "%04d.f32", index)
-        let destination = dir.appendingPathComponent(filename)
-        let staging = dir.appendingPathComponent(".\(filename).\(UUID().uuidString).tmp")
-        defer { try? fileManager.removeItem(at: staging) }
-        try writeFloats(samples, to: staging)
         if fileManager.fileExists(atPath: destination.path) {
             _ = try fileManager.replaceItemAt(destination, withItemAt: staging)
         } else {
             try fileManager.moveItem(at: staging, to: destination)
         }
-
         let record = GenerationChunkRecord(
             index: index,
             sampleCount: samples.count,
@@ -419,6 +438,7 @@ final class LiveReaderDiskStore: @unchecked Sendable {
               let data = try? Data(contentsOf: url),
               var manifest = try? JSONDecoder().decode(LiveReaderManifest.self, from: data)
         else { return nil }
+        guard manifest.identity == identity, manifest.version == 1 else { return nil }
         if manifest.textHash != textHash || manifest.sentenceCount != sentenceCount {
             return nil
         }
@@ -434,6 +454,7 @@ final class LiveReaderDiskStore: @unchecked Sendable {
                   record.sampleCount > 0,
                   !overflow,
                   record.duration.isFinite, record.duration > 0,
+                  Self.isPlausibleSampleRate(sampleCount: record.sampleCount, duration: record.duration),
                   seenIndices.insert(record.index).inserted,
                   let file = LibraryStore.containedFileURL(filename: record.filename, under: dir),
                   fileManager.fileExists(atPath: file.path),
@@ -451,28 +472,57 @@ final class LiveReaderDiskStore: @unchecked Sendable {
         wavData: Data,
         sampleCount: Int,
         duration: Double,
-        voiceKey: String
+        voiceKey: String,
+        textHash: String? = nil,
+        sentenceCount: Int? = nil
     ) throws -> LiveReaderSentenceRecord {
         let (pcmBytes, overflow) = sampleCount.multipliedReportingOverflow(by: 2)
         guard index >= 0, sampleCount > 0, !overflow,
               duration.isFinite, duration > 0,
+              Self.isPlausibleSampleRate(sampleCount: sampleCount, duration: duration),
               wavData.count >= 44 + pcmBytes else {
             throw CocoaError(.fileWriteInvalidFileName)
         }
-        Self.manifestLock.lock()
-        defer { Self.manifestLock.unlock() }
+        if let sentenceCount, index >= sentenceCount {
+            throw CocoaError(.fileWriteInvalidFileName)
+        }
         let dir = directory(for: identity)
         try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
         let filename = "sentence-\(index).wav"
         let destination = dir.appendingPathComponent(filename)
-        try wavData.write(to: destination, options: .atomic)
+        let staging = dir.appendingPathComponent(".\(filename).\(UUID().uuidString).tmp")
+        defer { try? fileManager.removeItem(at: staging) }
+        // WAV IO outside the manifest lock (see saveChunk).
+        try wavData.write(to: staging, options: .atomic)
 
+        Self.manifestLock.lock()
+        defer { Self.manifestLock.unlock() }
         var manifest = loadManifestIgnoringValidation(identity: identity) ?? LiveReaderManifest(
             identity: identity,
-            textHash: "",
-            sentenceCount: max(index + 1, 1),
+            textHash: textHash ?? "",
+            sentenceCount: sentenceCount ?? max(index + 1, 1),
             sentences: []
         )
+        guard manifest.identity == identity, manifest.version == 1 else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        if let textHash, !textHash.isEmpty {
+            if !manifest.textHash.isEmpty && manifest.textHash != textHash {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            manifest.textHash = textHash
+        }
+        if let sentenceCount {
+            if !manifest.sentences.isEmpty && manifest.sentenceCount != sentenceCount {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            manifest.sentenceCount = sentenceCount
+        }
+        if fileManager.fileExists(atPath: destination.path) {
+            _ = try fileManager.replaceItemAt(destination, withItemAt: staging)
+        } else {
+            try fileManager.moveItem(at: staging, to: destination)
+        }
         let record = LiveReaderSentenceRecord(
             index: index,
             sampleCount: sampleCount,
@@ -492,7 +542,8 @@ final class LiveReaderDiskStore: @unchecked Sendable {
         defer { Self.manifestLock.unlock() }
         let file = sentenceURL(identity: identity, index: index)
         try? fileManager.removeItem(at: file)
-        guard var manifest = loadManifestIgnoringValidation(identity: identity) else { return }
+        guard var manifest = loadManifestIgnoringValidation(identity: identity),
+              manifest.identity == identity, manifest.version == 1 else { return }
         manifest.sentences.removeAll { $0.index == index }
         try? writeManifest(manifest)
     }
@@ -513,11 +564,11 @@ final class LiveReaderDiskStore: @unchecked Sendable {
         }
     }
 
-    func pruneOrphans(validClipIDs: Set<UUID>) {
+    func pruneOrphans(validClipIDs: Set<UUID>, minimumAgeSeconds: TimeInterval = 0) {
         Self.manifestLock.lock()
         defer { Self.manifestLock.unlock() }
-        prune(root: root, validClipIDs: validClipIDs)
-        prune(root: GenerationStorage.checkpointsRoot, validClipIDs: validClipIDs)
+        prune(root: root, validClipIDs: validClipIDs, minimumAgeSeconds: minimumAgeSeconds)
+        prune(root: GenerationStorage.checkpointsRoot, validClipIDs: validClipIDs, minimumAgeSeconds: minimumAgeSeconds)
         pruneAdHocCaches()
     }
 
@@ -534,17 +585,35 @@ final class LiveReaderDiskStore: @unchecked Sendable {
         pruneAdHoc(root: GenerationStorage.checkpointsRoot, maxAgeDays: maxAgeDays, maxTotalBytes: maxTotalBytes, excluding: protectedPaths)
     }
 
-    private func prune(root: URL, validClipIDs: Set<UUID>) {
-        guard let items = try? fileManager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return }
+    private func prune(root: URL, validClipIDs: Set<UUID>, minimumAgeSeconds: TimeInterval = 0) {
+        guard let items = try? fileManager.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: [.contentModificationDateKey]
+        ) else { return }
         let valid = Set(validClipIDs.map(\.uuidString))
+        let cutoff = Date().addingTimeInterval(-max(0, minimumAgeSeconds))
         for item in items {
             let name = item.lastPathComponent
             if name.hasPrefix("text-") || name.hasPrefix("speak-") { continue }
+            // A background prune snapshot must not delete caches for
+            // clips created after the snapshot was taken.
+            if minimumAgeSeconds > 0 {
+                let modified = (try? item.resourceValues(forKeys: [.contentModificationDateKey])
+                    .contentModificationDate) ?? .distantPast
+                if modified > cutoff { continue }
+            }
             let clipPart = name.components(separatedBy: "-ch").first ?? name
             if UUID(uuidString: clipPart) != nil, !valid.contains(clipPart) {
                 try? fileManager.removeItem(at: item)
             }
         }
+    }
+
+    /// Duration/sampleCount must imply a plausible audio sample rate;
+    /// inconsistent records are foreign/corrupt, not resumable audio.
+    nonisolated static func isPlausibleSampleRate(sampleCount: Int, duration: Double) -> Bool {
+        guard sampleCount > 0, duration.isFinite, duration > 0 else { return false }
+        let rate = Double(sampleCount) / duration
+        return rate >= 4_000 && rate <= 96_000
     }
 
     private func pruneAdHoc(
@@ -670,11 +739,13 @@ struct LibraryDownloadProgress: Equatable, Sendable {
     var isResuming: Bool
 
     var percent: Int {
-        Int((min(1, max(0, progress.fraction)) * 100).rounded())
+        guard progress.fraction.isFinite else { return 0 }
+        return Int((min(1, max(0, progress.fraction)) * 100).rounded())
     }
 
     var chunkLabel: String? {
         guard progress.chunkTotal > 1 else { return nil }
-        return "Part \(min(progress.chunkDone + 1, progress.chunkTotal)) of \(progress.chunkTotal)"
+        let done = progress.chunkDone >= Int.max ? progress.chunkTotal : progress.chunkDone + 1
+        return "Part \(min(max(1, done), progress.chunkTotal)) of \(progress.chunkTotal)"
     }
 }

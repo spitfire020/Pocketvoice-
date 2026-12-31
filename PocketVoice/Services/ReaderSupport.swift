@@ -200,32 +200,42 @@ struct ReaderSearchMatch: Identifiable, Equatable {
 }
 
 enum ReaderSearch {
-    /// All case/diacritic-insensitive occurrences of `query`, in reading
-    /// order. A query shorter than one non-space character matches nothing.
+    /// Hard cap so a one-letter query over a whole book cannot build an
+    /// unbounded match list (UI cannot usefully show more anyway).
+    static let maxMatches = 500
+
+    /// Case/diacritic-insensitive occurrences of `query`, in reading
+    /// order, capped at `maxMatches`. A query shorter than one
+    /// non-space character matches nothing.
     static func matches(query: String, sentences: [String]) -> [ReaderSearchMatch] {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !needle.isEmpty else { return [] }
         var out: [ReaderSearchMatch] = []
         for (sentenceIndex, sentence) in sentences.enumerated() {
             var searchRange = sentence.startIndex..<sentence.endIndex
-            while let found = sentence.range(
+            var offsetBase = 0
+            while out.count < maxMatches, let found = sentence.range(
                 of: needle,
                 options: [.caseInsensitive, .diacriticInsensitive],
                 range: searchRange
             ) {
+                let startOffset = offsetBase + sentence.distance(from: searchRange.lowerBound, to: found.lowerBound)
+                let endOffset = startOffset + sentence.distance(from: found.lowerBound, to: found.upperBound)
                 out.append(ReaderSearchMatch(
                     id: out.count,
                     sentenceIndex: sentenceIndex,
-                    startOffset: sentence.distance(from: sentence.startIndex, to: found.lowerBound),
-                    endOffset: sentence.distance(from: sentence.startIndex, to: found.upperBound)
+                    startOffset: startOffset,
+                    endOffset: endOffset
                 ))
                 // Advance past this match; guard against zero-width matches.
                 let next = found.upperBound > found.lowerBound
                     ? found.upperBound
                     : sentence.index(after: found.lowerBound)
                 guard next < sentence.endIndex else { break }
+                offsetBase = endOffset + (next > found.upperBound ? 1 : 0)
                 searchRange = next..<sentence.endIndex
             }
+            if out.count >= maxMatches { break }
         }
         return out
     }
@@ -238,6 +248,7 @@ enum ReaderSearch {
     ) -> [ReaderSearchMatch] {
         var out: [ReaderSearchMatch] = []
         for chapter in chapters {
+            if out.count >= maxMatches { break }
             let local = matches(query: query, sentences: chapter.sentences)
             for match in local {
                 out.append(ReaderSearchMatch(
@@ -282,6 +293,13 @@ enum ReaderContents {
     static func chapters(text: String, sentences: [String]) -> [ReaderChapter] {
         guard !sentences.isEmpty else { return [] }
         let normalizedSentences = sentences.map(normalize)
+        // First-occurrence index for exact/prefix heading matches, so
+        // contents detection is not O(headings x sentences) in the
+        // common case. Containing-match fallback remains a scan.
+        var firstExactIndex: [String: Int] = [:]
+        for (idx, sentence) in normalizedSentences.enumerated() where firstExactIndex[sentence] == nil {
+            firstExactIndex[sentence] = idx
+        }
         var chapters: [ReaderChapter] = []
         var seenSentenceIndices = Set<Int>()
         var searchStart = 0
@@ -290,6 +308,7 @@ enum ReaderContents {
 
         for rawLine in text.components(separatedBy: .newlines) {
             defer { charOffset += rawLine.count + 1 }
+            if chapters.count >= 500 { break }
             guard let title = headingTitle(in: rawLine) else { continue }
             let normalizedTitle = normalize(title)
             guard !normalizedTitle.isEmpty else { continue }
@@ -299,7 +318,9 @@ enum ReaderContents {
                     || $0.hasPrefix(normalizedTitle + ":")
             }
             let sentenceIndex: Int
-            if searchStart < normalizedSentences.count,
+            if let exact = firstExactIndex[normalizedTitle], exact >= searchStart {
+                sentenceIndex = exact
+            } else if searchStart < normalizedSentences.count,
                let exact = normalizedSentences[searchStart...].firstIndex(where: exactPredicate) {
                 sentenceIndex = exact
             } else if searchStart < normalizedSentences.count,
@@ -397,6 +418,29 @@ struct ReaderBookmark: Identifiable, Codable, Equatable {
     var chapterIndex: Int? = nil
     /// Optional note attached to a highlight/bookmark.
     var note: String? = nil
+
+    init(
+        id: UUID = UUID(), sentenceIndex: Int, snippet: String,
+        createdAt: Date = Date(), chapterIndex: Int? = nil, note: String? = nil
+    ) {
+        self.id = id
+        self.sentenceIndex = min(1_000_000, max(0, sentenceIndex))
+        self.snippet = String(snippet.prefix(500))
+        self.createdAt = createdAt
+        self.chapterIndex = chapterIndex.map { min(100_000, max(0, $0)) }
+        self.note = note.map { String($0.prefix(2_000)) }
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        sentenceIndex = min(1_000_000, max(0, try container.decode(Int.self, forKey: .sentenceIndex)))
+        snippet = String(try container.decode(String.self, forKey: .snippet).prefix(500))
+        createdAt = (try? container.decodeIfPresent(Date.self, forKey: .createdAt)) ?? Date(timeIntervalSince1970: 0)
+        chapterIndex = try container.decodeIfPresent(Int.self, forKey: .chapterIndex)
+            .map { min(100_000, max(0, $0)) }
+        note = try container.decodeIfPresent(String.self, forKey: .note).map { String($0.prefix(2_000)) }
+    }
 }
 
 /// A highlighted sentence with an optional reader note.
@@ -407,6 +451,29 @@ struct ReaderHighlight: Identifiable, Codable, Equatable {
     var note: String = ""
     var createdAt: Date = Date()
     var chapterIndex: Int? = nil
+
+    init(
+        id: UUID = UUID(), sentenceIndex: Int, snippet: String,
+        note: String = "", createdAt: Date = Date(), chapterIndex: Int? = nil
+    ) {
+        self.id = id
+        self.sentenceIndex = min(1_000_000, max(0, sentenceIndex))
+        self.snippet = String(snippet.prefix(500))
+        self.note = String(note.prefix(2_000))
+        self.createdAt = createdAt
+        self.chapterIndex = chapterIndex.map { min(100_000, max(0, $0)) }
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        sentenceIndex = min(1_000_000, max(0, try container.decode(Int.self, forKey: .sentenceIndex)))
+        snippet = String(try container.decode(String.self, forKey: .snippet).prefix(500))
+        note = String((try container.decodeIfPresent(String.self, forKey: .note) ?? "").prefix(2_000))
+        createdAt = (try? container.decodeIfPresent(Date.self, forKey: .createdAt)) ?? Date(timeIntervalSince1970: 0)
+        chapterIndex = try container.decodeIfPresent(Int.self, forKey: .chapterIndex)
+            .map { min(100_000, max(0, $0)) }
+    }
 }
 
 /// Bookmarks keyed by a stable document fingerprint (title + text), in
@@ -438,8 +505,16 @@ final class ReaderBookmarkStore {
         return String(format: "%016llx", hash)
     }
 
-    /// Matches `LiveReaderView.documentID` for library clips and multi-chapter books.
+    /// Stable identity for library clips: keyed by clip UUID, so a
+    /// rename or text edit cannot orphan annotations. Books keep the
+    /// established `book-` prefix.
     nonisolated static func documentID(for clip: LibraryClip) -> String {
+        clip.isBook ? "book-\(clip.id.uuidString)" : "clip-\(clip.id.uuidString)"
+    }
+
+    /// Pre-UUID identity (title+text hash), retained so stores can
+    /// migrate/prune annotations written under the old key.
+    nonisolated static func legacyDocumentID(for clip: LibraryClip) -> String {
         if clip.isBook {
             return "book-\(clip.id.uuidString)"
         }
@@ -475,14 +550,17 @@ final class ReaderBookmarkStore {
         chapterIndex: Int? = nil,
         note: String? = nil
     ) -> Bool {
+        guard sentenceIndex >= 0, (chapterIndex ?? 0) >= 0 else { return false }
+        let previous = bookmarksByDocument
         var list = bookmarksByDocument[documentID] ?? []
         if let existing = list.firstIndex(where: {
             $0.sentenceIndex == sentenceIndex && $0.chapterIndex == chapterIndex
         }) {
             list.remove(at: existing)
             bookmarksByDocument[documentID] = list.isEmpty ? nil : list
-            save()
-            return false
+            if save() { return false }
+            bookmarksByDocument = previous
+            return true
         }
         list.append(ReaderBookmark(
             sentenceIndex: sentenceIndex,
@@ -491,8 +569,32 @@ final class ReaderBookmarkStore {
             note: note
         ))
         bookmarksByDocument[documentID] = list
-        save()
-        return true
+        if save() { return true }
+        bookmarksByDocument = previous
+        return false
+    }
+
+    /// Removes every bookmark for a document (clip deletion cleanup).
+    func removeAll(documentID: String) {
+        guard bookmarksByDocument[documentID] != nil else { return }
+        let previous = bookmarksByDocument
+        bookmarksByDocument[documentID] = nil
+        if !save() { bookmarksByDocument = previous }
+    }
+
+    /// Moves annotations from a legacy hash key to the clip-UUID key.
+    func migrate(documentID legacyID: String, to newID: String) {
+        guard legacyID != newID, let legacy = bookmarksByDocument[legacyID] else { return }
+        let previous = bookmarksByDocument
+        var merged = bookmarksByDocument[newID] ?? []
+        for bookmark in legacy where !merged.contains(where: {
+            $0.sentenceIndex == bookmark.sentenceIndex && $0.chapterIndex == bookmark.chapterIndex
+        }) {
+            merged.append(bookmark)
+        }
+        bookmarksByDocument[newID] = merged
+        bookmarksByDocument[legacyID] = nil
+        if !save() { bookmarksByDocument = previous }
     }
 
     func isBookmarked(documentID: String, sentenceIndex: Int, chapterIndex: Int?) -> Bool {
@@ -502,10 +604,11 @@ final class ReaderBookmarkStore {
     }
 
     func remove(documentID: String, bookmarkID: UUID) {
+        let previous = bookmarksByDocument
         var list = bookmarksByDocument[documentID] ?? []
         list.removeAll { $0.id == bookmarkID }
         bookmarksByDocument[documentID] = list.isEmpty ? nil : list
-        save()
+        if !save() { bookmarksByDocument = previous }
     }
 
     var hasLoadError: Bool { loadFailed }
@@ -513,39 +616,48 @@ final class ReaderBookmarkStore {
     func recoverFromCorruptFile() {
         guard loadFailed else { return }
         if FileManager.default.fileExists(atPath: fileURL.path) {
-            let backup = fileURL.appendingPathExtension("corrupt-\(Int(Date().timeIntervalSince1970))")
-            try? FileManager.default.moveItem(at: fileURL, to: backup)
+            // Only reset after the corrupt file is safely preserved;
+            // overwriting it after a failed move destroys recovery.
+            guard backupCorruptFile(at: fileURL) else {
+                errorMessage = "Bookmarks file could not be backed up; recovery aborted."
+                return
+            }
+            try? FileManager.default.removeItem(at: fileURL)
         }
         bookmarksByDocument = [:]
         loadFailed = false
         errorMessage = nil
-        save()
+        _ = save()
     }
 
     private func load() {
-        guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
-        do {
-            let data = try Data(contentsOf: fileURL)
-            bookmarksByDocument = try JSONDecoder()
-                .decode([String: [ReaderBookmark]].self, from: data)
+        let result: ResilientJSONStore.LoadResult<[String: [ReaderBookmark]]> =
+            ResilientJSONStore.load(from: fileURL, label: "bookmarks")
+        switch result {
+        case .missing:
             loadFailed = false
-        } catch {
+        case .loaded(let decoded), .recovered(let decoded, _):
+            bookmarksByDocument = decoded
+            loadFailed = false
+        case .failed(let message):
             loadFailed = true
-            errorMessage = "Bookmarks could not be loaded: \(error.localizedDescription)"
+            errorMessage = message
         }
     }
 
-    private func save() {
+    @discardableResult
+    private func save() -> Bool {
         if loadFailed {
             // Never overwrite a file we could not read.
             errorMessage = "Bookmarks could not be saved because the existing file is unreadable."
-            return
+            return false
         }
         do {
-            try JSONEncoder().encode(bookmarksByDocument)
-                .write(to: fileURL, options: .atomic)
+            try ResilientJSONStore.save(bookmarksByDocument, to: fileURL)
+            return true
         } catch {
             errorMessage = "Bookmarks could not be saved: \(error.localizedDescription)"
+            return false
         }
     }
 }
@@ -595,15 +707,18 @@ final class ReaderHighlightStore {
         note: String,
         chapterIndex: Int? = nil
     ) -> ReaderHighlight {
+        let previous = highlightsByDocument
         var list = highlightsByDocument[documentID] ?? []
         if let idx = list.firstIndex(where: {
             $0.sentenceIndex == sentenceIndex && $0.chapterIndex == chapterIndex
         }) {
+            let original = list[idx]
             list[idx].note = note
             list[idx].snippet = String(snippet.prefix(140))
             highlightsByDocument[documentID] = list
-            save()
-            return list[idx]
+            if save() { return list[idx] }
+            highlightsByDocument = previous
+            return original
         }
         let created = ReaderHighlight(
             sentenceIndex: sentenceIndex,
@@ -613,40 +728,85 @@ final class ReaderHighlightStore {
         )
         list.append(created)
         highlightsByDocument[documentID] = list
-        save()
+        if !save() { highlightsByDocument = previous }
         return created
     }
 
     func remove(documentID: String, highlightID: UUID) {
+        let previous = highlightsByDocument
         var list = highlightsByDocument[documentID] ?? []
         list.removeAll { $0.id == highlightID }
         highlightsByDocument[documentID] = list.isEmpty ? nil : list
-        save()
+        if !save() { highlightsByDocument = previous }
+    }
+
+    /// Removes every highlight for a document (clip deletion cleanup).
+    func removeAll(documentID: String) {
+        guard highlightsByDocument[documentID] != nil else { return }
+        let previous = highlightsByDocument
+        highlightsByDocument[documentID] = nil
+        if !save() { highlightsByDocument = previous }
+    }
+
+    /// Moves annotations from a legacy hash key to the clip-UUID key.
+    func migrate(documentID legacyID: String, to newID: String) {
+        guard legacyID != newID, let legacy = highlightsByDocument[legacyID] else { return }
+        let previous = highlightsByDocument
+        var merged = highlightsByDocument[newID] ?? []
+        for highlight in legacy where !merged.contains(where: {
+            $0.sentenceIndex == highlight.sentenceIndex && $0.chapterIndex == highlight.chapterIndex
+        }) {
+            merged.append(highlight)
+        }
+        highlightsByDocument[newID] = merged
+        highlightsByDocument[legacyID] = nil
+        if !save() { highlightsByDocument = previous }
+    }
+
+    var hasLoadError: Bool { loadFailed }
+
+    func recoverFromCorruptFile() {
+        guard loadFailed else { return }
+        if FileManager.default.fileExists(atPath: fileURL.path) {
+            guard backupCorruptFile(at: fileURL) else {
+                errorMessage = "Highlights file could not be backed up; recovery aborted."
+                return
+            }
+            try? FileManager.default.removeItem(at: fileURL)
+        }
+        highlightsByDocument = [:]
+        loadFailed = false
+        errorMessage = nil
+        _ = save()
     }
 
     private func load() {
-        guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
-        do {
-            let data = try Data(contentsOf: fileURL)
-            highlightsByDocument = try JSONDecoder()
-                .decode([String: [ReaderHighlight]].self, from: data)
+        let result: ResilientJSONStore.LoadResult<[String: [ReaderHighlight]]> =
+            ResilientJSONStore.load(from: fileURL, label: "highlights")
+        switch result {
+        case .missing:
             loadFailed = false
-        } catch {
+        case .loaded(let decoded), .recovered(let decoded, _):
+            highlightsByDocument = decoded
+            loadFailed = false
+        case .failed(let message):
             loadFailed = true
-            errorMessage = "Highlights could not be loaded: \(error.localizedDescription)"
+            errorMessage = message
         }
     }
 
-    private func save() {
+    @discardableResult
+    private func save() -> Bool {
         if loadFailed {
             errorMessage = "Highlights could not be saved because the existing file is unreadable."
-            return
+            return false
         }
         do {
-            try JSONEncoder().encode(highlightsByDocument)
-                .write(to: fileURL, options: .atomic)
+            try ResilientJSONStore.save(highlightsByDocument, to: fileURL)
+            return true
         } catch {
             errorMessage = "Highlights could not be saved: \(error.localizedDescription)"
+            return false
         }
     }
 }
@@ -930,15 +1090,15 @@ enum ReaderMarkdownExporter {
         highlights: [ReaderHighlight],
         exportedAt: Date = Date()
     ) -> String {
-        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        var lines: [String] = ["# \(cleanTitle.isEmpty ? "Pocket Reader Notes" : cleanTitle)"]
+        let cleanTitle = singleLine(title)
+        var lines: [String] = ["# \(cleanTitle.isEmpty ? "Pocket Reader Notes" : escapeMarkdown(cleanTitle))"]
 
         var meta: [String] = []
-        if let author = author?.trimmingCharacters(in: .whitespacesAndNewlines), !author.isEmpty {
-            meta.append("Author: \(author)")
+        if let author, !singleLine(author).isEmpty {
+            meta.append("Author: \(escapeMarkdown(singleLine(author)))")
         }
-        if let sourceURL = sourceURL?.trimmingCharacters(in: .whitespacesAndNewlines), !sourceURL.isEmpty {
-            meta.append("Source: \(sourceURL)")
+        if let sourceURL, !singleLine(sourceURL).isEmpty {
+            meta.append("Source: \(escapeMarkdown(singleLine(sourceURL)))")
         }
         let dateFormatter = DateFormatter()
         dateFormatter.dateStyle = .medium
@@ -997,7 +1157,8 @@ enum ReaderMarkdownExporter {
                     currentChapter = entry.chapterIndex
                     lines.append("")
                     if let idx = entry.chapterIndex {
-                        let chTitle = escapeMarkdown(chapterTitleByIndex[idx] ?? "Chapter \(idx + 1)")
+                        let fallback = idx >= Int.max ? "Chapter" : "Chapter \(idx + 1)"
+                        let chTitle = escapeMarkdown(singleLine(chapterTitleByIndex[idx] ?? fallback))
                         lines.append("## \(chTitle)")
                     } else {
                         lines.append("## General")
@@ -1023,6 +1184,15 @@ enum ReaderMarkdownExporter {
         return lines.joined(separator: "\n") + "\n"
     }
 
+    /// Collapses newlines so metadata cannot inject Markdown structure.
+    private static func singleLine(_ text: String) -> String {
+        text.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private static func escapeMarkdown(_ text: String) -> String {
         var result = ""
         result.reserveCapacity(text.count)
@@ -1044,11 +1214,12 @@ enum ReaderMarkdownExporter {
             .map { "> \(escapeMarkdown($0))" }
             .joined(separator: "\n")
         lines.append("")
-        lines.append("**\(entry.kind)** · Sentence \(entry.sentenceIndex + 1)")
+        let sentenceNumber = entry.sentenceIndex >= Int.max ? entry.sentenceIndex : entry.sentenceIndex + 1
+        lines.append("**\(entry.kind)** · Sentence \(sentenceNumber)")
         lines.append(quoted)
         if let note = entry.note, !note.isEmpty {
             lines.append("")
-            lines.append("_Note:_ \(escapeMarkdown(note))")
+            lines.append("_Note:_ \(escapeMarkdown(singleLine(note)))")
         }
     }
 }
@@ -1144,10 +1315,15 @@ enum FrontMatterDetector {
         guard skipFrontMatter else { return (chapters, []) }
         var queueable: [BookChapter] = []
         var skipped: [BookChapter] = []
+        // Only *leading* chapters are front matter: a matching title
+        // later in the book (e.g. "About the Author" as content, or a
+        // chapter literally called "Contents") is real reading matter.
+        var stillLeading = true
         for chapter in chapters {
-            if isFrontMatter(title: chapter.title, characterCount: chapter.characterCount) {
+            if stillLeading, isFrontMatter(title: chapter.title, characterCount: chapter.characterCount) {
                 skipped.append(chapter)
             } else {
+                stillLeading = false
                 queueable.append(chapter)
             }
         }

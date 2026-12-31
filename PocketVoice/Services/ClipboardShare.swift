@@ -18,9 +18,11 @@ import UniformTypeIdentifiers
 /// Payloads expire: the writer sets a pasteboard expiration date and
 /// `localOnly` (no Universal Clipboard sync of article text), and the
 /// payload itself carries an `Expires:` header the parser enforces, so
-/// a stale share is not imported long after the fact. Legacy payloads
-/// without an `Expires:` header still parse (no expiry), so a share
-/// copied by an older build keeps working.
+/// a stale share is not imported long after the fact. Expiry is capped
+/// at `timeToLive` (+ slack for clock skew) from parse time: a forged
+/// far-future `Expires:` is rejected, not honoured. Legacy payloads
+/// without an `Expires:` header still parse for compatibility, but the
+/// app's consume path requires a fresh expiry before importing.
 struct ClipboardSharePayload: Equatable {
     static let marker = "PocketVoiceShare:v1"
     /// Pasteboard type only PocketVoice writes; its presence is the
@@ -28,6 +30,10 @@ struct ClipboardSharePayload: Equatable {
     static let pasteboardType = "com.vignesh.pocketvoice.share-payload"
     /// How long a copied share stays importable.
     static let timeToLive: TimeInterval = 30 * 60
+    /// Clock-skew allowance when validating a payload's expiry.
+    static let expirySlack: TimeInterval = 5 * 60
+    static let maxTitleCharacters = 200
+    static let maxSourceURLCharacters = 2_048
 
     var title: String?
     var sourceURL: String?
@@ -68,23 +74,25 @@ struct ClipboardSharePayload: Equatable {
         if let sourceURL = Self.sanitisedURLHeader(sourceURL) {
             payload += "URL: \(sourceURL)\n"
         }
-        let expiry = expiresAt ?? now.addingTimeInterval(Self.timeToLive)
-        payload += "Expires: \(Int(expiry.timeIntervalSince1970))\n"
+        let requested = expiresAt ?? now.addingTimeInterval(Self.timeToLive)
+        let expiry = min(requested, now.addingTimeInterval(Self.timeToLive))
+        payload += "Expires: \(Int64(expiry.timeIntervalSince1970))\n"
         payload += "---\n" + body
         return payload
     }
 
-    private static func sanitisedHeaderValue(_ value: String?) -> String? {
+    private static func sanitisedHeaderValue(_ value: String?, maxCharacters: Int = maxTitleCharacters) -> String? {
         guard let value else { return nil }
         let cleaned = value
             .components(separatedBy: .newlines)
             .joined(separator: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return cleaned.isEmpty ? nil : cleaned
+        return cleaned.isEmpty ? nil : String(cleaned.prefix(maxCharacters))
     }
 
     private static func sanitisedURLHeader(_ value: String?) -> String? {
-        guard let cleaned = sanitisedHeaderValue(value),
+        guard let cleaned = sanitisedHeaderValue(value, maxCharacters: maxSourceURLCharacters),
+              cleaned.count <= maxSourceURLCharacters,
               let url = URL(string: cleaned),
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https",
@@ -123,18 +131,21 @@ struct ClipboardSharePayload: Equatable {
         if let separator = raw.range(of: "\n---\n") {
             let header = String(raw[..<separator.lowerBound])
             body = String(raw[separator.upperBound...])
+            // First occurrence of each header wins: a duplicated header
+            // must not let a later line override title/URL/expiry.
             for line in header.split(separator: "\n") {
-                if line.hasPrefix("Title: ") {
-                    title = String(line.dropFirst("Title: ".count))
-                } else if line.hasPrefix("URL: ") {
+                if line.hasPrefix("Title: "), title == nil {
+                    title = String(line.dropFirst("Title: ".count).prefix(Self.maxTitleCharacters))
+                } else if line.hasPrefix("URL: "), sourceURL == nil {
                     sourceURL = Self.sanitisedURLHeader(String(line.dropFirst("URL: ".count)))
-                } else if line.hasPrefix("Expires: ") {
+                } else if line.hasPrefix("Expires: "), expiresAt == nil {
                     let rawExpiry = String(line.dropFirst("Expires: ".count))
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     guard let seconds = TimeInterval(rawExpiry),
                           seconds.isFinite,
                           seconds > 0,
-                          seconds <= Date.distantFuture.timeIntervalSince1970 else {
+                          seconds <= now.addingTimeInterval(Self.timeToLive + Self.expirySlack)
+                              .timeIntervalSince1970 else {
                         return .expired
                     }
                     expiresAt = Date(timeIntervalSince1970: seconds)
@@ -172,7 +183,8 @@ struct ClipboardSharePayload: Equatable {
         now: Date = Date(),
         pasteboard: UIPasteboard = .general
     ) {
-        let expiry = payload.expiresAt ?? now.addingTimeInterval(timeToLive)
+        let expiry = min(payload.expiresAt ?? now.addingTimeInterval(timeToLive),
+                         now.addingTimeInterval(timeToLive))
         var dated = payload
         dated.expiresAt = expiry
         writeEncodedToPasteboard(

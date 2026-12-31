@@ -13,6 +13,8 @@ struct SpeakDraft: Codable, Equatable {
     var isEmpty: Bool {
         text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && (importedTitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            && (importedSourceURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
     }
 }
 
@@ -29,20 +31,40 @@ final class SpeakDraftStore {
     /// - Parameter directory: injectable for tests; defaults to
     ///   Application Support/PocketVoice.
     init(directory: URL? = nil, debounceSeconds: Double = 0.6) {
-        let base = directory ?? FileManager.default
-            .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("PocketVoice", isDirectory: true)
+        let support = FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let base = directory ?? support.appendingPathComponent("PocketVoice", isDirectory: true)
         fileURL = base.appendingPathComponent("speak-draft.json")
-        debounceNanoseconds = UInt64(max(0, debounceSeconds) * 1_000_000_000)
+        let safeDebounce = debounceSeconds.isFinite ? min(60, max(0, debounceSeconds)) : 0.6
+        debounceNanoseconds = UInt64(safeDebounce * 1_000_000_000)
+    }
+
+    private var backupURL: URL {
+        URL(fileURLWithPath: fileURL.path + ".bak")
     }
 
     func load() -> SpeakDraft? {
-        guard let data = try? Data(contentsOf: fileURL),
-              let draft = try? JSONDecoder().decode(SpeakDraft.self, from: data),
-              !draft.isEmpty else {
+        if let draft = Self.decodeDraft(at: fileURL) {
+            return draft.isEmpty ? nil : draft
+        }
+        // Corrupt primary: preserve it (capped, one generation) instead
+        // of silently overwriting it on the next save, then fall back
+        // to the previous good draft.
+        if FileManager.default.fileExists(atPath: fileURL.path) {
+            let corrupt = URL(fileURLWithPath: fileURL.path + ".corrupt")
+            try? FileManager.default.removeItem(at: corrupt)
+            try? FileManager.default.moveItem(at: fileURL, to: corrupt)
+        }
+        guard let backup = Self.decodeDraft(at: backupURL), !backup.isEmpty else {
             return nil
         }
-        return draft
+        return backup
+    }
+
+    private nonisolated static func decodeDraft(at url: URL) -> SpeakDraft? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(SpeakDraft.self, from: data)
     }
 
     /// Debounced save; each call replaces the pending one.
@@ -72,11 +94,14 @@ final class SpeakDraftStore {
         pendingTask?.cancel()
         pendingTask = nil
         try? FileManager.default.removeItem(at: fileURL)
+        try? FileManager.default.removeItem(at: backupURL)
     }
 
     private nonisolated static func write(_ draft: SpeakDraft, to url: URL) {
+        let backup = URL(fileURLWithPath: url.path + ".bak")
         if draft.isEmpty {
             try? FileManager.default.removeItem(at: url)
+            try? FileManager.default.removeItem(at: backup)
             return
         }
         do {
@@ -84,6 +109,12 @@ final class SpeakDraftStore {
                 at: url.deletingLastPathComponent(),
                 withIntermediateDirectories: true
             )
+            // Rotate the previous *valid* draft to .bak before replacing
+            // it, so a torn/corrupt primary can recover one step back.
+            if decodeDraft(at: url) != nil {
+                try? FileManager.default.removeItem(at: backup)
+                try? FileManager.default.copyItem(at: url, to: backup)
+            }
             let data = try JSONEncoder().encode(draft)
             try data.write(to: url, options: .atomic)
         } catch {

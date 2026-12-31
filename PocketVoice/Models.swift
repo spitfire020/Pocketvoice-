@@ -225,6 +225,38 @@ struct DesignedVoiceRecipe: Codable, Equatable, Hashable, Identifiable {
             && (licence == "CC0" || licence == "CC BY 4.0")
             && seedVoice != nil
     }
+    init(
+        id: String, name: String, character: String, seedPresetID: String,
+        seedName: String, licence: String, pitchSemitones: Double,
+        paceFactor: Double, brightness: Double
+    ) {
+        self.id = id
+        self.name = name
+        self.character = character
+        self.seedPresetID = seedPresetID
+        self.seedName = seedName
+        self.licence = licence
+        self.pitchSemitones = pitchSemitones
+        self.paceFactor = paceFactor
+        self.brightness = brightness
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        character = try container.decode(String.self, forKey: .character)
+        seedPresetID = try container.decode(String.self, forKey: .seedPresetID)
+        seedName = try container.decode(String.self, forKey: .seedName)
+        licence = try container.decode(String.self, forKey: .licence)
+        let rawPitch = try container.decode(Double.self, forKey: .pitchSemitones)
+        pitchSemitones = rawPitch.isFinite ? min(12, max(-12, rawPitch)) : 0
+        let rawPace = try container.decode(Double.self, forKey: .paceFactor)
+        paceFactor = rawPace.isFinite ? min(2, max(0.5, rawPace)) : 1
+        let rawBrightness = try container.decode(Double.self, forKey: .brightness)
+        brightness = rawBrightness.isFinite ? min(1, max(-1, rawBrightness)) : 0
+    }
+
     /// Stable cache/audition key: any recipe change busts cached audio.
     var cacheKey: String {
         "designed-v1|\(id)|\(seedPresetID)|\(pitchSemitones)|\(paceFactor)|\(brightness)"
@@ -345,7 +377,7 @@ struct ClipBookmark: Identifiable, Codable, Equatable, Sendable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         let rawPosition = try container.decode(Double.self, forKey: .positionSeconds)
-        positionSeconds = rawPosition.isFinite ? max(0, rawPosition) : 0
+        positionSeconds = rawPosition.isFinite ? min(604_800, max(0, rawPosition)) : 0
         label = try container.decode(String.self, forKey: .label)
         createdAt = (try? container.decodeIfPresent(Date.self, forKey: .createdAt)) ?? Date(timeIntervalSince1970: 0)
     }
@@ -356,6 +388,23 @@ struct ParagraphTiming: Codable, Equatable, Sendable {
     var paragraphIndex: Int
     var startFraction: Double
     var endFraction: Double
+
+    init(paragraphIndex: Int, startFraction: Double, endFraction: Double) {
+        self.paragraphIndex = min(1_000_000, max(0, paragraphIndex))
+        self.startFraction = Self.clampFraction(startFraction)
+        self.endFraction = max(self.startFraction, Self.clampFraction(endFraction))
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        paragraphIndex = min(1_000_000, max(0, try container.decode(Int.self, forKey: .paragraphIndex)))
+        startFraction = Self.clampFraction(try container.decode(Double.self, forKey: .startFraction))
+        endFraction = max(startFraction, Self.clampFraction(try container.decode(Double.self, forKey: .endFraction)))
+    }
+
+    private static func clampFraction(_ value: Double) -> Double {
+        value.isFinite ? min(1, max(0, value)) : 0
+    }
 }
 
 /// User-created Library collection with optional auto-add domain rules and playback defaults.
@@ -406,7 +455,8 @@ struct LibraryCollection: Identifiable, Codable, Equatable, Hashable {
         preferredVoicePresetID = try container.decodeIfPresent(String.self, forKey: .preferredVoicePresetID)
         preferredVoiceID = try container.decodeIfPresent(UUID.self, forKey: .preferredVoiceID)
         preferredVoiceName = try container.decodeIfPresent(String.self, forKey: .preferredVoiceName)
-        preferredRate = try container.decodeIfPresent(Float.self, forKey: .preferredRate)
+        let rawRate = try container.decodeIfPresent(Float.self, forKey: .preferredRate)
+        preferredRate = rawRate.flatMap { $0.isFinite ? min(4, max(0.5, $0)) : nil }
     }
 }
 
@@ -441,12 +491,12 @@ struct BookChapter: Codable, Equatable, Identifiable, Sendable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        index = try container.decode(Int.self, forKey: .index)
+        index = min(100_000, max(0, try container.decode(Int.self, forKey: .index)))
         title = try container.decode(String.self, forKey: .title)
-        characterCount = try container.decode(Int.self, forKey: .characterCount)
+        characterCount = min(50_000_000, max(0, try container.decode(Int.self, forKey: .characterCount)))
         sourceRef = try container.decodeIfPresent(String.self, forKey: .sourceRef)
         needsOCR = try container.decodeIfPresent(Bool.self, forKey: .needsOCR) ?? false
-        lastSentence = try container.decodeIfPresent(Int.self, forKey: .lastSentence) ?? 0
+        lastSentence = min(1_000_000, max(0, try container.decodeIfPresent(Int.self, forKey: .lastSentence) ?? 0))
         isCompleted = try container.decodeIfPresent(Bool.self, forKey: .isCompleted) ?? false
     }
 }
@@ -513,11 +563,19 @@ struct LibraryClip: Identifiable, Codable, Equatable, Sendable {
     var preferredLanguageRaw: String? = nil
     /// True when long non-book clip text is persisted externally under `Documents/Library/texts/<id>.txt`.
     var hasExternalText: Bool = false
+    /// Fingerprint of the committed sidecar text. Lets load promote a
+    /// staged `.pending` sidecar only when the metadata commit that
+    /// references it actually landed (see LibraryStore persistence).
+    var externalTextFingerprint: String? = nil
 
     var isBook: Bool { chapters?.isEmpty == false }
 
     var totalChapterCharacters: Int {
-        chapters?.reduce(0) { $0 + $1.characterCount } ?? text.count
+        guard let chapters else { return text.count }
+        return chapters.reduce(0) { total, chapter in
+            let (sum, overflow) = total.addingReportingOverflow(max(0, chapter.characterCount))
+            return overflow ? Int.max : sum
+        }
     }
 
     init(
@@ -546,7 +604,8 @@ struct LibraryClip: Identifiable, Codable, Equatable, Sendable {
         coverFilename: String? = nil,
         hasCustomVoice: Bool = false,
         preferredLanguageRaw: String? = nil,
-        hasExternalText: Bool = false
+        hasExternalText: Bool = false,
+        externalTextFingerprint: String? = nil
     ) {
         self.id = id
         self.text = text
@@ -574,6 +633,7 @@ struct LibraryClip: Identifiable, Codable, Equatable, Sendable {
         self.hasCustomVoice = hasCustomVoice
         self.preferredLanguageRaw = preferredLanguageRaw
         self.hasExternalText = hasExternalText
+        self.externalTextFingerprint = externalTextFingerprint
     }
 
     init(from decoder: Decoder) throws {
@@ -584,35 +644,44 @@ struct LibraryClip: Identifiable, Codable, Equatable, Sendable {
         voiceID = try container.decodeIfPresent(UUID.self, forKey: .voiceID)
         voicePresetID = try container.decodeIfPresent(String.self, forKey: .voicePresetID)
         filename = try container.decode(String.self, forKey: .filename)
-        createdAt = try container.decode(Date.self, forKey: .createdAt)
+        createdAt = (try? container.decode(Date.self, forKey: .createdAt)) ?? Date(timeIntervalSince1970: 0)
         sourceURL = try container.decodeIfPresent(String.self, forKey: .sourceURL)
         sourceTitle = try container.decodeIfPresent(String.self, forKey: .sourceTitle)
         title = try container.decodeIfPresent(String.self, forKey: .title)
         isFavourite = try container.decodeIfPresent(Bool.self, forKey: .isFavourite) ?? false
         isDownloaded = try container.decodeIfPresent(Bool.self, forKey: .isDownloaded) ?? true
-        durationSeconds = try container.decodeIfPresent(Double.self, forKey: .durationSeconds)
-        lastPosition = try container.decodeIfPresent(Double.self, forKey: .lastPosition) ?? 0
+        let rawDuration = try container.decodeIfPresent(Double.self, forKey: .durationSeconds)
+        durationSeconds = rawDuration.flatMap { $0.isFinite ? min(604_800, max(0, $0)) : nil }
+        let rawPosition = try container.decodeIfPresent(Double.self, forKey: .lastPosition) ?? 0
+        lastPosition = rawPosition.isFinite ? min(604_800, max(0, rawPosition)) : 0
         isCompleted = try container.decodeIfPresent(Bool.self, forKey: .isCompleted) ?? false
-        preferredRate = try container.decodeIfPresent(Float.self, forKey: .preferredRate)
+        let rawRate = try container.decodeIfPresent(Float.self, forKey: .preferredRate)
+        preferredRate = rawRate.flatMap { $0.isFinite ? min(4, max(0.5, $0)) : nil }
         bookmarks = try container.decodeIfPresent([ClipBookmark].self, forKey: .bookmarks) ?? []
         paragraphTimings = try container.decodeIfPresent([ParagraphTiming].self, forKey: .paragraphTimings)
         collectionID = try container.decodeIfPresent(UUID.self, forKey: .collectionID)
         chapters = try container.decodeIfPresent([BookChapter].self, forKey: .chapters)
         bookSourceKind = try container.decodeIfPresent(BookSourceKind.self, forKey: .bookSourceKind)
         currentChapterIndex = try container.decodeIfPresent(Int.self, forKey: .currentChapterIndex)
+            .map { min(100_000, max(0, $0)) }
         author = try container.decodeIfPresent(String.self, forKey: .author)
         coverFilename = try container.decodeIfPresent(String.self, forKey: .coverFilename)
         hasCustomVoice = try container.decodeIfPresent(Bool.self, forKey: .hasCustomVoice) ?? false
         preferredLanguageRaw = try container.decodeIfPresent(String.self, forKey: .preferredLanguageRaw)
         hasExternalText = try container.decodeIfPresent(Bool.self, forKey: .hasExternalText) ?? false
+        externalTextFingerprint = try container.decodeIfPresent(String.self, forKey: .externalTextFingerprint)
     }
 
     var displayTitle: String {
         if let title, !title.isEmpty { return title }
         if let sourceTitle, !sourceTitle.isEmpty { return sourceTitle }
-        let singleLine = text.split(whereSeparator: { $0.isNewline || $0.isWhitespace }).joined(separator: " ")
+        // Preview from a bounded prefix only: splitting a whole book's
+        // hydrated text per render is wasted work for 60 characters.
+        let head = text.prefix(240)
+        let singleLine = head.split(whereSeparator: { $0.isNewline || $0.isWhitespace }).joined(separator: " ")
         let preview = singleLine.prefix(60)
-        return preview.count < singleLine.count ? preview + "…" : String(preview)
+        let truncated = preview.count < singleLine.count || text.count > head.count
+        return truncated ? preview + "…" : String(preview)
     }
 
     var isBookFinished: Bool {
@@ -630,9 +699,12 @@ struct LibraryClip: Identifiable, Codable, Equatable, Sendable {
         guard let chapters, !chapters.isEmpty else { return 0 }
         if isBookFinished { return 1.0 }
         let completedCount = chapters.filter(\.isCompleted).count
-        let currentIdx = min(max(0, currentChapterIndex ?? 0), chapters.count - 1)
-        let base = max(completedCount, currentIdx)
-        let hasPartial = !chapters[currentIdx].isCompleted && chapters[currentIdx].lastSentence > 0
+        // `currentChapterIndex` is a chapter `index`, not an array
+        // position: resolve it by identity so sparse/reordered
+        // restored metadata cannot point at the wrong chapter.
+        let currentPosition = chapters.firstIndex(where: { $0.index == (currentChapterIndex ?? 0) }) ?? 0
+        let base = max(completedCount, currentPosition)
+        let hasPartial = !chapters[currentPosition].isCompleted && chapters[currentPosition].lastSentence > 0
         let numerator = Double(base) + (hasPartial ? 0.5 : 0.0)
         return min(max(numerator / Double(chapters.count), 0), 0.99)
     }
@@ -661,7 +733,14 @@ struct LibraryClip: Identifiable, Codable, Equatable, Sendable {
 /// Shared locations inside the app's Documents directory.
 enum AppDirectories {
     static var documents: URL {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+    }
+
+    /// File holding ad-hoc (non-library) last-reader text, so unbounded
+    /// document text never bloats the UserDefaults plist.
+    static var lastReaderText: URL {
+        documents.appendingPathComponent("last-reader-text.txt")
     }
 
     static var voices: URL { documents.appendingPathComponent("Voices", isDirectory: true) }
@@ -712,18 +791,25 @@ enum AppDirectories {
             .appendingPathComponent("source.pdf")
     }
 
-    static func ensureCreated() {
+    @discardableResult
+    static func ensureCreated() -> Bool {
         let attributes: [FileAttributeKey: Any] = [
             .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication
         ]
+        var allCreated = true
         for url in [voices, library, books, covers, texts] {
-            try? FileManager.default.createDirectory(
-                at: url,
-                withIntermediateDirectories: true,
-                attributes: attributes
-            )
-            try? FileManager.default.setAttributes(attributes, ofItemAtPath: url.path)
+            do {
+                try FileManager.default.createDirectory(
+                    at: url,
+                    withIntermediateDirectories: true,
+                    attributes: attributes
+                )
+                try FileManager.default.setAttributes(attributes, ofItemAtPath: url.path)
+            } catch {
+                allCreated = false
+            }
         }
+        return allCreated
     }
 
     static func excludeFromBackup(_ url: URL) {
