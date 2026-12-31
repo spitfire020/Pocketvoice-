@@ -1968,4 +1968,75 @@ final class AuditImprovementsTests: XCTestCase {
         try disclosed.write(to: disclosedURL)
         XCTAssertTrue(TTSEngine.isValidCachedWAV(at: disclosedURL))
     }
+
+    // MARK: - Area 4 (Library/Voices/Settings/Home) contracts
+
+    func testLibraryMetadataSearchDoesNotScanBodyText() {
+        let clip = LibraryClip(
+            id: UUID(),
+            text: "The body mentions zebrafish repeatedly.",
+            voiceName: "Alba",
+            filename: "clip.wav",
+            createdAt: Date(),
+            title: "Morning Notes",
+            author: "A. Writer"
+        )
+        XCTAssertTrue(LibraryView.matchesMetadataSearch(clip, query: "morning"))
+        XCTAssertTrue(LibraryView.matchesMetadataSearch(clip, query: "writer"))
+        XCTAssertTrue(LibraryView.matchesMetadataSearch(clip, query: "alba"))
+        // Body-only terms are explicit article/chapter search, never
+        // the per-render metadata filter.
+        XCTAssertFalse(LibraryView.matchesMetadataSearch(clip, query: "zebrafish"))
+    }
+
+    func testVoicePickerArmedFreshnessWindow() {
+        let now = Date()
+        XCTAssertTrue(VoicePickerGrid.isArmedFresh(armedAt: now, now: now))
+        XCTAssertTrue(VoicePickerGrid.isArmedFresh(
+            armedAt: now.addingTimeInterval(-9), now: now))
+        XCTAssertFalse(VoicePickerGrid.isArmedFresh(
+            armedAt: now.addingTimeInterval(-10), now: now))
+        XCTAssertFalse(VoicePickerGrid.isArmedFresh(armedAt: nil, now: now))
+    }
+
+    func testPreviewTuningFingerprintIsDeterministicAndAudible() {
+        let base = VoiceStudioTuning()
+        XCTAssertEqual(
+            VoicePickerGrid.tuningFingerprint(base),
+            VoicePickerGrid.tuningFingerprint(VoiceStudioTuning())
+        )
+        var faster = VoiceStudioTuning()
+        faster.pace = 1.2
+        XCTAssertNotEqual(
+            VoicePickerGrid.tuningFingerprint(base),
+            VoicePickerGrid.tuningFingerprint(faster)
+        )
+        XCTAssertNotEqual(
+            VoicePickerGrid.tuningFingerprint(base, extra: "recipe-a"),
+            VoicePickerGrid.tuningFingerprint(base, extra: "recipe-b")
+        )
+    }
+
+    @MainActor
+    func testPhraseStoreCorruptRecoveryKeepsBackupAndSaves() throws {
+        let suiteName = "PhraseRecovery-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let corrupt = Data("{not-json".utf8)
+        defaults.set(corrupt, forKey: "savedPhrases")
+        let store = PhraseStore(defaults: defaults, key: "savedPhrases")
+        XCTAssertTrue(store.loadFailed)
+        XCTAssertEqual(store.corruptBackupText, "{not-json")
+
+        store.recoverFromCorruptData()
+        XCTAssertFalse(store.loadFailed)
+        XCTAssertNil(store.errorMessage)
+        // Backup of the corrupt payload is preserved…
+        XCTAssertEqual(defaults.data(forKey: "savedPhrases.corruptBackup"), corrupt)
+        // …and saving works again.
+        store.add(text: "Recovered phrase", category: "Test")
+        let reloaded = PhraseStore(defaults: defaults, key: "savedPhrases")
+        XCTAssertFalse(reloaded.loadFailed)
+        XCTAssertTrue(reloaded.phrases.contains { $0.text == "Recovered phrase" })
+    }
 }

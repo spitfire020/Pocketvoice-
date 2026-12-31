@@ -29,8 +29,6 @@ struct VoicePickerGrid: View {
     var externalCompareMode: Binding<Bool>? = nil
     /// Optional toggle so VoicesView can collapse the search bar until tapped.
     var externalSearchVisible: Bool = true
-    /// When true (Voices tab), tapping a narrator card selects immediately on first tap.
-    var selectOnFirstTap: Bool = false
 
     @AppStorage("voicePickerLayout") private var layoutRaw = Layout.grid.rawValue
     @State private var searchText = ""
@@ -44,6 +42,10 @@ struct VoicePickerGrid: View {
     @State private var compareA: VoiceProfile?
     @State private var compareB: VoiceProfile?
     @State private var previewTask: Task<Void, Never>?
+    @State private var armedExpiryTask: Task<Void, Never>?
+    /// The only player key this picker instance started; stopPreview
+    /// must never stop another surface's preview by prefix.
+    @State private var ownPreviewKey: String?
     @State private var errorMessage: String?
 
     private enum ToneFilter: String, CaseIterable, Identifiable {
@@ -64,13 +66,13 @@ struct VoicePickerGrid: View {
             case .favourites: return isFavourite
             case .cloned: return voice.isCloned
             case .calm:
-                return !voice.isCloned && (tone.contains("calm") || tone.contains("unhurried") || tone.contains("measured") || tone.contains("steady") || tone.contains("smooth") || tone.contains("balanced"))
+                return (tone.contains("calm") || tone.contains("unhurried") || tone.contains("measured") || tone.contains("steady") || tone.contains("smooth") || tone.contains("balanced"))
             case .deep:
-                return !voice.isCloned && (tone.contains("deep") || tone.contains("baritone"))
+                return (tone.contains("deep") || tone.contains("baritone"))
             case .warm:
-                return !voice.isCloned && (tone.contains("warm") || tone.contains("mellow") || tone.contains("storytelling"))
+                return (tone.contains("warm") || tone.contains("mellow") || tone.contains("storytelling"))
             case .bright:
-                return !voice.isCloned && (tone.contains("bright") || tone.contains("high") || tone.contains("light") || tone.contains("clear") || tone.contains("lively") || tone.contains("energetic") || tone.contains("crisp") || tone.contains("brisk"))
+                return (tone.contains("bright") || tone.contains("high") || tone.contains("light") || tone.contains("clear") || tone.contains("lively") || tone.contains("energetic") || tone.contains("crisp") || tone.contains("brisk"))
             }
         }
     }
@@ -116,13 +118,25 @@ struct VoicePickerGrid: View {
                 return false
             }
             if query.isEmpty { return true }
-            return voice.name.localizedCaseInsensitiveContains(query)
-                || voice.toneDescription.localizedCaseInsensitiveContains(query)
+            let licence = voice.presetID.flatMap { PresetVoices.licences[$0] } ?? ""
+            let designed = voice.designedRecipe
+            let fields = [
+                voice.name,
+                voice.toneDescription,
+                voice.presetID ?? "",
+                voice.isDesigned ? "designed" : (voice.isCloned ? "cloned custom personal" : "preset narrator"),
+                licence,
+                designed?.character ?? "",
+                designed?.seedName ?? "",
+                designed?.licence ?? "",
+            ]
+            return fields.contains { $0.localizedCaseInsensitiveContains(query) }
         }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let voices = filteredVoices
+        return VStack(alignment: .leading, spacing: 12) {
             if showsTitle {
                 Text("Voices")
                     .font(Theme.titleFont(.title2))
@@ -130,17 +144,28 @@ struct VoicePickerGrid: View {
                     .accessibilityAddTraits(.isHeader)
             }
             if externalSearchVisible || !searchText.isEmpty || externalCompareMode == nil {
-                compactToolbarRow
+                compactToolbarRow(voiceCount: allVoices.count)
             }
             if externalSearchVisible || !searchText.isEmpty || toneFilter != .all || externalCompareMode == nil {
                 toneFilterBar
             }
             if compareMode {
                 HStack(spacing: 8) {
-                    Text("Tap two voices to compare A and B.")
+                    Text("Tap two voices to compare A and B. Tap a chosen voice again to clear it.")
                         .font(.caption)
                         .foregroundStyle(Theme.secondaryText(for: colorScheme))
                     Spacer(minLength: 0)
+                    if compareA != nil || compareB != nil {
+                        Button("Clear compare") {
+                            compareA = nil
+                            compareB = nil
+                            AccessibilityAnnouncer.announce("Compare cleared")
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.accentText)
+                        .frame(minHeight: Theme.minTouchTarget)
+                        .buttonStyle(.plain)
+                    }
                     if externalCompareMode == nil {
                         Button {
                             setCompareMode(false)
@@ -149,7 +174,7 @@ struct VoicePickerGrid: View {
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(Theme.accentText)
                                 .padding(.horizontal, 10)
-                                .frame(minHeight: 32)
+                                .frame(minHeight: Theme.minTouchTarget)
                                 .background(Theme.elevatedColor, in: Capsule())
                                 .overlay(Capsule().strokeBorder(Theme.accentColor.opacity(0.5), lineWidth: 0.75))
                                 .contentShape(Capsule())
@@ -165,7 +190,7 @@ struct VoicePickerGrid: View {
                 ErrorBanner(message: errorMessage)
             }
 
-            if filteredVoices.isEmpty {
+            if voices.isEmpty {
                 addCustomRow
                 EmptyStateView(
                     systemImage: "person.2.wave.2",
@@ -178,16 +203,13 @@ struct VoicePickerGrid: View {
                     searchText = ""
                 }
             } else if layout == .carousel {
-                carousel
+                carousel(voices: voices)
             } else if layout == .grid {
                 LazyVGrid(
-                    columns: [
-                        GridItem(.flexible(), spacing: 12),
-                        GridItem(.flexible(), spacing: 12),
-                    ],
+                    columns: [GridItem(.adaptive(minimum: 160), spacing: 12)],
                     spacing: 12
                 ) {
-                    ForEach(filteredVoices) { voice in
+                    ForEach(voices) { voice in
                         gridTile(voice)
                     }
                     if externalCompareMode == nil {
@@ -197,7 +219,7 @@ struct VoicePickerGrid: View {
             } else {
                 LazyVStack(spacing: 4) {
                     addCustomRow
-                    ForEach(filteredVoices) { voice in
+                    ForEach(voices) { voice in
                         listRow(voice)
                     }
                 }
@@ -205,6 +227,11 @@ struct VoicePickerGrid: View {
         }
         .onDisappear { stopPreview() }
         .onChange(of: appState.selectedTab) { _, _ in stopPreview() }
+        .onChange(of: externalSearchVisible) { _, visible in
+            // Closing search clears the query; an active tone filter
+            // stays visible in the tone bar.
+            if !visible { searchText = "" }
+        }
         .onChange(of: compareMode) { _, active in
             if !active { compareA = nil; compareB = nil }
         }
@@ -259,6 +286,8 @@ struct VoicePickerGrid: View {
                                     lineWidth: 0.75
                                 )
                             )
+                        .frame(minHeight: Theme.minTouchTarget)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Filter by \(filter.rawValue)")
@@ -271,13 +300,13 @@ struct VoicePickerGrid: View {
 
     // MARK: - Compact Single-Row Search + Filter + Layout Toolbar
 
-    private var compactToolbarRow: some View {
+    private func compactToolbarRow(voiceCount: Int) -> some View {
         HStack(spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Theme.textSecondary)
-                TextField("Search \(allVoices.count)…", text: $searchText)
+                TextField("Search \(voiceCount)…", text: $searchText)
                     .font(.subheadline)
                     .foregroundStyle(Theme.textPrimary)
                     .accessibilityLabel("Search voices")
@@ -291,13 +320,14 @@ struct VoicePickerGrid: View {
                         Image(systemName: "xmark.circle.fill")
                             .font(.caption)
                             .foregroundStyle(Theme.textSecondary)
+                            .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
                             .contentShape(Circle())
                     }
                     .accessibilityLabel("Clear search")
                 }
             }
             .padding(.horizontal, 11)
-            .frame(minHeight: 38)
+            .frame(minHeight: Theme.minTouchTarget)
             .background(Theme.surfaceColor, in: Capsule())
             .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
 
@@ -322,7 +352,7 @@ struct VoicePickerGrid: View {
                 Image(systemName: favouritesOnly ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(favouritesOnly ? Theme.accentText : Theme.textSecondary)
-                    .frame(width: 36, height: 38)
+                    .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
                     .background(Theme.surfaceColor, in: Circle())
                     .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
                     .contentShape(Circle())
@@ -350,7 +380,7 @@ struct VoicePickerGrid: View {
             Image(systemName: systemImage)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(layout == option ? Theme.textPrimary : Theme.textSecondary)
-                .frame(width: 32, height: 32)
+                .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
                 .background(
                     layout == option ? Theme.surfaceColor : Color.clear,
                     in: Capsule()
@@ -366,11 +396,11 @@ struct VoicePickerGrid: View {
 
     /// Orb carousel: large ambient orbs you flick through one-thumb;
     /// tap selects, play badge previews. Selected orb is ringed amber.
-    private var carousel: some View {
+    private func carousel(voices: [VoiceProfile]) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             LazyHStack(alignment: .top, spacing: 20) {
                 addCustomTile.frame(width: 108)
-                ForEach(filteredVoices) { voice in
+                ForEach(voices) { voice in
                     carouselTile(voice)
                 }
             }
@@ -477,7 +507,7 @@ struct VoicePickerGrid: View {
     private func gridTile(_ voice: VoiceProfile) -> some View {
         let state = tileState(for: voice)
         let isSelected = state == .selected
-        let isPreviewArmed = !selectOnFirstTap && state == .previewing
+        let isPreviewArmed = state == .previewing
         let key = previewKey(for: voice)
         let isLoading = synthesizingKey == key
         let isPlaying = appState.player.playingKey == key && appState.player.isPlaying
@@ -547,6 +577,11 @@ struct VoicePickerGrid: View {
             .accessibilityLabel(accessibilityLabel(for: voice, state: state))
             .accessibilityHint(tileHint(for: voice, state: state))
             .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+            .accessibilityAction(named: "Use voice") { handleUseVoice(voice) }
+            .accessibilityAction(named: "Preview") { handlePreview(voice) }
+            .accessibilityAction(named: appState.voiceStore.isFavourite(voice) ? "Unfavourite" : "Favourite") {
+                appState.voiceStore.toggleFavourite(voice)
+            }
 
             HStack(alignment: .center, spacing: 6) {
                 MiniVoiceWaveform(
@@ -574,7 +609,7 @@ struct VoicePickerGrid: View {
                                 .offset(x: isPlaying ? 0 : 1)
                         }
                     }
-                    .frame(width: 38, height: 38)
+                    .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
                     .contentShape(Circle())
                 }
                 .buttonStyle(PressableButtonStyle())
@@ -582,7 +617,7 @@ struct VoicePickerGrid: View {
             }
         }
         .padding(14)
-        .frame(maxWidth: .infinity, minHeight: 168, alignment: .topLeading)
+        .frame(maxWidth: .infinity, minHeight: 150, alignment: .topLeading)
         .background(Theme.surfaceColor, in: shape)
         .overlay(
             shape.strokeBorder(
@@ -765,10 +800,20 @@ struct VoicePickerGrid: View {
         return voice.id == selected.id
     }
 
+    static func isArmedFresh(armedAt: Date?, now: Date = Date()) -> Bool {
+        armedAt.map { now.timeIntervalSince($0) < 10 } ?? false
+    }
+
+    private var armedIsFresh: Bool {
+        Self.isArmedFresh(armedAt: armedAt)
+    }
+
     private func tileState(for voice: VoiceProfile) -> TileState {
         let key = previewKey(for: voice)
+        // Same freshness predicate as tap handling, so the tile never
+        // says "Tap again" after the armed window has expired.
         if synthesizingKey == key
-            || armedKey == key
+            || (armedKey == key && armedIsFresh)
             || (appState.player.isPlaying && appState.player.playingKey == key) {
             return .previewing
         }
@@ -791,8 +836,7 @@ struct VoicePickerGrid: View {
     }
 
     private func tileHint(for voice: VoiceProfile, state: TileState) -> String {
-        if compareMode { return "Assigns this voice to compare slot A or B" }
-        if selectOnFirstTap { return "Selects this voice" }
+        if compareMode { return "Assigns this voice to compare slot A or B. Tap a chosen voice again to clear it." }
         switch state {
         case .previewing: return "Tap again to select this voice"
         case .selected: return "Plays a sample of the selected voice"
@@ -830,33 +874,42 @@ struct VoicePickerGrid: View {
     /// taps assign A then B instead.
     private func handleSelect(_ voice: VoiceProfile) {
         if compareMode {
-            if compareA == nil || compareA?.id == voice.id && compareB == nil {
+            if compareA?.id == voice.id {
+                compareA = nil
+                AccessibilityAnnouncer.announce("Voice A cleared.")
+            } else if compareB?.id == voice.id {
+                compareB = nil
+                AccessibilityAnnouncer.announce("Voice B cleared.")
+            } else if compareA == nil {
                 compareA = voice
                 AccessibilityAnnouncer.announce("Voice A: \(voice.name). Tap another voice for B.")
-            } else if compareB == nil || compareB?.id == voice.id {
+            } else if compareB == nil {
                 compareB = voice
                 AccessibilityAnnouncer.announce("Voice B: \(voice.name). Play A and B to compare.")
             } else {
                 compareA = compareB
                 compareB = voice
+                AccessibilityAnnouncer.announce("Voice B: \(voice.name).")
             }
             return
         }
-        if selectOnFirstTap {
-            stopPreview()
-            onSelect(voice)
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            AccessibilityAnnouncer.announce("\(voice.name) selected")
-            return
-        }
         let key = previewKey(for: voice)
-        let armStillFresh = armedKey == key && (armedAt.map { Date().timeIntervalSince($0) < 10 } ?? false)
+        let armStillFresh = armedKey == key && armedIsFresh
         let isArmedOrActive = armStillFresh
             || synthesizingKey == key
             || (appState.player.isPlaying && appState.player.playingKey == key)
         guard isArmedOrActive else {
             armedKey = key
             armedAt = Date()
+            armedExpiryTask?.cancel()
+            armedExpiryTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
+                guard !Task.isCancelled else { return }
+                if armedKey == key {
+                    armedKey = nil
+                    armedAt = nil
+                }
+            }
             startPreview(voice, key: key)
             AccessibilityAnnouncer.announce(
                 "Previewing \(voice.name). Tap again to select.")
@@ -976,38 +1029,75 @@ struct VoicePickerGrid: View {
     private func stopPreview() {
         previewTask?.cancel()
         previewTask = nil
-        if let activeKey = appState.player.playingKey,
-           activeKey == synthesizingKey || activeKey == armedKey || activeKey.hasPrefix("voice-preview-") {
-            appState.player.stop()
+        armedExpiryTask?.cancel()
+        armedExpiryTask = nil
+        // Only stop playback this picker started — never another
+        // surface's preview that happens to share a key prefix.
+        if let ownPreviewKey, appState.player.playingKey == ownPreviewKey {
+            appState.player.stop(persistPosition: false)
         }
+        ownPreviewKey = nil
         synthesizingKey = nil
         armedKey = nil
+        armedAt = nil
+    }
+
+    /// Cheap render-path identity: no filesystem stats. Includes every
+    /// audible input (language, expressiveness, per-voice tuning and
+    /// pronunciations, designed recipe). Clone file metadata is folded
+    /// into the cache *filename* once per tap in `previewCacheURL`.
+
+    /// Deterministic (FNV-1a) fingerprint — `Hasher` is seeded per
+    /// launch, which would orphan cached preview files every relaunch.
+    static func tuningFingerprint(_ tuning: VoiceStudioTuning, extra: String = "") -> String {
+        var hash: UInt64 = 14695981039346656037
+        func mix(_ text: String) {
+            for byte in text.utf8 {
+                hash ^= UInt64(byte)
+                hash &*= 1099511628211
+            }
+            hash ^= 0xFF
+            hash &*= 1099511628211
+        }
+        mix(String(tuning.pace))
+        mix(tuning.stylePresetRaw)
+        for entry in tuning.pronunciations {
+            mix(entry.word)
+            mix(entry.spoken)
+        }
+        mix(extra)
+        return String(hash, radix: 16)
     }
 
     private func previewKey(for voice: VoiceProfile) -> String {
         let base = voice.presetID ?? voice.id.uuidString
-        let lang = appState.engine.language.rawValue
-        let exp = appState.engine.expressiveness.rawValue
-        if voice.isCloned {
-            let meta = [voice.voiceDataFilename, voice.referenceFilename].compactMap { name -> String? in
-                guard let name, !name.isEmpty else { return nil }
-                let fileURL = AppDirectories.voices.appendingPathComponent(name)
-                let vals = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-                let size = vals?.fileSize ?? 0
-                let mtime = Int(vals?.contentModificationDate?.timeIntervalSince1970 ?? 0)
-                return "\(size)-\(mtime)"
-            }.joined(separator: "_")
-            return "voice-preview-\(base)-\(lang)-\(exp)-\(meta)"
-        }
-        return "voice-preview-\(base)-\(lang)-\(exp)"
+        let tuning = appState.voiceStore.tuning(for: voice)
+        return "voice-preview-\(base)"
+            + "-\(appState.engine.language.rawValue)"
+            + "-\(appState.engine.expressiveness.rawValue)"
+            + "-\(Self.tuningFingerprint(tuning, extra: voice.designedRecipe?.cacheKey ?? ""))"
     }
 
-    private func previewCacheURL(for key: String) -> URL {
+    private func cloneFileMeta(for voice: VoiceProfile) -> String {
+        guard voice.isCloned else { return "" }
+        return [voice.voiceDataFilename, voice.referenceFilename].compactMap { name -> String? in
+            guard let name, !name.isEmpty else { return nil }
+            let fileURL = AppDirectories.voices.appendingPathComponent(name)
+            let vals = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let size = vals?.fileSize ?? 0
+            let mtime = Int(vals?.contentModificationDate?.timeIntervalSince1970 ?? 0)
+            return "\(size)-\(mtime)"
+        }.joined(separator: "_")
+    }
+
+    private func previewCacheURL(for voice: VoiceProfile, key: String) -> URL {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         let dir = caches.appendingPathComponent("VoicePreviews", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         AppDirectories.excludeFromBackup(dir)
-        let safeKey = key.replacingOccurrences(of: "/", with: "_")
+        let meta = cloneFileMeta(for: voice)
+        let fullKey = meta.isEmpty ? key : "\(key)-\(meta)"
+        let safeKey = fullKey.replacingOccurrences(of: "/", with: "_")
         return dir.appendingPathComponent("\(safeKey).wav")
     }
 
@@ -1016,14 +1106,23 @@ struct VoicePickerGrid: View {
         previewTask = nil
         synthesizingKey = nil
         errorMessage = nil
+        ownPreviewKey = key
         onPreviewStart?()
-        if let bundledURL = PresetVoices.bundledPreviewURL(for: voice) {
+        // Bundled previews are default English/natural only; using one
+        // for another language/tuning would sound wrong.
+        let tuning = appState.voiceStore.tuning(for: voice)
+        let bundledMatchesSettings = appState.engine.language == .english
+            && appState.engine.expressiveness == .natural
+            && tuning.pace == 1.0
+            && (TTSEngine.Expressiveness(rawValue: tuning.stylePresetRaw) ?? .natural) == .natural
+            && tuning.pronunciations.isEmpty
+        if bundledMatchesSettings, let bundledURL = PresetVoices.bundledPreviewURL(for: voice) {
             appState.player.play(url: bundledURL, key: key, title: "\(voice.name) preview", text: previewSentence)
             if appState.player.playingKey == key && appState.player.isPlaying {
                 return
             }
         }
-        let cachedURL = previewCacheURL(for: key)
+        let cachedURL = previewCacheURL(for: voice, key: key)
         if FileManager.default.fileExists(atPath: cachedURL.path) {
             appState.player.play(url: cachedURL, key: key, title: "\(voice.name) preview", text: previewSentence)
             if appState.player.playingKey == key && appState.player.isPlaying {

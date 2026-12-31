@@ -15,10 +15,13 @@ struct VoicesView: View {
     @State private var voiceToDelete: VoiceProfile?
     @State private var studioVoice: VoiceProfile?
     @State private var isPreviewingActive = false
-    @State private var designedBusyID: String?
+    @State private var designedBusyIDs: Set<String> = []
     @State private var designedError: String?
     @State private var designedReferenceCache: [String: Data] = [:]
+    @State private var designedAuditionTask: Task<Void, Never>?
+    @State private var designedAuditionID: String?
     @State private var activePreviewTask: Task<Void, Never>?
+    @State private var phraseStore = PhraseStore()
     @ScaledMetric(relativeTo: .largeTitle) private var headerTitleSize: CGFloat = 36
 
     var body: some View {
@@ -39,7 +42,9 @@ struct VoicesView: View {
                         .accessibilityLabel("Voices view mode")
 
                         if segment == .phrases {
-                            PhraseBoardView()
+                            // Store hoisted above the segment switch so
+                            // phrases/speaking state survive toggling.
+                            PhraseBoardView(store: phraseStore)
                                 .transition(.opacity)
                         } else {
                             cloneHeroBanner
@@ -65,8 +70,9 @@ struct VoicesView: View {
                                 },
                                 showsTitle: false,
                                 externalCompareMode: $compareMode,
-                                externalSearchVisible: showSearch,
-                                selectOnFirstTap: true
+                                externalSearchVisible: showSearch
+                                // Product contract: tap previews, tap
+                                // again selects (picker default).
                             )
                         }
                     }
@@ -80,9 +86,11 @@ struct VoicesView: View {
             .navigationTitle(segment == .voices ? "Voices" : "Phrases")
             .toolbar(.hidden, for: .navigationBar)
             .onDisappear {
-                activePreviewTask?.cancel()
-                activePreviewTask = nil
-                isPreviewingActive = false
+                stopVoicesPreviews()
+            }
+            .onChange(of: appState.selectedTab) { _, tab in
+                // Keep-alive tab: onDisappear does not fire on switch.
+                if tab != .voices { stopVoicesPreviews() }
             }
             .sheet(item: $studioVoice) { voice in
                 VoiceStudioSheet(voice: voice) { updated in
@@ -114,6 +122,26 @@ struct VoicesView: View {
             } message: {
                 Text(deleteMessage)
             }
+        }
+    }
+
+    /// Stops only previews this screen owns (active narrator strip and
+    /// designed audition), never another surface's playback.
+    private func stopVoicesPreviews() {
+        activePreviewTask?.cancel()
+        activePreviewTask = nil
+        isPreviewingActive = false
+        designedAuditionTask?.cancel()
+        designedAuditionTask = nil
+        if let designedAuditionID,
+           appState.player.playingKey == "designed-audition-\(designedAuditionID)" {
+            appState.player.stop(persistPosition: false)
+        }
+        designedAuditionID = nil
+        let active = appState.selectedVoice
+        let key = activePreviewKey(for: active)
+        if appState.player.playingKey == key {
+            appState.player.stop(persistPosition: false)
         }
     }
 
@@ -196,7 +224,7 @@ struct VoicesView: View {
             }
             .foregroundStyle(Theme.textPrimary)
             .padding(.horizontal, 11)
-            .frame(minHeight: 38)
+            .frame(minHeight: Theme.minTouchTarget)
             .background(Theme.surfaceColor, in: Capsule())
             .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
         }
@@ -263,7 +291,7 @@ struct VoicesView: View {
                     }
                     .foregroundStyle(Color(red: 0.12, green: 0.09, blue: 0.06))
                     .padding(.horizontal, 16)
-                    .frame(minHeight: 36)
+                    .frame(minHeight: Theme.minTouchTarget)
                     .background(PaperPalette.amberDark.color, in: Capsule())
                     .padding(.top, 4)
                 }
@@ -281,7 +309,7 @@ struct VoicesView: View {
         let active = appState.selectedVoice
         let tuning = appState.voiceStore.tuning(for: active)
         let styleTitle = TTSEngine.Expressiveness(rawValue: tuning.stylePresetRaw)?.title ?? "Natural"
-        let previewKey = "voice-preview-\(active.presetID ?? active.id.uuidString)"
+        let previewKey = activePreviewKey(for: active)
         let isPlayingActive = appState.player.playingKey == previewKey && appState.player.isPlaying
         return HStack(spacing: 10) {
             AcousticVoiceOrb(name: active.name, size: 32, isCloned: active.isCloned, isActive: true)
@@ -313,6 +341,8 @@ struct VoicesView: View {
                     }
                 }
             }
+            .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
+            .contentShape(Circle())
             .buttonStyle(.plain)
             .accessibilityLabel((isPlayingActive || isPreviewingActive) ? "Stop preview of \(active.name)" : "Play sample of \(active.name)")
             Button {
@@ -322,7 +352,7 @@ struct VoicesView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Theme.textPrimary)
                     .padding(.horizontal, 12)
-                    .frame(minHeight: 32)
+                    .frame(minHeight: Theme.minTouchTarget)
                     .background(Theme.surfaceColor, in: Capsule())
                     .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
             }
@@ -332,6 +362,39 @@ struct VoicesView: View {
         .padding(.vertical, 8)
         .background(Theme.surfaceColor.opacity(0.65), in: Capsule())
         .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
+    }
+
+    /// Preview identity includes every audible input: language,
+    /// expressiveness, and per-voice tuning/pronunciations.
+
+    /// Deterministic (FNV-1a) fingerprint — `Hasher` is seeded per
+    /// launch, which would orphan cached preview files every relaunch.
+    static func tuningFingerprint(_ tuning: VoiceStudioTuning, extra: String = "") -> String {
+        var hash: UInt64 = 14695981039346656037
+        func mix(_ text: String) {
+            for byte in text.utf8 {
+                hash ^= UInt64(byte)
+                hash &*= 1099511628211
+            }
+            hash ^= 0xFF
+            hash &*= 1099511628211
+        }
+        mix(String(tuning.pace))
+        mix(tuning.stylePresetRaw)
+        for entry in tuning.pronunciations {
+            mix(entry.word)
+            mix(entry.spoken)
+        }
+        mix(extra)
+        return String(hash, radix: 16)
+    }
+
+    private func activePreviewKey(for voice: VoiceProfile) -> String {
+        let tuning = appState.voiceStore.tuning(for: voice)
+        return "voice-preview-\(voice.presetID ?? voice.id.uuidString)"
+            + "-\(appState.engine.language.rawValue)"
+            + "-\(appState.engine.expressiveness.rawValue)"
+            + "-\(Self.tuningFingerprint(tuning))"
     }
 
     private func toggleActivePreview(for voice: VoiceProfile, key: String) {
@@ -350,7 +413,15 @@ struct VoicesView: View {
         AppDirectories.excludeFromBackup(dir)
         let cacheURL = dir.appendingPathComponent("\(key).wav")
         let sentence = PresetVoices.previewSentence
-        if let bundledURL = PresetVoices.bundledPreviewURL(for: voice) {
+        // Bundled previews are the default English/natural rendering;
+        // only use one when it matches the current audible settings.
+        let tuning = appState.voiceStore.tuning(for: voice)
+        let bundledMatchesSettings = appState.engine.language == .english
+            && appState.engine.expressiveness == .natural
+            && tuning.pace == 1.0
+            && (TTSEngine.Expressiveness(rawValue: tuning.stylePresetRaw) ?? .natural) == .natural
+            && tuning.pronunciations.isEmpty
+        if bundledMatchesSettings, let bundledURL = PresetVoices.bundledPreviewURL(for: voice) {
             appState.player.play(url: bundledURL, key: key, title: "\(voice.name) preview", text: sentence)
             if appState.player.playingKey == key && appState.player.isPlaying {
                 return
@@ -397,7 +468,10 @@ struct VoicesView: View {
 
     private func designedCard(_ recipe: DesignedVoiceRecipe) -> some View {
         let saved = appState.voiceStore.clonedVoices.first { $0.designedRecipe?.id == recipe.id }
-        let busy = designedBusyID == recipe.id
+        let busy = designedBusyIDs.contains(recipe.id)
+        let auditionKey = "designed-audition-\(recipe.id)"
+        let isAuditioning = designedAuditionID == recipe.id
+            && appState.player.playingKey == auditionKey && appState.player.isPlaying
         return HStack(spacing: 12) {
             AcousticVoiceOrb(name: recipe.name, size: 44, isCloned: true, isActive: saved.map(appState.isSelected) ?? false)
             VStack(alignment: .leading, spacing: 2) {
@@ -405,26 +479,40 @@ struct VoicesView: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1)
-                Text("Designed from \(recipe.seedName) · \(recipe.licence)")
+                Text(saved == nil
+                     ? "Designed from \(recipe.seedName) · \(recipe.licence) · reference audition"
+                     : "Saved · Designed from \(recipe.seedName) · \(recipe.licence)")
                     .font(.caption2)
                     .foregroundStyle(Theme.textSecondary)
                     .lineLimit(1)
             }
             Spacer(minLength: 4)
             Button {
-                Task { await auditionDesigned(recipe) }
+                if isAuditioning || (busy && designedAuditionID == recipe.id) {
+                    designedAuditionTask?.cancel()
+                    designedAuditionTask = nil
+                    designedAuditionID = nil
+                    if appState.player.playingKey == auditionKey {
+                        appState.player.stop(persistPosition: false)
+                    }
+                } else {
+                    designedAuditionID = recipe.id
+                    designedAuditionTask = Task { await auditionDesigned(recipe) }
+                }
             } label: {
-                if busy {
+                if busy && !isAuditioning {
                     ProgressView().controlSize(.small)
                 } else {
-                    Image(systemName: "play.fill").font(.caption.weight(.bold))
+                    Image(systemName: isAuditioning ? "stop.fill" : "play.fill")
+                        .font(.caption.weight(.bold))
                 }
             }
             .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
             .background(Theme.elevatedColor.opacity(0.75), in: Circle())
             .buttonStyle(PressableButtonStyle())
-            .disabled(designedBusyID != nil)
-            .accessibilityLabel("Audition designed voice \(recipe.name), \(recipe.character)")
+            .accessibilityLabel(isAuditioning
+                ? "Stop reference audition of \(recipe.name)"
+                : "Audition designed voice \(recipe.name), \(recipe.character), reference transform")
             Button(saved == nil ? "Save" : "Use") {
                 if let saved {
                     appState.select(saved)
@@ -439,15 +527,17 @@ struct VoicesView: View {
             .background(Theme.surfaceColor, in: Capsule())
             .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
             .buttonStyle(PressableButtonStyle())
-            .disabled(designedBusyID != nil)
-            .accessibilityLabel(saved == nil ? "Save designed voice \(recipe.name)" : "Use designed voice \(recipe.name)")
+            .disabled(busy)
+            .accessibilityLabel(saved == nil ? "Save designed voice \(recipe.name)" : "Use saved designed voice \(recipe.name)")
         }
         .padding(12)
         .background(Theme.surfaceColor.opacity(0.65), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.75))
     }
 
-    /// Seed passage -> DSP variant reference WAV (cached per recipe).
+    /// Seed passage -> DSP variant reference WAV. Only the most recent
+    /// reference is retained in memory (bounded cache); auditioning or
+    /// saving another recipe regenerates instead of holding 8 WAVs.
     private func designedReference(_ recipe: DesignedVoiceRecipe) async throws -> Data {
         if let cached = designedReferenceCache[recipe.cacheKey] { return cached }
         guard recipe.isLicenceClean, let seed = recipe.seedVoice else {
@@ -455,35 +545,46 @@ struct VoicesView: View {
         }
         let seedWAV = try await appState.engine.synthesize(
             text: DesignedVoices.referencePassage, voice: seed)
+        try Task.checkCancellation()
         guard let variant = CloneSafety.designedVariantWAV(from: seedWAV, recipe: recipe) else {
             throw TTSEngine.EngineError.cloneFailed("Could not design this voice from its seed sample.")
         }
-        designedReferenceCache[recipe.cacheKey] = variant
+        designedReferenceCache = [recipe.cacheKey: variant]
         return variant
     }
 
     private func auditionDesigned(_ recipe: DesignedVoiceRecipe) async {
         designedError = nil
-        designedBusyID = recipe.id
-        defer { designedBusyID = nil }
+        designedBusyIDs.insert(recipe.id)
+        defer {
+            designedBusyIDs.remove(recipe.id)
+            if designedAuditionID == recipe.id && !Task.isCancelled {
+                // Keep ID while audio plays so Stop targets this key;
+                // cleared by stop/tab-switch. Generation done here.
+            }
+        }
         do {
             let wav = try await designedReference(recipe)
+            try Task.checkCancellation()
             let url = FileManager.default.temporaryDirectory
                 .appendingPathComponent("designed-audition-\(recipe.id).wav")
             appState.engine.registerActiveTempURL(url)
             try wav.write(to: url, options: .atomic)
             appState.player.play(
                 url: url, key: "designed-audition-\(recipe.id)",
-                title: "\(recipe.name) audition", text: DesignedVoices.referencePassage)
+                title: "\(recipe.name) reference audition", text: DesignedVoices.referencePassage)
+        } catch is CancellationError {
+            if designedAuditionID == recipe.id { designedAuditionID = nil }
         } catch {
+            if designedAuditionID == recipe.id { designedAuditionID = nil }
             designedError = "Audition failed: \(TTSEngine.friendlyMessage(for: error))"
         }
     }
 
     private func saveDesigned(_ recipe: DesignedVoiceRecipe) async {
         designedError = nil
-        designedBusyID = recipe.id
-        defer { designedBusyID = nil }
+        designedBusyIDs.insert(recipe.id)
+        defer { designedBusyIDs.remove(recipe.id) }
         let id = UUID()
         let referenceFilename = "\(id.uuidString)-reference.wav"
         let voiceDataFilename = "\(id.uuidString)-voice.bin"
@@ -517,7 +618,11 @@ struct VoicesView: View {
                 for: id, language: appState.engine.language)
             if versionedDest.standardizedFileURL != voiceDataDestination.standardizedFileURL {
                 try? FileManager.default.removeItem(at: versionedDest)
-                try? FileManager.default.copyItem(at: voiceDataDestination, to: versionedDest)
+                do {
+                    try FileManager.default.copyItem(at: voiceDataDestination, to: versionedDest)
+                } catch {
+                    designedError = "\(recipe.name) saved, but its cached voice data could not be copied: \(error.localizedDescription)"
+                }
             }
             appState.select(voice)
         } catch {
@@ -545,14 +650,22 @@ struct VoicesView: View {
 
     private func deleteVoice() {
         if let voiceToDelete {
-            let key = "voice-preview-\(voiceToDelete.id.uuidString)"
-            if appState.player.playingKey == key { appState.player.stop() }
+            // Picker/active-strip keys are suffixed with language,
+            // expressiveness and tuning — stop by voice prefix, and a
+            // designed audition for the same recipe.
+            let prefix = "voice-preview-\(voiceToDelete.id.uuidString)"
+            if let playingKey = appState.player.playingKey,
+               playingKey == prefix || playingKey.hasPrefix(prefix + "-")
+                || (voiceToDelete.designedRecipe.map { playingKey == "designed-audition-\($0.id)" } ?? false) {
+                appState.player.stop(persistPosition: false)
+            }
             let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            let cacheURL = caches
-                .appendingPathComponent("VoicePreviews", isDirectory: true)
-                .appendingPathComponent("\(key).wav")
-            if FileManager.default.fileExists(atPath: cacheURL.path) {
-                try? FileManager.default.removeItem(at: cacheURL)
+            let previewsDir = caches.appendingPathComponent("VoicePreviews", isDirectory: true)
+            if let files = try? FileManager.default.contentsOfDirectory(
+                at: previewsDir, includingPropertiesForKeys: nil) {
+                for file in files where file.lastPathComponent.hasPrefix(prefix) {
+                    try? FileManager.default.removeItem(at: file)
+                }
             }
             if appState.isSelected(voiceToDelete) { appState.select(PresetVoices.defaultVoice) }
             appState.handleDeletedClonedVoice(voiceToDelete.id)
@@ -581,6 +694,9 @@ private struct VoiceStudioSheet: View {
     @State private var isPreviewingB = false
     @State private var errorMessage: String?
     @State private var showReplaceSample = false
+    @State private var initialTuning = VoiceStudioTuning()
+    @State private var previewTask: Task<Void, Never>?
+    @State private var rateBeforePreview: Float?
 
     private var selectedStyle: Binding<TTSEngine.Expressiveness> {
         Binding(
@@ -644,12 +760,14 @@ private struct VoiceStudioSheet: View {
             .onAppear {
                 nameDraft = voice.name
                 tuning = appState.voiceStore.tuning(for: voice)
+                initialTuning = tuning
                 compareVoice = appState.voiceStore.allVoices.first(where: {
                     VoiceStore.favouriteKey(for: $0) != VoiceStore.favouriteKey(for: voice)
                 }) ?? PresetVoices.defaultVoice
             }
             .onDisappear {
                 commitNameIfChanged(notifyParent: false)
+                stopStudioPreview()
             }
             .sheet(isPresented: $showReplaceSample) {
                 CloneView(replacingVoice: voice) { updated in
@@ -708,9 +826,26 @@ private struct VoiceStudioSheet: View {
 
     private var styleAndPaceSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("STYLE PRESET")
-                .font(.caption2.weight(.bold)).tracking(1.1)
-                .foregroundStyle(Theme.accentText)
+            HStack {
+                Text("STYLE PRESET")
+                    .font(.caption2.weight(.bold)).tracking(1.1)
+                    .foregroundStyle(Theme.accentText)
+                Spacer(minLength: 4)
+                if tuning != initialTuning {
+                    Button("Revert changes") {
+                        tuning = initialTuning
+                        appState.voiceStore.setTuning(tuning, for: voice)
+                        if appState.isSelected(voice) {
+                            appState.engine.expressiveness =
+                                TTSEngine.Expressiveness(rawValue: tuning.stylePresetRaw) ?? .natural
+                            appState.player.playbackRate = tuning.pace
+                        }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.accentText)
+                    .frame(minHeight: Theme.minTouchTarget)
+                }
+            }
             PaperSegmentedPicker(
                 options: TTSEngine.Expressiveness.allCases.map {
                     (value: $0, title: $0.title, systemImage: String?.none)
@@ -764,12 +899,21 @@ private struct VoiceStudioSheet: View {
                     .lineLimit(2...3)
                     .font(.system(.subheadline, design: .serif))
                     .paperField()
+                    .onChange(of: sampleText) { _, newValue in
+                        if newValue.count > 240 {
+                            sampleText = String(newValue.prefix(240))
+                        }
+                    }
+                Text("\(sampleText.count)/240")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(Theme.textSecondary)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
                 HStack(spacing: 8) {
                     Button {
-                        if isPlayingA {
-                            appState.player.stop()
+                        if isPlayingA || isPreviewingA {
+                            stopStudioPreview()
                         } else {
-                            Task { await preview(target: voice, isA: true) }
+                            previewTask = Task { await preview(target: voice, isA: true) }
                         }
                     } label: {
                         HStack(spacing: 6) {
@@ -780,11 +924,10 @@ private struct VoiceStudioSheet: View {
                         }
                         .font(.caption.weight(.bold))
                         .foregroundStyle(Theme.onAccent)
-                        .frame(maxWidth: .infinity, minHeight: 40)
+                        .frame(maxWidth: .infinity, minHeight: Theme.minTouchTarget)
                         .background(Theme.accentColor, in: Capsule())
                     }
                     .buttonStyle(PressableButtonStyle())
-                    .disabled(isPreviewingA || isPreviewingB)
                     .accessibilityLabel(isPlayingA ? "Stop preview A" : "Play preview A, \(voice.name)")
 
                     Menu {
@@ -809,16 +952,16 @@ private struct VoiceStudioSheet: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(Theme.textPrimary)
                         .padding(.horizontal, 12)
-                        .frame(minHeight: 40)
+                        .frame(minHeight: Theme.minTouchTarget)
                         .background(Theme.elevatedColor, in: Capsule())
                         .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
                     }
 
                     Button {
-                        if isPlayingB {
-                            appState.player.stop()
+                        if isPlayingB || isPreviewingB {
+                            stopStudioPreview()
                         } else {
-                            Task { await preview(target: compareVoice, isA: false) }
+                            previewTask = Task { await preview(target: compareVoice, isA: false) }
                         }
                     } label: {
                         ZStack {
@@ -837,7 +980,6 @@ private struct VoiceStudioSheet: View {
                         }
                     }
                     .buttonStyle(.plain)
-                    .disabled(isPreviewingA || isPreviewingB)
                     .accessibilityLabel(isPlayingB ? "Stop comparison voice \(compareVoice.name)" : "Play comparison voice \(compareVoice.name)")
                 }
             }
@@ -868,7 +1010,7 @@ private struct VoiceStudioSheet: View {
                                 Image(systemName: "trash")
                                     .font(.caption)
                                     .foregroundStyle(Theme.danger)
-                                    .frame(width: 34, height: 34)
+                                    .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel("Remove pronunciation rule for \(entry.word)")
@@ -911,8 +1053,24 @@ private struct VoiceStudioSheet: View {
         }
     }
 
+    private func stopStudioPreview() {
+        previewTask?.cancel()
+        previewTask = nil
+        isPreviewingA = false
+        isPreviewingB = false
+        if let key = appState.player.playingKey,
+           key == "studio-preview-a" || key == "studio-preview-b" {
+            appState.player.stop(persistPosition: false)
+        }
+        if let rateBeforePreview {
+            appState.player.playbackRate = rateBeforePreview
+            self.rateBeforePreview = nil
+        }
+    }
+
     private func preview(target: VoiceProfile, isA: Bool) async {
-        let textToSpeak = sampleText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let textToSpeak = String(
+            sampleText.trimmingCharacters(in: .whitespacesAndNewlines).prefix(240))
         guard !textToSpeak.isEmpty else { return }
         errorMessage = nil
         if isA { isPreviewingA = true } else { isPreviewingB = true }
@@ -927,9 +1085,14 @@ private struct VoiceStudioSheet: View {
                 voice: target,
                 expressivenessOverride: styleOverride
             )
+            try Task.checkCancellation()
             let url = FileManager.default.temporaryDirectory
                 .appendingPathComponent("studio-preview-\(isA ? "a" : "b")-\(target.id.uuidString).wav")
+            appState.engine.registerActiveTempURL(url)
             try wav.write(to: url, options: .atomic)
+            if rateBeforePreview == nil {
+                rateBeforePreview = appState.player.playbackRate
+            }
             appState.player.playbackRate = targetTuning.pace
             appState.player.play(
                 url: url,
@@ -937,6 +1100,8 @@ private struct VoiceStudioSheet: View {
                 title: target.name,
                 subtitle: "Voice Studio preview"
             )
+        } catch is CancellationError {
+            return
         } catch {
             errorMessage = "Preview failed: \(TTSEngine.friendlyMessage(for: error))"
         }

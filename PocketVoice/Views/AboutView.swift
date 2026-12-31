@@ -3,9 +3,7 @@ import SwiftUI
 struct AboutView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.dismiss) private var dismiss
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    var isSheet = false
     @AppStorage("voicePolishPreset") private var voicePolishRaw = VoicePolishPreset.natural.rawValue
     @State private var autoCopySharedText = false
     @State private var cacheCleared = false
@@ -41,9 +39,21 @@ struct AboutView: View {
     @State private var iCloudChecked = false
     @State private var prosodyVersion = 0
     @State private var showLanguagePacks = false
+    @State private var showICloudBackupConfirm = false
+    @State private var showICloudRestoreConfirm = false
+    @State private var pendingPrecision: TTSEngine.ModelPrecision?
+    @State private var pendingLanguageDownload: SpeechLanguage?
+    @State private var languagePackToDelete: SpeechLanguage?
+    @State private var cacheStatus: String?
     @ScaledMetric(relativeTo: .largeTitle) private var headerTitleSize: CGFloat = 34
 
     private static let autoCopyKey = "autoCopySharedText"
+
+    private var hasActiveAudio: Bool {
+        appState.hasLiveReaderSession
+            || appState.player.playingKey != nil
+            || appState.liveStream.isActive
+    }
 
     var body: some View {
         NavigationStack {
@@ -63,16 +73,6 @@ struct AboutView: View {
                                     .accessibilityAddTraits(.isHeader)
                             }
                             Spacer()
-                            if isSheet {
-                                Button("Done") { dismiss() }
-                                    .font(.subheadline.weight(.bold))
-                                    .foregroundStyle(Theme.backgroundColor)
-                                    .padding(.horizontal, 18)
-                                    .frame(minHeight: 38)
-                                    .background(Theme.textPrimary, in: Capsule())
-                                    .buttonStyle(PressableButtonStyle())
-                                    .accessibilityLabel("Close Settings")
-                            }
                         }
 
                         settingsSection("APPEARANCE") {
@@ -94,8 +94,8 @@ struct AboutView: View {
                         storageFooterLine
                     }
                     .padding(.horizontal, Theme.screenMargin)
-                    .padding(.top, isSheet ? 16 : 8)
-                    .padding(.bottom, isSheet ? 28 : 140)
+                    .padding(.top, 8)
+                    .padding(.bottom, hasActiveAudio ? 156 : 96)
                 }
                 .scrollDismissesKeyboard(.interactively)
             }
@@ -127,6 +127,15 @@ struct AboutView: View {
                 if tab == .about {
                     autoCopySharedText = Self.readAutoCopyPreference()
                     Task { await refreshStorage() }
+                } else {
+                    // Keep-alive tab: stop pronunciation preview on leave.
+                    previewTask?.cancel()
+                    previewTask = nil
+                    if let previewingID,
+                       appState.player.playingKey == "pronunciation-preview-\(previewingID.uuidString)" {
+                        appState.player.stop(persistPosition: false)
+                    }
+                    previewingID = nil
                 }
             }
             .onChange(of: appState.voiceStore.clonedVoices.count) { _, _ in
@@ -134,6 +143,84 @@ struct AboutView: View {
             }
             .onChange(of: appState.libraryStore.downloadedBytes) { _, _ in
                 Task { await refreshStorage() }
+            }
+            .confirmationDialog(
+                "Back up to iCloud?",
+                isPresented: $showICloudBackupConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("Back up now") { Task { await runICloudSync() } }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("This is a one-way backup, not merge sync: backed-up metadata replaces the previous backup, and updated audio/voice files replace older copies. Deletions on this iPhone are not propagated.")
+            }
+            .confirmationDialog(
+                "Restore missing items from iCloud?",
+                isPresented: $showICloudRestoreConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("Restore missing") { Task { await runICloudRestore() } }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Only missing or empty files are restored. Existing library, voices and settings on this iPhone are kept. Relaunch afterwards to refresh.")
+            }
+            .confirmationDialog(
+                pendingPrecision.map { "Switch to \($0.title)?" } ?? "Switch model precision?",
+                isPresented: Binding(
+                    get: { pendingPrecision != nil },
+                    set: { if !$0 { pendingPrecision = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("Switch and download if needed") {
+                    if let pendingPrecision {
+                        Task { await appState.engine.setPrecision(pendingPrecision) }
+                    }
+                    pendingPrecision = nil
+                }
+                Button("Cancel", role: .cancel) { pendingPrecision = nil }
+            } message: {
+                Text(pendingPrecision.map {
+                    "The \($0.title) pack is about \($0.approximateMB) MB. It downloads once and works offline afterwards."
+                } ?? "")
+            }
+            .confirmationDialog(
+                pendingLanguageDownload.map { "Download \($0.displayName)?" } ?? "Download language pack?",
+                isPresented: Binding(
+                    get: { pendingLanguageDownload != nil },
+                    set: { if !$0 { pendingLanguageDownload = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("Download") {
+                    if let pendingLanguageDownload {
+                        Task { await appState.engine.downloadLanguage(pendingLanguageDownload) }
+                    }
+                    pendingLanguageDownload = nil
+                }
+                Button("Cancel", role: .cancel) { pendingLanguageDownload = nil }
+            } message: {
+                Text(pendingLanguageDownload.map {
+                    "The \($0.displayName) pack is \($0.sizeLabel). Wi-Fi is recommended."
+                } ?? "")
+            }
+            .confirmationDialog(
+                languagePackToDelete.map { "Delete \($0.displayName) pack?" } ?? "Delete language pack?",
+                isPresented: Binding(
+                    get: { languagePackToDelete != nil },
+                    set: { if !$0 { languagePackToDelete = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("Delete pack", role: .destructive) {
+                    if let languagePackToDelete {
+                        Task { await appState.engine.deleteLanguage(languagePackToDelete) }
+                    }
+                    languagePackToDelete = nil
+                }
+                Button("Cancel", role: .cancel) { languagePackToDelete = nil }
+            } message: {
+                Text("You can download it again later. The active language pack cannot be deleted.")
             }
             .sheet(isPresented: $showStatsSheet) {
                 StatsView(isSheet: true)
@@ -156,9 +243,14 @@ struct AboutView: View {
         }
     }
 
+    /// Off-main: deleting the whole preview cache synchronously on a
+    /// settings tap could hitch the UI.
     private static func clearVoicePreviewsCache() {
-        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        try? FileManager.default.removeItem(at: caches.appendingPathComponent("VoicePreviews", isDirectory: true))
+        Task.detached(priority: .utility) {
+            let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            try? FileManager.default.removeItem(
+                at: caches.appendingPathComponent("VoicePreviews", isDirectory: true))
+        }
     }
 
     // MARK: - Appearance (single design system)
@@ -349,7 +441,21 @@ struct AboutView: View {
                     where !file.lastPathComponent.hasPrefix(".")
                         && folder.extensions.contains(file.pathExtension.lowercased()) {
                         let dest = destDir.appendingPathComponent(file.lastPathComponent)
-                        if !fm.fileExists(atPath: dest.path) {
+                        // Replace when the local file changed (size or
+                        // mtime), not only when the backup is missing —
+                        // otherwise re-recorded voices/audio never update.
+                        let srcVals = try? file.resourceValues(
+                            forKeys: [.fileSizeKey, .contentModificationDateKey])
+                        let dstVals = try? dest.resourceValues(
+                            forKeys: [.fileSizeKey, .contentModificationDateKey])
+                        let changed = !fm.fileExists(atPath: dest.path)
+                            || srcVals?.fileSize != dstVals?.fileSize
+                            || (srcVals?.contentModificationDate ?? .distantPast)
+                                > (dstVals?.contentModificationDate ?? .distantPast)
+                        if changed {
+                            if fm.fileExists(atPath: dest.path) {
+                                try fm.removeItem(at: dest)
+                            }
                             try fm.copyItem(at: file, to: dest)
                             copied += 1
                         }
@@ -366,8 +472,13 @@ struct AboutView: View {
         }.value
         switch result {
         case .success(let copied):
-            iCloudLastSync = Date().timeIntervalSince1970
-            iCloudStatus = "Backed up \(copied) item\(copied == 1 ? "" : "s") to iCloud."
+            if copied > 0 {
+                iCloudLastSync = Date().timeIntervalSince1970
+                iCloudStatus = "Backed up \(copied) item\(copied == 1 ? "" : "s") to iCloud."
+            } else {
+                // Never record a successful sync when nothing copied.
+                iCloudStatus = "Nothing was backed up — no library, voice or settings files were found to copy."
+            }
         case .failure(let error):
             iCloudStatus = "Backup failed: \(error.localizedDescription)"
         }
@@ -501,7 +612,7 @@ struct AboutView: View {
                             Text("Speech model")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(Theme.textPrimary)
-                            Text("\(appState.engine.language.displayName) · \(appState.engine.precision.rawValue) · \(appState.engine.precision.approximateMB) MB · offline")
+                            Text("\(appState.engine.language.displayName) · \(appState.engine.precision.rawValue) · ~\(appState.engine.precision.approximateMB) MB · offline")
                                 .font(.caption2)
                                 .foregroundStyle(Theme.textSecondary)
                         }
@@ -511,7 +622,9 @@ struct AboutView: View {
                     Picker("Model precision", selection: Binding(
                         get: { appState.engine.precision },
                         set: { newPrecision in
-                            Task { await appState.engine.setPrecision(newPrecision) }
+                            if newPrecision != appState.engine.precision {
+                                pendingPrecision = newPrecision
+                            }
                         }
                     )) {
                         ForEach(TTSEngine.ModelPrecision.allCases) { precision in
@@ -564,7 +677,7 @@ struct AboutView: View {
                             alignment: .leading,
                             spacing: 4
                         ) {
-                            storageLegendDot(color: Theme.accentText, label: "Model \(PocketFormatters.bytes(modelBytes))")
+                            storageLegendDot(color: Theme.accentText, label: "Model ~\(PocketFormatters.bytes(modelBytes))")
                             storageLegendDot(color: Theme.accentColor, label: "Audio \(PocketFormatters.bytes(audioBytes))")
                             storageLegendDot(color: Theme.textSecondary, label: "Clones \(PocketFormatters.bytes(voicesBytes))")
                             storageLegendDot(color: Theme.textSecondary.opacity(0.35), label: "Cache \(PocketFormatters.bytes(cacheBytes))")
@@ -635,19 +748,19 @@ struct AboutView: View {
                                         .font(.caption.weight(.bold))
                                         .foregroundStyle(Theme.accentText)
                                         .padding(.horizontal, 10)
-                                        .frame(minHeight: 30)
+                                        .frame(minHeight: Theme.minTouchTarget)
                                         .background(Theme.accentColor.opacity(0.14), in: Capsule())
                                         .buttonStyle(PressableButtonStyle())
                                         .disabled(isBusy)
                                     }
-                                    if lang != .english {
+                                    if lang != .english && !isActive {
                                         Button(role: .destructive) {
-                                            Task { await appState.engine.deleteLanguage(lang) }
+                                            languagePackToDelete = lang
                                         } label: {
                                             Image(systemName: "trash")
                                                 .font(.caption.weight(.semibold))
                                                 .foregroundStyle(Theme.danger)
-                                                .frame(width: 30, height: 30)
+                                                .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
                                         }
                                         .buttonStyle(.plain)
                                         .disabled(isBusy)
@@ -655,12 +768,12 @@ struct AboutView: View {
                                     }
                                 } else {
                                     Button("Download") {
-                                        Task { await appState.engine.downloadLanguage(lang) }
+                                        pendingLanguageDownload = lang
                                     }
                                     .font(.caption.weight(.bold))
                                     .foregroundStyle(Theme.accentText)
                                     .padding(.horizontal, 10)
-                                    .frame(minHeight: 30)
+                                    .frame(minHeight: Theme.minTouchTarget)
                                     .background(Theme.accentColor.opacity(0.14), in: Capsule())
                                     .buttonStyle(PressableButtonStyle())
                                     .disabled(isBusy)
@@ -687,6 +800,7 @@ struct AboutView: View {
                             .font(.caption.weight(.bold).monospacedDigit())
                             .foregroundStyle(cacheCleared ? Theme.textSecondary : Theme.accentText)
                     }
+                    .frame(minHeight: Theme.minTouchTarget)
                     .buttonStyle(.plain)
                     .disabled(cacheCleared && cacheBytes == 0)
                     .accessibilityLabel("Clear temporary files and cache")
@@ -704,6 +818,12 @@ struct AboutView: View {
                     }
                 }
                 .padding(.top, 11)
+                if let cacheStatus {
+                    Text(cacheStatus)
+                        .font(.caption2)
+                        .foregroundStyle(Theme.textSecondary)
+                        .padding(.top, 6)
+                }
             }
         }
     }
@@ -992,6 +1112,9 @@ struct AboutView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("\(title), \(value)")
+            .accessibilityValue(isExpanded.wrappedValue ? "Expanded" : "Collapsed")
+            .accessibilityHint(isExpanded.wrappedValue ? "Collapses section" : "Expands section")
 
             if isExpanded.wrappedValue {
                 content()
@@ -1002,7 +1125,7 @@ struct AboutView: View {
     }
 
     private var storageFooterLine: some View {
-        Text("Model \(appState.engine.language.sizeLabel) · Library \(PocketFormatters.bytes(appState.libraryStore.downloadedBytes)) · Clones \(PocketFormatters.bytes(voicesBytes))")
+        Text("Model ~\(appState.engine.language.sizeLabel) · Library \(PocketFormatters.bytes(appState.libraryStore.downloadedBytes)) · Clones \(PocketFormatters.bytes(voicesBytes))")
             .font(.caption2.monospacedDigit())
             .foregroundStyle(Theme.textSecondary)
             .frame(maxWidth: .infinity, alignment: .center)
@@ -1045,6 +1168,7 @@ struct AboutView: View {
         let accent = Theme.adaptiveAccent(for: colorScheme)
         let entries = appState.pronunciationStore.entries
         return VStack(alignment: .leading, spacing: 10) {
+            LazyVStack(alignment: .leading, spacing: 10) {
             ForEach(entries) { entry in
                 HStack {
                     VStack(alignment: .leading, spacing: 1) {
@@ -1057,7 +1181,7 @@ struct AboutView: View {
                             if previewingID == entry.id { ProgressView().controlSize(.small) } else { Image(systemName: "play.circle.fill") }
                         }
                         .foregroundStyle(accent)
-                        .frame(minWidth: 38, minHeight: 38)
+                        .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Preview \(entry.word)")
@@ -1065,11 +1189,12 @@ struct AboutView: View {
                         Image(systemName: "trash")
                             .font(.caption)
                             .foregroundStyle(Theme.danger)
-                            .frame(minWidth: 38, minHeight: 38)
+                            .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Delete \(entry.word)")
                 }
+            }
             }
 
             if let previewError {
@@ -1135,7 +1260,7 @@ struct AboutView: View {
                 .disabled(!iCloudChecked || iCloudContainerURL == nil)
                 .tint(Theme.accentColor)
                 .onChange(of: iCloudSyncEnabled) { _, enabled in
-                    if enabled { Task { await runICloudSync() } }
+                    if enabled { showICloudBackupConfirm = true }
                 }
             if !iCloudChecked {
                 Label("Checking iCloud availability…", systemImage: "icloud")
@@ -1150,7 +1275,7 @@ struct AboutView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
                         Button {
-                            Task { await runICloudSync() }
+                            showICloudBackupConfirm = true
                         } label: {
                             if iCloudSyncing {
                                 ProgressView().controlSize(.small)
@@ -1161,7 +1286,7 @@ struct AboutView: View {
                         .buttonStyle(.bordered)
                         .disabled(iCloudSyncing || !iCloudSyncEnabled)
                         Button {
-                            Task { await runICloudRestore() }
+                            showICloudRestoreConfirm = true
                         } label: {
                             Label("Restore missing", systemImage: "icloud.and.arrow.down")
                         }
@@ -1176,6 +1301,9 @@ struct AboutView: View {
                     }
                 }
             }
+            Text("One-way backup, not merge sync. Restore only fills in missing items.")
+                .font(.caption2)
+                .foregroundStyle(Theme.textSecondary)
             if let iCloudStatus {
                 Text(iCloudStatus)
                     .font(.caption2)
@@ -1216,6 +1344,28 @@ struct AboutView: View {
                 title: "Your audio",
                 detail: "Speech you generate with your own cloned voice is yours to use, subject to the licences above."
             )
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Preset voice recordings")
+                    .font(.subheadline.weight(.semibold))
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    ForEach(PresetVoices.all) { voice in
+                        Text("\(voice.name) — \(voice.presetID.flatMap { PresetVoices.licences[$0] } ?? "licence in docs")")
+                            .font(.caption)
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                }
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Designed voice seeds")
+                    .font(.subheadline.weight(.semibold))
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    ForEach(DesignedVoices.all) { recipe in
+                        Text("\(recipe.name) — designed from \(recipe.seedName) (\(recipe.licence))")
+                            .font(.caption)
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                }
+            }
         }
     }
 
@@ -1308,7 +1458,7 @@ struct AboutView: View {
             .font(.caption.weight(.bold))
             .foregroundStyle(Theme.accentText)
             .padding(.horizontal, 12)
-            .frame(minHeight: 32)
+            .frame(minHeight: Theme.minTouchTarget)
             .background(Theme.accentColor.opacity(0.14), in: Capsule())
             .buttonStyle(PressableButtonStyle())
         case .preparing, .loading:
@@ -1316,7 +1466,7 @@ struct AboutView: View {
                 appState.engine.cancelPrepare()
             }
             .font(.caption.weight(.semibold))
-            .frame(minHeight: 32)
+            .frame(minHeight: Theme.minTouchTarget)
         case .failed:
             Button("Retry") {
                 Task { await appState.engine.prepare() }
@@ -1324,7 +1474,7 @@ struct AboutView: View {
             .font(.caption.weight(.bold))
             .foregroundStyle(Theme.accentText)
             .padding(.horizontal, 12)
-            .frame(minHeight: 32)
+            .frame(minHeight: Theme.minTouchTarget)
             .background(Theme.accentColor.opacity(0.14), in: Capsule())
             .buttonStyle(PressableButtonStyle())
         }
@@ -1367,31 +1517,48 @@ struct AboutView: View {
     }
 
     private func clearTemporaryFiles() async {
-        let protectedPaths = appState.protectedTempURLs.map { $0.standardizedFileURL.path }
+        cacheStatus = nil
         let temp = FileManager.default.temporaryDirectory
-        let cacheDir = TTSEngine.synthesisCacheDirectory.standardizedFileURL.path
-        let cacheProtected = protectedPaths.contains { $0 == cacheDir || $0.hasPrefix(cacheDir + "/") || cacheDir.hasPrefix($0 + "/") }
-        await Task.detached(priority: .utility) {
-            if let contents = try? FileManager.default.contentsOfDirectory(at: temp, includingPropertiesForKeys: nil) {
-                for url in contents {
-                    let path = url.standardizedFileURL.path
-                    let isProtected = protectedPaths.contains { $0 == path || $0.hasPrefix(path + "/") || path.hasPrefix($0 + "/") }
-                    if !isProtected {
-                        try? FileManager.default.removeItem(at: url)
-                    }
-                }
+        let contents = (try? FileManager.default.contentsOfDirectory(
+            at: temp, includingPropertiesForKeys: nil)) ?? []
+        // Re-read protected paths for every item, immediately before
+        // deleting it, so work that starts during the clear is kept.
+        for url in contents {
+            let protectedPaths = appState.protectedTempURLs.map { $0.standardizedFileURL.path }
+            let path = url.standardizedFileURL.path
+            let isProtected = protectedPaths.contains {
+                $0 == path || $0.hasPrefix(path + "/") || path.hasPrefix($0 + "/")
             }
+            if !isProtected {
+                await Task.detached(priority: .utility) {
+                    try? FileManager.default.removeItem(at: url)
+                }.value
+            }
+        }
+        let cacheDir = TTSEngine.synthesisCacheDirectory.standardizedFileURL.path
+        let protectedNow = appState.protectedTempURLs.map { $0.standardizedFileURL.path }
+        let cacheProtected = protectedNow.contains {
+            $0 == cacheDir || $0.hasPrefix(cacheDir + "/") || cacheDir.hasPrefix($0 + "/")
+        }
+        await Task.detached(priority: .utility) {
             if !cacheProtected {
                 TTSEngine.clearSynthesisCache()
             }
+            let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            try? FileManager.default.removeItem(
+                at: caches.appendingPathComponent("VoicePreviews", isDirectory: true))
             LiveReaderDiskStore().pruneAdHocCaches(
                 maxAgeDays: 0,
                 maxTotalBytes: 0,
-                excluding: protectedPaths
+                excluding: protectedNow
             )
         }.value
         await refreshStorage()
-        cacheCleared = true
+        let remaining = tempBytes + synthesisCacheBytes
+        cacheCleared = remaining == 0
+        cacheStatus = remaining == 0
+            ? "Temporary cache cleared."
+            : "Cache partly cleared — \(PocketFormatters.bytes(remaining)) kept for active work."
     }
 }
 
