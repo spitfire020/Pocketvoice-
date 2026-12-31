@@ -593,9 +593,8 @@ final class LiveReaderPlayer {
         // and every reader (view, Speak, AppState) reads one file.
         let clipID = chapterContext?.clipID ?? UUID(uuidString: identity)
         let sentenceIndex = min(max(0, currentIndex), sentences.count - 1)
-        let voiceKey = settings.voice.presetID ?? settings.voice.id.uuidString
-        let secondVoiceKey = settings.secondVoice.presetID
-            ?? settings.secondVoice.id.uuidString
+        let voiceKey = VoiceStore.favouriteKey(for: settings.voice)
+        let secondVoiceKey = VoiceStore.favouriteKey(for: settings.secondVoice)
         // Preserve fields the player does not own (character/audio
         // offsets, language, session identity) instead of
         // clobbering a state the view/AppState recorded.

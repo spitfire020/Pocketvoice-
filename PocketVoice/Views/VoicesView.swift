@@ -400,7 +400,7 @@ struct VoicesView: View {
 
     private func activePreviewKey(for voice: VoiceProfile) -> String {
         let tuning = appState.voiceStore.tuning(for: voice)
-        return "voice-preview-\(voice.presetID ?? voice.id.uuidString)"
+        return "voice-preview-\(VoiceStore.favouriteKey(for: voice))"
             + "-\(appState.engine.language.rawValue)"
             + "-\(appState.engine.expressiveness.rawValue)"
             + "-\(Self.tuningFingerprint(tuning))"

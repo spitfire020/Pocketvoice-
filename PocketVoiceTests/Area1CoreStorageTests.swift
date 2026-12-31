@@ -309,6 +309,18 @@ final class Area1CoreStorageTests: XCTestCase {
         XCTAssertNotEqual(GenerationStorage.voiceKey(for: voice), before)
         // Cloned voice with a seed presetID must not collide with preset.
         XCTAssertEqual(VoiceStore.favouriteKey(for: voice), voice.id.uuidString)
+        // Resume settings must use the same canonical key: a clone
+        // with a seed presetID resolves to itself, never the preset,
+        // and a deleted clone invalidates instead of falling back.
+        XCTAssertEqual(ReaderResumeSettings.voiceKey(for: voice),
+                       voice.id.uuidString)
+        let snapshot = ReaderResumeSettings(
+            voice: voice, secondVoice: PresetVoices.defaultVoice)
+        XCTAssertEqual(snapshot.resolvedSettings(
+            presetVoices: PresetVoices.all, clonedVoices: [voice])?
+            .settings.voice.id, voice.id)
+        XCTAssertNil(snapshot.resolvedSettings(
+            presetVoices: PresetVoices.all, clonedVoices: []))
     }
 
     // P3 #26: draft title-only is not empty; corrupt primary recovers .bak.
