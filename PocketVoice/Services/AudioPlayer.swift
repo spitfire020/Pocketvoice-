@@ -4,6 +4,93 @@ import MediaPlayer
 import UIKit
 import Observation
 
+/// Single source of truth for which audio subsystem currently owns the
+/// shared `AVAudioSession`, Now Playing metadata, and interruption-resume right.
+/// Prevents an inactive or torn-down owner from deactivating the session,
+/// wiping another owner's Now Playing info, or resuming alongside another owner.
+@MainActor
+final class AudioOwnership {
+    enum Owner: Equatable, Sendable {
+        case none
+        case audioPlayer
+        case liveReader
+        case liveStream
+        case recorder
+    }
+
+    static let shared = AudioOwnership()
+
+    private(set) var activeOwner: Owner = .none
+    private(set) var interruptedOwner: Owner = .none
+
+    var clearNowPlayingHandler: () -> Void = {
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        NowPlayingActivity.shared.end()
+    }
+
+    var deactivateSessionHandler: () -> Void = {
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    init() {}
+
+    func claim(_ owner: Owner) {
+        guard owner != .none else { return }
+        activeOwner = owner
+        if interruptedOwner != owner {
+            interruptedOwner = .none
+        }
+    }
+
+    @discardableResult
+    func release(_ owner: Owner, deactivateSession: Bool = true, clearNowPlaying: Bool = true) -> Bool {
+        guard activeOwner == owner else { return false }
+        activeOwner = .none
+        if interruptedOwner == owner {
+            interruptedOwner = .none
+        }
+        if clearNowPlaying {
+            clearNowPlayingHandler()
+        }
+        if deactivateSession {
+            deactivateSessionHandler()
+        }
+        return true
+    }
+
+    @discardableResult
+    func clearNowPlayingIfOwner(_ owner: Owner) -> Bool {
+        guard activeOwner == owner else { return false }
+        clearNowPlayingHandler()
+        return true
+    }
+
+    @discardableResult
+    func deactivateSessionIfOwner(_ owner: Owner) -> Bool {
+        guard activeOwner == owner else { return false }
+        deactivateSessionHandler()
+        return true
+    }
+
+    func beginInterruption(for owner: Owner, wasPlaying: Bool) {
+        guard activeOwner == owner, wasPlaying else { return }
+        interruptedOwner = owner
+    }
+
+    /// Returns `true` and consumes the interrupted token iff `owner` owned active
+    /// playback when the interruption began (and no other owner claimed playback since).
+    func consumeResumePermission(for owner: Owner, shouldResume: Bool) -> Bool {
+        guard interruptedOwner == owner else { return false }
+        interruptedOwner = .none
+        return shouldResume && (activeOwner == owner || activeOwner == .none)
+    }
+
+    func resetForTesting() {
+        activeOwner = .none
+        interruptedOwner = .none
+    }
+}
+
 /// Playback engine: AVAudioPlayer plus lock-screen / Control Centre
 /// controls (MPNowPlayingInfoCenter + MPRemoteCommandCenter), playback
 /// speed, 15-second skips, scrubbing, a play-next queue, a sleep timer,
@@ -328,6 +415,7 @@ final class AudioPlayer: NSObject {
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playback, mode: .spokenAudio)
         try session.setActive(true)
+        AudioOwnership.shared.claim(.audioPlayer)
     }
 
     @discardableResult
@@ -483,9 +571,7 @@ final class AudioPlayer: NSObject {
         duration = 0
         sentenceStartTimes = []
         stopProgressTimer()
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
-        NowPlayingActivity.shared.update(title: nil, isPlaying: false, elapsed: 0, duration: 0, clipKey: nil)
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        _ = AudioOwnership.shared.release(.audioPlayer, deactivateSession: true, clearNowPlaying: true)
     }
 
     private func stopEngine() {
@@ -600,9 +686,7 @@ final class AudioPlayer: NSObject {
         wasPlayingBeforeInterruption = false
         stopProgressTimer()
         setSleepTimer(minutes: nil)
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
-        NowPlayingActivity.shared.update(title: nil, isPlaying: false, elapsed: 0, duration: 0, clipKey: nil)
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        _ = AudioOwnership.shared.release(.audioPlayer, deactivateSession: true, clearNowPlaying: true)
         if let stoppedKey {
             onClipStopped?(stoppedKey)
         }
@@ -761,9 +845,10 @@ final class AudioPlayer: NSObject {
         let ends = Date().addingTimeInterval(TimeInterval(minutes * 60))
         sleepTimerEndsAt = ends
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
-            guard Date() >= ends else { return }
             MainActor.assumeIsolated {
                 guard let self, self.sleepTimerEndsAt == ends else { return }
+                self.updateSleepFade()
+                guard Date() >= ends else { return }
                 self.pause()
                 self.setSleepTimer(minutes: nil)
             }
@@ -889,15 +974,21 @@ final class AudioPlayer: NSObject {
                       let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
                 switch type {
                 case .began:
+                    let wasPlaying = self.isPlaying
+                    AudioOwnership.shared.beginInterruption(for: .audioPlayer, wasPlaying: wasPlaying)
                     if !self.wasPlayingBeforeInterruption {
-                        self.wasPlayingBeforeInterruption = self.isPlaying
+                        self.wasPlayingBeforeInterruption = wasPlaying
                     }
                     if self.isPlaying {
                         self.pause()
                     }
                 case .ended:
                     let options = AVAudioSession.InterruptionOptions(rawValue: rawOptions)
-                    if self.wasPlayingBeforeInterruption && options.contains(.shouldResume) {
+                    let allowed = AudioOwnership.shared.consumeResumePermission(
+                        for: .audioPlayer,
+                        shouldResume: options.contains(.shouldResume)
+                    )
+                    if allowed && self.wasPlayingBeforeInterruption {
                         self.resume()
                     }
                     self.wasPlayingBeforeInterruption = false
@@ -971,6 +1062,9 @@ final class AudioPlayer: NSObject {
 
     private func updateNowPlayingInfo() {
         updateRemoteCommandAvailability()
+        guard AudioOwnership.shared.activeOwner == .audioPlayer || AudioOwnership.shared.activeOwner == .none else {
+            return
+        }
         let currentChapterTitle: String?
         if let activeText, !activeText.isEmpty, duration.isFinite, duration > 0 {
             let fraction = min(1.0, max(0.0, currentTime / duration))
@@ -994,7 +1088,9 @@ final class AudioPlayer: NSObject {
             MPMediaItemPropertyArtist: nowPlayingSubtitle ?? "Pocket Reader",
             MPMediaItemPropertyPlaybackDuration: duration,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
-            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(playbackRate) : 0,
+            // AVAudioPlayer fallback caps at 2.0x; report the applied rate.
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying
+                ? Double(engine != nil ? playbackRate : min(playbackRate, 2.0)) : 0,
         ]
         info[MPNowPlayingInfoPropertyMediaType] = MPNowPlayingInfoMediaType.audio.rawValue
         if let key = playingKey, let uuid = UUID(uuidString: key),

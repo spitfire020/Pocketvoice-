@@ -48,8 +48,14 @@ struct ClipboardSharePayload: Equatable {
     /// than article text to speak directly.
     var isURLBody: Bool {
         let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://"))
-            && !trimmed.contains(where: { $0.isWhitespace })
+        guard !trimmed.contains(where: { $0.isWhitespace }),
+              let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty else {
+            return false
+        }
+        return true
     }
 
     /// Serialises with an expiry `timeToLive` from `now` unless an
@@ -59,7 +65,7 @@ struct ClipboardSharePayload: Equatable {
         if let title = Self.sanitisedHeaderValue(title) {
             payload += "Title: \(title)\n"
         }
-        if let sourceURL = Self.sanitisedHeaderValue(sourceURL) {
+        if let sourceURL = Self.sanitisedURLHeader(sourceURL) {
             payload += "URL: \(sourceURL)\n"
         }
         let expiry = expiresAt ?? now.addingTimeInterval(Self.timeToLive)
@@ -75,6 +81,27 @@ struct ClipboardSharePayload: Equatable {
             .joined(separator: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return cleaned.isEmpty ? nil : cleaned
+    }
+
+    private static func sanitisedURLHeader(_ value: String?) -> String? {
+        guard let cleaned = sanitisedHeaderValue(value),
+              let url = URL(string: cleaned),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              url.host?.isEmpty == false else {
+            return nil
+        }
+        return strippingCredentials(from: url).absoluteString
+    }
+
+    static func strippingCredentials(from url: URL) -> URL {
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.user != nil || components.password != nil else {
+            return url
+        }
+        components.user = nil
+        components.password = nil
+        return components.url ?? url
     }
 
     enum ParseResult: Equatable {
@@ -100,7 +127,7 @@ struct ClipboardSharePayload: Equatable {
                 if line.hasPrefix("Title: ") {
                     title = String(line.dropFirst("Title: ".count))
                 } else if line.hasPrefix("URL: ") {
-                    sourceURL = String(line.dropFirst("URL: ".count))
+                    sourceURL = Self.sanitisedURLHeader(String(line.dropFirst("URL: ".count)))
                 } else if line.hasPrefix("Expires: ") {
                     let rawExpiry = String(line.dropFirst("Expires: ".count))
                         .trimmingCharacters(in: .whitespacesAndNewlines)

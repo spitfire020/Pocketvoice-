@@ -384,6 +384,15 @@ enum AudioProcessing {
         }
         writer.startSession(atSourceTime: .zero)
 
+        var exportCompleted = false
+        defer {
+            if !exportCompleted {
+                writer.cancelWriting()
+                reader.cancelReading()
+                try? FileManager.default.removeItem(at: staging)
+            }
+        }
+
         if let metadataInput, let metadataAdaptor {
             let logger = Logger(subsystem: "com.vignesh.pocketvoice", category: "AudioProcessing")
             var droppedMarkers = 0
@@ -528,6 +537,7 @@ enum AudioProcessing {
             } else {
                 try fm.moveItem(at: staging, to: destination)
             }
+            exportCompleted = true
         } catch {
             writer.cancelWriting()
             reader.cancelReading()

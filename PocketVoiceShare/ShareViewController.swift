@@ -38,6 +38,7 @@ final class ShareViewController: UIViewController {
     private var didFinish = false
     private var didHandleInput = false
     private var inputTask: Task<Void, Never>?
+    private var extractionDeadline: Date?
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -228,13 +229,15 @@ final class ShareViewController: UIViewController {
     private func handleInputItems() async {
         guard !didHandleInput else { return }
         didHandleInput = true
+        extractionDeadline = Date().addingTimeInterval(8.0)
+        defer { extractionDeadline = nil }
         let items = (extensionContext?.inputItems as? [NSExtensionItem]) ?? []
         let providers = items.flatMap { $0.attachments ?? [] }
 
         // 0. Live Safari DOM extraction via ExtractPage.js (preferred!).
         if let page = await loadPreprocessedPage(from: providers) {
             guard !Task.isCancelled, !didFinish else { return }
-            let cleanText = page.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanText = String(page.text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(Self.maxStoredCharacters))
             if cleanText.count >= 10 {
                 let storedInAppGroup = store(
                     urlString: nil,
@@ -260,13 +263,14 @@ final class ShareViewController: UIViewController {
 
         // 1. Webpage / HTML / webarchive attachment fallback.
         if let htmlText = await loadWebpageText(from: providers), htmlText.count >= 40 {
+            let cappedHTMLText = String(htmlText.prefix(Self.maxStoredCharacters))
             let fallbackURL = await loadURLString(from: providers)
             guard !Task.isCancelled, !didFinish else { return }
-            let storedInAppGroup = store(urlString: nil, text: htmlText, title: nil, sourceURL: fallbackURL)
+            let storedInAppGroup = store(urlString: nil, text: cappedHTMLText, title: nil, sourceURL: fallbackURL)
             statusLabel.text = storedInAppGroup
                 ? "Saved page text. Opening Pocket Reader…"
                 : "Copied to clipboard. Opening Pocket Reader…"
-            openApp(text: htmlText, title: nil, storedInAppGroup: storedInAppGroup)
+            openApp(text: cappedHTMLText, title: nil, storedInAppGroup: storedInAppGroup)
             return
         }
 
@@ -275,7 +279,7 @@ final class ShareViewController: UIViewController {
             if let item = await loadItem(from: provider, identifier: UTType.plainText.identifier),
                let rawText = Self.text(fromLoadedItem: item) {
                 guard !Task.isCancelled, !didFinish else { return }
-                let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmed = String(rawText.trimmingCharacters(in: .whitespacesAndNewlines).prefix(Self.maxStoredCharacters))
                 guard !trimmed.isEmpty else { continue }
                 if Self.isHTTPURLString(trimmed) {
                     let storedInAppGroup = store(urlString: trimmed, text: nil, title: nil, sourceURL: trimmed)
@@ -294,7 +298,7 @@ final class ShareViewController: UIViewController {
         let urlFallback = await loadURLString(from: providers)
         guard !Task.isCancelled, !didFinish else { return }
         if let attributed = items.compactMap(\.attributedContentText).first?.string {
-            let trimmedAttributed = attributed.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedAttributed = String(attributed.trimmingCharacters(in: .whitespacesAndNewlines).prefix(Self.maxStoredCharacters))
             if !trimmedAttributed.isEmpty {
                 if let urlFallback, trimmedAttributed.count < 200 {
                     let storedInAppGroup = store(urlString: urlFallback, text: nil, title: trimmedAttributed, sourceURL: urlFallback)
@@ -398,10 +402,17 @@ final class ShareViewController: UIViewController {
         }
     }
 
+    private func remainingFetchTimeout(defaultSeconds: TimeInterval = 5) -> TimeInterval? {
+        guard let deadline = extractionDeadline else { return defaultSeconds }
+        let remaining = deadline.timeIntervalSinceNow
+        return remaining > 0.1 ? min(defaultSeconds, remaining) : nil
+    }
+
     private func loadItem(from provider: NSItemProvider, identifier: String) async -> NSSecureCoding? {
-        await withCheckedContinuation { continuation in
+        guard let timeout = remainingFetchTimeout() else { return nil }
+        return await withCheckedContinuation { continuation in
             let box = OnceBox(continuation)
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5) {
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) {
                 box.resume(nil)
             }
             provider.loadItem(forTypeIdentifier: identifier, options: nil) { item, _ in
@@ -411,9 +422,10 @@ final class ShareViewController: UIViewController {
     }
 
     private func loadData(from provider: NSItemProvider, identifier: String) async -> Data? {
-        await withCheckedContinuation { continuation in
+        guard let timeout = remainingFetchTimeout() else { return nil }
+        return await withCheckedContinuation { continuation in
             let box = OnceBox(continuation)
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5) {
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) {
                 box.resume(nil)
             }
             _ = provider.loadDataRepresentation(forTypeIdentifier: identifier) { data, _ in

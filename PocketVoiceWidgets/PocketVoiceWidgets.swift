@@ -14,6 +14,19 @@ struct NowPlayingEntry: TimelineEntry {
 }
 
 struct NowPlayingProvider: TimelineProvider {
+    /// Optional Unix timestamp key written by the host app whenever playback state updates.
+    static let lastUpdatedKey = "widgetNowPlayingUpdatedAt"
+    /// Stops showing "playing" after 15 minutes without an update (covers long chapters without false pauses).
+    static let stalePlayingThreshold: TimeInterval = 15 * 60
+
+    static func resolvedIsPlaying(rawIsPlaying: Bool, updatedAt: Date?, now: Date = .now) -> Bool {
+        guard rawIsPlaying else { return false }
+        guard let updatedAt else { return true }
+        guard updatedAt.timeIntervalSince1970.isFinite else { return false }
+        let age = now.timeIntervalSince(updatedAt)
+        return age >= -60 && age <= stalePlayingThreshold
+    }
+
     func placeholder(in context: Context) -> NowPlayingEntry {
         NowPlayingEntry(
             date: .now,
@@ -27,38 +40,72 @@ struct NowPlayingProvider: TimelineProvider {
     }
 
     func getSnapshot(in context: Context, completion: @escaping (NowPlayingEntry) -> Void) {
-        completion(entry())
+        completion(entryWithTimestamp(now: .now).entry)
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<NowPlayingEntry>) -> Void) {
-        let snapshot = entry()
+        let now = Date()
+        let (snapshot, updatedAt) = entryWithTimestamp(now: now)
         if snapshot.isPlaying {
-            completion(Timeline(entries: [snapshot], policy: .after(Date().addingTimeInterval(60))))
+            let staleEntryDate = (updatedAt ?? now).addingTimeInterval(Self.stalePlayingThreshold)
+            var entries = [snapshot]
+            if staleEntryDate > now {
+                var staleSnapshot = snapshot
+                staleSnapshot.date = staleEntryDate
+                staleSnapshot.isPlaying = false
+                entries.append(staleSnapshot)
+            }
+            if updatedAt != nil {
+                let refreshDate = min(now.addingTimeInterval(60), max(now.addingTimeInterval(15), staleEntryDate))
+                completion(Timeline(entries: entries, policy: .after(refreshDate)))
+            } else {
+                // Without a host-written timestamp, stop at the stale entry until the app reloads timelines.
+                completion(Timeline(entries: entries, policy: .never))
+            }
         } else {
             completion(Timeline(entries: [snapshot], policy: .never))
         }
     }
 
-    private func entry() -> NowPlayingEntry {
+    private func entryWithTimestamp(now: Date) -> (entry: NowPlayingEntry, updatedAt: Date?) {
         guard let defaults = AppGroupResolver.defaults else {
-            return NowPlayingEntry(
-                date: .now,
-                title: nil,
-                subtitle: nil,
-                chapter: nil,
-                progress: 0,
-                isPlaying: false,
-                upNext: []
+            return (
+                NowPlayingEntry(
+                    date: now,
+                    title: nil,
+                    subtitle: nil,
+                    chapter: nil,
+                    progress: 0,
+                    isPlaying: false,
+                    upNext: []
+                ),
+                nil
             )
         }
-        return NowPlayingEntry(
-            date: .now,
-            title: defaults.string(forKey: "widgetNowPlayingTitle"),
-            subtitle: defaults.string(forKey: "widgetNowPlayingSubtitle"),
-            chapter: defaults.string(forKey: "widgetNowPlayingChapter"),
-            progress: min(1.0, max(0.0, defaults.double(forKey: "widgetNowPlayingProgress"))),
-            isPlaying: defaults.bool(forKey: "widgetNowPlayingIsPlaying"),
-            upNext: defaults.stringArray(forKey: "widgetUpNextTitles") ?? []
+        let rawProgress = defaults.double(forKey: "widgetNowPlayingProgress")
+        let safeProgress = rawProgress.isFinite ? min(1.0, max(0.0, rawProgress)) : 0
+        let rawUpdatedAt: Date? = {
+            if let date = defaults.object(forKey: Self.lastUpdatedKey) as? Date {
+                return date
+            }
+            if let epoch = defaults.object(forKey: Self.lastUpdatedKey) as? Double, epoch.isFinite, epoch > 0 {
+                return Date(timeIntervalSince1970: epoch)
+            }
+            return nil
+        }()
+        let rawIsPlaying = defaults.bool(forKey: "widgetNowPlayingIsPlaying")
+        let isPlaying = Self.resolvedIsPlaying(rawIsPlaying: rawIsPlaying, updatedAt: rawUpdatedAt, now: now)
+        return (
+            NowPlayingEntry(
+                date: now,
+                title: defaults.string(forKey: "widgetNowPlayingTitle"),
+                subtitle: defaults.string(forKey: "widgetNowPlayingSubtitle"),
+                chapter: defaults.string(forKey: "widgetNowPlayingChapter"),
+                progress: safeProgress,
+                isPlaying: isPlaying,
+                upNext: defaults.stringArray(forKey: "widgetUpNextTitles") ?? []
+            ),
+            rawUpdatedAt
         )
     }
 }
@@ -266,8 +313,9 @@ struct PocketVoiceLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: NowPlayingAttributes.self) { context in
             let accent = WidgetPalette.accentColor(for: .dark)
+            let effectivelyPlaying = context.state.isPlaying && !context.isStale
             HStack(spacing: 12) {
-                Image(systemName: context.state.isPlaying ? "waveform" : "pause.circle.fill")
+                Image(systemName: effectivelyPlaying ? "waveform" : "pause.circle.fill")
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(accent)
                 VStack(alignment: .leading, spacing: 3) {
@@ -282,11 +330,14 @@ struct PocketVoiceLiveActivity: Widget {
                             .lineLimit(1)
                     }
                     if context.state.safeDuration > 0 {
-                        if let interval = context.state.progressInterval() {
+                        if effectivelyPlaying, let interval = context.state.progressInterval() {
                             ProgressView(timerInterval: interval, countsDown: false)
                                 .tint(accent)
                         } else {
-                            ProgressView(value: context.state.safeElapsed,
+                            let staticElapsed = (context.isStale && context.state.isPlaying)
+                                ? context.state.safeDuration
+                                : context.state.safeElapsed
+                            ProgressView(value: staticElapsed,
                                          total: context.state.safeDuration)
                                 .tint(accent)
                         }
@@ -305,7 +356,7 @@ struct PocketVoiceLiveActivity: Widget {
                     .accessibilityLabel("Back 15 seconds")
 
                     Button(intent: TogglePlaybackIntent()) {
-                        Image(systemName: context.state.isPlaying ? "pause.fill" : "play.fill")
+                        Image(systemName: effectivelyPlaying ? "pause.fill" : "play.fill")
                             .font(.subheadline.weight(.bold))
                             .foregroundStyle(WidgetPalette.onAccent(for: .dark))
                             .frame(width: 44, height: 44)
@@ -313,7 +364,7 @@ struct PocketVoiceLiveActivity: Widget {
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(context.state.isPlaying ? "Pause" : "Play")
+                    .accessibilityLabel(effectivelyPlaying ? "Pause" : "Play")
                 }
             }
             .padding()
@@ -321,9 +372,10 @@ struct PocketVoiceLiveActivity: Widget {
             .activityBackgroundTint(Color(red: 23 / 255, green: 21 / 255, blue: 18 / 255))
             .activitySystemActionForegroundColor(Color(red: 245 / 255, green: 239 / 255, blue: 230 / 255))
         } dynamicIsland: { context in
-            DynamicIsland {
+            let effectivelyPlaying = context.state.isPlaying && !context.isStale
+            return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    Image(systemName: context.state.isPlaying ? "waveform" : "pause.circle.fill")
+                    Image(systemName: effectivelyPlaying ? "waveform" : "pause.circle.fill")
                         .foregroundStyle(WidgetPalette.accentColor(for: .dark))
                 }
                 DynamicIslandExpandedRegion(.center) {
@@ -352,23 +404,23 @@ struct PocketVoiceLiveActivity: Widget {
                         .accessibilityLabel("Back 15 seconds")
 
                         Button(intent: TogglePlaybackIntent()) {
-                            Image(systemName: context.state.isPlaying ? "pause.fill" : "play.fill")
+                            Image(systemName: effectivelyPlaying ? "pause.fill" : "play.fill")
                                 .foregroundStyle(WidgetPalette.accentColor(for: .dark))
                                 .frame(minWidth: 40, minHeight: 44)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel(context.state.isPlaying ? "Pause" : "Play")
+                        .accessibilityLabel(effectivelyPlaying ? "Pause" : "Play")
                     }
                 }
             } compactLeading: {
                 Image(systemName: "waveform")
-                    .foregroundStyle(context.state.isPlaying ? WidgetPalette.accentColor(for: .dark) : .secondary)
+                    .foregroundStyle(effectivelyPlaying ? WidgetPalette.accentColor(for: .dark) : .secondary)
             } compactTrailing: {
-                Image(systemName: context.state.isPlaying ? "pause.fill" : "play.fill")
+                Image(systemName: effectivelyPlaying ? "pause.fill" : "play.fill")
                     .foregroundStyle(WidgetPalette.accentColor(for: .dark))
             } minimal: {
-                Image(systemName: context.state.isPlaying ? "waveform" : "pause.fill")
+                Image(systemName: effectivelyPlaying ? "waveform" : "pause.fill")
                     .foregroundStyle(WidgetPalette.accentColor(for: .dark))
             }
             .widgetURL(URL(string: "pocketvoice://continue"))

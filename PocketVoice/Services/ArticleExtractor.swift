@@ -111,6 +111,50 @@ enum ArticleExtractionError: LocalizedError {
 /// Shared SSRF and transport guards for all user-triggered network fetches
 /// (articles, feeds, and remote cover artwork).
 enum NetworkSecurity {
+    enum BoundedFetchError: Error {
+        case invalidURL
+        case insecureURL
+        case httpStatus(Int)
+        case disallowedMIME
+        case tooLarge
+        case cancelled
+        case network(String)
+    }
+
+    static func strippingCredentials(from url: URL) -> URL {
+        guard url.user != nil || url.password != nil,
+              var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return url
+        }
+        components.user = nil
+        components.password = nil
+        return components.url ?? url
+    }
+
+    static func sanitizedHTTPSURL(_ url: URL) -> URL? {
+        let stripped = strippingCredentials(from: url)
+        guard stripped.scheme?.lowercased() == "https",
+              let host = stripped.host,
+              !host.isEmpty else {
+            return nil
+        }
+        return stripped
+    }
+
+    private static func normalizeHost(_ rawHost: String) -> String {
+        var host = rawHost
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        if let zoneIndex = host.firstIndex(of: "%") {
+            host = String(host[..<zoneIndex])
+        }
+        while host.hasSuffix(".") {
+            host.removeLast()
+        }
+        return host
+    }
+
     final class HTTPSRedirectGuard: NSObject, URLSessionTaskDelegate {
         func urlSession(
             _ session: URLSession,
@@ -126,54 +170,511 @@ enum NetworkSecurity {
                 completionHandler(nil)
                 return
             }
-            completionHandler(request)
+            var sanitized = request
+            if url.user != nil || url.password != nil {
+                sanitized.url = NetworkSecurity.strippingCredentials(from: url)
+                sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+            }
+            DispatchQueue.global(qos: .utility).async {
+                if NetworkSecurity.resolvesToBlockedAddress(host) {
+                    completionHandler(nil)
+                } else {
+                    completionHandler(sanitized)
+                }
+            }
+        }
+    }
+
+    private final class BoundedHTTPSLoader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private let lock = NSLock()
+        private let maxBytes: Int
+        private let maxRedirects: Int
+        private let allowedMIMEs: Set<String>?
+        private var continuation: CheckedContinuation<(Data, URLResponse), Error>?
+        private var session: URLSession?
+        private var task: URLSessionDataTask?
+        private var buffer = Data()
+        private var response: URLResponse?
+        private var redirectCount = 0
+        private var blockedRedirect = false
+        private var cancelled = false
+        private var finished = false
+
+        init(
+            maxBytes: Int,
+            allowedMIMEs: Set<String>?,
+            maxRedirects: Int = 10,
+            continuation: CheckedContinuation<(Data, URLResponse), Error>
+        ) {
+            self.maxBytes = maxBytes
+            self.allowedMIMEs = allowedMIMEs
+            self.maxRedirects = maxRedirects
+            self.continuation = continuation
+        }
+
+        func start(session: URLSession, request: URLRequest) {
+            let dataTask = session.dataTask(with: request)
+            lock.lock()
+            self.session = session
+            if cancelled || finished {
+                lock.unlock()
+                session.finishTasksAndInvalidate()
+                finish(.failure(BoundedFetchError.cancelled))
+                return
+            }
+            self.task = dataTask
+            lock.unlock()
+            dataTask.resume()
+        }
+
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            let currentTask = task
+            lock.unlock()
+            currentTask?.cancel()
+            finish(.failure(BoundedFetchError.cancelled))
+        }
+
+        private func finish(_ result: Result<(Data, URLResponse), Error>) {
+            lock.lock()
+            guard !finished else {
+                lock.unlock()
+                return
+            }
+            finished = true
+            let cont = continuation
+            continuation = nil
+            let currentSession = session
+            session = nil
+            task = nil
+            buffer = Data()
+            response = nil
+            lock.unlock()
+            currentSession?.finishTasksAndInvalidate()
+            cont?.resume(with: result)
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            lock.lock()
+            guard !finished, !cancelled else {
+                lock.unlock()
+                completionHandler(nil)
+                return
+            }
+            redirectCount += 1
+            let exceededRedirects = redirectCount > maxRedirects
+            lock.unlock()
+
+            guard !exceededRedirects,
+                  let url = request.url,
+                  url.scheme?.lowercased() == "https",
+                  let host = url.host,
+                  !NetworkSecurity.isBlockedHost(host) else {
+                lock.lock()
+                blockedRedirect = true
+                lock.unlock()
+                completionHandler(nil)
+                return
+            }
+
+            var sanitized = request
+            if url.user != nil || url.password != nil {
+                sanitized.url = NetworkSecurity.strippingCredentials(from: url)
+                sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+            }
+
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                guard let self else {
+                    completionHandler(nil)
+                    return
+                }
+                if NetworkSecurity.resolvesToBlockedAddress(host) {
+                    self.lock.lock()
+                    self.blockedRedirect = true
+                    self.lock.unlock()
+                    completionHandler(nil)
+                    return
+                }
+                self.lock.lock()
+                let isDone = self.finished || self.cancelled
+                self.lock.unlock()
+                completionHandler(isDone ? nil : sanitized)
+            }
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            dataTask: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+        ) {
+            lock.lock()
+            let wasBlocked = blockedRedirect
+            let isDone = finished || cancelled
+            lock.unlock()
+
+            if isDone {
+                completionHandler(.cancel)
+                return
+            }
+            if wasBlocked {
+                completionHandler(.cancel)
+                finish(.failure(BoundedFetchError.invalidURL))
+                return
+            }
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                completionHandler(.cancel)
+                finish(.failure(BoundedFetchError.httpStatus(http.statusCode)))
+                return
+            }
+            if let allowedMIMEs,
+               let mime = response.mimeType?.lowercased(),
+               !allowedMIMEs.contains(mime) {
+                completionHandler(.cancel)
+                finish(.failure(BoundedFetchError.disallowedMIME))
+                return
+            }
+            if response.expectedContentLength > Int64(maxBytes) {
+                completionHandler(.cancel)
+                finish(.failure(BoundedFetchError.tooLarge))
+                return
+            }
+
+            lock.lock()
+            self.response = response
+            if response.expectedContentLength > 0 {
+                let reserve = min(maxBytes, Int(response.expectedContentLength))
+                self.buffer.reserveCapacity(reserve)
+            }
+            lock.unlock()
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            lock.lock()
+            guard !finished, !cancelled else {
+                lock.unlock()
+                dataTask.cancel()
+                return
+            }
+            if data.count > maxBytes - buffer.count {
+                lock.unlock()
+                dataTask.cancel()
+                finish(.failure(BoundedFetchError.tooLarge))
+                return
+            }
+            buffer.append(data)
+            lock.unlock()
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            if let error {
+                if (error as? URLError)?.code == .cancelled {
+                    finish(.failure(BoundedFetchError.cancelled))
+                } else {
+                    finish(.failure(BoundedFetchError.network(error.localizedDescription)))
+                }
+                return
+            }
+            lock.lock()
+            guard !finished else {
+                lock.unlock()
+                return
+            }
+            let wasBlocked = blockedRedirect
+            let collected = buffer
+            let finalResponse = response
+            lock.unlock()
+
+            if wasBlocked {
+                finish(.failure(BoundedFetchError.invalidURL))
+                return
+            }
+            guard let finalResponse else {
+                finish(.failure(BoundedFetchError.network("Empty response")))
+                return
+            }
+            finish(.success((collected, finalResponse)))
         }
     }
 
     static func isBlockedHost(_ rawHost: String) -> Bool {
-        var host = rawHost.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-        if let zoneIndex = host.firstIndex(of: "%") {
-            host = String(host[..<zoneIndex])
-        }
-        while host.hasSuffix(".") {
-            host.removeLast()
-        }
+        let host = normalizeHost(rawHost)
         if host.isEmpty || host == "localhost" || host.hasSuffix(".localhost")
             || host.hasSuffix(".local") || host.hasSuffix(".internal") {
             return true
         }
-        var ipv4 = in_addr()
-        if inet_pton(AF_INET, host, &ipv4) == 1 {
-            let b = withUnsafeBytes(of: &ipv4) { Array($0) }
-            if b.count == 4, isBlockedIPv4Octets(b[0], b[1]) {
-                return true
-            }
+        if let ipv4Bytes = parseIPv4Bytes(host) {
+            return isBlockedIPv4Octets(ipv4Bytes[0], ipv4Bytes[1], ipv4Bytes[2], ipv4Bytes[3])
         }
         var ipv6 = in6_addr()
         if inet_pton(AF_INET6, host, &ipv6) == 1 {
             let b = withUnsafeBytes(of: &ipv6) { Array($0) }
             if b.count == 16 {
-                let isAllZero = b.allSatisfy { $0 == 0 }
-                let isLoopback = b[0..<15].allSatisfy { $0 == 0 } && b[15] == 1
-                if isAllZero || isLoopback { return true }
-                if (b[0] & 0xFE) == 0xFC { return true }
-                if b[0] == 0xFE && (b[1] & 0xC0) == 0x80 { return true }
-                if b[0..<10].allSatisfy({ $0 == 0 }) && b[10] == 0xFF && b[11] == 0xFF,
-                   isBlockedIPv4Octets(b[12], b[13]) {
-                    return true
+                return isBlockedIPv6Bytes(b)
+            }
+        }
+        // Catch hybrid IPv4-mapped/compatible IPv6 strings with non-canonical IPv4 tails
+        // such as `::ffff:0177.0.0.1`, `::ffff:127.1`, or `::ffff:0x7f000001`.
+        if let lastColon = host.lastIndex(of: ":") {
+            let tail = String(host[host.index(after: lastColon)...])
+            if let tailIPv4 = parseIPv4Bytes(tail) {
+                let candidate = String(host[...lastColon]) + "0.0.0.0"
+                var hybrid = in6_addr()
+                if inet_pton(AF_INET6, candidate, &hybrid) == 1 {
+                    var b = withUnsafeBytes(of: &hybrid) { Array($0) }
+                    if b.count == 16 {
+                        b[12] = tailIPv4[0]
+                        b[13] = tailIPv4[1]
+                        b[14] = tailIPv4[2]
+                        b[15] = tailIPv4[3]
+                        return isBlockedIPv6Bytes(b)
+                    }
                 }
             }
         }
         return false
     }
 
-    private static func isBlockedIPv4Octets(_ first: UInt8, _ second: UInt8) -> Bool {
+    /// Resolves `rawHost` via `getaddrinfo` and returns `true` if ANY resolved
+    /// address falls in a loopback, private, link-local, CGNAT, multicast, or
+    /// reserved range. Run off the main actor.
+    static func resolvesToBlockedAddress(_ rawHost: String) -> Bool {
+        let host = normalizeHost(rawHost)
+        guard !host.isEmpty else { return true }
+        if isBlockedHost(host) { return true }
+        if parseIPv4Bytes(host) != nil { return false }
+        var literalV6 = in6_addr()
+        if inet_pton(AF_INET6, host, &literalV6) == 1 { return false }
+
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+        var result: UnsafeMutablePointer<addrinfo>?
+        let status = getaddrinfo(host, nil, &hints, &result)
+        guard status == 0 else { return false }
+        defer { if let result { freeaddrinfo(result) } }
+
+        var pointer = result
+        while let info = pointer {
+            if let sa = info.pointee.ai_addr {
+                if info.pointee.ai_family == AF_INET,
+                   info.pointee.ai_addrlen >= MemoryLayout<sockaddr_in>.size {
+                    var addr = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+                    let bytes = withUnsafeBytes(of: &addr) { Array($0) }
+                    if bytes.count == 4, isBlockedIPv4Octets(bytes[0], bytes[1], bytes[2], bytes[3]) {
+                        return true
+                    }
+                } else if info.pointee.ai_family == AF_INET6,
+                          info.pointee.ai_addrlen >= MemoryLayout<sockaddr_in6>.size {
+                    var addr6 = sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee.sin6_addr }
+                    let bytes = withUnsafeBytes(of: &addr6) { Array($0) }
+                    if bytes.count == 16, isBlockedIPv6Bytes(bytes) {
+                        return true
+                    }
+                }
+            }
+            pointer = info.pointee.ai_next
+        }
+        return false
+    }
+
+    static func resolvesToBlockedAddressAsync(_ rawHost: String) async -> Bool {
+        await Task.detached(priority: .utility) {
+            resolvesToBlockedAddress(rawHost)
+        }.value
+    }
+
+    private static func parseIPv4Bytes(_ host: String) -> [UInt8]? {
+        var ipv4 = in_addr()
+        if inet_pton(AF_INET, host, &ipv4) == 1 {
+            let b = withUnsafeBytes(of: &ipv4) { Array($0) }
+            if b.count == 4 { return b }
+        }
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard (1...4).contains(parts.count) else { return nil }
+        var values: [UInt64] = []
+        values.reserveCapacity(parts.count)
+        for part in parts {
+            guard let parsed = parseIPv4Component(part) else { return nil }
+            values.append(parsed)
+        }
+        switch values.count {
+        case 1:
+            let a = values[0]
+            guard a <= 0xFFFF_FFFF else { return nil }
+            return [
+                UInt8((a >> 24) & 0xFF),
+                UInt8((a >> 16) & 0xFF),
+                UInt8((a >> 8) & 0xFF),
+                UInt8(a & 0xFF),
+            ]
+        case 2:
+            let (a, b) = (values[0], values[1])
+            guard a <= 0xFF, b <= 0x00FF_FFFF else { return nil }
+            return [
+                UInt8(a),
+                UInt8((b >> 16) & 0xFF),
+                UInt8((b >> 8) & 0xFF),
+                UInt8(b & 0xFF),
+            ]
+        case 3:
+            let (a, b, c) = (values[0], values[1], values[2])
+            guard a <= 0xFF, b <= 0xFF, c <= 0xFFFF else { return nil }
+            return [
+                UInt8(a),
+                UInt8(b),
+                UInt8((c >> 8) & 0xFF),
+                UInt8(c & 0xFF),
+            ]
+        default:
+            guard values.allSatisfy({ $0 <= 0xFF }) else { return nil }
+            return values.map(UInt8.init)
+        }
+    }
+
+    private static func parseIPv4Component(_ raw: Substring) -> UInt64? {
+        guard !raw.isEmpty else { return nil }
+        if raw.hasPrefix("0x") || raw.hasPrefix("0X") {
+            let hex = raw.dropFirst(2)
+            guard !hex.isEmpty, hex.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
+            return UInt64(hex, radix: 16)
+        }
+        if raw.count > 1, raw.hasPrefix("0") {
+            guard raw.allSatisfy({ $0 >= "0" && $0 <= "7" }) else { return nil }
+            return UInt64(raw, radix: 8)
+        }
+        guard raw.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+        return UInt64(raw, radix: 10)
+    }
+
+    private static func isBlockedIPv4Octets(
+        _ first: UInt8,
+        _ second: UInt8,
+        _ third: UInt8,
+        _ fourth: UInt8
+    ) -> Bool {
+        _ = fourth
         if first == 0 || first == 10 || first == 127 { return true }
         if first == 100 && (64...127).contains(second) { return true }
         if first == 169 && second == 254 { return true }
         if first == 172 && (16...31).contains(second) { return true }
+        if first == 192 && second == 0 && third == 0 { return true }
         if first == 192 && second == 168 { return true }
+        if first == 198 && (18...19).contains(second) { return true }
+        if first >= 224 { return true } // multicast (224–239) and reserved/broadcast (240–255)
         return false
+    }
+
+    private static func isBlockedIPv6Bytes(_ b: [UInt8]) -> Bool {
+        let isAllZero = b.allSatisfy { $0 == 0 }
+        let isLoopback = b[0..<15].allSatisfy { $0 == 0 } && b[15] == 1
+        if isAllZero || isLoopback { return true }
+        if (b[0] & 0xFE) == 0xFC { return true } // fc00::/7 ULA
+        if b[0] == 0xFE && (b[1] & 0xC0) == 0x80 { return true } // fe80::/10 link-local
+        if b[0] == 0xFE && (b[1] & 0xC0) == 0xC0 { return true } // fec0::/10 deprecated site-local
+        if b[0] == 0xFF { return true } // ff00::/8 multicast
+        if b[0..<10].allSatisfy({ $0 == 0 }) && b[10] == 0xFF && b[11] == 0xFF {
+            return isBlockedIPv4Octets(b[12], b[13], b[14], b[15]) // ::ffff:0:0/96
+        }
+        if b[0..<12].allSatisfy({ $0 == 0 }) {
+            return isBlockedIPv4Octets(b[12], b[13], b[14], b[15]) // deprecated IPv4-compatible ::/96
+        }
+        if b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xFF && b[3] == 0x9B {
+            if b[4..<12].allSatisfy({ $0 == 0 }) {
+                return isBlockedIPv4Octets(b[12], b[13], b[14], b[15]) // NAT64 64:ff9b::/96
+            }
+            if b[4] == 0x00 && b[5] == 0x01 {
+                return true // local-use NAT64 64:ff9b:1::/48
+            }
+        }
+        if b[0] == 0x20 && b[1] == 0x02 {
+            return isBlockedIPv4Octets(b[2], b[3], b[4], b[5]) // 6to4 embedded IPv4
+        }
+        return false
+    }
+
+    static func fetchBoundedHTTPS(
+        from url: URL,
+        maxBytes: Int,
+        requestTimeout: TimeInterval = 20,
+        resourceTimeout: TimeInterval = 60,
+        headers: [String: String] = [:],
+        allowedMIMEs: Set<String>? = nil
+    ) async throws -> (Data, URLResponse) {
+        let stripped = strippingCredentials(from: url)
+        guard let scheme = stripped.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            throw BoundedFetchError.invalidURL
+        }
+        guard scheme == "https" else {
+            throw BoundedFetchError.insecureURL
+        }
+        guard let host = stripped.host, !isBlockedHost(host) else {
+            throw BoundedFetchError.invalidURL
+        }
+        if await resolvesToBlockedAddressAsync(host) {
+            throw BoundedFetchError.invalidURL
+        }
+        try Task.checkCancellation()
+
+        var request = URLRequest(url: stripped, timeoutInterval: requestTimeout)
+        for (field, value) in headers {
+            request.setValue(value, forHTTPHeaderField: field)
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = requestTimeout
+        config.timeoutIntervalForResource = max(requestTimeout, resourceTimeout)
+
+        final class LoaderBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var loader: BoundedHTTPSLoader?
+            private var cancelled = false
+
+            func install(_ loader: BoundedHTTPSLoader) -> Bool {
+                lock.lock()
+                if cancelled {
+                    lock.unlock()
+                    return false
+                }
+                self.loader = loader
+                lock.unlock()
+                return true
+            }
+
+            func cancel() {
+                lock.lock()
+                cancelled = true
+                let current = loader
+                lock.unlock()
+                current?.cancel()
+            }
+        }
+
+        let box = LoaderBox()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let loader = BoundedHTTPSLoader(
+                    maxBytes: maxBytes,
+                    allowedMIMEs: allowedMIMEs,
+                    continuation: continuation
+                )
+                guard box.install(loader), !Task.isCancelled else {
+                    loader.cancel()
+                    return
+                }
+                let session = URLSession(configuration: config, delegate: loader, delegateQueue: nil)
+                loader.start(session: session, request: request)
+            }
+        } onCancel: {
+            box.cancel()
+        }
     }
 
     static func fetchBoundedHTTPSData(
@@ -182,41 +683,15 @@ enum NetworkSecurity {
         timeout: TimeInterval = 12,
         userAgent: String = "PocketReader/1.0"
     ) async -> Data? {
-        guard url.scheme?.lowercased() == "https",
-              let host = url.host,
-              !isBlockedHost(host) else {
-            return nil
-        }
-        var request = URLRequest(url: url, timeoutInterval: timeout)
-        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = timeout
-        config.timeoutIntervalForResource = max(timeout, 20)
-        let session = URLSession(configuration: config, delegate: HTTPSRedirectGuard(), delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
         do {
-            let (bytes, response) = try await session.bytes(for: request)
-            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                return nil
-            }
-            if response.expectedContentLength > Int64(maxBytes) {
-                return nil
-            }
-            var buffer = Data()
-            var chunk: [UInt8] = []
-            chunk.reserveCapacity(16_384)
-            for try await byte in bytes {
-                try Task.checkCancellation()
-                chunk.append(byte)
-                if chunk.count == 16_384 {
-                    guard buffer.count + chunk.count <= maxBytes else { return nil }
-                    buffer.append(contentsOf: chunk)
-                    chunk.removeAll(keepingCapacity: true)
-                }
-            }
-            guard buffer.count + chunk.count <= maxBytes else { return nil }
-            buffer.append(contentsOf: chunk)
-            return buffer.isEmpty ? nil : buffer
+            let (data, _) = try await fetchBoundedHTTPS(
+                from: url,
+                maxBytes: maxBytes,
+                requestTimeout: timeout,
+                resourceTimeout: max(timeout, 20),
+                headers: ["User-Agent": userAgent]
+            )
+            return data.isEmpty ? nil : data
         } catch {
             return nil
         }
@@ -250,72 +725,53 @@ enum ArticleExtractor {
     }
 
     static func extract(from url: URL) async throws -> ExtractedArticle {
-        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
-            throw ArticleExtractionError.invalidURL
-        }
-        guard scheme == "https" else { throw ArticleExtractionError.insecureURL }
-        guard let host = url.host, !isBlockedHost(host) else {
-            throw ArticleExtractionError.invalidURL
-        }
-
-        var request = URLRequest(url: url, timeoutInterval: 20)
-        request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) "
-            + "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
-            forHTTPHeaderField: "User-Agent")
-        request.setValue("text/html,application/xhtml+xml", forHTTPHeaderField: "Accept")
-
-        let session = URLSession(configuration: .ephemeral, delegate: RedirectGuardDelegate(), delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
-
+        let safeURL = NetworkSecurity.strippingCredentials(from: url)
         let data: Data
         let response: URLResponse
         do {
-            let (bytes, urlResponse) = try await session.bytes(for: request)
-            response = urlResponse
-            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                throw Self.error(forHTTPStatus: http.statusCode)
-            }
-            if let mime = response.mimeType?.lowercased(),
-               mime != "text/html", mime != "application/xhtml+xml" {
+            (data, response) = try await NetworkSecurity.fetchBoundedHTTPS(
+                from: safeURL,
+                maxBytes: maxResponseBytes,
+                requestTimeout: 20,
+                resourceTimeout: 60,
+                headers: [
+                    "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) "
+                        + "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+                    "Accept": "text/html,application/xhtml+xml",
+                ],
+                allowedMIMEs: ["text/html", "application/xhtml+xml"]
+            )
+        } catch let error as NetworkSecurity.BoundedFetchError {
+            switch error {
+            case .invalidURL:
+                throw ArticleExtractionError.invalidURL
+            case .insecureURL:
+                throw ArticleExtractionError.insecureURL
+            case .httpStatus(let code):
+                throw Self.error(forHTTPStatus: code)
+            case .disallowedMIME:
                 throw ArticleExtractionError.notHTML
-            }
-            if response.expectedContentLength > Int64(maxResponseBytes) {
+            case .tooLarge:
                 throw ArticleExtractionError.tooLarge
+            case .cancelled:
+                throw CancellationError()
+            case .network(let message):
+                throw ArticleExtractionError.network(message)
             }
-            var buffer = Data()
-            var chunk: [UInt8] = []
-            chunk.reserveCapacity(16_384)
-            for try await byte in bytes {
-                try Task.checkCancellation()
-                chunk.append(byte)
-                if chunk.count == 16_384 {
-                    guard buffer.count + chunk.count <= maxResponseBytes else {
-                        throw ArticleExtractionError.tooLarge
-                    }
-                    buffer.append(contentsOf: chunk)
-                    chunk.removeAll(keepingCapacity: true)
-                }
-            }
-            if !chunk.isEmpty {
-                guard buffer.count + chunk.count <= maxResponseBytes else {
-                    throw ArticleExtractionError.tooLarge
-                }
-                buffer.append(contentsOf: chunk)
-            }
-            data = buffer
-        } catch let error as ArticleExtractionError {
-            throw error
         } catch is CancellationError {
-            throw CancellationError()
-        } catch let error as URLError where error.code == .cancelled {
             throw CancellationError()
         } catch {
             throw ArticleExtractionError.network(error.localizedDescription)
         }
 
-        let html = decodeHTML(data: data, encodingName: response.textEncodingName)
-        guard let html else { throw ArticleExtractionError.notHTML }
-        return try parse(html: html, sourceURL: response.url ?? url)
+        let encodingName = response.textEncodingName
+        let finalSourceURL = NetworkSecurity.strippingCredentials(from: response.url ?? safeURL)
+        return try await Task.detached(priority: .userInitiated) {
+            guard let html = decodeHTML(data: data, encodingName: encodingName) else {
+                throw ArticleExtractionError.notHTML
+            }
+            return try parse(html: html, sourceURL: finalSourceURL)
+        }.value
     }
 
     private static func decodeHTML(data: Data, encodingName: String?) -> String? {
@@ -341,6 +797,7 @@ enum ArticleExtractor {
     // MARK: - Parsing (internal so it stays unit-testable without network)
 
     static func parse(html: String, sourceURL: URL) throws -> ExtractedArticle {
+        let sourceURL = NetworkSecurity.strippingCredentials(from: sourceURL)
         var strippedForTitle = replacing(#"<!--[\s\S]*?-->"#, in: html, with: " ")
         strippedForTitle = removingBlocks(tags: ["script", "style", "noscript", "svg", "iframe"], from: strippedForTitle)
         let title = extractTitle(from: strippedForTitle)

@@ -33,15 +33,21 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
             let continueClips = CoverArt.continueClips(from: appState.libraryStore.clips)
             if !continueClips.isEmpty {
                 let items = continueClips.prefix(8).map { clip -> CPListItem in
+                    let clipID = clip.id
                     let item = CPListItem(text: clip.displayTitle, detailText: "Continue · \(clip.voiceName)")
                     if let image = CoverArt.image(for: clip) {
                         item.setImage(image)
                     }
                     item.handler = { [weak self] _, completion in
-                        Task { @MainActor in
-                            appState.openLibraryClip(clip)
+                        Task { @MainActor [weak self] in
+                            defer { completion() }
+                            guard let appState = AppState.shared,
+                                  let freshClip = appState.libraryStore.clip(withID: clipID) else {
+                                self?.reloadRootTemplate(animated: false)
+                                return
+                            }
+                            appState.openLibraryClip(freshClip)
                             self?.pushNowPlayingIfNeeded()
-                            completion()
                         }
                     }
                     return item
@@ -50,40 +56,58 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
             }
         }
 
-        if let appState, !appState.readerQueue.isEmpty {
+        if let appState {
             let queued = appState.readerQueue.compactMap { appState.libraryStore.clip(withID: $0) }
-            let queueItems = queued.prefix(15).map { clip -> CPListItem in
-                let item = CPListItem(text: clip.displayTitle, detailText: clip.voiceName)
-                item.handler = { [weak self] _, completion in
-                    Task { @MainActor in
-                        appState.readerQueue.removeAll { $0 == clip.id }
-                        appState.openLibraryClip(clip)
-                        self?.pushNowPlayingIfNeeded()
-                        completion()
+            if !queued.isEmpty {
+                let queueItems = queued.prefix(15).map { clip -> CPListItem in
+                    let clipID = clip.id
+                    let item = CPListItem(text: clip.displayTitle, detailText: clip.voiceName)
+                    item.handler = { [weak self] _, completion in
+                        Task { @MainActor [weak self] in
+                            defer { completion() }
+                            guard let appState = AppState.shared else {
+                                self?.reloadRootTemplate(animated: false)
+                                return
+                            }
+                            appState.readerQueue.removeAll { $0 == clipID }
+                            guard let freshClip = appState.libraryStore.clip(withID: clipID) else {
+                                self?.reloadRootTemplate(animated: false)
+                                return
+                            }
+                            appState.openLibraryClip(freshClip)
+                            self?.pushNowPlayingIfNeeded()
+                        }
                     }
+                    return item
                 }
-                return item
-            }
-            sections.append(CPListSection(items: queueItems, header: "Up Next", sectionIndexTitle: nil))
-        } else if let appState, !appState.player.queue.isEmpty {
-            let queueItems = appState.player.queue.prefix(15).map { queued -> CPListItem in
-                let item = CPListItem(text: queued.title, detailText: queued.subtitle ?? "Up Next")
-                item.handler = { [weak self] _, completion in
-                    Task { @MainActor in
-                        AppState.shared?.player.jumpToQueueItem(queued)
-                        AppState.shared?.openNowPlayingInReader()
-                        self?.pushNowPlayingIfNeeded()
-                        completion()
+                sections.append(CPListSection(items: queueItems, header: "Up Next", sectionIndexTitle: nil))
+            } else if !appState.player.queue.isEmpty {
+                let queueItems = appState.player.queue.prefix(15).map { queued -> CPListItem in
+                    let queuedID = queued.id
+                    let item = CPListItem(text: queued.title, detailText: queued.subtitle ?? "Up Next")
+                    item.handler = { [weak self] _, completion in
+                        Task { @MainActor [weak self] in
+                            defer { completion() }
+                            guard let appState = AppState.shared,
+                                  let freshItem = appState.player.queue.first(where: { $0.id == queuedID }) else {
+                                self?.reloadRootTemplate(animated: false)
+                                return
+                            }
+                            appState.player.jumpToQueueItem(freshItem)
+                            appState.openNowPlayingInReader()
+                            self?.pushNowPlayingIfNeeded()
+                        }
                     }
+                    return item
                 }
-                return item
+                sections.append(CPListSection(items: queueItems, header: "Up Next", sectionIndexTitle: nil))
             }
-            sections.append(CPListSection(items: queueItems, header: "Up Next", sectionIndexTitle: nil))
         }
 
         let libraryClips: [LibraryClip] = appState.map { Array($0.libraryStore.clips.prefix(25)) } ?? []
-        if !libraryClips.isEmpty, let appState {
+        if !libraryClips.isEmpty {
             let clipItems = libraryClips.map { clip -> CPListItem in
+                let clipID = clip.id
                 let detail: String
                 if let chapters = clip.chapters, !chapters.isEmpty {
                     let currentCh = min(max(0, clip.currentChapterIndex ?? 0), chapters.count - 1) + 1
@@ -99,10 +123,15 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
                     item.setImage(image)
                 }
                 item.handler = { [weak self] _, completion in
-                    Task { @MainActor in
-                        appState.openLibraryClip(clip)
+                    Task { @MainActor [weak self] in
+                        defer { completion() }
+                        guard let appState = AppState.shared,
+                              let freshClip = appState.libraryStore.clip(withID: clipID) else {
+                            self?.reloadRootTemplate(animated: false)
+                            return
+                        }
+                        appState.openLibraryClip(freshClip)
                         self?.pushNowPlayingIfNeeded()
-                        completion()
                     }
                 }
                 if clip.isBook, let chapters = clip.chapters, chapters.count > 1 {

@@ -38,6 +38,8 @@ enum AdvancedImporter {
     static let maxBookPDFBytes = 150_000_000
     static let maxPDFPages = 200
     static let maxBookPDFPages = 5_000
+    static let maxBookPDFCharacters = 20_000_000
+    static let maxOCRPagesPerChapter = 40
     static let pdfChunkMaxPages = 20
     static let pdfChunkMaxCharacters = 40_000
     /// Embedded text shorter than this is treated as a scanned page
@@ -573,6 +575,8 @@ enum AdvancedImporter {
 
         var chapters: [ImportedChapter] = []
         var anyNeedsOCR = false
+        var totalChars = 0
+        var stoppedAtCharLimit = false
 
         for range in ranges {
             let sliceTexts = (range.start...range.end)
@@ -582,6 +586,23 @@ enum AdvancedImporter {
             let joined = sliceTexts.joined(separator: "\n\n")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !joined.isEmpty || needsOCR else { continue }
+            if totalChars + joined.count > maxBookPDFCharacters {
+                let remaining = max(0, maxBookPDFCharacters - totalChars)
+                if remaining > 0 {
+                    let prefix = String(joined.prefix(remaining))
+                    let ref = "pdf:\(range.start + 1)-\(range.end + 1)"
+                    let split = DocumentImporter.splitOversizedChapter(
+                        title: range.title,
+                        text: prefix,
+                        sourceRef: ref,
+                        needsOCR: needsOCR
+                    )
+                    chapters.append(contentsOf: split)
+                    if needsOCR { anyNeedsOCR = true }
+                }
+                stoppedAtCharLimit = true
+                break
+            }
             if needsOCR { anyNeedsOCR = true }
             let ref = "pdf:\(range.start + 1)-\(range.end + 1)"
             let split = DocumentImporter.splitOversizedChapter(
@@ -591,6 +612,13 @@ enum AdvancedImporter {
                 needsOCR: needsOCR
             )
             chapters.append(contentsOf: split)
+            totalChars += joined.count
+        }
+
+        if stoppedAtCharLimit {
+            warnings.append(
+                "PDF import stopped at the \(maxBookPDFCharacters.formatted())-character limit; the remaining chapters were not imported."
+            )
         }
 
         guard !chapters.isEmpty else { throw ImportError.noTextFound }
@@ -702,12 +730,16 @@ enum AdvancedImporter {
         guard startIndex <= endIndex else { throw ImportError.noTextFound }
 
         var pageTexts: [String] = []
+        var ocrPagesProcessed = 0
         for index in startIndex...endIndex {
             try Task.checkCancellation()
             guard let page = document.page(at: index) else { continue }
             let embedded = (page.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             var pageText = embedded
-            if embedded.count < mixedPageTextThreshold, let image = render(page: page) {
+            if embedded.count < mixedPageTextThreshold,
+               ocrPagesProcessed < maxOCRPagesPerChapter,
+               let image = render(page: page) {
+                ocrPagesProcessed += 1
                 if let ocr = try? await OCRService.recognizeText(in: image) {
                     if embedded.count < scannedPageTextThreshold {
                         pageText = ocr.text.isEmpty ? embedded : ocr.text

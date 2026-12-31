@@ -322,82 +322,112 @@ final class ImportCoordinator {
                 importDocument(picked, accessed: accessed)
                 return
             }
-            defer { if accessed { picked.stopAccessingSecurityScopedResource() } }
             if let fileType = UTType(filenameExtension: ext),
                fileType.conforms(to: .image) || fileType.conforms(to: .audiovisualContent) || fileType.conforms(to: .archive) {
+                if accessed { picked.stopAccessingSecurityScopedResource() }
                 errorMessage = "That file type isn't supported for text import."
                 return
             }
-            do {
-                let maybeEPUBData: Result<String?, Error> = try DocumentImporter.withCoordinatedAccess(to: picked) { coordinatedURL in
-                    if ext.isEmpty && DocumentImporter.looksLikeEPUBContainer(at: coordinatedURL) {
-                        return .success(nil)
+            importTask?.cancel()
+            let importID = UUID()
+            activeImportID = importID
+            isImportingDocument = true
+            progressMessage = "Importing \(picked.lastPathComponent)…"
+            importTask = Task { @MainActor [weak self] in
+                var handedOff = false
+                defer {
+                    if !handedOff && accessed { picked.stopAccessingSecurityScopedResource() }
+                    if !handedOff, let self, self.activeImportID == importID {
+                        self.isImportingDocument = false
+                        self.importTask = nil
+                        self.activeImportID = nil
+                        if !self.isExtracting {
+                            self.progressMessage = nil
+                        }
                     }
-                    if let size = (try? coordinatedURL.resourceValues(forKeys: [.fileSizeKey]).fileSize),
-                       size > Self.maxImportBytes {
-                        throw NSError(
-                            domain: "PocketVoice",
-                            code: 10,
-                            userInfo: [NSLocalizedDescriptionKey: "That file is too large to import (maximum 20 MB)."]
-                        )
-                    }
-                    let handle = try FileHandle(forReadingFrom: coordinatedURL)
-                    defer { try? handle.close() }
-                    let data = try handle.read(upToCount: Self.maxImportBytes + 1) ?? Data()
-                    guard data.count <= Self.maxImportBytes else {
-                        throw NSError(
-                            domain: "PocketVoice",
-                            code: 10,
-                            userInfo: [NSLocalizedDescriptionKey: "That file is too large to import (maximum 20 MB)."]
-                        )
-                    }
-                    let decoded: String?
-                    if data.count >= 2 && ((data[0] == 0xFF && data[1] == 0xFE) || (data[0] == 0xFE && data[1] == 0xFF)) {
-                        decoded = String(data: data, encoding: .utf16)
-                    } else if let utf8 = String(data: data, encoding: .utf8) {
-                        decoded = utf8
-                    } else if data.contains(0) {
-                        decoded = nil
-                    } else {
-                        decoded = String(data: data, encoding: .isoLatin1)
-                    }
-                    guard let content = decoded else {
-                        throw NSError(
-                            domain: "PocketVoice",
-                            code: 11,
-                            userInfo: [NSLocalizedDescriptionKey: "Couldn't decode that file as text."]
-                        )
-                    }
-                    return .success(content)
                 }
-                if case .success(let maybeContent) = maybeEPUBData, maybeContent == nil {
-                    let reAccessed = picked.startAccessingSecurityScopedResource()
-                    importDocument(picked, accessed: reAccessed)
+                do {
+                    enum FileOutcome {
+                        case isEPUB
+                        case imported(ImportedText)
+                        case emptySubtitles
+                    }
+                    let maxBytes = Self.maxImportBytes
+                    let outcome: FileOutcome = try await Task.detached(priority: .userInitiated) {
+                        try DocumentImporter.withCoordinatedAccess(to: picked) { coordinatedURL in
+                            if ext.isEmpty && DocumentImporter.looksLikeEPUBContainer(at: coordinatedURL) {
+                                return .isEPUB
+                            }
+                            if let size = (try? coordinatedURL.resourceValues(forKeys: [.fileSizeKey]).fileSize),
+                               size > maxBytes {
+                                throw NSError(
+                                    domain: "PocketVoice",
+                                    code: 10,
+                                    userInfo: [NSLocalizedDescriptionKey: "That file is too large to import (maximum 20 MB)."]
+                                )
+                            }
+                            let handle = try FileHandle(forReadingFrom: coordinatedURL)
+                            defer { try? handle.close() }
+                            let data = try handle.read(upToCount: maxBytes + 1) ?? Data()
+                            guard data.count <= maxBytes else {
+                                throw NSError(
+                                    domain: "PocketVoice",
+                                    code: 10,
+                                    userInfo: [NSLocalizedDescriptionKey: "That file is too large to import (maximum 20 MB)."]
+                                )
+                            }
+                            let decoded: String?
+                            if data.count >= 2 && ((data[0] == 0xFF && data[1] == 0xFE) || (data[0] == 0xFE && data[1] == 0xFF)) {
+                                decoded = String(data: data, encoding: .utf16)
+                            } else if let utf8 = String(data: data, encoding: .utf8) {
+                                decoded = utf8
+                            } else if data.contains(0) {
+                                decoded = nil
+                            } else {
+                                decoded = String(data: data, encoding: .isoLatin1)
+                            }
+                            guard let content = decoded else {
+                                throw NSError(
+                                    domain: "PocketVoice",
+                                    code: 11,
+                                    userInfo: [NSLocalizedDescriptionKey: "Couldn't decode that file as text."]
+                                )
+                            }
+                            let subtitleFormat: SubtitleFormat? = ext == "srt" ? .srt
+                                : ext == "vtt" ? .vtt
+                                : SubtitleParser.detectFormat(in: content)
+                            if let subtitleFormat {
+                                let parsed = SubtitleParser.parse(content, format: subtitleFormat)
+                                guard !parsed.text.isEmpty else { return .emptySubtitles }
+                                return .imported(ImportedText(
+                                    title: ImportedText.title(fromFileURL: picked),
+                                    text: parsed.text,
+                                    warnings: parsed.warnings
+                                ))
+                            }
+                            return .imported(ImportedText(
+                                title: ImportedText.title(fromFileURL: picked),
+                                text: content
+                            ))
+                        }
+                    }.value
+                    try Task.checkCancellation()
+                    guard let self, self.activeImportID == importID else { return }
+                    switch outcome {
+                    case .isEPUB:
+                        handedOff = true
+                        self.importDocument(picked, accessed: accessed)
+                    case .emptySubtitles:
+                        self.errorMessage = "No readable text was found in that subtitle file."
+                    case .imported(let imported):
+                        self.accept(imported)
+                    }
+                } catch is CancellationError {
                     return
+                } catch {
+                    guard let self, !Task.isCancelled, self.activeImportID == importID else { return }
+                    self.errorMessage = "Couldn't read that file as text: \(error.localizedDescription)"
                 }
-                guard case .success(let content?) = maybeEPUBData else { return }
-                let subtitleFormat: SubtitleFormat? = ext == "srt" ? .srt
-                    : ext == "vtt" ? .vtt
-                    : SubtitleParser.detectFormat(in: content)
-                if let subtitleFormat {
-                    let parsed = SubtitleParser.parse(content, format: subtitleFormat)
-                    guard !parsed.text.isEmpty else {
-                        errorMessage = "No readable text was found in that subtitle file."
-                        return
-                    }
-                    accept(ImportedText(
-                        title: ImportedText.title(fromFileURL: picked),
-                        text: parsed.text,
-                        warnings: parsed.warnings
-                    ))
-                    return
-                }
-                accept(ImportedText(
-                    title: ImportedText.title(fromFileURL: picked),
-                    text: content
-                ))
-            } catch {
-                errorMessage = "Couldn't read that file as text: \(error.localizedDescription)"
             }
         case .failure(let error):
             if !(error is CancellationError) {

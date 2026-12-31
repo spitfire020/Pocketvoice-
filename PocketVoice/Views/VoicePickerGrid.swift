@@ -38,6 +38,7 @@ struct VoicePickerGrid: View {
     @State private var toneFilter: ToneFilter = .all
     @State private var synthesizingKey: String?
     @State private var armedKey: String?
+    @State private var armedAt: Date?
     /// A/B audition: pick two voices, hear the same sentence in both.
     @State private var internalCompareMode = false
     @State private var compareA: VoiceProfile?
@@ -791,6 +792,7 @@ struct VoicePickerGrid: View {
 
     private func tileHint(for voice: VoiceProfile, state: TileState) -> String {
         if compareMode { return "Assigns this voice to compare slot A or B" }
+        if selectOnFirstTap { return "Selects this voice" }
         switch state {
         case .previewing: return "Tap again to select this voice"
         case .selected: return "Plays a sample of the selected voice"
@@ -848,11 +850,13 @@ struct VoicePickerGrid: View {
             return
         }
         let key = previewKey(for: voice)
-        let isArmedOrActive = armedKey == key
+        let armStillFresh = armedKey == key && (armedAt.map { Date().timeIntervalSince($0) < 10 } ?? false)
+        let isArmedOrActive = armStillFresh
             || synthesizingKey == key
             || (appState.player.isPlaying && appState.player.playingKey == key)
         guard isArmedOrActive else {
             armedKey = key
+            armedAt = Date()
             startPreview(voice, key: key)
             AccessibilityAnnouncer.announce(
                 "Previewing \(voice.name). Tap again to select.")
@@ -981,7 +985,21 @@ struct VoicePickerGrid: View {
     }
 
     private func previewKey(for voice: VoiceProfile) -> String {
-        "voice-preview-\(voice.presetID ?? voice.id.uuidString)"
+        let base = voice.presetID ?? voice.id.uuidString
+        let lang = appState.engine.language.rawValue
+        let exp = appState.engine.expressiveness.rawValue
+        if voice.isCloned {
+            let meta = [voice.voiceDataFilename, voice.referenceFilename].compactMap { name -> String? in
+                guard let name, !name.isEmpty else { return nil }
+                let fileURL = AppDirectories.voices.appendingPathComponent(name)
+                let vals = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+                let size = vals?.fileSize ?? 0
+                let mtime = Int(vals?.contentModificationDate?.timeIntervalSince1970 ?? 0)
+                return "\(size)-\(mtime)"
+            }.joined(separator: "_")
+            return "voice-preview-\(base)-\(lang)-\(exp)-\(meta)"
+        }
+        return "voice-preview-\(base)-\(lang)-\(exp)"
     }
 
     private func previewCacheURL(for key: String) -> URL {
@@ -989,7 +1007,8 @@ struct VoicePickerGrid: View {
         let dir = caches.appendingPathComponent("VoicePreviews", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         AppDirectories.excludeFromBackup(dir)
-        return dir.appendingPathComponent("\(key).wav")
+        let safeKey = key.replacingOccurrences(of: "/", with: "_")
+        return dir.appendingPathComponent("\(safeKey).wav")
     }
 
     private func startPreview(_ voice: VoiceProfile, key: String) {

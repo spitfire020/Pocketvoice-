@@ -6,6 +6,11 @@ struct VoiceProfile: Identifiable, Codable, Equatable, Hashable {
     enum Kind: String, Codable {
         case preset
         case cloned
+
+        init(from decoder: Decoder) throws {
+            let raw = try decoder.singleValueContainer().decode(String.self)
+            self = Kind(rawValue: raw) ?? .preset
+        }
     }
 
     var id: UUID
@@ -18,6 +23,40 @@ struct VoiceProfile: Identifiable, Codable, Equatable, Hashable {
     /// File name (inside Documents/Voices) of the saved PocketTtsVoiceData. Cloned only.
     var voiceDataFilename: String?
     var createdAt: Date
+
+    init(
+        id: UUID,
+        name: String,
+        kind: Kind,
+        presetID: String? = nil,
+        referenceFilename: String? = nil,
+        voiceDataFilename: String? = nil,
+        createdAt: Date = Date(timeIntervalSince1970: 0)
+    ) {
+        self.id = id
+        self.name = name
+        self.kind = kind
+        self.presetID = presetID
+        self.referenceFilename = referenceFilename
+        self.voiceDataFilename = voiceDataFilename
+        self.createdAt = createdAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try container.decode(String.self, forKey: .name)
+        presetID = try container.decodeIfPresent(String.self, forKey: .presetID)
+        referenceFilename = try container.decodeIfPresent(String.self, forKey: .referenceFilename)
+        voiceDataFilename = try container.decodeIfPresent(String.self, forKey: .voiceDataFilename)
+        if let rawKind = try? container.decode(String.self, forKey: .kind),
+           let decodedKind = Kind(rawValue: rawKind) {
+            kind = decodedKind
+        } else {
+            kind = (referenceFilename != nil || voiceDataFilename != nil) ? .cloned : .preset
+        }
+        createdAt = (try? container.decodeIfPresent(Date.self, forKey: .createdAt)) ?? Date(timeIntervalSince1970: 0)
+    }
 
     var isCloned: Bool { kind == .cloned }
     var toneDescription: String {
@@ -158,6 +197,11 @@ enum SpeechLanguage: String, CaseIterable, Identifiable, Codable, Hashable, Send
     case portuguese = "pt"
     case spanish = "es"
 
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = SpeechLanguage(rawValue: raw) ?? .english
+    }
+
     static let defaultsKey = "selectedSpeechLanguage"
 
     var id: String { rawValue }
@@ -210,6 +254,22 @@ struct ClipBookmark: Identifiable, Codable, Equatable, Sendable {
     var positionSeconds: Double
     var label: String
     var createdAt: Date = Date()
+
+    init(id: UUID = UUID(), positionSeconds: Double, label: String, createdAt: Date = Date()) {
+        self.id = id
+        self.positionSeconds = positionSeconds
+        self.label = label
+        self.createdAt = createdAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        let rawPosition = try container.decode(Double.self, forKey: .positionSeconds)
+        positionSeconds = rawPosition.isFinite ? max(0, rawPosition) : 0
+        label = try container.decode(String.self, forKey: .label)
+        createdAt = (try? container.decodeIfPresent(Date.self, forKey: .createdAt)) ?? Date(timeIntervalSince1970: 0)
+    }
 }
 
 /// Measured normalized audio bounds (`0...1`) for one paragraph emitted by `PocketTtsSession`.
@@ -318,6 +378,11 @@ enum BookSourceKind: String, Codable, Equatable, Sendable {
     case article
     case document
     case text
+
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = BookSourceKind(rawValue: raw) ?? .document
+    }
 }
 
 /// One generated clip saved in the library.

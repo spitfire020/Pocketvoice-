@@ -249,6 +249,12 @@ struct GenerationQueueJob: Codable, Identifiable, Equatable, Sendable {
         case paused
         case completed
         case failed
+
+        init(from decoder: Decoder) throws {
+            let raw = try decoder.singleValueContainer().decode(String.self)
+            // Fall back to .paused so an unknown future status never executes automatically.
+            self = Status(rawValue: raw) ?? .paused
+        }
     }
 
     var id: UUID
@@ -265,6 +271,56 @@ struct GenerationQueueJob: Codable, Identifiable, Equatable, Sendable {
     var nextAttemptAt: Date? = nil
     var createdAt: Date = Date()
     var updatedAt: Date = Date()
+
+    init(
+        id: UUID,
+        clipID: UUID,
+        chapterIndex: Int?,
+        title: String,
+        voicePresetID: String?,
+        voiceID: UUID?,
+        voiceName: String,
+        languageRaw: String?,
+        status: Status,
+        attempts: Int = 0,
+        lastError: String? = nil,
+        nextAttemptAt: Date? = nil,
+        createdAt: Date = Date(),
+        updatedAt: Date = Date()
+    ) {
+        self.id = id
+        self.clipID = clipID
+        self.chapterIndex = chapterIndex
+        self.title = title
+        self.voicePresetID = voicePresetID
+        self.voiceID = voiceID
+        self.voiceName = voiceName
+        self.languageRaw = languageRaw
+        self.status = status
+        self.attempts = attempts
+        self.lastError = lastError
+        self.nextAttemptAt = nextAttemptAt
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        clipID = try container.decode(UUID.self, forKey: .clipID)
+        chapterIndex = try container.decodeIfPresent(Int.self, forKey: .chapterIndex)
+        title = try container.decode(String.self, forKey: .title)
+        voicePresetID = try container.decodeIfPresent(String.self, forKey: .voicePresetID)
+        voiceID = try container.decodeIfPresent(UUID.self, forKey: .voiceID)
+        voiceName = try container.decode(String.self, forKey: .voiceName)
+        languageRaw = try container.decodeIfPresent(String.self, forKey: .languageRaw)
+        status = try container.decode(Status.self, forKey: .status)
+        attempts = max(0, try container.decodeIfPresent(Int.self, forKey: .attempts) ?? 0)
+        lastError = try container.decodeIfPresent(String.self, forKey: .lastError)
+        nextAttemptAt = try container.decodeIfPresent(Date.self, forKey: .nextAttemptAt)
+        createdAt = (try? container.decodeIfPresent(Date.self, forKey: .createdAt)) ?? Date()
+        updatedAt = (try? container.decodeIfPresent(Date.self, forKey: .updatedAt)) ?? createdAt
+    }
 }
 
 /// Classification of synthesis failures that indict the model/runtime itself
@@ -356,6 +412,10 @@ enum GenerationQueuePolicy {
 @Observable
 @MainActor
 final class OfflineGenerationQueue {
+    private struct QueueState: Codable {
+        var isPaused: Bool
+    }
+
     private(set) var jobs: [GenerationQueueJob] = []
     private(set) var isPaused = false
     var lastRecoveryNotice: String?
@@ -364,6 +424,9 @@ final class OfflineGenerationQueue {
     @ObservationIgnored private var loadFailed = false
     private var backupURL: URL {
         URL(fileURLWithPath: queueURL.path + ".bak")
+    }
+    private var stateURL: URL {
+        URL(fileURLWithPath: queueURL.path + ".state.json")
     }
 
     init(queueURL: URL = AppDirectories.library.appendingPathComponent("generation-queue.json")) {
@@ -507,8 +570,10 @@ final class OfflineGenerationQueue {
 
     func markPaused(_ id: UUID, reason: String? = nil, preserveAttempt: Bool = false) {
         guard let idx = jobs.firstIndex(where: { $0.id == id }) else { return }
+        let wasRunning = jobs[idx].status == .running
+        guard wasRunning || jobs[idx].status == .pending else { return }
         jobs[idx].status = .paused
-        if preserveAttempt && jobs[idx].attempts > 0 {
+        if wasRunning && preserveAttempt && jobs[idx].attempts > 0 {
             jobs[idx].attempts -= 1
         }
         jobs[idx].lastError = reason
@@ -538,16 +603,18 @@ final class OfflineGenerationQueue {
         preserveAttempt: Bool = false,
         backoffSeconds: TimeInterval = 0
     ) {
-        guard let idx = jobs.firstIndex(where: { $0.id == id }),
-              jobs[idx].status == .running || jobs[idx].status == .pending else { return }
-        if preserveAttempt && jobs[idx].attempts > 0 {
+        guard let idx = jobs.firstIndex(where: { $0.id == id }) else { return }
+        let wasRunning = jobs[idx].status == .running
+        guard wasRunning || jobs[idx].status == .pending else { return }
+        if wasRunning && preserveAttempt && jobs[idx].attempts > 0 {
             jobs[idx].attempts -= 1
         }
         let now = Date()
+        let safeBackoff = backoffSeconds.isFinite ? max(0, backoffSeconds) : 0
         let willRetry = retryable && jobs[idx].attempts < GenerationQueuePolicy.maxAttempts
         if willRetry {
             jobs[idx].status = .pending
-            jobs[idx].nextAttemptAt = backoffSeconds > 0 ? now.addingTimeInterval(backoffSeconds) : nil
+            jobs[idx].nextAttemptAt = safeBackoff > 0 ? now.addingTimeInterval(safeBackoff) : nil
         } else {
             jobs[idx].status = .failed
             jobs[idx].nextAttemptAt = nil
@@ -563,6 +630,7 @@ final class OfflineGenerationQueue {
     }
 
     func pauseAll(reason: String? = nil) {
+        let stateChanged = !isPaused
         isPaused = true
         var changed = false
         let now = Date()
@@ -576,10 +644,15 @@ final class OfflineGenerationQueue {
             jobs[idx].updatedAt = now
             changed = true
         }
-        if changed { save() }
+        if changed {
+            save()
+        } else if stateChanged {
+            saveStateOnly()
+        }
     }
 
     func resumeAll() {
+        let stateChanged = isPaused
         isPaused = false
         var changed = false
         let now = Date()
@@ -590,7 +663,11 @@ final class OfflineGenerationQueue {
             jobs[idx].updatedAt = now
             changed = true
         }
-        if changed { save() }
+        if changed {
+            save()
+        } else if stateChanged {
+            saveStateOnly()
+        }
     }
 
     func clearFailed() {
@@ -713,7 +790,14 @@ final class OfflineGenerationQueue {
 
     private func load() {
         let fm = FileManager.default
+        let loadedState: QueueState? = {
+            guard let stateData = try? Data(contentsOf: stateURL) else { return nil }
+            return try? JSONDecoder().decode(QueueState.self, from: stateData)
+        }()
         guard fm.fileExists(atPath: queueURL.path) || fm.fileExists(atPath: backupURL.path) else {
+            if let loadedState {
+                isPaused = loadedState.isPaused
+            }
             return
         }
         let decoder = JSONDecoder()
@@ -734,20 +818,38 @@ final class OfflineGenerationQueue {
             return
         }
 
+        let effectivePaused = loadedState?.isPaused ?? (
+            !jobs.contains(where: { $0.status == .pending || $0.status == .running })
+                && jobs.contains(where: { $0.status == .paused })
+        )
         // Recover any job left in `.running` after an unexpected termination.
         var recovered = false
         let now = Date()
         for idx in jobs.indices where jobs[idx].status == .running {
-            jobs[idx].status = .pending
+            jobs[idx].status = effectivePaused ? .paused : .pending
             if jobs[idx].attempts > 0 {
                 jobs[idx].attempts -= 1
             }
             jobs[idx].updatedAt = now
             recovered = true
         }
-        isPaused = !jobs.contains(where: { $0.status == .pending || $0.status == .running })
-            && jobs.contains(where: { $0.status == .paused })
+        isPaused = effectivePaused
         if recovered { save() }
+    }
+
+    private func writeState(fm: FileManager) throws {
+        try fm.createDirectory(at: stateURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let data = try JSONEncoder().encode(QueueState(isPaused: isPaused))
+        try data.write(to: stateURL, options: .atomic)
+    }
+
+    private func saveStateOnly() {
+        guard !loadFailed else { return }
+        do {
+            try writeState(fm: FileManager.default)
+        } catch {
+            lastRecoveryNotice = "Could not save offline queue: \(error.localizedDescription)"
+        }
     }
 
     private func save() {
@@ -778,6 +880,7 @@ final class OfflineGenerationQueue {
                 }
             }
             try data.write(to: queueURL, options: .atomic)
+            try writeState(fm: fm)
         } catch {
             lastRecoveryNotice = "Could not save offline queue: \(error.localizedDescription)"
         }

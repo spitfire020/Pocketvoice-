@@ -9,6 +9,7 @@ struct AboutView: View {
     @AppStorage("voicePolishPreset") private var voicePolishRaw = VoicePolishPreset.natural.rawValue
     @State private var autoCopySharedText = false
     @State private var cacheCleared = false
+    @State private var showClearCacheConfirm = false
     @State private var voicesBytes: Int64 = 0
     @State private var tempBytes: Int64 = 0
     @State private var synthesisCacheBytes: Int64 = 0
@@ -680,7 +681,7 @@ struct AboutView: View {
                         .foregroundStyle(Theme.textPrimary)
                     Spacer()
                     Button {
-                        Task { await clearTemporaryFiles() }
+                        showClearCacheConfirm = true
                     } label: {
                         Text(cacheCleared ? "Cleared" : "Clear · \(PocketFormatters.bytes(cacheBytes))")
                             .font(.caption.weight(.bold).monospacedDigit())
@@ -689,6 +690,18 @@ struct AboutView: View {
                     .buttonStyle(.plain)
                     .disabled(cacheCleared && cacheBytes == 0)
                     .accessibilityLabel("Clear temporary files and cache")
+                    .confirmationDialog(
+                        "Clear temporary cache?",
+                        isPresented: $showClearCacheConfirm,
+                        titleVisibility: .visible
+                    ) {
+                        Button("Clear Cache", role: .destructive) {
+                            Task { await clearTemporaryFiles() }
+                        }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text("Removes cached speech previews and idle temp files. Saved Library clips and active generations are kept.")
+                    }
                 }
                 .padding(.top, 11)
             }

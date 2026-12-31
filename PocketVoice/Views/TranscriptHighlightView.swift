@@ -74,8 +74,9 @@ enum SentenceTiming {
         // Anchor each paragraph's sentences directly to measured PocketTtsSession bounds when available.
         if let timings = paragraphTimings, !timings.isEmpty {
             let blocks = normalized
-                .components(separatedBy: "\n\n")
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .components(separatedBy: "\n")
+                .split(whereSeparator: { $0.trimmingCharacters(in: .whitespaces).isEmpty })
+                .map { $0.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
             let timingByIndex = Dictionary(
                 timings.map { ($0.paragraphIndex, $0) },

@@ -1215,14 +1215,20 @@ struct CloneView: View {
         }
 
         do {
-            if let size = (try? picked.resourceValues(forKeys: [.fileSizeKey]).fileSize),
-               size > Self.maxImportBytes {
-                errorMessage = "That file is too large (maximum 500 MB). Choose a shorter audio or video clip."
-                return
-            }
-            try FileManager.default.copyItem(at: picked, to: copiedSource)
-            if let size = (try? copiedSource.resourceValues(forKeys: [.fileSizeKey]).fileSize),
-               size > Self.maxImportBytes {
+            let maxBytes = Self.maxImportBytes
+            let sourceTooLarge: Bool = try await Task.detached(priority: .userInitiated) {
+                if let size = (try? picked.resourceValues(forKeys: [.fileSizeKey]).fileSize),
+                   size > maxBytes {
+                    return true
+                }
+                try FileManager.default.copyItem(at: picked, to: copiedSource)
+                if let size = (try? copiedSource.resourceValues(forKeys: [.fileSizeKey]).fileSize),
+                   size > maxBytes {
+                    return true
+                }
+                return false
+            }.value
+            if sourceTooLarge {
                 errorMessage = "That file is too large (maximum 500 MB). Choose a shorter audio or video clip."
                 return
             }

@@ -479,7 +479,7 @@ private struct VoiceStudioSheet: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") {
-                        commitNameIfChanged()
+                        commitNameIfChanged(notifyParent: false)
                         dismiss()
                     }
                     .fontWeight(.semibold)
@@ -494,7 +494,7 @@ private struct VoiceStudioSheet: View {
                 }) ?? PresetVoices.defaultVoice
             }
             .onDisappear {
-                commitNameIfChanged()
+                commitNameIfChanged(notifyParent: false)
             }
             .sheet(isPresented: $showReplaceSample) {
                 CloneView(replacingVoice: voice) { updated in
@@ -747,11 +747,11 @@ private struct VoiceStudioSheet: View {
         }
     }
 
-    private func commitNameIfChanged() {
+    private func commitNameIfChanged(notifyParent: Bool = true) {
         let trimmed = nameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard voice.isCloned, !trimmed.isEmpty, trimmed != voice.name else { return }
         appState.voiceStore.rename(voice, to: trimmed)
-        if let updated = appState.voiceStore.clonedVoices.first(where: { $0.id == voice.id }) {
+        if notifyParent, let updated = appState.voiceStore.clonedVoices.first(where: { $0.id == voice.id }) {
             onVoiceUpdated(updated)
         }
     }
