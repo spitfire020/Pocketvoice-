@@ -1,87 +1,92 @@
+# PocketVoice CI — gated workflow (Area 6 audit fix, 2026-12-31).
+#
+# HOW TO APPLY (exact, one browser session — the GitHub connector cannot
+# push .github/workflows/**, 403 no `workflows` permission):
+#   1. On the Area 6 PR branch, open .github/workflows/build-ios.yml in
+#      the GitHub web editor, select all, paste this file verbatim.
+#   2. In the SAME commit, delete docs/ci/build-ios.yml and
+#      docs/screenshots-job.yml (one source of truth; scripts/ci/* stay).
+#   3. Confirm the PR run shows unit-tests + screenshots green and the
+#      14-PNG pocketvoice-screenshots artifact is viewed light+dark.
+#   4. Branch protection for main: require a PR, require status checks
+#      `unit-tests` and `screenshots` (exact names; do NOT require
+#      `build` — it is skipped on PRs by design), require branches up
+#      to date, no bypass, no force pushes.
+#   5. After merge, confirm the push-to-main run builds the IPA only
+#      after unit-tests + screenshots pass.
+#
+# Gates implemented here:
+#   - Triggers: pull_request to main + push to main + manual dispatch.
+#   - Required PR checks: unit-tests, screenshots. build (unsigned IPA)
+#     needs BOTH and runs only on push/dispatch — no IPA on red tests,
+#     no IPA for PRs.
+#   - unit-tests: config invariants (scripts/ci/check_config.py: FluidAudio
+#     pin in 4 places, bundle IDs, scheme parallel OFF + coverage ON,
+#     gitignore, Info.plist, xcstrings, test count, no default-root
+#     stores in tests), serial tests with per-test timeouts + coverage,
+#     xcresult test-count assertion (empty bundle cannot pass).
+#   - screenshots: seeded demo data (--pocketvoice-screenshot-seed),
+#     home/library/voices/clone/stats/about/reader in light AND dark
+#     (14 PNGs), capture-until-stable polling (no fixed sleeps), then
+#     scripts/ci/assert_screenshots.py: distinct within mode, light!=dark,
+#     light luminance > dark, Vision OCR contains the seeded/expected
+#     text for each screen and no onboarding CTA.
+#   - Actions pinned to full SHAs; packages resolved once from committed
+#     Package.resolved; cache key is exact (no broad restore-keys);
+#     simulator picked by scripts/ci/pick_simulator.py (numeric runtime,
+#     Pro for tests / Pro Max for screenshots).
+#   - IPA stamped CURRENT_PROJECT_VERSION=<run number> and named
+#     PocketVoice-unsigned-<short-sha>-b<run>.ipa; embedded share+widget
+#     extensions asserted present. Unsigned IPA has NO entitlements —
+#     sideload re-signing must recreate App Group + extension App IDs
+#     (docs/QUALITY_SYSTEM.md section 3, NO-MAC-GUIDE.md).
 name: Build iOS app (unsigned IPA)
 
 on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  build:
-    if: github.event_name != 'pull_request'
-    needs: unit-tests
+  unit-tests:
+    name: unit-tests
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Show Xcode version
         run: xcodebuild -version
-      - name: Cache Swift packages
-        uses: actions/cache@v4
-        with:
-          path: build/SourcePackages
-          key: spm-${{ runner.os }}-${{ hashFiles('PocketVoice.xcodeproj/project.pbxproj') }}
-          restore-keys: |
-            spm-${{ runner.os }}-
-      - name: Build (unsigned, for real iPhones)
-        run: |
-          xcodebuild \
-            -project PocketVoice.xcodeproj \
-            -scheme PocketVoice \
-            -configuration Release \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath build \
-            -clonedSourcePackagesDirPath build/SourcePackages \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            build
-      - name: Package unsigned IPA
-        run: |
-          APP_PATH=$(find build/Build/Products -name "PocketVoice.app" -maxdepth 3 | head -1)
-          echo "App: $APP_PATH"
-          test -n "$APP_PATH"
-          mkdir -p Payload
-          cp -R "$APP_PATH" Payload/
-          zip -r PocketVoice-unsigned.ipa Payload
-          ls -lh PocketVoice-unsigned.ipa
-      - name: Upload IPA artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: PocketVoice-unsigned-ipa
-          path: PocketVoice-unsigned.ipa
-          retention-days: 30
-  unit-tests:
-    runs-on: macos-26
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - name: Cache Swift packages
-        uses: actions/cache@v4
+      - name: Config invariants (Area 6 prevention gate)
+        run: python3 scripts/ci/check_config.py
+      - name: Cache Swift packages (exact key only)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: build-tests/SourcePackages
-          key: spm-${{ runner.os }}-${{ hashFiles('PocketVoice.xcodeproj/project.pbxproj') }}
-          restore-keys: |
-            spm-${{ runner.os }}-
-      - name: Show Xcode version
-        run: xcodebuild -version
-      - name: Run PocketVoiceTests on Simulator
+          key: spm-${{ runner.os }}-${{ hashFiles('PocketVoice.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'PocketVoice.xcodeproj/project.pbxproj') }}
+      - name: Resolve Swift packages (committed Package.resolved)
         run: |
-          SIM_ID=$(xcrun simctl list devices available 'iPhone' -j | python3 -c "
-          import json, sys
-          data = json.load(sys.stdin)
-          candidates = []
-          for rt, devs in data.get('devices', {}).items():
-              if 'iOS' not in rt: continue
-              for d in devs:
-                  if d.get('isAvailable') and 'iPhone' in d.get('name', ''):
-                      candidates.append((rt, d['name'], d['udid']))
-          candidates.sort(key=lambda x: (x[0], 'Pro' not in x[1], x[1]), reverse=True)
-          print(candidates[0][2] if candidates else '')
-          ")
+          xcodebuild -resolvePackageDependencies \
+            -project PocketVoice.xcodeproj \
+            -scheme PocketVoice \
+            -derivedDataPath build-tests \
+            -clonedSourcePackagesDirPath build-tests/SourcePackages
+      - name: Run PocketVoiceTests on Simulator (serial, coverage)
+        run: |
+          set -euo pipefail
+          SIM_ID=$(xcrun simctl list devices available 'iPhone' -j | python3 scripts/ci/pick_simulator.py pro)
           echo "Selected Simulator UDID: $SIM_ID"
           test -n "$SIM_ID"
+          xcrun simctl boot "$SIM_ID" || true
+          xcrun simctl bootstatus "$SIM_ID" -b
           xcodebuild \
             -project PocketVoice.xcodeproj \
             -scheme PocketVoice \
@@ -89,54 +94,60 @@ jobs:
             -destination "platform=iOS Simulator,id=$SIM_ID" \
             -derivedDataPath build-tests \
             -clonedSourcePackagesDirPath build-tests/SourcePackages \
+            -disableAutomaticPackageResolution \
+            -resultBundlePath build-tests/TestResults.xcresult \
+            -parallel-testing-enabled NO \
+            -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 60 \
+            -maximum-test-execution-time-allowance 120 \
+            -enableCodeCoverage YES \
             ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
             test
+      - name: Assert tests actually ran (count + no failures)
+        run: python3 scripts/ci/assert_test_results.py build-tests/TestResults.xcresult
+      - name: Upload test results (coverage included)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: unit-test-results
+          path: build-tests/TestResults.xcresult
+          retention-days: 14
+          if-no-files-found: ignore
 
-
-  # App Store screenshots — boots a simulator, installs the app, captures
-  # each tab via the pocketvoice://screenshot/<tab> deep link, uploads PNGs.
   screenshots:
-    if: github.event_name == 'workflow_dispatch'
-    name: App Store screenshots
+    name: screenshots
     runs-on: macos-26
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Show Xcode version
         run: xcodebuild -version
-
-      - name: Cache Swift packages
-        uses: actions/cache@v4
+      - name: Config invariants (Area 6 prevention gate)
+        run: python3 scripts/ci/check_config.py
+      - name: Cache Swift packages (exact key only)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: build-screenshots/SourcePackages
-          key: spm-${{ runner.os }}-${{ hashFiles('PocketVoice.xcodeproj/project.pbxproj') }}
-          restore-keys: |
-            spm-${{ runner.os }}-
-
-      - name: Pick an iPhone simulator
+          key: spm-shots-${{ runner.os }}-${{ hashFiles('PocketVoice.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'PocketVoice.xcodeproj/project.pbxproj') }}
+      - name: Pick an iPhone simulator (Pro Max preferred)
         id: sim
         run: |
-          SIM_ID=$(xcrun simctl list devices available 'iPhone' -j | python3 -c "
-          import json, sys
-          data = json.load(sys.stdin)
-          candidates = []
-          for rt, devs in data.get('devices', {}).items():
-              if 'iOS' not in rt: continue
-              for d in devs:
-                  if d.get('isAvailable') and 'iPhone' in d.get('name', ''):
-                      candidates.append((rt, d['name'], d['udid']))
-          candidates.sort(key=lambda x: (x[0], 'Pro Max' not in x[1], 'Pro' not in x[1], x[1]), reverse=True)
-          print(candidates[0][2] if candidates else '')
-          ")
+          SIM_ID=$(xcrun simctl list devices available 'iPhone' -j | python3 scripts/ci/pick_simulator.py pro-max)
           echo "Selected Simulator UDID: $SIM_ID"
           test -n "$SIM_ID"
           echo "id=$SIM_ID" >> "$GITHUB_OUTPUT"
-
       - name: Boot simulator
         run: |
           xcrun simctl boot "${{ steps.sim.outputs.id }}" || true
           xcrun simctl bootstatus "${{ steps.sim.outputs.id }}" -b
-
+          xcrun simctl status_bar "${{ steps.sim.outputs.id }}" override --time "9:41" --batteryState charged --batteryLevel 100
+      - name: Resolve Swift packages (committed Package.resolved)
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project PocketVoice.xcodeproj \
+            -scheme PocketVoice \
+            -derivedDataPath build-screenshots \
+            -clonedSourcePackagesDirPath build-screenshots/SourcePackages
       - name: Build for simulator
         run: |
           xcodebuild \
@@ -146,42 +157,136 @@ jobs:
             -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.id }}" \
             -derivedDataPath build-screenshots \
             -clonedSourcePackagesDirPath build-screenshots/SourcePackages \
+            -disableAutomaticPackageResolution \
             ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
             build
-
       - name: Install app
         run: |
           APP_PATH=$(find build-screenshots/Build/Products -name "PocketVoice.app" -maxdepth 3 | head -1)
           echo "App: $APP_PATH"
           test -n "$APP_PATH"
           xcrun simctl install "${{ steps.sim.outputs.id }}" "$APP_PATH"
-
       - name: Package simulator app
         run: |
           APP_PATH=$(find build-screenshots/Build/Products -name "PocketVoice.app" -maxdepth 3 | head -1)
-          echo "App: $APP_PATH"
           test -n "$APP_PATH"
           ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" PocketVoice-simulator.zip
           ls -lh PocketVoice-simulator.zip
       - name: Upload simulator app artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: PocketVoice-simulator-app
           path: PocketVoice-simulator.zip
           retention-days: 7
-      - name: Capture screenshots
+          if-no-files-found: error
+      - name: Capture seeded screenshots (light + dark, until stable)
         run: |
+          set -euo pipefail
+          SIM_ID="${{ steps.sim.outputs.id }}"
           mkdir -p screenshots
-          for tab in today capture voice insights settings; do
-            xcrun simctl openurl "${{ steps.sim.outputs.id }}" "pocketvoice://screenshot/$tab"
-            sleep 4
-            xcrun simctl io "${{ steps.sim.outputs.id }}" screenshot "screenshots/$tab.png"
+          capture_stable() {
+            # $1 = output path. Poll until two consecutive captures are
+            # byte-identical (animation settled) or 20 tries elapse;
+            # fixed sleeps photographed transitions (Area 6 P2-1).
+            local out="$1" prev="" hash=""
+            for _ in $(seq 1 20); do
+              xcrun simctl io "$SIM_ID" screenshot "$out.tmp.png"
+              hash=$(shasum -a 256 "$out.tmp.png" | cut -d' ' -f1)
+              if [ "$hash" = "$prev" ]; then break; fi
+              prev="$hash"
+              sleep 1
+            done
+            mv "$out.tmp.png" "$out"
+          }
+          for MODE in light dark; do
+            xcrun simctl ui "$SIM_ID" appearance "$MODE" || true
+            xcrun simctl spawn "$SIM_ID" defaults write com.vignesh.pocketvoice hasSeenOnboarding -bool true
+            xcrun simctl spawn "$SIM_ID" defaults write com.vignesh.pocketvoice appearanceMode -string "$MODE"
+            # Seed flag: onboarding bypass + seeded library/collection/stats.
+            SIMCTL_CHILD_POCKETVOICE_SCREENSHOT_SEED=1 \
+              xcrun simctl launch "$SIM_ID" com.vignesh.pocketvoice --pocketvoice-screenshot-seed
+            for TAB in home library voices clone stats about reader; do
+              xcrun simctl openurl "$SIM_ID" "pocketvoice://screenshot/$TAB"
+              sleep 1
+              capture_stable "screenshots/$MODE-$TAB.png"
+            done
+            xcrun simctl terminate "$SIM_ID" com.vignesh.pocketvoice || true
           done
           ls -lh screenshots
-
-      - name: Upload screenshots
-        uses: actions/upload-artifact@v4
+      - name: OCR screenshots (Vision)
+        run: swift scripts/ci/ocr_screenshots.swift screenshots/*.png > screenshots/ocr.json
+      - name: Assert screenshots are real, distinct, themed, seeded screens
+        run: python3 scripts/ci/assert_screenshots.py screenshots
+      - name: Upload screenshots + OCR
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: app-store-screenshots
+          name: pocketvoice-screenshots
           path: screenshots
           retention-days: 30
+          if-no-files-found: error
+
+  build:
+    name: build
+    # Unsigned IPA: never for PRs, only after tests + screenshots pass.
+    # Do NOT make this a required PR check (skipped on PRs by design).
+    if: github.event_name != 'pull_request'
+    needs: [unit-tests, screenshots]
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Show Xcode version
+        run: xcodebuild -version
+      - name: Config invariants (Area 6 prevention gate)
+        run: python3 scripts/ci/check_config.py
+      - name: Cache Swift packages (exact key only)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: build/SourcePackages
+          key: spm-${{ runner.os }}-${{ hashFiles('PocketVoice.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'PocketVoice.xcodeproj/project.pbxproj') }}
+      - name: Resolve Swift packages (committed Package.resolved)
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project PocketVoice.xcodeproj \
+            -scheme PocketVoice \
+            -derivedDataPath build \
+            -clonedSourcePackagesDirPath build/SourcePackages
+      - name: Build (unsigned, for real iPhones)
+        run: |
+          xcodebuild \
+            -project PocketVoice.xcodeproj \
+            -scheme PocketVoice \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            -clonedSourcePackagesDirPath build/SourcePackages \
+            -disableAutomaticPackageResolution \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CURRENT_PROJECT_VERSION=${{ github.run_number }} \
+            build
+      - name: Package unsigned IPA (stamped name, extensions asserted)
+        run: |
+          set -euo pipefail
+          APP_PATH=$(find build/Build/Products -name "PocketVoice.app" -maxdepth 3 | head -1)
+          echo "App: $APP_PATH"
+          test -n "$APP_PATH"
+          test -d "$APP_PATH/PlugIns/PocketVoiceShare.appex"
+          test -d "$APP_PATH/PlugIns/PocketVoiceWidgets.appex"
+          IPA="PocketVoice-unsigned-${GITHUB_SHA::7}-b${{ github.run_number }}.ipa"
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -r "$IPA" Payload
+          rm -rf Payload
+          ls -lh "$IPA"
+          shasum -a 256 "$IPA"
+          echo "IPA_NAME=$IPA" >> "$GITHUB_ENV"
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: PocketVoice-unsigned-ipa-${{ github.run_number }}
+          path: ${{ env.IPA_NAME }}
+          retention-days: 30
+          if-no-files-found: error
