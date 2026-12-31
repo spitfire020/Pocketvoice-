@@ -638,8 +638,12 @@ final class AuditImprovementsTests: XCTestCase {
         XCTAssertLessThanOrEqual(conditioned.count, Int(rate * 10.0))
 
         let peak = conditioned.map { abs($0) }.max() ?? 0
-        XCTAssertLessThanOrEqual(peak, 0.99)
-        XCTAssertGreaterThan(peak, 0.12)
+        XCTAssertLessThanOrEqual(peak, 0.708 + 0.001)
+        // Gain is capped at 4x (PR #94): a 0.02-peak quiet sample must not be
+        // amplified to full scale, which also amplified room noise into garbled
+        // clones. Expect ~0.08, not the old 12x-levelled >0.12.
+        XCTAssertGreaterThan(peak, 0.06)
+        XCTAssertLessThan(peak, 0.10)
         // Edge fades should bring exact boundary samples close to 0.
         XCTAssertLessThan(abs(conditioned.first ?? 1), 0.01)
         XCTAssertLessThan(abs(conditioned.last ?? 1), 0.01)
