@@ -419,7 +419,9 @@ struct AboutView: View {
                 restored += try ICloudBookSync.restoreCovers(from: remote, to: libraryDir)
                 for item in files {
                     let src = remote.appendingPathComponent(item.remoteName)
-                    guard fm.fileExists(atPath: src.path), !fm.fileExists(atPath: item.local.path) else {
+                    guard fm.fileExists(atPath: src.path),
+                          !fm.fileExists(atPath: item.local.path)
+                            || ICloudBookSync.isEmptyJSONFile(at: item.local) else {
                         continue
                     }
                     try fm.createDirectory(at: item.local.deletingLastPathComponent(), withIntermediateDirectories: true)

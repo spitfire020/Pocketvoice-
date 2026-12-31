@@ -485,9 +485,16 @@ final class ImportCoordinator {
 
     // MARK: - URL & feed extraction
 
-    func extractURL(_ raw: String, shared: Bool = false) {
+    /// `onTerminal` fires exactly once when the extraction reaches a
+    /// terminal outcome (accepted, sheet presented, or error shown with
+    /// retry). Share-inbox callers keep their payload until then, so a
+    /// process death mid-extraction does not lose the shared URL.
+    func extractURL(_ raw: String, shared: Bool = false, onTerminal: (() -> Void)? = nil) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty else {
+            onTerminal?()
+            return
+        }
         if shared {
             didHandleImportOnLaunch = true
         }
@@ -503,6 +510,7 @@ final class ImportCoordinator {
                     self?.showYouTubeHelp = true
                 }
             }
+            onTerminal?()
             return
         case .spotify:
             cancelExtraction()
@@ -514,6 +522,7 @@ final class ImportCoordinator {
             errorMessage = "Spotify doesn't publish podcast RSS feeds or transcripts for other apps, "
                 + "so Pocket Reader can't read that link. Paste the podcast's RSS feed URL or its "
                 + "Apple Podcasts link (Add → RSS / Podcast), or paste the episode text."
+            onTerminal?()
             return
         case .feed, .applePodcasts:
             cancelExtraction()
@@ -525,6 +534,7 @@ final class ImportCoordinator {
                     self?.activeSheet = .feed(initialURL: trimmed)
                 }
             }
+            onTerminal?()
             return
         case .article, .invalid:
             break
@@ -555,6 +565,7 @@ final class ImportCoordinator {
                         self.progressMessage = nil
                     }
                 }
+                onTerminal?()
             }
             do {
                 let article = try await ArticleExtractor.extract(from: trimmed)
@@ -562,6 +573,7 @@ final class ImportCoordinator {
                 guard let self, self.activeExtractID == extractID else { return }
                 self.accept(article.importedText, shared: shared)
             } catch is CancellationError {
+                // Defer releases the share payload so the inbox guard cannot wedge.
                 return
             } catch {
                 guard let self, !Task.isCancelled, self.activeExtractID == extractID else { return }

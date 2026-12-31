@@ -396,6 +396,10 @@ final class OfflineGenerationQueue {
         voice: VoiceProfile,
         languageRaw: String? = nil
     ) -> Bool {
+        guard !loadFailed else {
+            lastRecoveryNotice = "Could not read saved offline queue; existing queue files were preserved."
+            return false
+        }
         let added = upsertJob(
             clipID: clipID,
             chapterIndex: chapterIndex,
@@ -418,6 +422,10 @@ final class OfflineGenerationQueue {
         voice: VoiceProfile,
         languageRaw: String? = nil
     ) -> Int {
+        guard !loadFailed else {
+            lastRecoveryNotice = "Could not read saved offline queue; existing queue files were preserved."
+            return 0
+        }
         var added = 0
         for chapter in chapters {
             let label = chapter.title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -475,7 +483,8 @@ final class OfflineGenerationQueue {
     }
 
     func markRunning(_ id: UUID) {
-        guard let idx = jobs.firstIndex(where: { $0.id == id }) else { return }
+        guard let idx = jobs.firstIndex(where: { $0.id == id }),
+              jobs[idx].status == .pending else { return }
         jobs[idx].status = .running
         jobs[idx].attempts += 1
         jobs[idx].lastError = nil
@@ -485,7 +494,10 @@ final class OfflineGenerationQueue {
     }
 
     func markCompleted(_ id: UUID) {
-        guard let idx = jobs.firstIndex(where: { $0.id == id }) else { return }
+        // Pending/paused -> completed clears jobs whose audio is already
+        // downloaded or whose clip was deleted; completed/failed must not flip.
+        guard let idx = jobs.firstIndex(where: { $0.id == id }),
+              jobs[idx].status == .running || jobs[idx].status == .pending || jobs[idx].status == .paused else { return }
         jobs[idx].status = .completed
         jobs[idx].lastError = nil
         jobs[idx].nextAttemptAt = nil
@@ -526,7 +538,8 @@ final class OfflineGenerationQueue {
         preserveAttempt: Bool = false,
         backoffSeconds: TimeInterval = 0
     ) {
-        guard let idx = jobs.firstIndex(where: { $0.id == id }) else { return }
+        guard let idx = jobs.firstIndex(where: { $0.id == id }),
+              jobs[idx].status == .running || jobs[idx].status == .pending else { return }
         if preserveAttempt && jobs[idx].attempts > 0 {
             jobs[idx].attempts -= 1
         }
@@ -738,7 +751,12 @@ final class OfflineGenerationQueue {
     }
 
     private func save() {
-        guard !loadFailed else { return }
+        if loadFailed {
+            // Preserve the corrupt files for recovery. Enqueue paths
+            // check `loadFailed` up front and report failure instead of
+            // claiming success for jobs that would vanish on relaunch.
+            return
+        }
         let fm = FileManager.default
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
@@ -746,7 +764,10 @@ final class OfflineGenerationQueue {
         do {
             try fm.createDirectory(at: queueURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             let data = try encoder.encode(jobs)
-            if fm.fileExists(atPath: queueURL.path) {
+            if fm.fileExists(atPath: queueURL.path),
+               let existing = try? Data(contentsOf: queueURL),
+               (try? JSONSerialization.jsonObject(with: existing)) != nil {
+                // Never copy a corrupt primary over a good .bak.
                 let stagedBackup = URL(fileURLWithPath: backupURL.path + ".tmp")
                 try? fm.removeItem(at: stagedBackup)
                 try fm.copyItem(at: queueURL, to: stagedBackup)

@@ -25,7 +25,10 @@ enum CoverArt {
     }
 
     static func coverURL(filename: String, under libraryRoot: URL = AppDirectories.library) -> URL {
-        coversDirectory(under: libraryRoot).appendingPathComponent(filename)
+        // Persisted cover filenames are untrusted: a traversing name must
+        // never resolve outside covers/ (deleteCover would remove it).
+        LibraryStore.containedFileURL(filename: filename, under: coversDirectory(under: libraryRoot))
+            ?? coversDirectory(under: libraryRoot).appendingPathComponent("missing-cover")
     }
 
     static func coverURL(for clip: LibraryClip, under libraryRoot: URL = AppDirectories.library) -> URL? {

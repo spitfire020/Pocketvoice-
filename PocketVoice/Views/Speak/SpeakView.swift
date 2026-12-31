@@ -1218,13 +1218,17 @@ struct SpeakView: View {
                     } else {
                         try FileManager.default.moveItem(at: sourceFile, to: url)
                     }
-                    if isCloned,
-                       let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize),
-                       size <= 25_000_000,
-                       let raw = try? Data(contentsOf: url) {
-                        let disclosed = CloneSafety.addingDisclosure(to: raw, voiceName: voiceName)
-                        if disclosed != raw {
-                            try disclosed.write(to: url, options: .atomic)
+                    if isCloned {
+                        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                        if size <= 25_000_000, let raw = try? Data(contentsOf: url) {
+                            let disclosed = CloneSafety.addingDisclosure(to: raw, voiceName: voiceName)
+                            if disclosed != raw {
+                                try disclosed.write(to: url, options: .atomic)
+                            }
+                        } else {
+                            // Streaming disclosure: cloned WAVs over the
+                            // in-memory threshold must not ship undisclosed.
+                            CloneSafety.addingDisclosure(toFileAt: url, voiceName: voiceName)
                         }
                     }
                 }.value
