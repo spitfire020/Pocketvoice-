@@ -441,6 +441,14 @@ enum DocumentImporter {
             do {
                 chapterData = try reader.readEntry(named: chapterName, maxOutputBytes: remainingBudget)
             } catch {
+                // Charge failed inflate/read attempts so repeated failing entries cannot
+                // burn CPU and RAM bypassing the cumulative decompression budget.
+                if let entry = reader.entry(matching: chapterName) {
+                    let declared = min(Int64(remainingBudget), Int64(clamping: max(entry.uncompressedSize, entry.compressedSize)))
+                    totalDecompressed += max(Int(declared), min(remainingBudget, 1_048_576))
+                } else {
+                    totalDecompressed += min(remainingBudget, 1_048_576)
+                }
                 failedChapters.append((chapterName as NSString).lastPathComponent)
                 continue
             }
@@ -608,6 +616,12 @@ enum DocumentImporter {
             do {
                 chapterData = try reader.readEntry(named: chapterName, maxOutputBytes: remainingBudget)
             } catch {
+                if let entry = reader.entry(matching: chapterName) {
+                    let declared = min(Int64(remainingBudget), Int64(clamping: max(entry.uncompressedSize, entry.compressedSize)))
+                    totalDecompressed += max(Int(declared), min(remainingBudget, 1_048_576))
+                } else {
+                    totalDecompressed += min(remainingBudget, 1_048_576)
+                }
                 failedChapters.append((chapterName as NSString).lastPathComponent)
                 continue
             }
@@ -1313,6 +1327,10 @@ private enum EPUBZipParser {
         }
         if compressedCount == 0 {
             return Data()
+        }
+        let maxCompressedBytes = min(max(maxOutputBytes, 1_048_576) + 1_048_576, DocumentImporter.maxEPUBDecompressedBytes)
+        guard compressedCount <= maxCompressedBytes else {
+            throw DocumentImporter.ImportError.unreadable("EPUB entry too large")
         }
         let compressed = try source.read(at: dataStart, count: compressedCount)
         switch entry.method {

@@ -329,13 +329,21 @@ enum SubtitleParser {
         let previousWords = previous.split(separator: " ").map(String.init)
         let cueWords = cue.split(separator: " ").map(String.init)
         guard previousWords.count >= 2, cueWords.count >= 2 else { return nil }
-        let maxOverlap = min(previousWords.count, cueWords.count)
+        let maxOverlap = min(40, min(previousWords.count, cueWords.count))
+        let prevNorm = previousWords.suffix(maxOverlap).map(normalizedWord)
+        let cueNorm = cueWords.prefix(maxOverlap).map(normalizedWord)
         // Require at least two overlapping words so ordinary repeated
         // phrases ("thank you. Thank you for…") are not eaten.
         for overlap in stride(from: maxOverlap, through: 2, by: -1) {
-            let tail = previousWords.suffix(overlap).map { normalizedWord($0) }
-            let head = cueWords.prefix(overlap).map { normalizedWord($0) }
-            if tail == head {
+            let tailStart = prevNorm.count - overlap
+            var matches = true
+            for i in 0..<overlap {
+                if prevNorm[tailStart + i] != cueNorm[i] {
+                    matches = false
+                    break
+                }
+            }
+            if matches {
                 return cueWords.dropFirst(overlap).joined(separator: " ")
             }
         }
@@ -697,7 +705,7 @@ struct FeedImporter {
         }
         var warnings: [String] = []
         var episodes = delegate.episodes
-        if episodes.count > maxEpisodes {
+        if delegate.didTruncateEpisodes || episodes.count > maxEpisodes {
             episodes = Array(episodes.prefix(maxEpisodes))
             warnings.append("Only the latest \(maxEpisodes) episodes are shown.")
         }
@@ -707,7 +715,7 @@ struct FeedImporter {
             author: delegate.channelAuthor,
             description: delegate.channelDescription,
             siteURL: delegate.channelLink,
-            feedURL: feedURL,
+            feedURL: NetworkSecurity.strippingCredentials(from: feedURL),
             episodes: episodes,
             warnings: warnings
         )
@@ -861,13 +869,17 @@ struct FeedImporter {
     // MARK: Live fetching (HTTPS only, capped, timed out)
 
     static func liveFetch(_ url: URL) async throws -> Data {
-        guard let scheme = url.scheme?.lowercased(), scheme == "https" else {
+        let stripped = NetworkSecurity.strippingCredentials(from: url)
+        guard let scheme = stripped.scheme?.lowercased(), scheme == "https" else {
             throw FeedImportError.insecureURL
         }
-        guard let host = url.host?.lowercased(), !isBlockedHost(host) else {
+        guard let host = stripped.host?.lowercased(), !isBlockedHost(host) else {
             throw FeedImportError.invalidURL
         }
-        var request = URLRequest(url: url, timeoutInterval: 20)
+        if await NetworkSecurity.resolvesToBlockedAddressAsync(host) {
+            throw FeedImportError.invalidURL
+        }
+        var request = URLRequest(url: stripped, timeoutInterval: 20)
         request.setValue("PocketVoice/1.0 (iOS; podcast feed import)", forHTTPHeaderField: "User-Agent")
         request.setValue(
             "application/rss+xml, application/atom+xml, application/xml, text/xml, "
@@ -983,6 +995,7 @@ private final class FeedXMLDelegate: NSObject, XMLParserDelegate {
     var channelDescription: String?
     var channelLink: URL?
     var episodes: [FeedEpisode] = []
+    var didTruncateEpisodes = false
 
     private var elementStack: [String] = []
     private var textStack: [String] = []
@@ -998,13 +1011,14 @@ private final class FeedXMLDelegate: NSObject, XMLParserDelegate {
     private var xhtmlBuffer = ""
 
     init(baseURL: URL) {
-        self.baseURL = baseURL
+        self.baseURL = NetworkSecurity.strippingCredentials(from: baseURL)
     }
 
     private func resolveURL(_ raw: String?) -> URL? {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !trimmed.isEmpty else { return nil }
-        return URL(string: trimmed, relativeTo: baseURL)?.absoluteURL
+              !trimmed.isEmpty,
+              let resolved = URL(string: trimmed, relativeTo: baseURL)?.absoluteURL else { return nil }
+        return NetworkSecurity.strippingCredentials(from: resolved)
     }
 
     func parser(
@@ -1171,6 +1185,10 @@ private final class FeedXMLDelegate: NSObject, XMLParserDelegate {
     }
 
     private func finishEpisode() {
+        if episodes.count >= FeedImporter.maxEpisodes {
+            didTruncateEpisodes = true
+            return
+        }
         let title = current["title"].map(FeedTextCleaner.decodeEntities) ?? "Untitled episode"
         let notesHTML = current["content:encoded"] ?? current["content"]
             ?? current["description"] ?? current["summary"]

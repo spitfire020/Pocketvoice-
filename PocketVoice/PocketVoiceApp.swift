@@ -531,7 +531,11 @@ final class AppState {
     }
 
     func skipActivePlayback(by seconds: Double) {
-        if hasLiveReaderSession {
+        if hasLiveReaderSession && liveReader.isPlaying {
+            liveReader.skip(bySeconds: seconds)
+        } else if player.playingKey != nil && player.isPlaying {
+            player.skip(by: seconds)
+        } else if hasLiveReaderSession {
             liveReader.skip(bySeconds: seconds)
         } else if player.playingKey != nil {
             player.skip(by: seconds)
@@ -1483,13 +1487,18 @@ final class AppState {
             selectedTab = .library
             consumeClipboardShare()
         } else if host == "extract",
-                  let raw = components.queryItems?.first(where: { $0.name == "url" })?.value,
-                  !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                  let raw = components.queryItems?.first(where: { $0.name == "url" })?.value {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
             if !liveReader.isPlaying { presentLiveReader = false }
             if hasPendingClipboardSharePayload() {
                 consumeClipboardShare()
-            } else {
-                importCoordinator.extractURL(raw, shared: true)
+            } else if let target = URL(string: trimmed),
+                      let targetScheme = target.scheme?.lowercased(),
+                      targetScheme == "http" || targetScheme == "https",
+                      target.host?.isEmpty == false {
+                let sanitized = NetworkSecurity.strippingCredentials(from: target).absoluteString
+                importCoordinator.extractURL(sanitized, shared: true)
             }
         } else if host == "speak" {
             if !liveReader.isPlaying { presentLiveReader = false }
