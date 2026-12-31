@@ -11,10 +11,13 @@ final class SentenceTimingTests: XCTestCase {
     func testAbbreviationsStayInsideSentence() {
         let text = "Dr. Patel met Mr. Rao e.g. at 9 a.m. They reviewed the i.e. final plan! Ready?"
         let spans = SentenceTiming.spans(for: text)
-        XCTAssertEqual(spans.count, 3)
-        XCTAssertEqual(spans[0].text, "Dr. Patel met Mr. Rao e.g. at 9 a.m.")
-        XCTAssertEqual(spans[1].text, "They reviewed the i.e. final plan!")
-        XCTAssertEqual(spans[2].text, "Ready?")
+        // Exact texts, subscript-safe (Area 6 P3: a count regression must
+        // fail cleanly, not crash the whole test bundle).
+        XCTAssertEqual(spans.map(\.text), [
+            "Dr. Patel met Mr. Rao e.g. at 9 a.m.",
+            "They reviewed the i.e. final plan!",
+            "Ready?",
+        ])
         XCTAssertEqual(spans.first?.start ?? -1, 0, accuracy: 0.0001)
         XCTAssertEqual(spans.last?.end ?? -1, 1, accuracy: 0.0001)
     }

@@ -17,9 +17,16 @@ Cost: **₹0**. Limit: with a free Apple ID the installed app expires every
    "Add file → Upload files", including the `.github` folder), or push
    with git from any computer.
 3. Go to the repo's **Actions** tab → **Build iOS app (unsigned IPA)** →
-   **Run workflow**. Wait ~10–15 minutes.
-4. Open the finished run, download the **PocketVoice-unsigned-ipa**
-   artifact, unzip it — inside is `PocketVoice-unsigned.ipa`.
+   **Run workflow**. Wait ~10–15 minutes. (Pushes to `main` also build
+   automatically, but only after the `unit-tests` and `screenshots`
+   jobs pass; pull requests run those two checks and build no IPA.
+   If Actions shows no PR checks at all, the gated workflow in
+   `docs/ci/build-ios.yml` has not been applied to
+   `.github/workflows/build-ios.yml` yet — see its header.)
+4. Open the finished run, download the **PocketVoice-unsigned-ipa-<n>**
+   artifact, unzip it — inside is
+   `PocketVoice-unsigned-<short-sha>-b<n>.ipa` (commit + build number
+   in the name; never install an unlabelled IPA).
 5. Install it on your iPhone with one of:
    - **AltStore / SideStore** — installs and can refresh over Wi-Fi;
      needs a Windows PC (AltServer) for first setup, then refreshes
@@ -32,15 +39,24 @@ Cost: **₹0**. Limit: with a free Apple ID the installed app expires every
 6. First launch downloads the Pocket TTS English model (~550 MB compact
    `int8` or ~767 MB full `fp16`) — use Wi-Fi. After that the app works
    fully offline.
-7. **Share Extension & sideloading caveats** — the unsigned `.ipa` embeds
-   `PocketVoiceShare.appex` (**Read with PocketVoice** in Safari's share
-   sheet) using App Group `group.com.vignesh.pocketvoice`. AltStore and
-   SideStore handle embedded extensions and rewrite App Groups; Sideloadly
-   or free Apple IDs may consume an extra App ID (toward the 10/week limit)
-   or require removing extensions. If the App Group isn't available after
-   sideloading, the extension automatically copies the link or text to the
-   clipboard, and you can still launch PocketVoice from Shortcuts using
+7. **Extensions, App IDs & sideloading caveats** — the unsigned `.ipa`
+   embeds BOTH `PocketVoiceShare.appex` (**Read with PocketVoice** in
+   Safari's share sheet) and `PocketVoiceWidgets.appex` (widget + Live
+   Activity), all using App Group `group.com.vignesh.pocketvoice`.
+   Unsigned means the IPA carries **no entitlements at all**: the
+   sideload re-sign must recreate the App Group and register **3 App
+   IDs** (app + share extension + widgets) against the free Apple ID
+   limits (3 sideloaded apps, 10 App IDs/week, 7-day expiry). AltStore
+   and SideStore handle embedded extensions and rewrite App Groups;
+   Sideloadly or a free Apple ID may exhaust App IDs or require
+   removing extensions — if widgets/Live Activity silently never
+   appear, failed provisioning is the usual cause. If the App Group
+   isn't available after sideloading, the share extension automatically
+   copies the link or text to the clipboard, and you can still launch
+   PocketVoice from Shortcuts using
    `pocketvoice://extract?url=<https-url>` or `pocketvoice://speak?text=<text>`.
+   There is no iCloud, CarPlay or push entitlement in the app today;
+   do not expect iCloud sync or CarPlay from a sideload.
 
 If the build fails, open the failed step's log, copy the error, and check
 `PocketVoice/Services/TTSEngine.swift` — fixes are usually one-liners, and

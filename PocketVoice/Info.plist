@@ -24,6 +24,8 @@
 	<string>Pocket Reader records a short sample of your voice so it can clone it on this device. Recordings never leave your phone.</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
+	<key>NSSupportsLiveActivitiesFrequentUpdates</key>
+	<true/>
 	<key>UIAppFonts</key>
 	<array>
 		<string>OpenDyslexic-Regular.otf</string>

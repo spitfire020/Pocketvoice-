@@ -600,7 +600,11 @@ final class ImporterTests: XCTestCase {
 
     @MainActor
     func testLibraryStoreAddOrFindTextDeduplicatesAndBackfillsTitle() {
-        let store = LibraryStore()
+        // Temp root, never the real app container (Area 6 P1-1).
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("library-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = LibraryStore(libraryRoot: root)
         let uniqueText = "Auto-add test entry \(UUID().uuidString)"
         let first = store.addOrFindText(text: uniqueText, voice: PresetVoices.defaultVoice, sourceURL: nil, sourceTitle: nil)
         XCTAssertNotNil(first)
@@ -626,7 +630,10 @@ final class ImporterTests: XCTestCase {
 
     @MainActor
     func testLibraryStoreUpdateTextPersistsChanges() {
-        let store = LibraryStore()
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("library-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = LibraryStore(libraryRoot: root)
         let initial = "Original text \(UUID().uuidString)"
         let updated = "Edited text \(UUID().uuidString)"
         guard let added = store.addOrFindText(text: initial, voice: PresetVoices.defaultVoice) else {
@@ -644,6 +651,15 @@ final class ImporterTests: XCTestCase {
 
     @MainActor
     func testImportCoordinatorPastedSubtitlesAndPlainTextSaveDirectlyToLibrary() {
+        // Save/restore: never leak onboarding state (Area 6 P1-1).
+        let previousOnboarding = UserDefaults.standard.object(forKey: "hasSeenOnboarding")
+        defer {
+            if let previousOnboarding {
+                UserDefaults.standard.set(previousOnboarding, forKey: "hasSeenOnboarding")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "hasSeenOnboarding")
+            }
+        }
         UserDefaults.standard.set(true, forKey: "hasSeenOnboarding")
         let appState = AppState()
         let marker = UUID().uuidString
@@ -666,6 +682,15 @@ final class ImporterTests: XCTestCase {
 
     @MainActor
     func testImportCoordinatorRoutesYouTubeAndSpotifyLinks() {
+        // Save/restore: never leak onboarding state (Area 6 P1-1).
+        let previousOnboarding = UserDefaults.standard.object(forKey: "hasSeenOnboarding")
+        defer {
+            if let previousOnboarding {
+                UserDefaults.standard.set(previousOnboarding, forKey: "hasSeenOnboarding")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "hasSeenOnboarding")
+            }
+        }
         UserDefaults.standard.set(true, forKey: "hasSeenOnboarding")
         let appState = AppState()
 
@@ -682,6 +707,15 @@ final class ImporterTests: XCTestCase {
 
     @MainActor
     func testDeepLinkTabCreateSelectsLibraryAndOpensComposer() {
+        // Save/restore: never leak onboarding state (Area 6 P1-1).
+        let previousOnboarding = UserDefaults.standard.object(forKey: "hasSeenOnboarding")
+        defer {
+            if let previousOnboarding {
+                UserDefaults.standard.set(previousOnboarding, forKey: "hasSeenOnboarding")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "hasSeenOnboarding")
+            }
+        }
         UserDefaults.standard.set(true, forKey: "hasSeenOnboarding")
         let appState = AppState()
         guard let url = URL(string: "pocketvoice://tab/create") else {

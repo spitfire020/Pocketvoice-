@@ -7,9 +7,12 @@
          </BuildActionEntry>
       </BuildActionEntries>
    </BuildAction>
-   <TestAction buildConfiguration="Debug" selectedDebuggerIdentifier="Xcode.DebuggerFoundation.Debugger.LLDB" selectedLauncherIdentifier="Xcode.DebuggerFoundation.Launcher.LLDB" shouldUseLaunchSchemeArgsEnv="YES">
+   <!-- Area 6 P1-1/P1-2: parallelizable=NO until AppState has an injected
+     temp-root/defaults seam (tests still touch the real container via
+     AppState()); code coverage on so CI publishes it (no threshold yet). -->
+   <TestAction buildConfiguration="Debug" codeCoverageEnabled="YES" onlyGenerateCoverageForSpecifiedTargets="NO" selectedDebuggerIdentifier="Xcode.DebuggerFoundation.Debugger.LLDB" selectedLauncherIdentifier="Xcode.DebuggerFoundation.Launcher.LLDB" shouldUseLaunchSchemeArgsEnv="YES">
       <Testables>
-         <TestableReference skipped="NO" parallelizable="YES">
+         <TestableReference skipped="NO" parallelizable="NO">
             <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="DD40000130A749A8FD887950" BuildableName="PocketVoiceTests.xctest" BlueprintName="PocketVoiceTests" ReferencedContainer="container:PocketVoice.xcodeproj"/>
          </TestableReference>
       </Testables>

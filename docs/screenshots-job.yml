@@ -1,14 +1,11 @@
-# SUPERSEDED (Robustness Phase 1, 2026-12-31).
+# SUPERSEDED (Area 6, 2026-12-31).
 #
-# The exact screenshot job now lives inside the complete workflow
-# replacement at docs/ci/build-ios.yml (seeded data via
-# --pocketvoice-screenshot-seed, home/library/voices/clone/stats/
-# about/reader in light + dark, PNG-difference assertions, PR/push
-# triggers, build needs unit-tests + screenshots).
-#
-# Do NOT append the old job from git history to build-ios.yml: main
-# already has a `screenshots:` job (stale tabs, no seed, no asserts),
-# and appending a second one duplicates the key and breaks the
-# workflow. Apply docs/ci/build-ios.yml as a whole-file replacement
-# via the GitHub web editor instead (workflow files cannot be pushed
-# through the GitHub connector — 403, no `workflows` permission).
+# The exact gated workflow — PR/push triggers, required unit-tests +
+# screenshots, seeded light/dark captures with distinctness + luminance
+# + Vision-OCR assertions, build needs both — is the whole file at
+# docs/ci/build-ios.yml. Apply it as a whole-file replacement of
+# .github/workflows/build-ios.yml via the GitHub web editor (the
+# connector cannot push workflow files, 403), deleting this file and
+# docs/ci/build-ios.yml in the same commit. Never append a second
+# `screenshots:` job: duplicate keys break the workflow.
+# Exact browser + branch-protection steps: docs/ci/build-ios.yml header.
