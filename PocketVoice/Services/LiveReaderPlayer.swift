@@ -2894,11 +2894,11 @@ final class LiveReaderPlayer {
     private func publishPosition(_ position: Double) {
         let sentenceLength = sentences.indices.contains(currentIndex)
             ? max(1, sentences[currentIndex].text.count) : 1
-        let duration = duration(of: currentIndex)
-        let bucket = duration > 0
-            ? Int((position / duration) * Double(sentenceLength))
+        let sentenceDuration = duration(of: currentIndex)
+        let bucket = sentenceDuration > 0
+            ? Int((position / sentenceDuration) * Double(sentenceLength))
             : 0
-        if bucket != lastPublishedPositionBucket || position >= duration {
+        if bucket != lastPublishedPositionBucket || position >= sentenceDuration {
             lastPublishedPositionBucket = bucket
             positionInSentence = position
         }

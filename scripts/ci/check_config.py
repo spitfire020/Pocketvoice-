@@ -156,6 +156,19 @@ check("resolved.settings.voiceKey" not in all_tests
       and "resolved.settings.secondVoiceKey" not in all_tests,
       "tests read voice.presetID off LiveReaderSettings, not voiceKey")
 
+# Self-shadowing locals (CI 2026-12-31, PocketVoiceApp:683): a local
+# named like the method it calls (`let voice = ... { voice(forKey:) }`)
+# shadows that method inside the closure and breaks compilation.
+# Rename the local (resolvedVoice / sentenceDuration / resolvedOPFPath /
+# confirmationKey); never reintroduce `let X = ... X(`.
+swift_sources = "\n".join(
+    p.read_text() for p in sorted(ROOT.glob("PocketVoice/**/*.swift")))
+self_shadow = re.findall(
+    r"\b(?:let|var)\s+(\w+)\s*=\s*[^\n]*?(?<![\w.])\1\s*\(",
+    swift_sources)
+check(not self_shadow,
+      f"no self-shadowing let/var calling same-named method {self_shadow}")
+
 if failures:
     print(f"\n{len(failures)} config check(s) FAILED")
     sys.exit(1)

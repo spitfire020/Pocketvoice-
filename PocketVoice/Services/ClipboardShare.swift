@@ -460,24 +460,24 @@ enum ExternalImportConfirmationGate {
     }
 
     static func markConfirmed(url: String?, text: String?, now: Date = Date()) {
-        guard let key = key(url: url, text: text) else { return }
+        guard let confirmationKey = key(url: url, text: text) else { return }
         lock.lock()
         defer { lock.unlock() }
         confirmed = confirmed.filter { $0.value > now }
-        if confirmed.count >= 10, confirmed[key] == nil {
+        if confirmed.count >= 10, confirmed[confirmationKey] == nil {
             if let oldest = confirmed.min(by: { $0.value < $1.value })?.key {
                 confirmed.removeValue(forKey: oldest)
             }
         }
-        confirmed[key] = now.addingTimeInterval(timeToLive)
+        confirmed[confirmationKey] = now.addingTimeInterval(timeToLive)
     }
 
     /// True exactly once per mark, and only before expiry.
     static func consume(url: String?, text: String?, now: Date = Date()) -> Bool {
-        guard let key = key(url: url, text: text) else { return false }
+        guard let confirmationKey = key(url: url, text: text) else { return false }
         lock.lock()
         defer { lock.unlock() }
-        guard let expiry = confirmed.removeValue(forKey: key) else {
+        guard let expiry = confirmed.removeValue(forKey: confirmationKey) else {
             return false
         }
         return expiry > now
