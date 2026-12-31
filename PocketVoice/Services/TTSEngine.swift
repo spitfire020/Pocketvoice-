@@ -561,7 +561,7 @@ final class TTSEngine {
     /// Application Support or Caches and contain a model-tree component.
     /// A stored path that merely *contains* "pocket-tts" (or uses `..`
     /// to escape) must never delete outside the model tree.
-    static func isSafeModelPackPath(_ path: String) -> Bool {
+    nonisolated static func isSafeModelPackPath(_ path: String) -> Bool {
         let url = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath()
         let components = url.pathComponents
         let modelComponents: Set<String> = ["pocket-tts", "FluidAudio", "Models"]
@@ -2294,7 +2294,7 @@ final class TTSEngine {
         }
     }
 
-    static func friendlyMessage(for error: Error) -> String {
+    nonisolated static func friendlyMessage(for error: Error) -> String {
         if let engineError = error as? EngineError { return engineError.localizedDescription }
         if let urlError = error as? URLError,
            [.notConnectedToInternet, .networkConnectionLost, .timedOut, .cannotFindHost, .cannotConnectToHost].contains(urlError.code) {
@@ -2317,7 +2317,7 @@ final class TTSEngine {
         return "Something went wrong generating speech. Please try again; if it keeps happening, enable Compatibility mode in Settings."
     }
 
-    static func isNonRetryableDownloadError(_ error: Error) -> Bool {
+    nonisolated static func isNonRetryableDownloadError(_ error: Error) -> Bool {
         var current: NSError? = error as NSError
         var depth = 0
         while let nsError = current, depth < 5 {
@@ -2348,7 +2348,7 @@ final class TTSEngine {
         return false
     }
 
-    static func freeStorageBytes() -> Int64? {
+    nonisolated static func freeStorageBytes() -> Int64? {
         let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         return (try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?

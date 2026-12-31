@@ -76,13 +76,13 @@ final class VoiceStore {
     /// Cloned/designed voices key by UUID even when they carry a
     /// presetID (seed), so they cannot collide with the preset itself
     /// in favourite/tuning/selected keys.
-    static func favouriteKey(for voice: VoiceProfile) -> String {
+    nonisolated static func favouriteKey(for voice: VoiceProfile) -> String {
         voice.isCloned ? voice.id.uuidString : (voice.presetID ?? voice.id.uuidString)
     }
 
     /// Pre-fix key, read as a fallback so existing favourites/tunings
     /// for cloned voices with a presetID are not orphaned.
-    static func legacyFavouriteKey(for voice: VoiceProfile) -> String {
+    nonisolated static func legacyFavouriteKey(for voice: VoiceProfile) -> String {
         voice.presetID ?? voice.id.uuidString
     }
 

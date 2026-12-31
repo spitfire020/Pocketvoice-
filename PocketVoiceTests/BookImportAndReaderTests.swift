@@ -1070,9 +1070,9 @@ final class BookImportAndReaderTests: XCTestCase {
         // same snapshot promoted to the global default.
         let resolved = try XCTUnwrap(decoded.settings.resolvedSettings(
             presetVoices: PresetVoices.all, clonedVoices: []))
-        XCTAssertEqual(resolved.settings.voiceKey,
+        XCTAssertEqual(resolved.settings.voice.presetID,
                        PresetVoices.all[2].presetID)
-        XCTAssertEqual(resolved.settings.secondVoiceKey,
+        XCTAssertEqual(resolved.settings.secondVoice.presetID,
                        PresetVoices.all[3].presetID)
         XCTAssertEqual(resolved.settings.controls.speed, 1.25, accuracy: 0.001)
         XCTAssertEqual(resolved.settings.controls.pitchSemitones, 2, accuracy: 0.001)
