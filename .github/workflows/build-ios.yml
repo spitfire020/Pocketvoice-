@@ -206,8 +206,9 @@ jobs:
             SIMCTL_CHILD_POCKETVOICE_SCREENSHOT_SEED=1 \
               xcrun simctl launch "$SIM_ID" com.vignesh.pocketvoice --pocketvoice-screenshot-seed
             for TAB in home library voices clone stats about reader; do
-              xcrun simctl openurl "$SIM_ID" "pocketvoice://screenshot/$TAB"
-              sleep 1
+              xcrun simctl terminate "$SIM_ID" com.vignesh.pocketvoice || true
+              SIMCTL_CHILD_POCKETVOICE_SCREENSHOT_SEED=1 SIMCTL_CHILD_POCKETVOICE_SCREENSHOT_ROUTE="$TAB" xcrun simctl launch "$SIM_ID" com.vignesh.pocketvoice --pocketvoice-screenshot-seed --pocketvoice-screenshot-route="$TAB"
+              sleep 2
               capture_stable "screenshots/$MODE-$TAB.png"
             done
             xcrun simctl terminate "$SIM_ID" com.vignesh.pocketvoice || true
