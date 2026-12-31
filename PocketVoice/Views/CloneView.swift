@@ -1,6 +1,191 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Pure, testable decision logic for the clone wizard (Task C audit).
+/// Kept out of the view so name/window/import bounds can be regression
+/// tested without a simulator UI.
+enum CloneWizardLogic {
+    static let maxVoiceNameCharacters = 60
+
+    /// Trims, strips control characters, collapses whitespace runs and
+    /// caps length. Returns "" for an effectively-empty name.
+    static func normalizedVoiceName(_ raw: String) -> String {
+        // Strip controls plus bidi/zero-width format scalars: a name
+        // must not spoof another voice via U+202E & friends.
+        let stripped = String(raw.unicodeScalars.filter { scalar in
+            !CharacterSet.controlCharacters.contains(scalar)
+                && !(0x200B...0x200F).contains(scalar.value)
+                && !(0x202A...0x202E).contains(scalar.value)
+                && !(0x2060...0x2064).contains(scalar.value)
+                && scalar.value != 0xFEFF
+        })
+        let collapsed = stripped
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        return String(collapsed.prefix(maxVoiceNameCharacters))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func effectiveWindowDuration(target: TimeInterval, total: TimeInterval?) -> TimeInterval {
+        guard target.isFinite, target > 0 else { return 0 }
+        guard let total, total.isFinite, total > 0 else { return target }
+        return min(target, total)
+    }
+
+    static func clampedTrimStart(_ start: TimeInterval, total: TimeInterval?, window: TimeInterval) -> TimeInterval {
+        guard start.isFinite, window.isFinite, window >= 0,
+              let total, total.isFinite, total > 0 else { return 0 }
+        return max(0, min(start, max(0, total - window)))
+    }
+
+    /// File identity beyond the path: the same temp path can be reused
+    /// for different audio, and a path-only quality identity would then
+    /// bless a window that was never analysed.
+    struct SampleFingerprint: Equatable {
+        var size: Int64
+        var modified: TimeInterval
+    }
+
+    static func sampleFingerprint(for url: URL) -> SampleFingerprint? {
+        guard let values = try? url.resourceValues(
+            forKeys: [.fileSizeKey, .contentModificationDateKey]),
+              let size = values.fileSize,
+              let modified = values.contentModificationDate else { return nil }
+        return SampleFingerprint(size: Int64(size), modified: modified.timeIntervalSince1970)
+    }
+
+    /// Identity of the exact window a quality report was computed for.
+    /// A report is only trustworthy while sample, start and length all
+    /// still match; scrubbing or resizing must invalidate it.
+    struct WindowIdentity: Equatable {
+        var samplePath: String
+        var start: TimeInterval
+        var length: TimeInterval
+        var fingerprint: SampleFingerprint? = nil
+
+        func matches(
+            sampleURL: URL?, start: TimeInterval, length: TimeInterval,
+            fingerprint currentFingerprint: SampleFingerprint? = nil
+        ) -> Bool {
+            guard let sampleURL, start.isFinite, length.isFinite else { return false }
+            guard samplePath == sampleURL.path
+                && abs(self.start - start) < 0.001
+                && abs(self.length - length) < 0.001 else { return false }
+            // A fingerprinted report is only current for the exact file
+            // analysed; a replaced file at the same path invalidates it.
+            guard let fingerprint else { return true }
+            return currentFingerprint == fingerprint
+        }
+    }
+
+    enum PendingUploadDecision: Equatable {
+        case openImporter
+        case confirmDiscard
+        case deferBusy
+    }
+
+    /// A pending/deep-link upload is confirmation-gated and last in
+    /// precedence: it must never discard a sample, interrupt recording
+    /// or cloning, or be silently dropped while busy — it defers.
+    static func pendingUploadDecision(
+        hasSample: Bool, isRecording: Bool, isBusy: Bool
+    ) -> PendingUploadDecision {
+        if isBusy || isRecording { return .deferBusy }
+        return hasSample ? .confirmDiscard : .openImporter
+    }
+
+    /// Thread-safe cancellation flag for detached copy work: cancelling
+    /// the importing task does not cancel a detached child, so the copy
+    /// loop polls this instead of running a 500 MB copy to completion
+    /// after the user has left.
+    final class CancellationFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+        var isCancelled: Bool {
+            lock.lock(); defer { lock.unlock() }; return cancelled
+        }
+        func cancel() {
+            lock.lock(); cancelled = true; lock.unlock()
+        }
+    }
+
+    private static let allowedImportExtensions: Set<String> = [
+        "wav", "mp3", "m4a", "aac", "caf", "aiff", "aif", "flac", "ogg",
+        "mp4", "mov", "m4v",
+    ]
+
+    /// Unknown extensions are rejected, never relabelled ".mov":
+    /// mislabelling hides the real failure and feeds arbitrary bytes
+    /// to the extractor under a trusted type.
+    static func sanitizedImportExtension(_ raw: String) -> String? {
+        let ext = raw.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        return allowedImportExtensions.contains(ext) ? ext : nil
+    }
+
+    enum CopyError: LocalizedError {
+        case tooLarge(limit: Int)
+        case destinationExists
+        case sameFile
+        case cancelled
+        var errorDescription: String? {
+            switch self {
+            case .tooLarge(let limit):
+                return "That file is too large (maximum \(limit / 1_000_000) MB). Choose a shorter audio or video clip."
+            case .destinationExists, .sameFile:
+                return "That import could not be staged safely. Try again."
+            case .cancelled:
+                return "Import cancelled."
+            }
+        }
+    }
+
+    enum SaveError: LocalizedError {
+        case persistenceFailed
+        var errorDescription: String? {
+            "The voice could not be saved on this device. Your sample is unchanged; try again."
+        }
+    }
+
+    /// Copies with a hard byte cap enforced *during* the copy, so an
+    /// oversized or size-lying source can never fill the disk first and
+    /// be rejected afterwards. Partial destinations are removed.
+    static func copyCapped(
+        from source: URL, to destination: URL, maxBytes: Int,
+        isCancelled: @Sendable () -> Bool = { false }
+    ) throws {
+        // Never truncate an existing destination (or the source itself)
+        // and then delete it on failure: staging targets are fresh.
+        guard source.standardizedFileURL != destination.standardizedFileURL else {
+            throw CopyError.sameFile
+        }
+        guard maxBytes >= 0,
+              !FileManager.default.fileExists(atPath: destination.path) else {
+            throw CopyError.destinationExists
+        }
+        let reader = try FileHandle(forReadingFrom: source)
+        defer { try? reader.close() }
+        FileManager.default.createFile(atPath: destination.path, contents: nil)
+        let writer = try FileHandle(forWritingTo: destination)
+        var total = 0
+        do {
+            while let chunk = try reader.read(upToCount: 1_048_576), !chunk.isEmpty {
+                if isCancelled() { throw CopyError.cancelled }
+                total += chunk.count
+                if total > maxBytes {
+                    throw CopyError.tooLarge(limit: maxBytes)
+                }
+                try writer.write(contentsOf: chunk)
+            }
+            try writer.close()
+        } catch {
+            try? writer.close()
+            try? FileManager.default.removeItem(at: destination)
+            throw error
+        }
+    }
+}
+
 struct CloneView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.colorScheme) private var colorScheme
@@ -32,7 +217,22 @@ struct CloneView: View {
     @State private var bestCandidate: CloneSafety.TrimCandidate?
     @State private var isFindingCleanest = false
     @State private var analysisTask: Task<Void, Never>?
+    @State private var previewTask: Task<Void, Never>?
+    @State private var createdPreviewTask: Task<Void, Never>?
+    @State private var importTask: Task<Void, Never>?
+    @State private var previewGeneration = 0
+    @State private var createdPreviewGeneration = 0
+    @State private var importGeneration = 0
+    @State private var pickGeneration = 0
+    @State private var analysisGeneration = 0
+    @State private var importCancelFlag = CloneWizardLogic.CancellationFlag()
+    @State private var pendingUploadAwaitingDiscard = false
+    @State private var currentSampleFingerprint: CloneWizardLogic.SampleFingerprint?
     @State private var previewTempURL: URL?
+    @State private var createdPreviewTempURL: URL?
+    @State private var qualityIdentity: CloneWizardLogic.WindowIdentity?
+    @State private var bestCandidateWindowLength: TimeInterval?
+    @State private var didInitialiseReplacementDefaults = false
 
     // Voice creation state
     @State private var voiceName = ""
@@ -72,8 +272,8 @@ struct CloneView: View {
     }
 
     private var effectiveWindowDuration: TimeInterval {
-        guard let total = sampleDuration, total > 0 else { return targetWindowDuration }
-        return min(targetWindowDuration, total)
+        CloneWizardLogic.effectiveWindowDuration(
+            target: targetWindowDuration, total: sampleDuration)
     }
 
     private var maxTrimStart: TimeInterval {
@@ -85,11 +285,20 @@ struct CloneView: View {
         effectiveWindowDuration >= 3 && (sampleDuration ?? 0) >= 3
     }
 
+    /// A quality report only counts for the exact window it analysed.
+    private var qualityIsCurrent: Bool {
+        quality != nil && (qualityIdentity?.matches(
+            sampleURL: sampleURL, start: trimStart, length: effectiveWindowDuration,
+            fingerprint: currentSampleFingerprint
+        ) ?? false)
+    }
+
     private var canSave: Bool {
         sampleURL != nil
             && durationIsUsable
-            && !voiceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !CloneWizardLogic.normalizedVoiceName(voiceName).isEmpty
             && hasConsent
+            && qualityIsCurrent
             && (quality?.isUsable ?? false)
             && !isAnalysing
             && !isExtractingImport
@@ -167,19 +376,35 @@ struct CloneView: View {
                 }
             }
             .onAppear {
-                if let replacingVoice, voiceName.isEmpty {
-                    voiceName = replacingVoice.name
+                if let replacingVoice, !didInitialiseReplacementDefaults {
+                    didInitialiseReplacementDefaults = true
+                    if voiceName.isEmpty {
+                        voiceName = replacingVoice.name
+                    }
+                    // Replacing a sample must not silently promote a
+                    // non-default voice to default narrator.
+                    makeDefaultVoice = appState.isSelected(replacingVoice)
                 }
                 recorder.onActiveURLChange = { url in
                     appState.activeRecordingURL = url
                 }
                 recorder.onAutoStop = { url, duration in
+                    guard !isCloning, !isExtractingImport else {
+                        try? FileManager.default.removeItem(at: url)
+                        return
+                    }
                     replaceSample(url: url, duration: duration, name: "Recorded sample", isImported: false)
                 }
                 consumePendingUploadIfNeeded()
             }
             .onChange(of: appState.pendingCloneUpload) { _, _ in
                 consumePendingUploadIfNeeded()
+            }
+            .onChange(of: isCloning) { _, busy in
+                if !busy { consumePendingUploadIfNeeded() }
+            }
+            .onChange(of: isExtractingImport) { _, busy in
+                if !busy { consumePendingUploadIfNeeded() }
             }
             .onChange(of: appState.selectedTab) { _, tab in
                 if tab != .clone && recorder.isRecording {
@@ -199,13 +424,7 @@ struct CloneView: View {
                 }
             }
             .onDisappear {
-                analysisTask?.cancel()
-                if recorder.isRecording {
-                    _ = recorder.stopRecording()
-                }
-                if let previewTempURL {
-                    try? FileManager.default.removeItem(at: previewTempURL)
-                }
+                handleDisappear()
             }
             .confirmationDialog(
                 "Discard this sample?",
@@ -213,16 +432,24 @@ struct CloneView: View {
                 titleVisibility: .visible
             ) {
                 Button("Discard and record again", role: .destructive) {
+                    // Choosing to record supersedes a pending upload.
+                    appState.pendingCloneUpload = false
+                    pendingUploadAwaitingDiscard = false
                     Task { await resetSample(startRecording: true) }
                 }
                 Button("Discard and upload file", role: .destructive) {
+                    appState.pendingCloneUpload = false
+                    pendingUploadAwaitingDiscard = false
                     Task {
                         await resetSample(startRecording: false)
                         sourceMode = .upload
                         isImporting = true
                     }
                 }
-                Button("Cancel", role: .cancel) {}
+                Button("Cancel", role: .cancel) {
+                    appState.pendingCloneUpload = false
+                    pendingUploadAwaitingDiscard = false
+                }
             } message: {
                 Text("Your current sample will be removed.")
             }
@@ -235,8 +462,11 @@ struct CloneView: View {
                 case .success(let urls):
                     guard let picked = urls.first else { return }
                     let accessed = picked.startAccessingSecurityScopedResource()
-                    Task { await handlePickedImport(picked, accessed: accessed) }
+                    importTask?.cancel()
+                    importTask = Task { await handlePickedImport(picked, accessed: accessed) }
                 case .failure(let error):
+                    // Cancelling the picker is not an import failure.
+                    if (error as NSError).code == NSUserCancelledError { return }
                     errorMessage = "Import failed: \(TTSEngine.friendlyMessage(for: error))"
                     TTSEngine.logError(errorMessage ?? error.localizedDescription)
                 }
@@ -265,10 +495,11 @@ struct CloneView: View {
                             Text("Cancel")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(Theme.textPrimary)
-                                .frame(minHeight: 36)
+                                .frame(minHeight: Theme.minTouchTarget)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .disabled(isCloning || isExtractingImport)
                         .accessibilityLabel("Cancel voice cloning")
                     }
                 } else {
@@ -276,6 +507,7 @@ struct CloneView: View {
                         if currentStep == 2 && lastCreatedVoice == nil {
                             wizardStep = 1
                         } else if lastCreatedVoice != nil {
+                            stopCreatedPreview()
                             if let onCompleted, let lastCreatedVoice {
                                 onCompleted(lastCreatedVoice)
                             } else if replacingVoice != nil {
@@ -290,10 +522,11 @@ struct CloneView: View {
                         Text(lastCreatedVoice != nil ? "Done" : "Back")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(Theme.accentText)
-                            .frame(minHeight: 36)
+                            .frame(minHeight: Theme.minTouchTarget)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .disabled(isCloning || isExtractingImport)
                     .accessibilityLabel(currentStep == 2 ? "Back to trim sample" : "Back to record or upload")
                 }
 
@@ -310,11 +543,11 @@ struct CloneView: View {
                         Text("Replace")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(Theme.textPrimary)
-                            .frame(minHeight: 36)
+                            .frame(minHeight: Theme.minTouchTarget)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .disabled(isCloning)
+                    .disabled(isCloning || isExtractingImport)
                     .accessibilityLabel("Replace sample")
                 } else {
                     Text("Cancel")
@@ -594,11 +827,11 @@ struct CloneView: View {
     private var trimCard: some View {
         let total = sampleDuration ?? 0
         let end = min(total, trimStart + effectiveWindowDuration)
-        let isUsable = quality?.isUsable ?? true
+        let isUsable = qualityIsCurrent ? (quality?.isUsable ?? true) : true
         let accent = Theme.adaptiveAccent(for: colorScheme)
         let success = Theme.success(for: colorScheme)
         let showRecovery: Bool = {
-            guard let quality, !quality.isUsable,
+            guard qualityIsCurrent, let quality, !quality.isUsable,
                   let bestCandidate, bestCandidate.report.isUsable else { return false }
             return abs(bestCandidate.startSeconds - trimStart) > 0.4
         }()
@@ -615,6 +848,7 @@ struct CloneView: View {
                         highlightColor: isUsable ? Theme.accentColor : Theme.danger,
                         onScrubEnded: { scheduleWindowAnalysis() }
                     )
+                    .disabled(isCloning)
 
                     if maxTrimStart > 0.1 {
                         Slider(
@@ -625,6 +859,7 @@ struct CloneView: View {
                             }
                         )
                         .tint(isUsable ? accent : Theme.danger)
+                        .disabled(isCloning)
                         .accessibilityLabel("Sample start time")
                         .accessibilityValue("\(PocketFormatters.time(trimStart)) to \(PocketFormatters.time(end))")
                     }
@@ -677,13 +912,15 @@ struct CloneView: View {
                 .overlay(shape.strokeBorder(qaColor.opacity(0.38), lineWidth: 0.9))
             }
 
-            if showRecovery, let bestCandidate {
+            if showRecovery, let bestCandidate,
+               abs((bestCandidateWindowLength ?? effectiveWindowDuration) - effectiveWindowDuration) < 0.001 {
                 recoveryBanner(candidate: bestCandidate)
-            } else if let bestCandidate, bestCandidate.report.isUsable, total > effectiveWindowDuration + 0.3, abs(bestCandidate.startSeconds - trimStart) > 0.4 {
+            } else if let bestCandidate, bestCandidate.report.isUsable, total > effectiveWindowDuration + 0.3, abs(bestCandidate.startSeconds - trimStart) > 0.4,
+                      abs((bestCandidateWindowLength ?? effectiveWindowDuration) - effectiveWindowDuration) < 0.001 {
                 recoveryBanner(candidate: bestCandidate)
             }
 
-            let canAdvanceFromTrim = durationIsUsable && (quality?.isUsable ?? false) && !isAnalysing && !isFindingCleanest && !isExtractingImport
+            let canAdvanceFromTrim = durationIsUsable && qualityIsCurrent && (quality?.isUsable ?? false) && !isAnalysing && !isFindingCleanest && !isExtractingImport && !isCloning
             Button {
                 withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) {
                     wizardStep = 2
@@ -729,7 +966,7 @@ struct CloneView: View {
                             .font(.caption.weight(.bold).monospacedDigit())
                             .foregroundStyle(isSelected ? Theme.backgroundColor : Theme.textPrimary)
                             .padding(.horizontal, 12)
-                            .frame(minHeight: 34)
+                            .frame(minHeight: Theme.minTouchTarget)
                             .background(isSelected ? Theme.textPrimary : Theme.elevatedColor, in: Capsule())
                             .overlay(Capsule().strokeBorder(isSelected ? Color.clear : Theme.hairline, lineWidth: 0.75))
                             .opacity(isEnabled ? 1 : 0.4)
@@ -746,7 +983,7 @@ struct CloneView: View {
                             .font(.caption.weight(.bold))
                             .foregroundStyle(Theme.accentText)
                             .padding(.horizontal, 12)
-                            .frame(minHeight: 34)
+                            .frame(minHeight: Theme.minTouchTarget)
                             .background(Theme.accentColor.opacity(colorScheme == .dark ? 0.18 : 0.12), in: Capsule())
                             .overlay(Capsule().strokeBorder(Theme.accentColor.opacity(0.45), lineWidth: 0.75))
                     }
@@ -766,15 +1003,18 @@ struct CloneView: View {
                 .lineLimit(2)
             Spacer(minLength: 4)
             Button("Jump") {
+                stopWindowPreview()
                 withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                    trimStart = min(candidate.startSeconds, maxTrimStart)
-                    quality = candidate.report
+                    trimStart = CloneWizardLogic.clampedTrimStart(
+                        candidate.startSeconds, total: sampleDuration, window: effectiveWindowDuration
+                    )
+                    setQuality(candidate.report, start: trimStart, length: effectiveWindowDuration)
                 }
             }
             .font(.caption.weight(.bold))
             .foregroundStyle(Theme.accentText)
             .padding(.horizontal, 12)
-            .frame(minHeight: 32)
+            .frame(minHeight: Theme.minTouchTarget)
             .background(Theme.accentColor.opacity(colorScheme == .dark ? 0.16 : 0.12), in: Capsule())
             .buttonStyle(PressableButtonStyle())
         }
@@ -804,6 +1044,7 @@ struct CloneView: View {
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(Theme.textSecondary)
                     TextField("Alex", text: $voiceName)
+                        .disabled(isCloning)
                         .focused($isKeyboardFocused)
                         .submitLabel(.done)
                         .onSubmit { isKeyboardFocused = false }
@@ -909,7 +1150,7 @@ struct CloneView: View {
                         } else {
                             Image(systemName: playingTest ? "stop.fill" : "play.fill")
                         }
-                        Text(playingTest ? "Stop" : "Hear a test sentence")
+                        Text((playingTest || isPreviewingCreatedVoice) ? "Stop" : "Hear a test sentence")
                     }
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Theme.textPrimary)
@@ -919,11 +1160,11 @@ struct CloneView: View {
                     .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
                 }
                 .buttonStyle(PressableButtonStyle())
-                .disabled(isPreviewingCreatedVoice)
 
                 Spacer()
 
                 Button {
+                    stopCreatedPreview()
                     if let onCompleted {
                         onCompleted(voice)
                     } else {
@@ -945,41 +1186,14 @@ struct CloneView: View {
         .overlay(shape.strokeBorder(Theme.hairline, lineWidth: 0.75))
     }
 
-    private var checklistCard: some View {
-        Card(style: .standard, padding: 16) {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Tips for a great clone")
-                    .font(.subheadline.weight(.bold))
-                    .foregroundStyle(Theme.textPrimary)
-                checklistRow("One clear speaker with minimal background noise")
-                checklistRow("5–10 seconds works best — pick the clearest window")
-                checklistRow("Video clips extract audio locally; nothing is uploaded")
-                checklistRow("Quality check and consent required before saving")
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-
-    private func checklistRow(_ text: String) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "checkmark")
-                .font(.caption2.weight(.bold))
-                .foregroundStyle(Theme.accentText)
-                .accessibilityHidden(true)
-            Text(text)
-                .font(.caption)
-                .foregroundStyle(Theme.textSecondary)
-        }
-    }
-
     private var disabledReason: String? {
         if recorder.isRecording { return "Stop recording before saving." }
         if isAnalysing || isExtractingImport { return "Waiting for sample quality check…" }
         if !durationIsUsable { return "Record or import at least 3 seconds of clear speech." }
-        if quality == nil || quality?.isUsable == false {
+        if !qualityIsCurrent || quality?.isUsable == false {
             return "Move the window to a cleaner stretch or record again."
         }
-        if voiceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if CloneWizardLogic.normalizedVoiceName(voiceName).isEmpty {
             return "Enter a name for this voice."
         }
         if !hasConsent { return "Consent is required before a voice can be cloned." }
@@ -988,20 +1202,127 @@ struct CloneView: View {
 
     // MARK: - Actions
 
+    private func setQuality(
+        _ report: CloneSafety.QualityReport?,
+        start: TimeInterval,
+        length: TimeInterval
+    ) {
+        quality = report
+        if report != nil, let sampleURL {
+            qualityIdentity = CloneWizardLogic.WindowIdentity(
+                samplePath: sampleURL.path, start: start, length: length,
+                fingerprint: currentSampleFingerprint
+            )
+        } else {
+            qualityIdentity = nil
+        }
+    }
+
+    private func stopWindowPreview() {
+        previewGeneration += 1
+        previewTask?.cancel()
+        previewTask = nil
+        if appState.player.playingKey == Self.previewKey {
+            appState.player.stop(persistPosition: false)
+        }
+    }
+
+    private func stopCreatedPreview() {
+        createdPreviewGeneration += 1
+        createdPreviewTask?.cancel()
+        createdPreviewTask = nil
+        isPreviewingCreatedVoice = false
+        if appState.player.playingKey == Self.testPreviewKey {
+            appState.player.stop(persistPosition: false)
+        }
+    }
+
+    /// The clone tab is destroyed on tab switch (PR #107) and the
+    /// replace-sample sheet dismisses this view, so disappearance is
+    /// the last chance to cancel work, stop only our own previews and
+    /// remove temp files instead of orphaning them. A save already in
+    /// flight keeps its sample; it owns cleanup on completion.
+    private func handleDisappear() {
+        analysisGeneration += 1
+        analysisTask?.cancel()
+        pickGeneration += 1
+        isFindingCleanest = false
+        stopWindowPreview()
+        stopCreatedPreview()
+        importGeneration += 1
+        importCancelFlag.cancel()
+        importTask?.cancel()
+        importTask = nil
+        if recorder.isRecording, let result = recorder.stopRecording(),
+           result.url != sampleURL {
+            try? FileManager.default.removeItem(at: result.url)
+        }
+        if let previewTempURL {
+            try? FileManager.default.removeItem(at: previewTempURL)
+            self.previewTempURL = nil
+        }
+        if let createdPreviewTempURL {
+            try? FileManager.default.removeItem(at: createdPreviewTempURL)
+            self.createdPreviewTempURL = nil
+        }
+        if !isCloning, let sampleURL {
+            try? FileManager.default.removeItem(at: sampleURL)
+            if appState.activeCloneURL == sampleURL {
+                appState.activeCloneURL = nil
+            }
+            self.sampleURL = nil
+            currentSampleFingerprint = nil
+            sampleDuration = nil
+            quality = nil
+            qualityIdentity = nil
+            wizardStep = 0
+        }
+    }
+
     private func consumePendingUploadIfNeeded() {
-        guard appState.pendingCloneUpload else { return }
-        appState.pendingCloneUpload = false
-        sourceMode = .upload
-        isImporting = true
+        guard appState.pendingCloneUpload, !pendingUploadAwaitingDiscard else { return }
+        switch CloneWizardLogic.pendingUploadDecision(
+            hasSample: sampleURL != nil,
+            isRecording: recorder.isRecording,
+            isBusy: isCloning || isExtractingImport
+        ) {
+        case .deferBusy:
+            // Keep the request pending; onChange retries when the
+            // blocking work ends. Dropping it here lost the upload.
+            if recorder.isRecording {
+                errorMessage = "Stop recording before uploading a file."
+            }
+        case .confirmDiscard:
+            // Never silently discard an existing sample for a
+            // deep-link/pending upload; route through the same
+            // discard confirmation as Replace, keeping the request
+            // until the user decides.
+            pendingUploadAwaitingDiscard = true
+            showRedoConfirm = true
+        case .openImporter:
+            appState.pendingCloneUpload = false
+            sourceMode = .upload
+            isImporting = true
+        }
     }
 
     private func resetSample(startRecording: Bool) async {
+        // Discard wins over an in-flight import: without this the
+        // import completed after the discard and resurrected a sample.
+        importGeneration += 1
+        importCancelFlag.cancel()
+        importTask?.cancel()
+        importTask = nil
+        isExtractingImport = false
+        analysisGeneration += 1
         analysisTask?.cancel()
-        if recorder.isRecording {
-            _ = recorder.stopRecording()
-        }
-        if appState.player.playingKey == Self.previewKey {
-            appState.player.stop()
+        pickGeneration += 1
+        isFindingCleanest = false
+        stopWindowPreview()
+        stopCreatedPreview()
+        if recorder.isRecording, let result = recorder.stopRecording(),
+           result.url != sampleURL {
+            try? FileManager.default.removeItem(at: result.url)
         }
         if let sampleURL {
             try? FileManager.default.removeItem(at: sampleURL)
@@ -1010,7 +1331,12 @@ struct CloneView: View {
             try? FileManager.default.removeItem(at: previewTempURL)
             self.previewTempURL = nil
         }
+        if let createdPreviewTempURL {
+            try? FileManager.default.removeItem(at: createdPreviewTempURL)
+            self.createdPreviewTempURL = nil
+        }
         sampleURL = nil
+        currentSampleFingerprint = nil
         appState.activeCloneURL = nil
         sampleDuration = nil
         sampleName = ""
@@ -1018,10 +1344,13 @@ struct CloneView: View {
         waveformBins = []
         trimStart = 0
         bestCandidate = nil
+        bestCandidateWindowLength = nil
         hasConsent = false
         quality = nil
+        qualityIdentity = nil
         isAnalysing = false
         lastCreatedVoice = nil
+        errorMessage = nil
         wizardStep = 0
         recorder.reset()
         if startRecording {
@@ -1031,14 +1360,17 @@ struct CloneView: View {
     }
 
     private func replaceSample(url: URL, duration: TimeInterval?, name: String, isImported: Bool) {
+        analysisGeneration += 1
         analysisTask?.cancel()
-        if appState.player.playingKey == Self.previewKey {
-            appState.player.stop()
-        }
+        pickGeneration += 1
+        isFindingCleanest = false
+        stopWindowPreview()
+        stopCreatedPreview()
         if let previous = sampleURL, previous != url {
             try? FileManager.default.removeItem(at: previous)
         }
         sampleURL = url
+        currentSampleFingerprint = CloneWizardLogic.sampleFingerprint(for: url)
         appState.activeCloneURL = url
         sampleDuration = duration
         sampleName = name
@@ -1051,15 +1383,25 @@ struct CloneView: View {
             targetWindowDuration = min(10, duration ?? 10)
         }
         bestCandidate = nil
+        bestCandidateWindowLength = nil
         hasConsent = false
         quality = nil
+        qualityIdentity = nil
         lastCreatedVoice = nil
         isAnalysing = true
         wizardStep = 1
+        if let duration, duration < 3 {
+            errorMessage = "That sample is under 3 seconds. Record or import at least 3 seconds of clear speech, or tap Replace."
+        } else if isImported && duration == nil {
+            errorMessage = "That file's duration couldn't be read. Try a WAV, MP3, M4A, or MP4 file."
+        } else {
+            errorMessage = nil
+        }
 
         let targetURL = url
         let windowLen = effectiveWindowDuration
         let shouldAutoPick = isImported && (duration ?? 0) > 12
+        let generation = analysisGeneration
         analysisTask = Task {
             let (envelope, best, initialReport) = await Task.detached(priority: .userInitiated) { () -> ([Float], CloneSafety.TrimCandidate?, CloneSafety.QualityReport?) in
                 let env = CloneSafety.waveformEnvelope(url: targetURL, bins: 64)
@@ -1069,24 +1411,40 @@ struct CloneView: View {
                     : CloneSafety.analyseWindow(url: targetURL, startSeconds: 0, durationSeconds: windowLen)
                 return (env, candidate, report)
             }.value
-            guard !Task.isCancelled, sampleURL == targetURL else { return }
+            guard !Task.isCancelled, generation == analysisGeneration,
+                  sampleURL == targetURL else { return }
             waveformBins = envelope
             bestCandidate = best
+            bestCandidateWindowLength = best == nil ? nil : windowLen
+            var reportStart: TimeInterval = 0
             if shouldAutoPick, let best {
-                trimStart = min(best.startSeconds, maxTrimStart)
+                trimStart = CloneWizardLogic.clampedTrimStart(
+                    best.startSeconds, total: sampleDuration, window: effectiveWindowDuration
+                )
+                reportStart = trimStart
+                // The candidate report only describes its exact start;
+                // if clamping moved the window, re-analyse instead of
+                // blessing the clamped window with the candidate report.
+                if abs(trimStart - best.startSeconds) >= 0.001 {
+                    setQuality(nil, start: trimStart, length: windowLen)
+                    isAnalysing = false
+                    scheduleWindowAnalysis()
+                    return
+                }
             }
-            quality = initialReport
+            setQuality(initialReport, start: reportStart, length: windowLen)
             isAnalysing = false
-        }
-        if isImported && duration == nil {
-            errorMessage = "That file's duration couldn't be read. Try a WAV, MP3, M4A, or MP4 file."
         }
     }
 
     private func scheduleWindowAnalysis() {
         guard let targetURL = sampleURL else { return }
+        // The previewed slice no longer matches the window.
+        stopWindowPreview()
         let start = trimStart
         let length = effectiveWindowDuration
+        analysisGeneration += 1
+        let generation = analysisGeneration
         analysisTask?.cancel()
         isAnalysing = true
         analysisTask = Task {
@@ -1095,80 +1453,155 @@ struct CloneView: View {
             let report = await Task.detached(priority: .userInitiated) {
                 CloneSafety.analyseWindow(url: targetURL, startSeconds: start, durationSeconds: length)
             }.value
-            guard !Task.isCancelled, sampleURL == targetURL else { return }
-            quality = report
+            guard !Task.isCancelled, generation == analysisGeneration,
+                  sampleURL == targetURL else { return }
+            setQuality(report, start: start, length: length)
             isAnalysing = false
         }
     }
 
     private func pickClearestWindow() async {
-        guard let targetURL = sampleURL else { return }
+        guard let targetURL = sampleURL, !isFindingCleanest else { return }
         let length = effectiveWindowDuration
+        let startAtRequest = trimStart
+        analysisTask?.cancel()
+        isAnalysing = false
+        pickGeneration += 1
+        let generation = pickGeneration
         isFindingCleanest = true
-        defer { isFindingCleanest = false }
         let candidate = await Task.detached(priority: .userInitiated) {
             CloneSafety.bestCleanWindow(url: targetURL, windowSeconds: length)
         }.value
-        guard sampleURL == targetURL, let candidate else { return }
-        bestCandidate = candidate
-        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
-            trimStart = min(candidate.startSeconds, maxTrimStart)
-            quality = candidate.report
+        guard generation == pickGeneration else { return }
+        isFindingCleanest = false
+        guard sampleURL == targetURL else { return }
+        guard let candidate else {
+            // Pick cancelled the window analysis; restore it or
+            // Continue/Save stay gated on a report that never arrives.
+            if !qualityIsCurrent { scheduleWindowAnalysis() }
+            return
         }
+        bestCandidate = candidate
+        bestCandidateWindowLength = length
+        // If the user scrubbed while we searched, keep their window;
+        // the recovery banner still offers the candidate.
+        guard abs(trimStart - startAtRequest) < 0.01,
+              abs(effectiveWindowDuration - length) < 0.001 else {
+            if !qualityIsCurrent { scheduleWindowAnalysis() }
+            return
+        }
+        stopWindowPreview()
+        let clamped = CloneWizardLogic.clampedTrimStart(
+            candidate.startSeconds, total: sampleDuration, window: length
+        )
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+            trimStart = clamped
+            if abs(clamped - candidate.startSeconds) < 0.001 {
+                setQuality(candidate.report, start: trimStart, length: length)
+            } else {
+                setQuality(nil, start: trimStart, length: length)
+            }
+        }
+        if !qualityIsCurrent { scheduleWindowAnalysis() }
     }
 
     private func toggleWindowPreview() async {
         guard !recorder.isRecording else { return }
-        if isPreviewPlaying {
-            appState.player.stop()
+        if isPreviewPlaying || previewTask != nil {
+            stopWindowPreview()
             return
         }
         guard let sampleURL else { return }
+        errorMessage = nil
         let length = effectiveWindowDuration
+        let start = trimStart
         let tempURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("clone-preview-\(UUID().uuidString).wav")
         if let old = previewTempURL {
             try? FileManager.default.removeItem(at: old)
+            previewTempURL = nil
         }
-        let start = trimStart
-        do {
-            // Preview the exact conditioned file the encoder receives on save,
-            // not the raw slice — conditioning damage must be audible first.
-            _ = try await Task.detached(priority: .userInitiated) {
-                try CloneSafety.prepareReferenceWAV(
-                    sourceURL: sampleURL,
-                    destinationURL: tempURL,
-                    startSeconds: start,
-                    durationSeconds: length
-                )
-            }.value
-            previewTempURL = tempURL
-            appState.player.play(url: tempURL, key: Self.previewKey, title: "Selected window", preferredRate: 1.0)
-        } catch {
-            errorMessage = "Could not preview window: \(TTSEngine.friendlyMessage(for: error))"
+        previewGeneration += 1
+        let generation = previewGeneration
+        previewTask = Task {
+            do {
+                // Preview the exact conditioned file the encoder
+                // receives on save, not the raw slice.
+                _ = try await Task.detached(priority: .userInitiated) {
+                    try CloneSafety.prepareReferenceWAV(
+                        sourceURL: sampleURL,
+                        destinationURL: tempURL,
+                        startSeconds: start,
+                        durationSeconds: length
+                    )
+                }.value
+                guard generation == previewGeneration, !Task.isCancelled,
+                      self.sampleURL == sampleURL,
+                      abs(trimStart - start) < 0.001,
+                      abs(effectiveWindowDuration - length) < 0.001 else {
+                    try? FileManager.default.removeItem(at: tempURL)
+                    return
+                }
+                previewTempURL = tempURL
+                appState.player.play(url: tempURL, key: Self.previewKey, title: "Selected window", preferredRate: 1.0)
+            } catch {
+                try? FileManager.default.removeItem(at: tempURL)
+                if generation == previewGeneration, !Task.isCancelled {
+                    errorMessage = "Could not preview window: \(TTSEngine.friendlyMessage(for: error))"
+                }
+            }
+            if generation == previewGeneration {
+                previewTask = nil
+            }
         }
+        await previewTask?.value
     }
 
     private func previewCreatedVoice(_ voice: VoiceProfile) async {
         guard !recorder.isRecording else { return }
-        if appState.player.isPlaying && appState.player.playingKey == Self.testPreviewKey {
-            appState.player.stop()
+        if (appState.player.isPlaying && appState.player.playingKey == Self.testPreviewKey)
+            || createdPreviewTask != nil {
+            stopCreatedPreview()
             return
         }
+        errorMessage = nil
+        createdPreviewGeneration += 1
+        let generation = createdPreviewGeneration
         isPreviewingCreatedVoice = true
-        defer { isPreviewingCreatedVoice = false }
-        do {
-            let wav = try await appState.engine.synthesize(
-                text: "Hello from Pocket Reader. Your new voice is ready on this device.",
-                voice: voice
-            )
-            let url = FileManager.default.temporaryDirectory
-                .appendingPathComponent("clone-ready-\(voice.id.uuidString).wav")
-            try wav.write(to: url, options: .atomic)
-            appState.player.play(url: url, key: Self.testPreviewKey, title: voice.name, subtitle: "Pocket Reader")
-        } catch {
-            errorMessage = "Preview failed: \(TTSEngine.friendlyMessage(for: error))"
+        createdPreviewTask = Task {
+            defer {
+                if generation == createdPreviewGeneration {
+                    isPreviewingCreatedVoice = false
+                    createdPreviewTask = nil
+                }
+            }
+            do {
+                let wav = try await appState.engine.synthesize(
+                    text: "Hello from Pocket Reader. Your new voice is ready on this device.",
+                    voice: voice
+                )
+                guard generation == createdPreviewGeneration, !Task.isCancelled,
+                      appState.voiceStore.clonedVoices.contains(where: { $0.id == voice.id })
+                else { return }
+                let url = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("clone-ready-\(voice.id.uuidString)-\(UUID().uuidString).wav")
+                try wav.write(to: url, options: .atomic)
+                guard generation == createdPreviewGeneration, !Task.isCancelled else {
+                    try? FileManager.default.removeItem(at: url)
+                    return
+                }
+                if let old = createdPreviewTempURL {
+                    try? FileManager.default.removeItem(at: old)
+                }
+                createdPreviewTempURL = url
+                appState.player.play(url: url, key: Self.testPreviewKey, title: voice.name, subtitle: "Pocket Reader")
+            } catch {
+                if generation == createdPreviewGeneration, !Task.isCancelled {
+                    errorMessage = "Preview failed: \(TTSEngine.friendlyMessage(for: error))"
+                }
+            }
         }
+        await createdPreviewTask?.value
     }
 
     private func toggleRecording() async {
@@ -1182,7 +1615,7 @@ struct CloneView: View {
             if appState.liveReader.isPlaying {
                 appState.liveReader.pause()
             }
-            if appState.player.playingKey == Self.previewKey || appState.player.isPlaying {
+            if appState.player.isPlaying {
                 appState.player.stop()
             }
             if appState.liveStream.isActive {
@@ -1193,16 +1626,30 @@ struct CloneView: View {
                 sourceMode = .record
                 hasConsent = false
                 quality = nil
+                qualityIdentity = nil
             }
         }
     }
 
     private func handlePickedImport(_ picked: URL, accessed: Bool) async {
+        guard !isExtractingImport, !isCloning else {
+            if accessed { picked.stopAccessingSecurityScopedResource() }
+            errorMessage = "Wait for the current import or voice creation to finish, then try again."
+            return
+        }
+        guard let tempExt = CloneWizardLogic.sanitizedImportExtension(picked.pathExtension) else {
+            if accessed { picked.stopAccessingSecurityScopedResource() }
+            errorMessage = "That file type isn't supported. Choose a WAV, MP3, M4A, MP4 or MOV file."
+            return
+        }
         errorMessage = nil
         lastCreatedVoice = nil
+        importGeneration += 1
+        let generation = importGeneration
+        let cancelFlag = CloneWizardLogic.CancellationFlag()
+        importCancelFlag = cancelFlag
         defer { if accessed { picked.stopAccessingSecurityScopedResource() } }
 
-        let tempExt = picked.pathExtension.isEmpty ? "mov" : picked.pathExtension
         let copiedSource = FileManager.default.temporaryDirectory
             .appendingPathComponent("clone-src-\(UUID().uuidString).\(tempExt)")
         let extractedWAV = FileManager.default.temporaryDirectory
@@ -1210,44 +1657,43 @@ struct CloneView: View {
 
         isExtractingImport = true
         defer {
-            isExtractingImport = false
+            if generation == importGeneration {
+                isExtractingImport = false
+            }
             try? FileManager.default.removeItem(at: copiedSource)
         }
 
         do {
             let maxBytes = Self.maxImportBytes
-            let sourceTooLarge: Bool = try await Task.detached(priority: .userInitiated) {
-                if let size = (try? picked.resourceValues(forKeys: [.fileSizeKey]).fileSize),
-                   size > maxBytes {
-                    return true
-                }
-                try FileManager.default.copyItem(at: picked, to: copiedSource)
-                if let size = (try? copiedSource.resourceValues(forKeys: [.fileSizeKey]).fileSize),
-                   size > maxBytes {
-                    return true
-                }
-                return false
+            // Cap is enforced during the copy: a source whose reported
+            // size is missing or lying cannot fill the disk first.
+            try await Task.detached(priority: .userInitiated) {
+                try CloneWizardLogic.copyCapped(
+                    from: picked, to: copiedSource, maxBytes: maxBytes,
+                    isCancelled: { cancelFlag.isCancelled })
             }.value
-            if sourceTooLarge {
-                errorMessage = "That file is too large (maximum 500 MB). Choose a shorter audio or video clip."
+            let duration = try await CloneSafety.extractMono24kWAV(from: copiedSource, to: extractedWAV)
+            guard generation == importGeneration, !Task.isCancelled else {
+                try? FileManager.default.removeItem(at: extractedWAV)
                 return
             }
-            let duration = try await CloneSafety.extractMono24kWAV(from: copiedSource, to: extractedWAV)
             replaceSample(url: extractedWAV, duration: duration, name: picked.lastPathComponent, isImported: true)
         } catch {
             try? FileManager.default.removeItem(at: extractedWAV)
+            guard generation == importGeneration, !Task.isCancelled else { return }
             errorMessage = "Import failed: \(TTSEngine.friendlyMessage(for: error))"
             TTSEngine.logError(errorMessage ?? error.localizedDescription)
         }
     }
 
     private func saveClone() async {
-        guard !isCloning else { return }
+        guard !isCloning, canSave else { return }
         guard let clonedSampleURL = sampleURL else { return }
-        let trimmedName = voiceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedName = CloneWizardLogic.normalizedVoiceName(voiceName)
         guard !trimmedName.isEmpty else { return }
         errorMessage = nil
         lastCreatedVoice = nil
+        stopWindowPreview()
         isCloning = true
         defer { isCloning = false }
 
@@ -1277,15 +1723,37 @@ struct CloneView: View {
                 referenceURL: referenceDestination,
                 savingTo: voiceDataDestination
             )
+            // Store mutators roll back silently on persistence failure
+            // (PR #108), so verify the stored state before claiming
+            // success or selecting the voice. Rename first: if it
+            // fails, the old sample is still intact and the new files
+            // are safe to delete in the catch below.
             let savedVoice: VoiceProfile
             if let replacing = replacingVoice {
+                let previousName = appState.voiceStore.clonedVoices
+                    .first(where: { $0.id == replacing.id })?.name ?? replacing.name
+                appState.voiceStore.rename(replacing, to: trimmedName)
+                guard appState.voiceStore.clonedVoices
+                    .first(where: { $0.id == replacing.id })?.name == trimmedName else {
+                    throw CloneWizardLogic.SaveError.persistenceFailed
+                }
                 appState.voiceStore.replaceSample(
                     for: replacing.id,
                     referenceFilename: referenceFilename,
                     voiceDataFilename: voiceDataFilename
                 )
-                appState.voiceStore.rename(replacing, to: trimmedName)
-                savedVoice = appState.voiceStore.clonedVoices.first(where: { $0.id == replacing.id }) ?? replacing
+                guard let stored = appState.voiceStore.clonedVoices
+                    .first(where: { $0.id == replacing.id }),
+                      stored.referenceFilename == referenceFilename,
+                      stored.voiceDataFilename == voiceDataFilename else {
+                    // Compensate: a failed replace must not leave the
+                    // rename behind while claiming nothing changed.
+                    if previousName != trimmedName {
+                        appState.voiceStore.rename(replacing, to: previousName)
+                    }
+                    throw CloneWizardLogic.SaveError.persistenceFailed
+                }
+                savedVoice = stored
             } else {
                 let voice = VoiceProfile(
                     id: targetID,
@@ -1297,13 +1765,25 @@ struct CloneView: View {
                     createdAt: Date()
                 )
                 appState.voiceStore.add(voice)
-                savedVoice = voice
+                guard let stored = appState.voiceStore.clonedVoices
+                    .first(where: { $0.id == targetID }),
+                      stored.referenceFilename == referenceFilename,
+                      stored.voiceDataFilename == voiceDataFilename else {
+                    throw CloneWizardLogic.SaveError.persistenceFailed
+                }
+                savedVoice = stored
             }
 
             let versionedDest = TTSEngine.cachedVoiceDataURL(for: targetID, language: appState.engine.language)
             if versionedDest.standardizedFileURL != voiceDataDestination.standardizedFileURL {
-                try? FileManager.default.removeItem(at: versionedDest)
-                try? FileManager.default.copyItem(at: voiceDataDestination, to: versionedDest)
+                do {
+                    try? FileManager.default.removeItem(at: versionedDest)
+                    try FileManager.default.copyItem(at: voiceDataDestination, to: versionedDest)
+                } catch {
+                    // Voice is saved; say so honestly instead of
+                    // silently dropping the cached-data copy.
+                    errorMessage = "Voice saved, but its cached voice data could not be copied: \(error.localizedDescription)"
+                }
             }
 
             if makeDefaultVoice {
@@ -1312,31 +1792,38 @@ struct CloneView: View {
             lastCreatedVoice = savedVoice
 
             if self.sampleURL == clonedSampleURL {
-                if appState.player.playingKey == Self.previewKey {
-                    appState.player.stop()
-                }
                 if clonedSampleURL != recorder.recordedURL {
                     try? FileManager.default.removeItem(at: clonedSampleURL)
                 }
                 self.sampleURL = nil
+                currentSampleFingerprint = nil
                 appState.activeCloneURL = nil
                 sampleDuration = nil
                 sampleName = ""
                 waveformBins = []
                 trimStart = 0
                 bestCandidate = nil
+                bestCandidateWindowLength = nil
                 if replacingVoice == nil {
                     voiceName = ""
                 }
                 hasConsent = false
                 quality = nil
+                qualityIdentity = nil
                 if !recorder.isRecording {
                     recorder.reset()
                 }
             }
         } catch {
-            try? FileManager.default.removeItem(at: referenceDestination)
-            try? FileManager.default.removeItem(at: voiceDataDestination)
+            // Never delete files the store now references.
+            let referenced = appState.voiceStore.clonedVoices.contains {
+                $0.referenceFilename == referenceFilename
+                    || $0.voiceDataFilename == voiceDataFilename
+            }
+            if !referenced {
+                try? FileManager.default.removeItem(at: referenceDestination)
+                try? FileManager.default.removeItem(at: voiceDataDestination)
+            }
             errorMessage = "Cloning failed: \(TTSEngine.friendlyMessage(for: error))"
             TTSEngine.logError(errorMessage ?? error.localizedDescription)
         }

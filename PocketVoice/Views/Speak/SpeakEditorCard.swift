@@ -142,7 +142,7 @@ struct SpeakEditorCard: View {
                                                 .foregroundStyle(Theme.textPrimary)
                                         }
                                         .padding(.horizontal, 11)
-                                        .frame(minHeight: 34)
+                                        .frame(minHeight: Theme.minTouchTarget)
                                         .background(Theme.elevatedColor, in: Capsule())
                                         .overlay(Capsule().strokeBorder(Theme.hairlineBorder(for: .standard, scheme: colorScheme), lineWidth: 0.75))
                                         .contentShape(Capsule())
@@ -221,7 +221,7 @@ struct SpeakURLCard: View {
                         .keyboardType(.URL)
                         .submitLabel(.go)
                         .onSubmit {
-                            if !isExtracting && !urlText.trimmingCharacters(in: .whitespaces).isEmpty {
+                            if !isExtracting && !urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                 focusedField.wrappedValue = nil
                                 onExtract()
                             }
@@ -242,7 +242,7 @@ struct SpeakURLCard: View {
                     }
                     .background(Theme.accentColor, in: shape)
                     .buttonStyle(PressableButtonStyle())
-                    .disabled(isExtracting || urlText.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(isExtracting || urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     .accessibilityLabel("Extract article text")
                 }
             }
