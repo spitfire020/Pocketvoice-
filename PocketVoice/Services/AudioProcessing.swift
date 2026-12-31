@@ -321,7 +321,7 @@ enum AudioProcessing {
             withIntermediateDirectories: false
         )
         defer { try? FileManager.default.removeItem(at: stagingDirectory) }
-        let staging = stagingDirectory.appendingPathComponent("staging.m4a")
+        let staging = stagingDirectory.appendingPathComponent("staging.mp4")
 
         let reader = try AVAssetReader(asset: composition)
         let readerSettings: [String: Any] = [
@@ -344,17 +344,22 @@ enum AudioProcessing {
         }
         reader.add(readerOutput)
 
-        // Container is .m4a, published under the .m4b name: an .m4b
-        // audiobook is AAC + a QuickTime chapter text track (tref/chap)
-        // in the MPEG-4 audio container, which is exactly what
-        // AVFileType.m4a writes (M4A brand, chapter track included).
-        // Writing this audio+text pair as AVFileType.mp4 made the
-        // writer fail on CI; its own failure cleanup then tried to
-        // remove a staging file that was never created, so every M4B
-        // test threw the masking NSCocoaErrorDomain Code 4
-        // '"staging.mp4" couldn't be removed' (POSIX 2) instead of
-        // producing combined.m4b. Do not switch back to .mp4.
-        let writer = try AVAssetWriter(outputURL: staging, fileType: .m4a)
+        // Container is MPEG-4 (.mp4 staging), published under the
+        // .m4b name: an .m4b audiobook is AAC + a QuickTime chapter
+        // text track referenced from the audio track (tref/chap).
+        // History, do not re-litigate: writing this pair with the
+        // audio-only M4A file type completes (once the chapter track
+        // carries a real QT text sample description, below) but the
+        // chapter association is not carried into the file, so
+        // readback reports no chapter locales / zero chapters
+        // (CI 2027-01-01, FigExport err=-12785 in the log). The
+        // earlier MPEG-4 attempts failed for a different reason --
+        // the bare text format description (TextDescBridge -12712)
+        // -- and the masking staging-removal ENOENT hid that. With
+        // the real sample description the MPEG-4 writer is the
+        // container that preserves tref/chap. Do not switch the
+        // staging writer back to the audio-only file type.
+        let writer = try AVAssetWriter(outputURL: staging, fileType: .mp4)
         let outputSettings: [String: Any] = [
             AVFormatIDKey: kAudioFormatMPEG4AAC,
             AVSampleRateKey: 24_000,
