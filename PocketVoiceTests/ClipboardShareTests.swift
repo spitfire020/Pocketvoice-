@@ -42,17 +42,13 @@ final class ClipboardShareTests: XCTestCase {
         XCTAssertNil(parsed.title)
     }
 
-    func testLegacyPayloadWithoutExpiryStillParses() {
-        // Format written by builds before expiry headers existed.
+    func testLegacyPayloadWithoutExpiryIsRejected() {
+        // Stricter trust boundary (aligned with PR #104): the
+        // pasteboard type is not authentication, so a payload with
+        // no expiry must not stay importable forever.
         let legacy = "PocketVoiceShare:v1\nTitle: Old Share\nURL: https://example.com/a\n---\nLegacy body text."
-        guard case .valid(let parsed) = ClipboardSharePayload.parse(
-            legacy, now: now.addingTimeInterval(86_400 * 365)
-        ) else {
-            return XCTFail("legacy payload should not expire")
-        }
-        XCTAssertEqual(parsed.title, "Old Share")
-        XCTAssertEqual(parsed.body, "Legacy body text.")
-        XCTAssertNil(parsed.expiresAt)
+        XCTAssertEqual(
+            ClipboardSharePayload.parse(legacy, now: now), .expired)
     }
 
     func testExpiredPayloadIsRejected() {
@@ -87,8 +83,9 @@ final class ClipboardShareTests: XCTestCase {
             .notSharePayload,
             "a bare copied URL is not a share payload and must not be read on activation"
         )
+        let emptyBody = "PocketVoiceShare:v1\nExpires: \(Int(now.timeIntervalSince1970) + 600)\n---\n   "
         XCTAssertEqual(
-            ClipboardSharePayload.parse("PocketVoiceShare:v1\n---\n   ", now: now),
+            ClipboardSharePayload.parse(emptyBody, now: now),
             .empty
         )
     }

@@ -83,6 +83,8 @@
 		F1A0000530A749A8FD887905 /* AddToLibrarySheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A0000630A749A8FD887906 /* AddToLibrarySheet.swift */; };
 		A7C1000130A749A8FD887A01 /* GenerationCheckpointStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7C1000230A749A8FD887A02 /* GenerationCheckpointStore.swift */; };
 		A7C1000330A749A8FD887A03 /* GenerationCheckpointTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7C1000430A749A8FD887A04 /* GenerationCheckpointTests.swift */; };
+		A7C1000530A749A8FD887A05 /* Area1CoreStorageTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7C1000630A749A8FD887A06 /* Area1CoreStorageTests.swift */; };
+		A7C1000730A749A8FD887A07 /* Area2TTSRegressionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7C1000830A749A8FD887A08 /* Area2TTSRegressionTests.swift */; };
 		CA11000130A749A8FD887A01 /* CoverArt.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA11000230A749A8FD887A02 /* CoverArt.swift */; };
 		CA11000330A749A8FD887A03 /* UIUXOverhaulTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA11000430A749A8FD887A04 /* UIUXOverhaulTests.swift */; };
 		CA11000530A749A8FD887A05 /* OpenDyslexic-Regular.otf in Resources */ = {isa = PBXBuildFile; fileRef = CA11000630A749A8FD887A06 /* OpenDyslexic-Regular.otf */; };
@@ -214,6 +216,8 @@
 		F1A0000630A749A8FD887906 /* AddToLibrarySheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddToLibrarySheet.swift; sourceTree = "<group>"; };
 		A7C1000230A749A8FD887A02 /* GenerationCheckpointStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GenerationCheckpointStore.swift; sourceTree = "<group>"; };
 		A7C1000430A749A8FD887A04 /* GenerationCheckpointTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GenerationCheckpointTests.swift; sourceTree = "<group>"; };
+		A7C1000630A749A8FD887A06 /* Area1CoreStorageTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Area1CoreStorageTests.swift; sourceTree = "<group>"; };
+		A7C1000830A749A8FD887A08 /* Area2TTSRegressionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Area2TTSRegressionTests.swift; sourceTree = "<group>"; };
 		DA10000230A749A8FD887B02 /* PaperPalette.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PaperPalette.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -397,6 +401,8 @@
 				C5A0000230A749A8FD8879A2 /* AuditImprovementsTests.swift */,
 				C6A0000230A749A8FD8879B2 /* RobustnessPhase2Tests.swift */,
 				A7C1000430A749A8FD887A04 /* GenerationCheckpointTests.swift */,
+				A7C1000630A749A8FD887A06 /* Area1CoreStorageTests.swift */,
+				A7C1000830A749A8FD887A08 /* Area2TTSRegressionTests.swift */,
 				CA11000430A749A8FD887A04 /* UIUXOverhaulTests.swift */,
 			);
 			path = PocketVoiceTests;
@@ -681,6 +687,8 @@
 				C5A0000130A749A8FD8879A1 /* AuditImprovementsTests.swift in Sources */,
 				C6A0000130A749A8FD8879B1 /* RobustnessPhase2Tests.swift in Sources */,
 				A7C1000330A749A8FD887A03 /* GenerationCheckpointTests.swift in Sources */,
+				A7C1000530A749A8FD887A05 /* Area1CoreStorageTests.swift in Sources */,
+				A7C1000730A749A8FD887A07 /* Area2TTSRegressionTests.swift in Sources */,
 				CA11000330A749A8FD887A03 /* UIUXOverhaulTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
