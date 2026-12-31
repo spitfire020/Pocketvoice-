@@ -170,6 +170,19 @@ final class LiveReaderPlayer {
     /// Jumps that must preserve play state use this, not `isPlaying`
     /// (a buffering reader is not paused).
     var isPlaybackRequested: Bool { wantsPlayback }
+    /// Distinct transport state: generation lag is `.buffering`, never
+    /// `.paused`. Play intent (`wantsPlayback`) survives buffering, so
+    /// playback auto-resumes the moment the next sentence is ready and
+    /// the pause affordance / Now Playing stay in the playing state.
+    enum PlaybackState: Equatable { case playing, buffering, paused, finished }
+    var playbackState: PlaybackState {
+        if isFinished { return .finished }
+        if isBuffering && wantsPlayback { return .buffering }
+        return wantsPlayback ? .playing : .paused
+    }
+    /// True when the transport should offer Pause (playing or
+    /// buffering toward playing), false only for a real pause.
+    var showsPauseAffordance: Bool { wantsPlayback && !isFinished }
 
     /// Sentences generated ahead of (and including) the playhead.
     static let maxLookaheadSentences = 8
@@ -754,7 +767,9 @@ final class LiveReaderPlayer {
 
     func togglePlayPause() {
         if isFinished { seek(toSentence: 0); return }
-        if isPlaying { pause() } else { resume() }
+        // Intent, not audibility: tapping during buffering pauses
+        // (cancels auto-resume); it must not re-issue resume.
+        if wantsPlayback { pause() } else { resume() }
     }
 
     func pause() {
@@ -1182,6 +1197,10 @@ final class LiveReaderPlayer {
             errorMessage = nil
         }
         kickGeneration()
+        // Voice/settings change mid-buffer: intent unchanged; if the
+        // current sentence is not audible, stay buffering and
+        // auto-resume with the new voice when ready.
+        if wantsPlayback && !isPlaying { playCurrentIfReady() }
         persistResumeState()
     }
 
@@ -1495,7 +1514,12 @@ final class LiveReaderPlayer {
             // nextGenerationTarget would retry it forever.
             if priorityIndex == index { priorityIndex = nil }
             errorMessage = TTSEngine.friendlyMessage(for: error)
-            if index == currentIndex { isBuffering = false }
+            if index == currentIndex {
+                isBuffering = false
+                isPlaying = false
+                wantsPlayback = false
+                updateNowPlaying()
+            }
         }
     }
 
@@ -1783,6 +1807,8 @@ final class LiveReaderPlayer {
         if states[currentIndex] == .failed {
             isBuffering = false
             isPlaying = false
+            wantsPlayback = false
+            updateNowPlaying()
             return
         }
         // Load only the current sentence from the disk cache.
@@ -1801,15 +1827,21 @@ final class LiveReaderPlayer {
                 sampleCounts[currentIndex] = nil
             }
             if isGenerationPausedForBackground {
-                isBuffering = false
+                // Buffering, not paused: intent kept, saved audio /
+                // foreground refill resumes without a user tap.
+                isBuffering = true
                 isPlaying = false
                 errorMessage = Self.backgroundPauseNotice
+                updateNowPlaying()
                 return
             }
+            // Lag: keep play intent, enter buffering, auto-resume on
+            // generation completion (generateSentence -> playCurrentIfReady).
             isBuffering = true
             isPlaying = false
             priorityIndex = currentIndex
             kickGeneration()
+            updateNowPlaying()
             return
         }
         guard scheduledIndex != currentIndex else { return }
@@ -1987,6 +2019,14 @@ final class LiveReaderPlayer {
         suppressResumePersist = false
     }
 
+    /// Test seam: enter generation-lag buffering with play intent.
+    func simulateBufferingForTesting() {
+        wantsPlayback = true
+        isPlaying = false
+        isBuffering = true
+        isFinished = false
+    }
+
     func configureOfflineSessionForTesting(text: String, settings: LiveReaderSettings, currentIndex: Int = 0, positionInSentence: Double = 0) {
         suppressResumePersist = true
         defer { suppressResumePersist = false }
@@ -2156,7 +2196,7 @@ final class LiveReaderPlayer {
         }
         NowPlayingActivity.shared.update(
             title: title,
-            isPlaying: isPlaying,
+            isPlaying: wantsPlayback,
             elapsed: elapsed,
             duration: total,
             clipKey: "live-reader",
@@ -2168,6 +2208,8 @@ final class LiveReaderPlayer {
             MPMediaItemPropertyArtist: nowPlayingAuthor ?? settings?.voice.name ?? "Pocket Reader",
             MPMediaItemPropertyPlaybackDuration: total,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: elapsed,
+            // Buffering: state .playing below, rate 0 so the system
+            // does not extrapolate elapsed past the buffered point.
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(effectivePlaybackRate) : 0.0,
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
         ]
@@ -2175,6 +2217,8 @@ final class LiveReaderPlayer {
             info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        MPNowPlayingInfoCenter.default().playbackState =
+            wantsPlayback ? .playing : .paused
     }
 
     // MARK: - Offline file playback

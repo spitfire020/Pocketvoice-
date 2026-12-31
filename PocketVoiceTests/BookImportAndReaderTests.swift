@@ -453,6 +453,42 @@ final class BookImportAndReaderTests: XCTestCase {
         XCTAssertFalse(player.isPlaying)
     }
 
+    /// Generation lag is buffering, not pause: intent + pause
+    /// affordance survive, toggle during buffering pauses (cancels
+    /// auto-resume), seek/voice change preserve intent.
+    @MainActor
+    func testBufferingIsNotPausedAndTogglePauses() {
+        let player = LiveReaderPlayer()
+        player.configureLiveSessionForTesting(
+            text: "First sentence. Second sentence. Third sentence.",
+            settings: area3Settings(), currentIndex: 1, readyIndices: [0, 1])
+        player.simulateBufferingForTesting()
+        XCTAssertEqual(player.playbackState, .buffering)
+        XCTAssertTrue(player.isPlaybackRequested)
+        XCTAssertTrue(player.showsPauseAffordance)
+        XCTAssertFalse(player.isPlaying)
+
+        // Seek while buffering keeps intent (auto-resume at target).
+        player.seekPreservingPlayState(toSentence: 2)
+        XCTAssertTrue(player.isPlaybackRequested)
+        XCTAssertTrue(player.showsPauseAffordance)
+
+        // Voice change while buffering keeps intent.
+        player.simulateBufferingForTesting()
+        var updated = area3Settings()
+        updated.voice = PresetVoices.all[2]
+        player.applySettings(updated)
+        XCTAssertTrue(player.isPlaybackRequested)
+
+        // Tap during buffering is a real pause.
+        player.simulateBufferingForTesting()
+        player.togglePlayPause()
+        XCTAssertEqual(player.playbackState, .paused)
+        XCTAssertFalse(player.isPlaybackRequested)
+        XCTAssertFalse(player.isBuffering)
+        XCTAssertFalse(player.showsPauseAffordance)
+    }
+
     /// P1-3: ±15 s landing maths — forward skip inside a long
     /// sentence moves forward within it, never backwards.
     func testSkipTargetLandsInsideSentence() {

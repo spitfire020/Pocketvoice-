@@ -257,7 +257,7 @@ struct LiveReaderView: View {
         .preferredColorScheme(appearance.theme.forcedColorScheme)
         .accessibilityAction(.magicTap) {
             reader.togglePlayPause()
-            AccessibilityAnnouncer.announce(reader.isPlaying ? "Playing" : "Paused")
+            AccessibilityAnnouncer.announce(reader.isBuffering ? "Buffering" : (reader.showsPauseAffordance ? "Playing" : "Paused"))
         }
         .accessibilityAction(.escape) { dismiss() }
         .onAppear {
@@ -756,16 +756,16 @@ struct LiveReaderView: View {
                         if reader.isBuffering {
                             ProgressView().tint(Color(red: 0.14, green: 0.10, blue: 0.06))
                         } else {
-                            Image(systemName: reader.isPlaying ? "pause.fill" : "play.fill")
+                            Image(systemName: reader.showsPauseAffordance ? "pause.fill" : "play.fill")
                                 .font(.title3.weight(.bold))
                                 .foregroundStyle(Color(red: 0.14, green: 0.10, blue: 0.06))
-                                .offset(x: reader.isPlaying ? 0 : 1.5)
+                                .offset(x: reader.showsPauseAffordance ? 0 : 1.5)
                         }
                     }
                     .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(PressableButtonStyle())
-                .accessibilityLabel(reader.isPlaying ? "Pause" : "Play")
+                .accessibilityLabel(reader.isBuffering ? "Pause buffering" : (reader.showsPauseAffordance ? "Pause" : "Play"))
 
                 Button {
                     haptic()
@@ -2163,7 +2163,7 @@ struct LiveReaderView: View {
             return reader.isPlaying ? "Playing saved audio · \(settings.voice.name)" : "Saved audio · \(settings.voice.name)"
         }
         if reader.isBuffering {
-            return "Generating \(reader.currentIndex + 1)/\(reader.sentences.count) · \(settings.voice.name)"
+            return "Buffering — generating \(reader.currentIndex + 1)/\(reader.sentences.count) · \(settings.voice.name)"
         }
         var line = "Generating \(reader.generatedCount)/\(reader.sentences.count) · \(settings.voice.name)"
         if reader.allGenerated {
@@ -2776,16 +2776,16 @@ struct LiveReaderView: View {
                             if reader.isBuffering {
                                 ProgressView().tint(Color.white)
                             } else {
-                                Image(systemName: reader.isPlaying ? "pause.fill" : "play.fill")
+                                Image(systemName: reader.showsPauseAffordance ? "pause.fill" : "play.fill")
                                     .font(.system(size: 18, weight: .bold))
                                     .foregroundStyle(Color.white)
-                                    .offset(x: reader.isPlaying ? 0 : 1.5)
+                                    .offset(x: reader.showsPauseAffordance ? 0 : 1.5)
                             }
                         }
                         .contentShape(Circle())
                     }
                     .buttonStyle(PressableButtonStyle())
-                    .accessibilityLabel(reader.isPlaying ? "Pause" : "Play")
+                    .accessibilityLabel(reader.isBuffering ? "Pause buffering" : (reader.showsPauseAffordance ? "Pause" : "Play"))
                     .accessibilityHint("Magic tap also toggles playback")
                     .accessibilityAction(named: Text("Next sentence")) { reader.next() }
                     .accessibilityAction(named: Text("Previous sentence")) { reader.previous() }
