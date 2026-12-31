@@ -696,4 +696,72 @@ final class ImporterTests: XCTestCase {
             XCTFail("Expected composer sheet to open for pocketvoice://tab/create")
         }
     }
+
+    // MARK: - Area 5 adversarial
+
+    func testDOCXHiddenRunsDropped() {
+        let xml = """
+        <w:document><w:body>
+        <w:p><w:r><w:t>Visible paragraph text.</w:t></w:r></w:p>
+        <w:p><w:r><w:rPr><w:vanish/></w:rPr><w:t>Hidden secret text.</w:t></w:r></w:p>
+        </w:body></w:document>
+        """
+        let text = AdvancedImporter.docxText(fromXML: xml)
+        XCTAssertTrue(text.contains("Visible"))
+        XCTAssertFalse(text.contains("Hidden secret"))
+    }
+
+    func testCoverPixelBombRejected() {
+        // PNG header declaring 30000x30000 without a real bitmap.
+        var png = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        png.append(contentsOf: [0, 0, 0, 13])
+        png.append(contentsOf: Array("IHDR".utf8))
+        png.append(contentsOf: [0, 0, 0x75, 0x30, 0, 0, 0x75, 0x30,
+                                8, 2, 0, 0, 0, 0, 0, 0, 0])
+        XCTAssertFalse(CoverArt.isDecodableCoverImage(png))
+        XCTAssertFalse(CoverArt.isDecodableCoverImage(Data("not an image".utf8)))
+    }
+
+    func testSniffingHelpers() {
+        XCTAssertTrue(DocumentImporter.looksLikeZipContainer(
+            Data([0x50, 0x4B, 0x03, 0x04, 0, 0])))
+        XCTAssertFalse(DocumentImporter.looksLikeZipContainer(
+            Data("plain text".utf8)))
+        let utf16 = Data("Hello world, this is a test.".utf16.flatMap {
+            [UInt8($0 & 0xFF), UInt8($0 >> 8)]
+        })
+        XCTAssertTrue(DocumentImporter.looksLikeUTF16WithoutBOM(utf16))
+    }
+
+    func testOCRNaNConfidenceDropped() {
+        let result = OCRTextProcessor.process(lines: [
+            OCRLineObservation(
+                text: "Good line", confidence: 0.9,
+                boundingBox: CGRect(x: 0, y: 0.8, width: 0.5, height: 0.05)),
+            OCRLineObservation(
+                text: "NaN line", confidence: .nan,
+                boundingBox: CGRect(x: 0, y: 0.6, width: 0.5, height: 0.05)),
+        ])
+        XCTAssertTrue(result.text.contains("Good line"))
+        XCTAssertFalse(result.text.contains("NaN line"))
+    }
+
+    @MainActor
+    func testExternalImportStagedNotFetched() {
+        let coordinator = ImportCoordinator()
+        coordinator.pendingExternalImports = []
+        var terminalFired = false
+        coordinator.extractURL("https://example.com/story", shared: true) {
+            terminalFired = true
+        }
+        XCTAssertEqual(coordinator.pendingExternalImports.count, 1)
+        XCTAssertFalse(coordinator.isExtracting,
+                       "external URL must not fetch before confirmation")
+        XCTAssertFalse(terminalFired,
+                       "inbox must not clear while merely staged")
+        coordinator.cancelPendingExternalImport()
+        XCTAssertTrue(coordinator.pendingExternalImports.isEmpty)
+        XCTAssertTrue(terminalFired)
+    }
+
 }

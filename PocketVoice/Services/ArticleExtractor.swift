@@ -135,10 +135,18 @@ enum NetworkSecurity {
         let stripped = strippingCredentials(from: url)
         guard stripped.scheme?.lowercased() == "https",
               let host = stripped.host,
-              !host.isEmpty else {
+              !host.isEmpty,
+              !isBlockedHost(host),
+              stripped.port == nil || stripped.port == 443 else {
             return nil
         }
         return stripped
+    }
+
+    /// Form safe to persist/display: no userinfo, sensitive query
+    /// items, or fragment (signed-URL tokens must not be stored).
+    static func sanitizedStoredURL(_ url: URL) -> URL? {
+        ClipboardSharePayload.sanitizedStoredURL(url)
     }
 
     private static func normalizeHost(_ rawHost: String) -> String {
@@ -165,6 +173,7 @@ enum NetworkSecurity {
         ) {
             guard let url = request.url,
                   url.scheme?.lowercased() == "https",
+                  url.port == nil || url.port == 443,
                   let host = url.host,
                   !NetworkSecurity.isBlockedHost(host) else {
                 completionHandler(nil)
@@ -275,6 +284,7 @@ enum NetworkSecurity {
             guard !exceededRedirects,
                   let url = request.url,
                   url.scheme?.lowercased() == "https",
+                  url.port == nil || url.port == 443,
                   let host = url.host,
                   !NetworkSecurity.isBlockedHost(host) else {
                 lock.lock()
@@ -411,6 +421,20 @@ enum NetworkSecurity {
             || host.hasSuffix(".local") || host.hasSuffix(".internal") {
             return true
         }
+        // Single-label and intranet suffixes resolve via search domains
+        // / mDNS to LAN hosts; a public article/feed host is dotted.
+        // (Literal IPs are handled below and contain dots/colons.)
+        let intranetSuffixes = [".home.arpa", ".lan", ".corp", ".intranet",
+                                ".localdomain", ".home", ".private", ".invalid",
+                                ".example", ".test", ".onion"]
+        if intranetSuffixes.contains(where: { host.hasSuffix($0) }) {
+            return true
+        }
+        if !host.contains("."), !host.contains(":"),
+           parseIPv4Bytes(host) == nil {
+            return true
+        }
+        if host.contains("_") { return true }
         if let ipv4Bytes = parseIPv4Bytes(host) {
             return isBlockedIPv4Octets(ipv4Bytes[0], ipv4Bytes[1], ipv4Bytes[2], ipv4Bytes[3])
         }
@@ -454,36 +478,80 @@ enum NetworkSecurity {
         var literalV6 = in6_addr()
         if inet_pton(AF_INET6, host, &literalV6) == 1 { return false }
 
-        var hints = addrinfo()
-        hints.ai_family = AF_UNSPEC
-        hints.ai_socktype = SOCK_STREAM
-        var result: UnsafeMutablePointer<addrinfo>?
-        let status = getaddrinfo(host, nil, &hints, &result)
-        guard status == 0 else { return false }
-        defer { if let result { freeaddrinfo(result) } }
-
-        var pointer = result
-        while let info = pointer {
-            if let sa = info.pointee.ai_addr {
-                if info.pointee.ai_family == AF_INET,
-                   info.pointee.ai_addrlen >= MemoryLayout<sockaddr_in>.size {
-                    var addr = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
-                    let bytes = withUnsafeBytes(of: &addr) { Array($0) }
-                    if bytes.count == 4, isBlockedIPv4Octets(bytes[0], bytes[1], bytes[2], bytes[3]) {
-                        return true
-                    }
-                } else if info.pointee.ai_family == AF_INET6,
-                          info.pointee.ai_addrlen >= MemoryLayout<sockaddr_in6>.size {
-                    var addr6 = sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee.sin6_addr }
-                    let bytes = withUnsafeBytes(of: &addr6) { Array($0) }
-                    if bytes.count == 16, isBlockedIPv6Bytes(bytes) {
-                        return true
-                    }
-                }
+        // Fail closed: a resolution error, timeout, or empty answer
+        // blocks the fetch. (Residual risk: URLSession re-resolves at
+        // connect time and offers no IP pinning, so TTL-0 rebinding
+        // between this check and connect cannot be fully eliminated
+        // without a custom transport; redirect re-checks + HTTPS +
+        // port-443-only narrow it. Documented in the Area 5 PR.)
+        guard let addresses = resolveAddresses(host, timeout: 5),
+              !addresses.isEmpty else {
+            return true
+        }
+        for bytes in addresses {
+            if bytes.count == 4,
+               isBlockedIPv4Octets(bytes[0], bytes[1], bytes[2], bytes[3]) {
+                return true
             }
-            pointer = info.pointee.ai_next
+            if bytes.count == 16, isBlockedIPv6Bytes(bytes) {
+                return true
+            }
         }
         return false
+    }
+
+    /// `getaddrinfo` with a hard timeout. The lookup itself cannot be
+    /// cancelled; on timeout the caller unblocks (fail-closed) and the
+    /// detached lookup finishes into a discarded box.
+    private static func resolveAddresses(
+        _ host: String, timeout: TimeInterval
+    ) -> [[UInt8]]? {
+        final class Box: @unchecked Sendable {
+            var value: [[UInt8]]?
+            let lock = NSLock()
+        }
+        let box = Box()
+        let semaphore = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .utility).async {
+            var hints = addrinfo()
+            hints.ai_family = AF_UNSPEC
+            hints.ai_socktype = SOCK_STREAM
+            var result: UnsafeMutablePointer<addrinfo>?
+            let status = getaddrinfo(host, nil, &hints, &result)
+            var addresses: [[UInt8]] = []
+            if status == 0, let result {
+                var pointer: UnsafeMutablePointer<addrinfo>? = result
+                while let info = pointer {
+                    if let sa = info.pointee.ai_addr {
+                        if info.pointee.ai_family == AF_INET,
+                           info.pointee.ai_addrlen >= MemoryLayout<sockaddr_in>.size {
+                            var addr = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+                                $0.pointee.sin_addr
+                            }
+                            addresses.append(withUnsafeBytes(of: &addr) { Array($0) })
+                        } else if info.pointee.ai_family == AF_INET6,
+                                  info.pointee.ai_addrlen >= MemoryLayout<sockaddr_in6>.size {
+                            var addr6 = sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) {
+                                $0.pointee.sin6_addr
+                            }
+                            addresses.append(withUnsafeBytes(of: &addr6) { Array($0) })
+                        }
+                    }
+                    pointer = info.pointee.ai_next
+                }
+                freeaddrinfo(result)
+            }
+            box.lock.lock()
+            box.value = status == 0 ? addresses : nil
+            box.lock.unlock()
+            semaphore.signal()
+        }
+        guard semaphore.wait(timeout: .now() + timeout) == .success else {
+            return nil
+        }
+        box.lock.lock()
+        defer { box.lock.unlock() }
+        return box.value
     }
 
     static func resolvesToBlockedAddressAsync(_ rawHost: String) async -> Bool {
@@ -567,8 +635,15 @@ enum NetworkSecurity {
         if first == 169 && second == 254 { return true }
         if first == 172 && (16...31).contains(second) { return true }
         if first == 192 && second == 0 && third == 0 { return true }
+        if first == 192 && second == 0 && third == 2 { return true } // TEST-NET-1
+        if first == 192 && second == 31 && third == 196 { return true } // AS112
+        if first == 192 && second == 52 && third == 193 { return true } // AMT
+        if first == 192 && second == 88 && third == 99 { return true } // 6to4 relay (deprecated)
         if first == 192 && second == 168 { return true }
+        if first == 192 && second == 175 && third == 48 { return true } // direct delegation
         if first == 198 && (18...19).contains(second) { return true }
+        if first == 198 && second == 51 && third == 100 { return true } // TEST-NET-2
+        if first == 203 && second == 0 && third == 113 { return true } // TEST-NET-3
         if first >= 224 { return true } // multicast (224–239) and reserved/broadcast (240–255)
         return false
     }
@@ -595,6 +670,31 @@ enum NetworkSecurity {
                 return true // local-use NAT64 64:ff9b:1::/48
             }
         }
+        if b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0D && b[3] == 0xB8 {
+            return true // 2001:db8::/32 documentation
+        }
+        if b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x00 && b[3] == 0x02 {
+            return true // 2001:2::/48 benchmarking
+        }
+        if b[0] == 0x20 && b[1] == 0x01 && (b[2] & 0xF0) == 0x10 {
+            return true // 2001:10::/28 ORCHID (deprecated)
+        }
+        if b[0] == 0x20 && b[1] == 0x01 && (b[2] & 0xF0) == 0x20 {
+            return true // 2001:20::/28 ORCHIDv2
+        }
+        if b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x00 && b[3] == 0x00 {
+            // Teredo 2001::/32: server IPv4 in bytes 4-7, client IPv4
+            // XOR-obfuscated in bytes 12-15. Block if either is blocked.
+            let client: [UInt8] = [b[12] ^ 0xFF, b[13] ^ 0xFF, b[14] ^ 0xFF, b[15] ^ 0xFF]
+            return isBlockedIPv4Octets(b[4], b[5], b[6], b[7])
+                || isBlockedIPv4Octets(client[0], client[1], client[2], client[3])
+        }
+        if b[0] == 0x3F && b[1] == 0xFF && (b[2] & 0xF0) == 0x00 {
+            return true // 3fff::/20 documentation
+        }
+        if b[0] == 0x5F && b[1] == 0x00 {
+            return true // 5f00::/16 SRv6 SIDs
+        }
         if b[0] == 0x20 && b[1] == 0x02 {
             return isBlockedIPv4Octets(b[2], b[3], b[4], b[5]) // 6to4 embedded IPv4
         }
@@ -616,7 +716,8 @@ enum NetworkSecurity {
         guard scheme == "https" else {
             throw BoundedFetchError.insecureURL
         }
-        guard let host = stripped.host, !isBlockedHost(host) else {
+        guard let host = stripped.host, !isBlockedHost(host),
+              stripped.port == nil || stripped.port == 443 else {
             throw BoundedFetchError.invalidURL
         }
         if await resolvesToBlockedAddressAsync(host) {
@@ -799,7 +900,8 @@ enum ArticleExtractor {
     static func parse(html: String, sourceURL: URL) throws -> ExtractedArticle {
         let sourceURL = NetworkSecurity.strippingCredentials(from: sourceURL)
         var strippedForTitle = replacing(#"<!--[\s\S]*?-->"#, in: html, with: " ")
-        strippedForTitle = removingBlocks(tags: ["script", "style", "noscript", "svg", "iframe"], from: strippedForTitle)
+        strippedForTitle = removingBlocks(tags: ["script", "style", "noscript", "svg", "iframe", "template"], from: strippedForTitle)
+        strippedForTitle = removingHiddenElements(from: strippedForTitle)
         let title = extractTitle(from: strippedForTitle)
         let cleaned = removingBlocks(tags: ["nav", "footer", "aside", "form", "button",
                                             "select", "textarea", "dialog", "figure"],
@@ -811,7 +913,13 @@ enum ArticleExtractor {
         let body = innerHTML(tag: "body", in: cleaned).first ?? cleaned
         var scope = body
         var bestScore = 0.0
-        for candidate in contentCandidates(in: cleaned) {
+        // Cap + de-duplicate candidates: nested article/main wrappers
+        // otherwise re-prepare/re-score the same bytes O(n^2) times.
+        var seenCandidates = Set<Int>()
+        let candidates = contentCandidates(in: cleaned)
+            .filter { seenCandidates.insert($0.hashValue).inserted }
+            .prefix(8)
+        for candidate in candidates {
             let prepared = prepare(candidate)
             let score = extractBlocks(from: prepared, title: title)
                 .reduce(0.0) { $0 + $1.score }
@@ -1260,7 +1368,23 @@ enum ArticleExtractor {
                 if head.count >= 15, tail.count <= 40 { cleaned = head; break }
             }
         }
-        return cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(cleaned.trimmingCharacters(in: .whitespacesAndNewlines).prefix(500))
+    }
+
+    /// Drops subtrees a browser would not show (`display:none`,
+    /// `visibility:hidden`, `aria-hidden="true"`, `hidden` attribute).
+    /// Hidden text is how paywalled full text ships in page source;
+    /// extracting it would circumvent the paywall the UI promises not
+    /// to bypass. Iterative regex removal, bounded passes.
+    private static func removingHiddenElements(from html: String) -> String {
+        let pattern = #"<(div|section|article|main|span|p|li|ul|ol|table|aside|figure|blockquote|h[1-6])\b[^>]*(?:\bhidden\b(?!\s*=\s*["']false)|aria-hidden\s*=\s*["']true["']|style\s*=\s*["'][^"']*(?:display\s*:\s*none|visibility\s*:\s*hidden)[^"']*["'])[^>]*>[\s\S]*?</\1\s*>"#
+        var result = html
+        for _ in 0..<4 {
+            let next = replacing(pattern, in: result, with: "\n\n")
+            if next == result { break }
+            result = next
+        }
+        return result
     }
 
     private static func replacing(_ pattern: String, in string: String,
@@ -1282,26 +1406,29 @@ enum ArticleExtractor {
             "mdash": "—", "ndash": "–", "hellip": "…",
             "copy": "©", "reg": "®", "trade": "™",
         ]
-        var result = string
-        let matches = regex.matches(in: result, range: NSRange(result.startIndex..., in: result))
-        for match in matches.reversed() {
-            guard let fullRange = Range(match.range, in: result) else { continue }
+        var result = ""
+        result.reserveCapacity(string.count)
+        var cursor = string.startIndex
+        for match in regex.matches(in: string, range: NSRange(string.startIndex..., in: string)) {
+            guard let fullRange = Range(match.range, in: string) else { continue }
             var replacement: String?
-            if let nameRange = Range(match.range(at: 1), in: result) {
-                replacement = named[String(result[nameRange]).lowercased()]
-            } else if let decRange = Range(match.range(at: 2), in: result),
-                      let value = UInt32(result[decRange]),
+            if let nameRange = Range(match.range(at: 1), in: string) {
+                replacement = named[String(string[nameRange]).lowercased()]
+            } else if let decRange = Range(match.range(at: 2), in: string),
+                      let value = UInt32(string[decRange]),
                       let scalar = UnicodeScalar(value) {
                 replacement = String(scalar)
-            } else if let hexRange = Range(match.range(at: 3), in: result),
-                      let value = UInt32(result[hexRange], radix: 16),
+            } else if let hexRange = Range(match.range(at: 3), in: string),
+                      let value = UInt32(string[hexRange], radix: 16),
                       let scalar = UnicodeScalar(value) {
                 replacement = String(scalar)
             }
-            if let replacement {
-                result.replaceSubrange(fullRange, with: replacement)
-            }
+            guard let replacement else { continue }
+            result += string[cursor..<fullRange.lowerBound]
+            result += replacement
+            cursor = fullRange.upperBound
         }
+        result += string[cursor...]
         return result
     }
 }
@@ -1354,6 +1481,7 @@ extension ArticleExtractor {
               url.user == nil,
               url.password == nil,
               let host = url.host,
+              url.port == nil || url.port == 443,
               !isBlockedHost(host) else { return nil }
         if !hasExplicitScheme {
             let parts = host.split(separator: ".")

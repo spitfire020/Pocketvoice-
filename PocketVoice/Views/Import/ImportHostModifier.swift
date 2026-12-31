@@ -9,6 +9,9 @@ struct ImportHostModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         content
+            .onAppear {
+                appState.importCoordinator.drainSharedInboxQueue()
+            }
             .sheet(item: activeSheetBinding) { sheet in
                 sheetContent(for: sheet)
             }
@@ -18,6 +21,22 @@ struct ImportHostModifier: ViewModifier {
                 allowsMultipleSelection: false
             ) { result in
                 appState.importCoordinator.handleFileImport(result)
+            }
+            .alert(
+                "Import shared content?",
+                isPresented: pendingExternalBinding,
+                presenting: appState.importCoordinator.pendingExternalImport
+            ) { _ in
+                Button("Import") {
+                    appState.importCoordinator.confirmPendingExternalImport()
+                }
+                Button("Cancel", role: .cancel) {
+                    appState.importCoordinator.cancelPendingExternalImport()
+                }
+            } message: { item in
+                Text(item.summary
+                    + "\n\nThis came from outside Pocket Reader, so nothing "
+                    + "was fetched or saved yet.")
             }
             .alert("YouTube link", isPresented: youtubeHelpBinding) {
                 Button("Paste transcript") {
@@ -50,6 +69,18 @@ struct ImportHostModifier: ViewModifier {
         Binding(
             get: { appState.importCoordinator.isPresentingFileImporter },
             set: { appState.importCoordinator.isPresentingFileImporter = $0 }
+        )
+    }
+
+    private var pendingExternalBinding: Binding<Bool> {
+        Binding(
+            get: { appState.importCoordinator.pendingExternalImport != nil },
+            set: { presented in
+                if !presented,
+                   appState.importCoordinator.pendingExternalImport != nil {
+                    appState.importCoordinator.cancelPendingExternalImport()
+                }
+            }
         )
     }
 

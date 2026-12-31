@@ -42,17 +42,12 @@ final class ClipboardShareTests: XCTestCase {
         XCTAssertNil(parsed.title)
     }
 
-    func testLegacyPayloadWithoutExpiryStillParses() {
-        // Format written by builds before expiry headers existed.
+    func testLegacyPayloadWithoutExpiryIsRejected() {
+        // Area 5 trust boundary: no-expiry payloads (legacy or forged)
+        // must not stay importable forever.
         let legacy = "PocketVoiceShare:v1\nTitle: Old Share\nURL: https://example.com/a\n---\nLegacy body text."
-        guard case .valid(let parsed) = ClipboardSharePayload.parse(
-            legacy, now: now.addingTimeInterval(86_400 * 365)
-        ) else {
-            return XCTFail("legacy payload should not expire")
-        }
-        XCTAssertEqual(parsed.title, "Old Share")
-        XCTAssertEqual(parsed.body, "Legacy body text.")
-        XCTAssertNil(parsed.expiresAt)
+        XCTAssertEqual(
+            ClipboardSharePayload.parse(legacy, now: now), .expired)
     }
 
     func testExpiredPayloadIsRejected() {
@@ -89,7 +84,8 @@ final class ClipboardShareTests: XCTestCase {
         )
         XCTAssertEqual(
             ClipboardSharePayload.parse("PocketVoiceShare:v1\n---\n   ", now: now),
-            .empty
+            .expired,
+            "no Expires header is rejected before the empty-body check"
         )
     }
 
@@ -201,4 +197,59 @@ final class ClipboardShareTests: XCTestCase {
             .readSharePayload
         )
     }
+
+    // MARK: - Area 5 adversarial
+
+    func testFarFutureExpiryRejected() {
+        let forged = "PocketVoiceShare:v1\nExpires: 9999999999\n---\nBody text here."
+        XCTAssertEqual(ClipboardSharePayload.parse(forged, now: now), .expired)
+    }
+
+    func testDuplicateExpiryHeaderRejected() {
+        let expiry = Int(now.addingTimeInterval(600).timeIntervalSince1970)
+        let forged = "PocketVoiceShare:v1\nExpires: \(expiry)\nExpires: \(expiry + 86_400)\n---\nBody."
+        XCTAssertEqual(ClipboardSharePayload.parse(forged, now: now), .expired)
+    }
+
+    func testMarkerMustBeWholeLine() {
+        XCTAssertEqual(
+            ClipboardSharePayload.parse(
+                "PocketVoiceShare:v1evil\nExpires: 9999999999\n---\nBody", now: now),
+            .notSharePayload)
+    }
+
+    func testStoredURLStripsCredentialsAndTokens() {
+        XCTAssertEqual(
+            ClipboardSharePayload.sanitizedStoredURLString(
+                "https://user:pass@example.com/a?api_key=secret&x=1#frag"),
+            "https://example.com/a?x=1")
+        XCTAssertNil(ClipboardSharePayload.sanitizedStoredURLString(
+            "javascript:alert(1)"))
+        XCTAssertNil(ClipboardSharePayload.sanitizedStoredURLString(
+            "file:///etc/passwd"))
+    }
+
+    func testInboxQueueAppendsAndClearsByID() throws {
+        let suite = "area5-test-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let first = SharedInboxRecord(
+            createdAt: now, text: "First share", url: nil,
+            title: nil, sourceURL: nil)
+        let second = SharedInboxRecord(
+            createdAt: now, text: nil, url: "https://example.com/a",
+            title: nil, sourceURL: nil)
+        XCTAssertTrue(SharedInboxQueue.append(first, to: defaults, now: now))
+        XCTAssertTrue(SharedInboxQueue.append(second, to: defaults, now: now))
+        XCTAssertEqual(SharedInboxQueue.load(from: defaults, now: now).count, 2,
+                       "second share must not overwrite the first")
+        SharedInboxQueue.remove(ids: [first.id], from: defaults, now: now)
+        let remaining = SharedInboxQueue.load(from: defaults, now: now)
+        XCTAssertEqual(remaining.map(\.id), [second.id],
+                       "clear-by-ID must not delete a later share")
+        XCTAssertTrue(SharedInboxQueue.load(
+            from: defaults, now: now.addingTimeInterval(3_600)).isEmpty,
+            "queued shares expire")
+    }
+
 }
