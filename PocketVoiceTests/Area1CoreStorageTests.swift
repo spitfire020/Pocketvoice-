@@ -401,4 +401,225 @@ final class Area1CoreStorageTests: XCTestCase {
             GenerationStorage.estimatedBatchQueueRequiredBytes(
                 itemCharacterCounts: [Int.max, Int.max]), 0)
     }
+
+    // MARK: - Durable resume (force-close) regression tests
+
+    @MainActor
+    func testResumeStateSurvivesRelaunchWithOffsetVoiceSettings() throws {
+        let dir = try makeTempDir("ResumeRelaunch")
+        let file = dir.appendingPathComponent("reader-resume-state.json")
+        let clipID = UUID()
+        let state = ReaderResumeState(
+            updatedAt: Date(timeIntervalSince1970: 1_767_225_600),
+            clipID: clipID, chapterIndex: 7, title: "Book",
+            sentenceIndex: 42, sentenceOffsetSeconds: 3.25,
+            characterOffset: 12_345, audioPositionSeconds: 600,
+            voiceKey: "alba", secondVoiceKey: "marius",
+            speed: 1.5, pitchSemitones: -2,
+            expressivenessRaw: "natural", dialogue: true,
+            languageRaw: "en", textFingerprint: "abc123",
+            isPaused: true
+        )
+        let store = ReaderResumeStore(fileURL: file)
+        XCTAssertTrue(store.recordSession(state))
+        XCTAssertTrue(store.recordGlobalVoice(key: "marius"))
+
+        // Relaunch: a fresh instance over the same file.
+        let relaunched = ReaderResumeStore(fileURL: file)
+        XCTAssertEqual(relaunched.lastSession, state)
+        XCTAssertEqual(relaunched.state(forBook: clipID), state)
+        XCTAssertEqual(relaunched.globalLastVoiceKey, "marius")
+        XCTAssertFalse(relaunched.loadFailed)
+    }
+
+    @MainActor
+    func testResumeCorruptPrimaryRecoversBackupAndFuturePreserved() throws {
+        let dir = try makeTempDir("ResumeCorrupt")
+        let file = dir.appendingPathComponent("reader-resume-state.json")
+        let clipID = UUID()
+        let store = ReaderResumeStore(fileURL: file)
+        XCTAssertTrue(store.recordSession(ReaderResumeState(
+            clipID: clipID, chapterIndex: 1, title: "Book", sentenceIndex: 10)))
+        XCTAssertTrue(store.recordSession(ReaderResumeState(
+            clipID: clipID, chapterIndex: 1, title: "Book", sentenceIndex: 20)))
+
+        // Torn/corrupt primary: previous committed state recovers.
+        try Data("{torn".utf8).write(to: file)
+        let recovered = ReaderResumeStore(fileURL: file)
+        XCTAssertEqual(recovered.lastSession?.sentenceIndex, 10)
+        XCTAssertNotNil(recovered.recoveryNotice)
+
+        // Future schema: refused-and-preserved, saves do not overwrite.
+        let future = Data(#"{"schemaVersion":99,"updatedAt":"2026-01-01T00:00:00Z","perBook":{}}"#.utf8)
+        try future.write(to: file)
+        let futureStore = ReaderResumeStore(fileURL: file)
+        XCTAssertTrue(futureStore.loadFailed)
+        XCTAssertFalse(futureStore.recordSession(ReaderResumeState(
+            clipID: clipID, title: "Book", sentenceIndex: 1)))
+        XCTAssertEqual(try Data(contentsOf: file), future)
+    }
+
+    @MainActor
+    func testResumeSaveFailureRollsBackInMemoryState() throws {
+        let dir = try makeTempDir("ResumeRollback")
+        let file = dir.appendingPathComponent("reader-resume-state.json")
+        let clipID = UUID()
+        let store = ReaderResumeStore(fileURL: file)
+        XCTAssertTrue(store.recordSession(ReaderResumeState(
+            clipID: clipID, title: "Book", sentenceIndex: 5)))
+
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o555], ofItemAtPath: dir.path)
+        defer {
+            try? FileManager.default.setAttributes(
+                [.posixPermissions: 0o755], ofItemAtPath: dir.path)
+        }
+        XCTAssertFalse(store.recordSession(ReaderResumeState(
+            clipID: clipID, title: "Book", sentenceIndex: 9)))
+        XCTAssertEqual(store.lastSession?.sentenceIndex, 5,
+                       "failed save must roll back, not diverge from disk")
+        XCTAssertNotNil(store.lastSaveError)
+    }
+
+    @MainActor
+    func testResumePositionPreservesVoiceAndOffsetRules() throws {
+        let dir = try makeTempDir("ResumePosition")
+        let file = dir.appendingPathComponent("reader-resume-state.json")
+        let clipID = UUID()
+        let store = ReaderResumeStore(fileURL: file)
+        XCTAssertTrue(store.recordSession(ReaderResumeState(
+            clipID: clipID, chapterIndex: 2, title: "Book",
+            sentenceIndex: 10, sentenceOffsetSeconds: 2.5,
+            voiceKey: "alba", speed: 1.25)))
+
+        // Chapter-progress hook: same sentence, no offset supplied.
+        XCTAssertTrue(store.recordPosition(
+            clipID: clipID, chapterIndex: 2, sentenceIndex: 10))
+        XCTAssertEqual(store.state(forBook: clipID)?.sentenceOffsetSeconds, 2.5)
+        XCTAssertEqual(store.state(forBook: clipID)?.voiceKey, "alba")
+
+        // Sentence advance without offset resets intra-sentence offset.
+        XCTAssertTrue(store.recordPosition(
+            clipID: clipID, chapterIndex: 2, sentenceIndex: 11))
+        XCTAssertEqual(store.state(forBook: clipID)?.sentenceOffsetSeconds, 0)
+
+        // Per-book voice change keeps position.
+        XCTAssertTrue(store.recordBookVoice(
+            clipID: clipID, voiceKey: "marius", speed: 0.75))
+        XCTAssertEqual(store.state(forBook: clipID)?.sentenceIndex, 11)
+        XCTAssertEqual(store.state(forBook: clipID)?.voiceKey, "marius")
+        XCTAssertEqual(store.lastSession?.voiceKey, "marius")
+
+        // Deleted book clears per-book + last session.
+        XCTAssertTrue(store.clearBook(clipID))
+        XCTAssertNil(store.state(forBook: clipID))
+        XCTAssertNil(store.lastSession)
+    }
+
+    @MainActor
+    func testResumePerBookStatesAreBounded() throws {
+        let dir = try makeTempDir("ResumeCap")
+        let file = dir.appendingPathComponent("reader-resume-state.json")
+        let store = ReaderResumeStore(fileURL: file)
+        var lastClipID = UUID()
+        for index in 0..<205 {
+            lastClipID = UUID()
+            XCTAssertTrue(store.recordSession(ReaderResumeState(
+                updatedAt: Date(timeIntervalSince1970: Double(index)),
+                clipID: lastClipID, title: "Book \(index)",
+                sentenceIndex: index)))
+        }
+        XCTAssertLessThanOrEqual(
+            store.envelope.perBook.count, ReaderResumeStore.maxPerBookStates)
+        XCTAssertNotNil(store.state(forBook: lastClipID))
+    }
+
+    func testResumeStateDecodeClampsHostileValues() throws {
+        let json = Data(#"""
+        {"sentenceIndex":-5,"sentenceOffsetSeconds":1e20,
+         "characterOffset":-1,"speed":99,"pitchSemitones":-99,
+         "chapterIndex":-3,"title":"T"}
+        """#.utf8)
+        let state = try JSONDecoder().decode(ReaderResumeState.self, from: json)
+        XCTAssertEqual(state.sentenceIndex, 0)
+        XCTAssertEqual(state.sentenceOffsetSeconds, 3_600)
+        XCTAssertEqual(state.characterOffset, 0)
+        XCTAssertEqual(state.speed, 4)
+        XCTAssertEqual(state.pitchSemitones, -12)
+        XCTAssertEqual(state.chapterIndex, 0)
+    }
+
+    // MARK: - Generated-audio cache bounds
+
+    func testCacheBudgetEvictsOldestAndProtectsResume() throws {
+        let liveRoot = try makeTempDir("CacheLive")
+        let checkpointRoot = try makeTempDir("CacheCheckpoint")
+        func makeCache(root: URL, identity: String, bytes: Int, ageDays: Double) throws -> URL {
+            let dir = root.appendingPathComponent(identity, isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try Data(repeating: 1, count: bytes)
+                .write(to: dir.appendingPathComponent("sentence-0.wav"))
+            let manifest = dir.appendingPathComponent("manifest.json")
+            try Data("{}".utf8).write(to: manifest)
+            try FileManager.default.setAttributes(
+                [.modificationDate: Date().addingTimeInterval(-ageDays * 86_400)],
+                ofItemAtPath: manifest.path)
+            return dir
+        }
+        let oldest = try makeCache(root: liveRoot, identity: "old-book", bytes: 4_000, ageDays: 30)
+        let middle = try makeCache(root: checkpointRoot, identity: "mid-book", bytes: 4_000, ageDays: 10)
+        let newest = try makeCache(root: liveRoot, identity: "new-book", bytes: 4_000, ageDays: 1)
+
+        let store = LiveReaderDiskStore(root: liveRoot)
+        let index = store.cacheIndex(roots: [liveRoot, checkpointRoot])
+        XCTAssertEqual(index.map(\.identity), ["old-book", "mid-book", "new-book"])
+
+        // Budget fits two; oldest is protected (resume session), so
+        // the middle (next-oldest unprotected) is evicted instead.
+        let remaining = store.enforceCacheBudget(
+            maxTotalBytes: 9_000,
+            excluding: [oldest.standardizedFileURL.path],
+            roots: [liveRoot, checkpointRoot]
+        )
+        XCTAssertLessThanOrEqual(remaining, 9_000)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: oldest.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: middle.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: newest.path))
+    }
+
+    func testCorruptManifestQuarantinedFutureManifestPreserved() throws {
+        let dir = try makeTempDir("ManifestGuard")
+        let store = LiveReaderDiskStore(root: dir)
+        _ = try store.prepare(identity: "doc", textHash: "h", sentenceCount: 2)
+        let manifest = store.manifestURL(for: "doc")
+
+        // Corrupt: prepare rebuilds and quarantines the bad manifest.
+        try Data("{corrupt".utf8).write(to: manifest)
+        let rebuilt = try store.prepare(identity: "doc", textHash: "h", sentenceCount: 2)
+        XCTAssertTrue(rebuilt.sentences.isEmpty)
+        let quarantined = try FileManager.default
+            .contentsOfDirectory(atPath: dir.path)
+            .filter { $0.contains(".manifest.corrupt-") }
+        XCTAssertFalse(quarantined.isEmpty)
+
+        // Future version: prepare refuses and preserves the cache.
+        let future = Data(#"{"version":2,"identity":"doc","textHash":"h","sentenceCount":2,"sentences":[]}"#.utf8)
+        try future.write(to: manifest)
+        XCTAssertThrowsError(
+            try store.prepare(identity: "doc", textHash: "h", sentenceCount: 2))
+        XCTAssertEqual(try Data(contentsOf: manifest), future)
+    }
+
+    @MainActor
+    func testSpeakDraftFutureSchemaPreserved() throws {
+        let dir = try makeTempDir("DraftFuture")
+        let file = dir.appendingPathComponent("speak-draft.json")
+        let future = Data(#"{"schemaVersion":99,"text":"New","urlText":"","updatedAt":0}"#.utf8)
+        try future.write(to: file)
+        let store = SpeakDraftStore(directory: dir, debounceSeconds: .infinity)
+        XCTAssertNil(store.load())
+        store.flush(SpeakDraft(
+            text: "Old build draft", urlText: "", updatedAt: Date()))
+        XCTAssertEqual(try Data(contentsOf: file), future)
+    }
 }

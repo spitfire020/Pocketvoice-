@@ -743,6 +743,14 @@ enum AppDirectories {
         documents.appendingPathComponent("last-reader-text.txt")
     }
 
+    /// Durable reader resume envelope (last session, per-book state,
+    /// global last voice). A single atomically-written JSON file, so a
+    /// force-close cannot leave the scattered UserDefaults keys it
+    /// replaces half-updated (see `ReaderResumeStore`).
+    static var readerResumeState: URL {
+        documents.appendingPathComponent("reader-resume-state.json")
+    }
+
     static var voices: URL { documents.appendingPathComponent("Voices", isDirectory: true) }
     static var library: URL { documents.appendingPathComponent("Library", isDirectory: true) }
     static var books: URL { library.appendingPathComponent("books", isDirectory: true) }

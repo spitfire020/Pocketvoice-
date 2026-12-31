@@ -4,11 +4,46 @@ import Foundation
 /// the article metadata (including from an extracted source) so a restored
 /// draft still saves to the Library with its title and origin.
 struct SpeakDraft: Codable, Equatable {
+    /// Envelope version; absent in legacy drafts (= 1). A future
+    /// version is preserved untouched, never quarantined/overwritten
+    /// by an older build that cannot decode its fields.
+    var schemaVersion: Int = 1
     var text: String
     var urlText: String
     var importedTitle: String?
     var importedSourceURL: String?
     var updatedAt: Date
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, text, urlText, importedTitle, importedSourceURL, updatedAt
+    }
+
+    init(
+        schemaVersion: Int = 1,
+        text: String,
+        urlText: String,
+        importedTitle: String? = nil,
+        importedSourceURL: String? = nil,
+        updatedAt: Date
+    ) {
+        self.schemaVersion = schemaVersion
+        self.text = text
+        self.urlText = urlText
+        self.importedTitle = importedTitle
+        self.importedSourceURL = importedSourceURL
+        self.updatedAt = updatedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        text = try container.decodeIfPresent(String.self, forKey: .text) ?? ""
+        urlText = try container.decodeIfPresent(String.self, forKey: .urlText) ?? ""
+        importedTitle = try container.decodeIfPresent(String.self, forKey: .importedTitle)
+        importedSourceURL = try container.decodeIfPresent(String.self, forKey: .importedSourceURL)
+        updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt)
+            ?? Date(timeIntervalSince1970: 0)
+    }
 
     var isEmpty: Bool {
         text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -46,6 +81,8 @@ final class SpeakDraftStore {
 
     func load() -> SpeakDraft? {
         if let draft = Self.decodeDraft(at: fileURL) {
+            // Future schema: preserve exactly as-is.
+            guard draft.schemaVersion <= 1 else { return nil }
             return draft.isEmpty ? nil : draft
         }
         // Corrupt primary: preserve it (capped, one generation) instead
@@ -98,6 +135,10 @@ final class SpeakDraftStore {
     }
 
     private nonisolated static func write(_ draft: SpeakDraft, to url: URL) {
+        // Never overwrite a future-schema draft with an older shape.
+        if let existing = decodeDraft(at: url), existing.schemaVersion > 1 {
+            return
+        }
         let backup = URL(fileURLWithPath: url.path + ".bak")
         if draft.isEmpty {
             try? FileManager.default.removeItem(at: url)

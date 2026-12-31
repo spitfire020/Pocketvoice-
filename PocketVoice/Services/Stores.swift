@@ -412,8 +412,21 @@ final class LibraryStore {
             // Prune off the main actor; the age floor protects caches
             // for clips created after this snapshot.
             let validIDs = Set(clips.map(\.id))
+            // Never evict the cache of the session resume will
+            // reopen, even under the total cache budget.
+            let resumeIdentities = GenerationStorage.resumeProtectedIdentities(
+                for: ReaderResumeStore().lastSession
+            )
+            let protectedPaths = resumeIdentities.flatMap { identity in
+                [LiveReaderDiskStore().directory(for: identity).standardizedFileURL.path,
+                 GenerationCheckpointStore().directory(for: identity).standardizedFileURL.path]
+            }
             DispatchQueue.global(qos: .utility).async {
-                LiveReaderDiskStore().pruneOrphans(validClipIDs: validIDs, minimumAgeSeconds: 3_600)
+                LiveReaderDiskStore().pruneOrphans(
+                    validClipIDs: validIDs,
+                    minimumAgeSeconds: 3_600,
+                    excluding: protectedPaths
+                )
             }
         }
     }
@@ -635,6 +648,7 @@ final class LibraryStore {
         "clips.json", "collections.json", "generation-queue.json",
         "voices.json", "voice_tunings.json", "pronunciations.json",
         "reader-bookmarks.json", "reader-highlights.json",
+        "reader-resume-state.json", "last-reader-text.txt",
         "speak-draft.json", "manifest.json",
     ]
 
@@ -1284,6 +1298,36 @@ final class LibraryStore {
         }
     }
 
+    /// Durable resume mirror for progress/voice changes. The
+    /// clips.json write below is throttled/debounced, so a
+    /// force-close inside that window used to lose the last
+    /// sentence(s) and per-book voice; the resume envelope is one
+    /// small synchronous atomic write. Real library only — test
+    /// roots must not touch the user's resume state.
+    private func recordResumePosition(
+        clipID: UUID, chapterIndex: Int?, sentence: Int,
+        audioPositionSeconds: Double? = nil
+    ) {
+        guard libraryRoot == AppDirectories.library else { return }
+        ReaderResumeStore().recordPosition(
+            clipID: clipID,
+            chapterIndex: chapterIndex,
+            sentenceIndex: sentence,
+            audioPositionSeconds: audioPositionSeconds
+        )
+    }
+
+    private func recordResumeBookVoice(
+        clipID: UUID, voiceKey: String? = nil,
+        speed: Double? = nil, languageRaw: String? = nil
+    ) {
+        guard libraryRoot == AppDirectories.library else { return }
+        ReaderResumeStore().recordBookVoice(
+            clipID: clipID, voiceKey: voiceKey,
+            speed: speed, languageRaw: languageRaw
+        )
+    }
+
     /// Updates per-chapter reading progress and throttles metadata writes so
     /// `clips.json` isn't rewritten on every sentence advance.
     func updateChapterProgress(
@@ -1309,6 +1353,10 @@ final class LibraryStore {
             }
         }
         clips[idx].chapters = chapters
+        recordResumePosition(
+            clipID: clipID, chapterIndex: chapterIndex,
+            sentence: chapters[position].lastSentence
+        )
 
         let now = Date()
         let lastSaved = lastChapterProgressSaveAt[clipID] ?? .distantPast
@@ -1637,6 +1685,9 @@ final class LibraryStore {
         try? FileManager.default.removeItem(at: AppDirectories.bookDirectory(for: removed.id, under: libraryRoot))
         GenerationCheckpointStore().removeAll(clipID: removed.id)
         LiveReaderDiskStore().removeAll(clipID: removed.id)
+        if libraryRoot == AppDirectories.library {
+            ReaderResumeStore().clearBook(removed.id)
+        }
         CoverArt.deleteCover(filename: removed.coverFilename, under: libraryRoot)
         fileSizes.removeValue(forKey: removed.id)
         bookAudioBytes.removeValue(forKey: removed.id)
@@ -2003,20 +2054,33 @@ final class LibraryStore {
 
     func setPreferredRate(clipID: UUID, rate: Float) {
         guard rate.isFinite, rate > 0 else { return }
-        update(clipID) { $0.preferredRate = min(4, max(0.5, rate)) }
+        let clamped = min(4, max(0.5, rate))
+        if update(clipID, { $0.preferredRate = clamped }) {
+            recordResumeBookVoice(clipID: clipID, speed: Double(clamped))
+        }
     }
 
     func setPreferredVoice(clipID: UUID, voice: VoiceProfile) {
-        update(clipID) {
+        let updated = update(clipID) {
             $0.voiceName = voice.name
             $0.voiceID = voice.isCloned ? voice.id : nil
             $0.voicePresetID = voice.presetID
             $0.hasCustomVoice = true
         }
+        if updated {
+            // Per-book last voice in the resume envelope too, so it
+            // survives even if clips.json is recovered from backup.
+            recordResumeBookVoice(
+                clipID: clipID,
+                voiceKey: VoiceStore.favouriteKey(for: voice)
+            )
+        }
     }
 
     func setPreferredLanguage(clipID: UUID, language: SpeechLanguage?) {
-        update(clipID) { $0.preferredLanguageRaw = language?.rawValue }
+        if update(clipID, { $0.preferredLanguageRaw = language?.rawValue }) {
+            recordResumeBookVoice(clipID: clipID, languageRaw: language?.rawValue)
+        }
     }
 
     /// Converts a stored WAV clip to compact M4A/AAC in place.
@@ -2110,6 +2174,14 @@ final class LibraryStore {
             changed = true
         }
         if changed {
+            // Synchronous resume mirror; the clips.json save below
+            // is debounced and a force-close would lose it.
+            let sentence = libraryRoot == AppDirectories.library
+                ? (ReaderResumeStore().state(forBook: clipID)?.sentenceIndex ?? 0) : 0
+            recordResumePosition(
+                clipID: clipID, chapterIndex: nil, sentence: sentence,
+                audioPositionSeconds: position
+            )
             if completed == true {
                 dispatchBackgroundSave()
             } else {
