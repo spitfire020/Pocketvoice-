@@ -136,11 +136,29 @@ final class ImportCoordinator {
               let items = try? JSONDecoder().decode(
                 [PendingExternalImport].self, from: data)
         else { return [] }
-        return items.filter {
-            $0.createdAt <= now.addingTimeInterval(ClipboardSharePayload.expirySkew)
-                && now.timeIntervalSince($0.createdAt)
-                    <= ClipboardSharePayload.timeToLive
+        // Persisted staging is untrusted on decode: re-apply caps
+        // and URL sanitisation, dedupe, and bound the queue.
+        var seen = Set<String>()
+        let usable = items.compactMap { item -> PendingExternalImport? in
+            guard item.createdAt <= now.addingTimeInterval(
+                      ClipboardSharePayload.expirySkew),
+                  now.timeIntervalSince(item.createdAt)
+                      <= ClipboardSharePayload.timeToLive else { return nil }
+            var clean = item
+            clean.text = item.text.map {
+                String($0.prefix(ArticleExtractor.maxArticleCharacters))
+            }
+            clean.url = ClipboardSharePayload.sanitizedStoredURLString(item.url)
+            clean.title = item.title.map { String($0.prefix(500)) }
+            clean.sourceURL = ClipboardSharePayload
+                .sanitizedStoredURLString(item.sourceURL)
+            let hasText = !(clean.text?.trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty ?? true)
+            guard hasText || clean.url != nil,
+                  seen.insert(clean.dedupeKey).inserted else { return nil }
+            return clean
         }
+        return Array(usable.suffix(maxPendingExternal))
     }
 
     private func persistPendingExternal() {
@@ -159,6 +177,31 @@ final class ImportCoordinator {
         url: String?, text: String?, title: String?, sourceURL: String?,
         onTerminal: (() -> Void)? = nil
     ) -> Bool {
+        // Single confirmation gate (104x108 reconciliation): the
+        // app-level alert in PR #108 already confirmed this exact
+        // payload, so execute now instead of staging a second
+        // confirmation. One-shot and short-lived; anything else
+        // stages below as before.
+        if ExternalImportConfirmationGate.consume(url: url, text: text) {
+            if let url, text == nil {
+                extractURL(url, shared: false, onTerminal: onTerminal)
+            } else if let text {
+                let accepted = accept(
+                    ImportedText(
+                        title: title, text: text,
+                        sourceURL: sourceURL.flatMap { URL(string: $0) }
+                    ),
+                    shared: true
+                ) != nil
+                if !accepted {
+                    errorMessage = "Couldn't save that shared text to Library."
+                }
+                onTerminal?()
+            } else {
+                onTerminal?()
+            }
+            return true
+        }
         let cleanText = text.map {
             String($0.prefix(ArticleExtractor.maxArticleCharacters))
         }
@@ -194,6 +237,9 @@ final class ImportCoordinator {
         if pendingExternalImports.count > Self.maxPendingExternal {
             let dropped = pendingExternalImports.removeFirst()
             pendingTerminalCallbacks.removeValue(forKey: dropped.id)?()
+            // Bounded queue, but never silently: the dropped share
+            // is named in a notice instead of vanishing.
+            notice = "An older shared import was dropped because too many were waiting for confirmation."
         }
         if let onTerminal {
             pendingTerminalCallbacks[item.id] = onTerminal

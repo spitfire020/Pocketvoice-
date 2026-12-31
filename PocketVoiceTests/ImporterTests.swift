@@ -764,4 +764,51 @@ final class ImporterTests: XCTestCase {
         XCTAssertTrue(terminalFired)
     }
 
+    // I12 double-confirm reconcile: a payload already confirmed at
+    // the app-level gate (PR #108) executes without staging again;
+    // the gate is one-shot, so a repeat stages for confirmation.
+    @MainActor
+    func testAlreadyConfirmedExternalImportDoesNotRestage() {
+        ExternalImportConfirmationGate.resetForTesting()
+        let coordinator = ImportCoordinator()
+        coordinator.pendingExternalImports = []
+        var terminalCount = 0
+        ExternalImportConfirmationGate.markConfirmed(
+            url: nil, text: "Confirmed shared body")
+        XCTAssertTrue(coordinator.acceptSharedText(
+            "Confirmed shared body", title: nil, sourceURL: nil))
+        XCTAssertTrue(coordinator.pendingExternalImports.isEmpty,
+                      "already-confirmed payload was staged a second time")
+        // Second identical arrival: gate consumed, must confirm.
+        XCTAssertTrue(coordinator.stageExternalImport(
+            url: nil, text: "Confirmed shared body",
+            title: nil, sourceURL: nil) { terminalCount += 1 })
+        XCTAssertEqual(coordinator.pendingExternalImports.count, 1)
+        XCTAssertEqual(terminalCount, 0)
+        coordinator.cancelPendingExternalImport()
+        XCTAssertEqual(terminalCount, 1)
+        ExternalImportConfirmationGate.resetForTesting()
+    }
+
+    // Bounded staging queue drops oldest with a notice, never
+    // silently, and fires the dropped item's terminal callback.
+    @MainActor
+    func testStagingCapDropsOldestWithNotice() {
+        ExternalImportConfirmationGate.resetForTesting()
+        let coordinator = ImportCoordinator()
+        coordinator.pendingExternalImports = []
+        var droppedTerminal = false
+        for index in 0...10 {
+            coordinator.stageExternalImport(
+                url: nil, text: "Share number \(index)",
+                title: nil, sourceURL: nil,
+                onTerminal: index == 0 ? { droppedTerminal = true } : nil)
+        }
+        XCTAssertEqual(coordinator.pendingExternalImports.count, 10)
+        XCTAssertTrue(droppedTerminal)
+        XCTAssertNotNil(coordinator.notice)
+        while !coordinator.pendingExternalImports.isEmpty {
+            coordinator.cancelPendingExternalImport()
+        }
+    }
 }

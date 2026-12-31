@@ -252,4 +252,31 @@ final class ClipboardShareTests: XCTestCase {
             "queued shares expire")
     }
 
+    // Crafted/restored queue data bypasses record init caps:
+    // load re-sanitises, dedupes and bounds the count.
+    func testInboxQueueLoadSanitizesCraftedRecords() throws {
+        let suite = "area5-crafted-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var records: [SharedInboxRecord] = []
+        for index in 0..<15 {
+            var record = SharedInboxRecord(
+                createdAt: now, text: "Share \(index)", url: nil,
+                title: String(repeating: "t", count: 900),
+                sourceURL: "https://user:pw@example.com/a?token=secret")
+            record.title = String(repeating: "t", count: 900)
+            record.sourceURL = "https://user:pw@example.com/a?token=secret"
+            records.append(record)
+        }
+        records.append(records[0])
+        defaults.set(try JSONEncoder().encode(records),
+                     forKey: SharedInboxQueue.defaultsKey)
+        let loaded = SharedInboxQueue.load(from: defaults, now: now)
+        XCTAssertEqual(loaded.count, SharedInboxQueue.maxRecords)
+        XCTAssertTrue(loaded.allSatisfy { ($0.title?.count ?? 0) <= 500 })
+        XCTAssertTrue(loaded.allSatisfy {
+            !($0.sourceURL?.contains("secret") ?? false)
+                && !($0.sourceURL?.contains("pw@") ?? false)
+        })
+    }
 }

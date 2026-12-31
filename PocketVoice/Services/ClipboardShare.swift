@@ -347,21 +347,51 @@ enum SharedInboxQueue {
         guard let data = defaults.data(forKey: defaultsKey),
               let records = try? JSONDecoder().decode([SharedInboxRecord].self, from: data)
         else { return [] }
-        return records.filter {
-            $0.isUsable
-                && $0.expiresAt > now
-                && $0.createdAt <= now.addingTimeInterval(ClipboardSharePayload.expirySkew)
-                && $0.expiresAt <= $0.createdAt.addingTimeInterval(
-                    ClipboardSharePayload.timeToLive + ClipboardSharePayload.expirySkew)
+        // Decoded records bypass the memberwise init's caps and
+        // sanitisation (crafted/restored defaults): re-apply them,
+        // dedupe by ID and content, and bound the count so a huge
+        // queue cannot flood the confirmation staging.
+        var seenIDs = Set<UUID>()
+        var seenKeys = Set<String>()
+        let usable = records.compactMap { record -> SharedInboxRecord? in
+            guard record.isUsable,
+                  record.expiresAt > now,
+                  record.createdAt <= now.addingTimeInterval(
+                      ClipboardSharePayload.expirySkew),
+                  record.expiresAt <= record.createdAt.addingTimeInterval(
+                      ClipboardSharePayload.timeToLive
+                          + ClipboardSharePayload.expirySkew),
+                  seenIDs.insert(record.id).inserted else { return nil }
+            var clean = record
+            clean.text = record.text.map {
+                String($0.prefix(ClipboardSharePayload.maxBodyCharacters))
+            }
+            clean.url = ClipboardSharePayload.sanitizedStoredURLString(record.url)
+            clean.title = record.title.map {
+                String($0.prefix(ClipboardSharePayload.maxTitleCharacters))
+            }
+            clean.sourceURL = ClipboardSharePayload
+                .sanitizedStoredURLString(record.sourceURL)
+            guard clean.isUsable,
+                  seenKeys.insert(clean.dedupeKey).inserted else { return nil }
+            return clean
         }
+        return Array(usable.suffix(maxRecords))
     }
 
-    private static func save(_ records: [SharedInboxRecord], to defaults: UserDefaults) {
+    @discardableResult
+    private static func save(
+        _ records: [SharedInboxRecord], to defaults: UserDefaults
+    ) -> Bool {
         if records.isEmpty {
             defaults.removeObject(forKey: defaultsKey)
-        } else if let data = try? JSONEncoder().encode(records) {
-            defaults.set(data, forKey: defaultsKey)
+            return true
         }
+        guard let data = try? JSONEncoder().encode(records) else {
+            return false
+        }
+        defaults.set(data, forKey: defaultsKey)
+        return true
     }
 
     /// Appends (de-duplicating identical content, pruning expired,
@@ -379,13 +409,66 @@ enum SharedInboxQueue {
         if records.count > maxRecords {
             records.removeFirst(records.count - maxRecords)
         }
-        save(records, to: defaults)
-        return true
+        return save(records, to: defaults)
     }
 
     /// Clears only the named records; records that arrived meanwhile
     /// survive. Also prunes expired records.
     static func remove(ids: Set<UUID>, from defaults: UserDefaults, now: Date = Date()) {
         save(load(from: defaults, now: now).filter { !ids.contains($0.id) }, to: defaults)
+    }
+}
+
+/// One-shot, in-memory record that the user already confirmed this
+/// exact external payload at the app-level gate (PR #108), so the
+/// importer staging gate (PR #104) must not ask a second time for
+/// the same payload. Identical code in both PRs; keep one copy at
+/// merge. Entries expire quickly, are consumed on first use, and
+/// are never persisted: a relaunch re-asks, which is the safe side.
+enum ExternalImportConfirmationGate {
+    private static let lock = NSLock()
+    private static var confirmed: [String: Date] = [:]
+    static let timeToLive: TimeInterval = 120
+
+    private static func key(url: String?, text: String?) -> String? {
+        if let url = url?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !url.isEmpty {
+            return "url\u{1}" + url
+        }
+        if let text = text?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !text.isEmpty {
+            return "text\u{1}" + text
+        }
+        return nil
+    }
+
+    static func markConfirmed(url: String?, text: String?, now: Date = Date()) {
+        guard let key = key(url: url, text: text) else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        confirmed = confirmed.filter { $0.value > now }
+        if confirmed.count >= 10, confirmed[key] == nil {
+            if let oldest = confirmed.min(by: { $0.value < $1.value })?.key {
+                confirmed.removeValue(forKey: oldest)
+            }
+        }
+        confirmed[key] = now.addingTimeInterval(timeToLive)
+    }
+
+    /// True exactly once per mark, and only before expiry.
+    static func consume(url: String?, text: String?, now: Date = Date()) -> Bool {
+        guard let key = key(url: url, text: text) else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let expiry = confirmed.removeValue(forKey: key) else {
+            return false
+        }
+        return expiry > now
+    }
+
+    static func resetForTesting() {
+        lock.lock()
+        defer { lock.unlock() }
+        confirmed.removeAll()
     }
 }
