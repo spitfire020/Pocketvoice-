@@ -879,7 +879,7 @@ enum DocumentImporter {
                 || lowerPath.hasSuffix(".htm")
                 || (item.mediaType.contains("xml") && lowerPath.hasSuffix(".xml"))
             guard isHTML, let actual = lowerLookup[lowerPath] else { return nil }
-            return (actual, item, ref.linear)
+            return (actualName: actual, item: item, linear: ref.linear)
         }
         guard !readableItems.isEmpty else { return ([], 0) }
 

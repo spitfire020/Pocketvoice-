@@ -3048,13 +3048,13 @@ enum DocumentNavigation {
     static func search(_ query: String, in text: String) -> [(snippet: String, fraction: Double)] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 2, !text.isEmpty else { return [] }
-        var out: [(String, Double)] = []
+        var out: [(snippet: String, fraction: Double)] = []
         var start = text.startIndex
         while out.count < 20, let r = text.range(of: trimmed, options: .caseInsensitive, range: start..<text.endIndex) {
             let lo = text.index(r.lowerBound, offsetBy: -40, limitedBy: text.startIndex) ?? text.startIndex
             let hi = text.index(r.upperBound, offsetBy: 40, limitedBy: text.endIndex) ?? text.endIndex
             let fraction = min(1.0, max(0.0, Double(text.distance(from: text.startIndex, to: r.lowerBound)) / Double(text.count)))
-            out.append((String(text[lo..<hi]).replacingOccurrences(of: "\n", with: " "), fraction))
+            out.append((snippet: String(text[lo..<hi]).replacingOccurrences(of: "\n", with: " "), fraction: fraction))
             start = r.upperBound
         }
         return out

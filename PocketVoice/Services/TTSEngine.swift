@@ -861,8 +861,8 @@ final class TTSEngine {
             .map { url in
                 let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
                 let timingsSize = fileSize(at: timingsCacheURL(for: url))
-                return (url, Int64(vals?.fileSize ?? 0) + timingsSize,
-                        vals?.contentModificationDate ?? .distantPast)
+                return (url: url, size: Int64(vals?.fileSize ?? 0) + timingsSize,
+                        date: vals?.contentModificationDate ?? .distantPast)
             }
         // Orphan timings sidecars (WAV evicted/cleared by another
         // path) are dead weight and must not outlive their audio;
