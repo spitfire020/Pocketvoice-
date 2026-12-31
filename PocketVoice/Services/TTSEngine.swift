@@ -128,6 +128,11 @@ final class TTSEngine {
     }
     private(set) var useCompatibilityComputeUnits: Bool
     private(set) var isBackgroundCPUMode = false
+    /// Owners of background CPU mode (BGProcessingTask queue drain,
+    /// LiveReader background refill). The mode is shared: one owner
+    /// finishing must not swap the GPU manager back under the other
+    /// owner's in-flight background generation.
+    @ObservationIgnored private var backgroundCPUModeOwners = 0
 
     @ObservationIgnored private var manager: PocketTtsManager?
     @ObservationIgnored private var prepareTask: Task<Void, Never>?
@@ -332,7 +337,24 @@ final class TTSEngine {
     /// Temporarily forces CPU-only compute units for `BGProcessingTask` runs
     /// without persisting the setting, avoiding background Metal GPU denials.
     func setBackgroundCPUMode(_ enabled: Bool) async {
-        guard enabled != isBackgroundCPUMode else { return }
+        if enabled {
+            backgroundCPUModeOwners += 1
+            guard !isBackgroundCPUMode else { return }
+        } else {
+            backgroundCPUModeOwners = max(0, backgroundCPUModeOwners - 1)
+            // Another owner (queue drain / reader refill) still needs
+            // the CPU-only manager; do not swap under it.
+            guard backgroundCPUModeOwners == 0, isBackgroundCPUMode else { return }
+        }
+        // Roll the owner count back if the swap cannot complete, so a
+        // failed enable does not leak an owner that pins CPU mode
+        // forever (and a failed disable can be retried by foreground).
+        let ownersBeforeSwap = backgroundCPUModeOwners
+        func rollbackOwners() {
+            backgroundCPUModeOwners = enabled
+                ? max(0, ownersBeforeSwap - 1)
+                : ownersBeforeSwap + 1
+        }
         switchGeneration += 1
         let generation = switchGeneration
         if let prepareTask {
@@ -340,10 +362,11 @@ final class TTSEngine {
             await prepareTask.value
         }
         cancelAllBackgroundJobs()
-        guard await awaitInferenceTail() else { return }
+        guard await awaitInferenceTail() else { rollbackOwners(); return }
         let drained = await awaitPendingStreamCleanup(maxWaitSeconds: 4.0)
-        guard generation == switchGeneration else { return }
+        guard generation == switchGeneration else { rollbackOwners(); return }
         guard drained else {
+            rollbackOwners()
             modelState = .failed("The previous generation is still finishing on-device. Wait a moment and retry, or restart Pocket Reader.")
             return
         }
@@ -635,6 +658,12 @@ final class TTSEngine {
                         try await Task.sleep(nanoseconds: UInt64(attempt + 1) * 2_000_000_000)
                     }
                 }
+                // A cancel/switch/delete during the download must not
+                // resurrect the pack's cache-root key (deleteLanguage
+                // removes it; writing it back here made a deleted pack
+                // look downloaded again).
+                try Task.checkCancellation()
+                guard generation == self.switchGeneration else { throw CancellationError() }
                 if let languageRoot {
                     // Keep both precision packs: deleting the unused one
                     // (~217 MB) forced a re-download on every switch and
@@ -737,12 +766,30 @@ final class TTSEngine {
     }
 
     nonisolated static func clearSynthesisCache(excluding protectedURLs: Set<URL> = []) {
-        for dir in [synthesisCacheDirectory, legacySynthesisCacheDirectory] {
-            if protectedURLs.isEmpty {
+        clearSynthesisCache(
+            in: [synthesisCacheDirectory, legacySynthesisCacheDirectory],
+            excluding: protectedURLs)
+    }
+
+    /// Clears cache directories except protected files and their
+    /// timings sidecars (deleting the sidecar of a kept WAV silently
+    /// dropped its paragraph timings). Protected files are the ones
+    /// currently playing / being generated / referenced by a view;
+    /// everything else goes, so Clear Cache still reclaims space
+    /// while audio is playing instead of skipping the whole cache.
+    nonisolated static func clearSynthesisCache(
+        in directories: [URL],
+        excluding protectedURLs: Set<URL> = []
+    ) {
+        var protectedPaths = Set(protectedURLs.map { $0.standardizedFileURL.path })
+        for url in protectedURLs where url.pathExtension.lowercased() == "wav" {
+            protectedPaths.insert(timingsCacheURL(for: url).standardizedFileURL.path)
+        }
+        for dir in directories {
+            if protectedPaths.isEmpty {
                 try? FileManager.default.removeItem(at: dir)
                 continue
             }
-            let protectedPaths = Set(protectedURLs.map { $0.standardizedFileURL.path })
             guard let items = try? FileManager.default.contentsOfDirectory(
                 at: dir, includingPropertiesForKeys: nil
             ) else { continue }

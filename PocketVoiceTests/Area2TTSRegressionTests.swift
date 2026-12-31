@@ -549,4 +549,125 @@ final class Area2TTSRegressionTests: XCTestCase {
         XCTAssertTrue(BackgroundSynthesisPolicy.shouldGenerateAhead(
             bufferedAheadSeconds: 600, isCurrentReady: false))
     }
+
+    // MARK: - Task B generation/offline/background conflicts
+
+    @MainActor
+    func testRetryFailedResumesPausedJobsInsteadOfStrandingThem() throws {
+        let dir = try makeTempDir("QueueRetryPaused")
+        let queue = OfflineGenerationQueue(
+            queueURL: dir.appendingPathComponent("generation-queue.json"))
+        let clipA = UUID()
+        let clipB = UUID()
+        XCTAssertTrue(queue.enqueue(
+            clipID: clipA, chapterIndex: nil, title: "A",
+            voice: PresetVoices.defaultVoice))
+        XCTAssertTrue(queue.enqueue(
+            clipID: clipB, chapterIndex: nil, title: "B",
+            voice: PresetVoices.defaultVoice))
+        let idA = try XCTUnwrap(queue.jobs.first { $0.clipID == clipA }?.id)
+        queue.markRunning(idA)
+        queue.markFailedOrRetry(idA, error: "boom", retryable: false)
+        queue.pauseAll(reason: "User pause")
+        XCTAssertTrue(queue.isPaused)
+        XCTAssertEqual(queue.pausedCount, 1)
+        XCTAssertEqual(queue.retryFailed(), 1)
+        XCTAssertFalse(queue.isPaused)
+        XCTAssertEqual(queue.pausedCount, 0)
+        XCTAssertEqual(queue.pendingCount, 2)
+        XCTAssertNotNil(queue.nextPendingJob())
+    }
+
+    @MainActor
+    func testQueueLoadReconcilesTornStateAndJobsWrites() throws {
+        // Torn pause: state unpaused, every live job paused. Must load
+        // as paused (resumable), not strand paused jobs unpaused.
+        let dir = try makeTempDir("QueueTorn")
+        let url = dir.appendingPathComponent("generation-queue.json")
+        let job = GenerationQueueJob(
+            id: UUID(), clipID: UUID(), chapterIndex: 0, title: "Ch",
+            voicePresetID: "alba", voiceID: nil, voiceName: "Alba",
+            languageRaw: nil, status: .paused)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode([job]).write(to: url)
+        try Data(#"{"isPaused":false}"#.utf8).write(
+            to: URL(fileURLWithPath: url.path + ".state.json"))
+        let queue = OfflineGenerationQueue(queueURL: url)
+        XCTAssertTrue(queue.isPaused)
+        XCTAssertNil(queue.nextPendingJob())
+        queue.resumeAll()
+        XCTAssertEqual(queue.pendingCount, 1)
+
+        // Torn resume (state-first save): state paused, jobs pending.
+        // Pending jobs reconcile to paused under the paused state.
+        let dir2 = try makeTempDir("QueueTorn2")
+        let url2 = dir2.appendingPathComponent("generation-queue.json")
+        var pendingJob = job
+        pendingJob.status = .pending
+        try encoder.encode([pendingJob]).write(to: url2)
+        try Data(#"{"isPaused":true,"pauseReason":"User pause"}"#.utf8).write(
+            to: URL(fileURLWithPath: url2.path + ".state.json"))
+        let queue2 = OfflineGenerationQueue(queueURL: url2)
+        XCTAssertTrue(queue2.isPaused)
+        XCTAssertEqual(queue2.pausedCount, 1)
+        XCTAssertEqual(queue2.pendingCount, 0)
+    }
+
+    @MainActor
+    func testRemoveJobsForDeletedVoiceAndContainsJob() throws {
+        let dir = try makeTempDir("QueueVoiceDelete")
+        let queue = OfflineGenerationQueue(
+            queueURL: dir.appendingPathComponent("generation-queue.json"))
+        let voiceID = UUID()
+        var clone = PresetVoices.defaultVoice
+        clone.id = voiceID
+        clone.kind = .cloned
+        XCTAssertTrue(queue.enqueue(
+            clipID: UUID(), chapterIndex: 0, title: "Clone ch",
+            voice: clone))
+        XCTAssertTrue(queue.enqueue(
+            clipID: UUID(), chapterIndex: nil, title: "Preset",
+            voice: PresetVoices.defaultVoice))
+        let cloneJobID = try XCTUnwrap(
+            queue.jobs.first { $0.voiceID == voiceID }?.id)
+        XCTAssertTrue(queue.containsJob(id: cloneJobID))
+        XCTAssertEqual(queue.removeJobs(forVoiceID: voiceID), 1)
+        XCTAssertFalse(queue.containsJob(id: cloneJobID))
+        XCTAssertEqual(queue.jobs.count, 1)
+        XCTAssertNil(queue.jobs.first?.voiceID)
+    }
+
+    @MainActor
+    func testBackgroundCPUModeIsRefcountedAcrossOwners() async {
+        let engine = TTSEngine()
+        XCTAssertFalse(engine.isBackgroundCPUMode)
+        await engine.setBackgroundCPUMode(true)   // reader refill
+        await engine.setBackgroundCPUMode(true)   // BG queue drain
+        XCTAssertTrue(engine.isBackgroundCPUMode)
+        await engine.setBackgroundCPUMode(false)  // drain finishes
+        XCTAssertTrue(
+            engine.isBackgroundCPUMode,
+            "one owner finishing must not swap GPU back under the other")
+        await engine.setBackgroundCPUMode(false)  // foreground resume
+        XCTAssertFalse(engine.isBackgroundCPUMode)
+        await engine.setBackgroundCPUMode(false)  // unbalanced: no-op
+        XCTAssertFalse(engine.isBackgroundCPUMode)
+    }
+
+    func testClearSynthesisCacheKeepsProtectedWAVAndTimings() throws {
+        let dir = try makeTempDir("CacheClear")
+        let kept = dir.appendingPathComponent("kept.wav")
+        let keptTimings = dir.appendingPathComponent("kept.timings.json")
+        let dropped = dir.appendingPathComponent("dropped.wav")
+        let droppedTimings = dir.appendingPathComponent("dropped.timings.json")
+        for url in [kept, keptTimings, dropped, droppedTimings] {
+            try Data("x".utf8).write(to: url)
+        }
+        TTSEngine.clearSynthesisCache(in: [dir], excluding: [kept])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: kept.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: keptTimings.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dropped.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: droppedTimings.path))
+    }
 }

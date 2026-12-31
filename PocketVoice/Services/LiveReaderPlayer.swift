@@ -1193,6 +1193,22 @@ final class LiveReaderPlayer {
         pauseGenerationForBackground()
         updateNowPlaying()
         maybeStartBackgroundCPURefill()
+        // Playback wants audio the bank does not have and refill
+        // cannot run (serious/critical thermal, or low-power
+        // watermark): say so instead of buffering silently in the
+        // background until foreground. Foreground resume clears it.
+        if wantsPlayback, !isPlaying, !isFinished,
+           sentences.indices.contains(currentIndex),
+           !isReady(currentIndex),
+           !BackgroundSynthesisPolicy.shouldRefillInBackground(
+               bufferedAheadSeconds: bufferedAheadSeconds,
+               wantsPlayback: wantsPlayback,
+               thermalState: ProcessInfo.processInfo.thermalState,
+               lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled) {
+            isBuffering = false
+            errorMessage = Self.backgroundPauseNotice
+            updateNowPlaying()
+        }
     }
 
     /// Clever refill: saved audio plays first; only when the banked

@@ -842,6 +842,17 @@ final class OfflineGenerationQueue {
             count += 1
         }
         if count > 0 {
+            // Explicit retry is an explicit resume: clearing the
+            // global pause while leaving .paused jobs behind stranded
+            // them forever (nextPendingJob only takes .pending, and
+            // the UI then showed Pause, not Resume). Paused jobs
+            // resume alongside the retried failures.
+            for idx in jobs.indices where jobs[idx].status == .paused {
+                jobs[idx].status = .pending
+                jobs[idx].lastError = nil
+                jobs[idx].nextAttemptAt = nil
+                jobs[idx].updatedAt = now
+            }
             isPaused = false
             pauseReason = nil
             save()
@@ -859,6 +870,24 @@ final class OfflineGenerationQueue {
         let before = jobs.count
         jobs.removeAll { $0.clipID == clipID }
         if jobs.count != before { save() }
+    }
+
+    func containsJob(id: UUID) -> Bool {
+        jobs.contains { $0.id == id }
+    }
+
+    /// Removes every job queued for a voice (pending, paused, failed
+    /// and the running one). Used when a cloned voice is deleted:
+    /// queued chapters must not silently regenerate in a fallback
+    /// voice, and the drain's job-existence guard stops the running
+    /// job's audio being saved after removal.
+    @discardableResult
+    func removeJobs(forVoiceID voiceID: UUID) -> Int {
+        let before = jobs.count
+        jobs.removeAll { $0.voiceID == voiceID }
+        let removed = before - jobs.count
+        if removed > 0 { save() }
+        return removed
     }
 
     func removeJob(id: UUID) {
@@ -967,6 +996,7 @@ final class OfflineGenerationQueue {
         }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
+        var recoveredFromBackup = false
         if let data = try? Data(contentsOf: queueURL),
            let decoded = try? decoder.decode([GenerationQueueJob].self, from: data) {
             jobs = decoded
@@ -975,8 +1005,12 @@ final class OfflineGenerationQueue {
                   let decoded = try? decoder.decode([GenerationQueueJob].self, from: bakData) {
             jobs = decoded
             loadFailed = false
+            recoveredFromBackup = true
             lastRecoveryNotice = "Recovered offline queue from backup."
-            save()
+            // No save yet: isPaused/pauseReason are not restored at
+            // this point, and saving here rewrote the state file as
+            // unpaused over a paused queue. Saved once below, after
+            // reconciliation.
         } else {
             loadFailed = true
             lastRecoveryNotice = "Could not read saved offline queue; existing queue files were preserved."
@@ -992,10 +1026,21 @@ final class OfflineGenerationQueue {
             return seenIDs.insert(job.id).inserted && seenPairs.insert(pair).inserted
         }
         pauseReason = loadedState?.pauseReason
-        let effectivePaused = loadedState?.isPaused ?? (
+        var effectivePaused = loadedState?.isPaused ?? (
             !jobs.contains(where: { $0.status == .pending || $0.status == .running })
                 && jobs.contains(where: { $0.status == .paused })
         )
+        // Torn two-file commit (force-close between the state and jobs
+        // writes): state says unpaused but every live job is .paused.
+        // That is a half-written pause/resume; treating it as paused
+        // keeps the jobs resumable from the UI instead of stranding
+        // them under an unpaused queue that never picks them up.
+        if !effectivePaused,
+           jobs.contains(where: { $0.status == .paused }),
+           !jobs.contains(where: { $0.status == .pending || $0.status == .running }) {
+            effectivePaused = true
+        }
+        isPaused = effectivePaused
         // Recover any job left in `.running` after an unexpected termination.
         var recovered = false
         let now = Date()
@@ -1007,8 +1052,17 @@ final class OfflineGenerationQueue {
             jobs[idx].updatedAt = now
             recovered = true
         }
-        isPaused = effectivePaused
-        if recovered { save() }
+        // State-first save (below): a crash after the state write of a
+        // pause leaves pending jobs under a paused state; reconcile
+        // them to .paused so counts and Resume agree.
+        if effectivePaused {
+            for idx in jobs.indices where jobs[idx].status == .pending {
+                jobs[idx].status = .paused
+                jobs[idx].updatedAt = now
+                recovered = true
+            }
+        }
+        if recovered || recoveredFromBackup { save() }
     }
 
     private func writeState(fm: FileManager) throws {
@@ -1053,8 +1107,11 @@ final class OfflineGenerationQueue {
                     try fm.moveItem(at: stagedBackup, to: backupURL)
                 }
             }
-            try data.write(to: queueURL, options: .atomic)
+            // State first, then jobs: load reconciles both torn
+            // directions, so a crash between writes never strands
+            // paused jobs under an unpaused queue (or vice versa).
             try writeState(fm: fm)
+            try data.write(to: queueURL, options: .atomic)
             if lastRecoveryNotice?.hasPrefix("Could not save offline queue") == true {
                 lastRecoveryNotice = nil
             }
