@@ -130,6 +130,12 @@ final class LiveReaderPlayer {
     /// playback would advance to (or past) this sentence index.
     private(set) var sleepStopAtSentence: Int?
     var isSleepTimerActive: Bool { sleepTimerEndsAt != nil || sleepStopAtSentence != nil }
+    /// Seconds of *playing* time left before sleep; frozen while
+    /// paused instead of counting down on the wall clock.
+    var sleepRemainingSeconds: TimeInterval? {
+        if let sleepRemainingWhenPaused { return sleepRemainingWhenPaused }
+        return sleepTimerEndsAt.map { max(0, $0.timeIntervalSinceNow) }
+    }
 
     /// Playback rate applies immediately (time-pitch node), unlike
     /// generation settings which apply from the next unplayed sentence.
@@ -165,7 +171,19 @@ final class LiveReaderPlayer {
     /// First sentence index that will use the latest settings. Honest
     /// because `applySettings` invalidates ready lookahead past the
     /// current sentence instead of letting it play in the old voice.
-    var appliesFromIndex: Int { min(sentences.count, currentIndex + 1) }
+    var appliesFromIndex: Int {
+        // Mid-generated current sentence discarded for a settings
+        // change (buffering, not yet audible): new settings apply
+        // from the current sentence itself.
+        if settingsApplyFromCurrentSentence { return currentIndex }
+        return min(sentences.count, currentIndex + 1)
+    }
+    @ObservationIgnored private var settingsApplyFromCurrentSentence = false
+    /// Sleep time left when playback paused; the wall-clock deadline
+    /// is rebuilt from this on resume so a timer never expires
+    /// while paused (parity with AudioPlayer, PR #106).
+    @ObservationIgnored private var sleepRemainingWhenPaused: TimeInterval?
+    var isGenerationPausedForBackgroundForTesting: Bool { isGenerationPausedForBackground }
     /// True when playback is running or buffering toward playing.
     /// Jumps that must preserve play state use this, not `isPlaying`
     /// (a buffering reader is not paused).
@@ -613,6 +631,18 @@ final class LiveReaderPlayer {
                      estimatedDuration: max(0.6, Double($0.text.count) / 14.0))
         }
         states = Dictionary(uniqueKeysWithValues: sentences.map { ($0.id, SentenceState.pending) })
+        guard !sentences.isEmpty else {
+            // Empty text is an error state, never "playing" silence:
+            // no play/generation intent for the mini-player or
+            // Now Playing to misreport.
+            errorMessage = "Nothing to read: this document has no readable text."
+            wantsPlayback = false
+            wantsGeneration = false
+            isGenerationRequested = false
+            isPlaying = false
+            isBuffering = false
+            return
+        }
         let identity = persistenceIdentity
             ?? GenerationStorage.liveReaderIdentity(clipID: nil, chapterIndex: nil, text: text)
         self.persistenceIdentity = identity
@@ -770,6 +800,8 @@ final class LiveReaderPlayer {
         sentenceVersions.removeAll()
         sentenceGenerationTokens.removeAll()
         clearSleepTimer(restoreVolume: false)
+        settingsApplyFromCurrentSentence = false
+        isGenerationPausedForBackground = false
         // A stopped reader has no session: the mini-player hides and the
         // next open starts fresh. (Minimising never calls stop().)
         sentences = []
@@ -805,6 +837,16 @@ final class LiveReaderPlayer {
     }
 
     func pause() {
+        // No session / already finished: pausing must not resurrect
+        // generation intent or stamp pausedAt (which would trigger
+        // a smart-rewind on the next unrelated resume).
+        guard !sentences.isEmpty, !isFinished else { return }
+        // Idempotent: a second pause must not re-bank sleep time
+        // from a stale wall-clock deadline or restamp pausedAt.
+        guard wantsPlayback || isPlaying || isBuffering else { return }
+        if let ends = sleepTimerEndsAt, sleepRemainingWhenPaused == nil {
+            sleepRemainingWhenPaused = max(0, ends.timeIntervalSinceNow)
+        }
         gapTask?.cancel()
         gapTask = nil
         pausedAt = Date()
@@ -841,12 +883,22 @@ final class LiveReaderPlayer {
     }
 
     func resume() {
+        guard !sentences.isEmpty else { return }
+        if isFinished { seek(toSentence: 0); return }
+        let sleepRemaining = sleepRemainingWhenPaused
+        sleepRemainingWhenPaused = nil
         wantsGeneration = true
         isGenerationRequested = true
         kickGeneration()
         let pausedDuration = pausedAt.map { Date().timeIntervalSince($0) } ?? 0
         pausedAt = nil
         wantsPlayback = true
+        if let sleepRemaining {
+            // Rebuild the deadline from the paused remainder now
+            // that play intent is on (setSleepTimer banks instead
+            // of arming while paused).
+            setSleepTimer(remainingSeconds: sleepRemaining)
+        }
         if !isOfflinePlayback, sentences.indices.contains(currentIndex),
            states[currentIndex] == .failed {
             retryFailedSentence(at: currentIndex)
@@ -930,6 +982,7 @@ final class LiveReaderPlayer {
         playerNode?.stop()
         scheduledIndex = nil
         currentIndex = index
+        settingsApplyFromCurrentSentence = false
         positionInSentence = clampedOffset
         pendingStartOffset = clampedOffset
         baseOffsetSeconds = clampedOffset
@@ -940,6 +993,10 @@ final class LiveReaderPlayer {
         isFinished = false
         isPlaying = false
         wantsPlayback = autoplay
+        if autoplay, let remaining = sleepRemainingWhenPaused {
+            sleepRemainingWhenPaused = nil
+            setSleepTimer(remainingSeconds: remaining)
+        }
         if !wantsPlayback { isBuffering = false }
         priorityIndex = index
         wantsGeneration = true
@@ -1026,13 +1083,31 @@ final class LiveReaderPlayer {
     /// Minutes-based sleep timer with a volume fade. `nil` cancels and
     /// restores full volume immediately.
     func setSleepTimer(minutes: Int?) {
+        guard let minutes, minutes > 0 else {
+            clearSleepTimer(restoreVolume: true)
+            return
+        }
+        setSleepTimer(remainingSeconds: TimeInterval(minutes * 60))
+    }
+
+    func setSleepTimer(remainingSeconds: TimeInterval) {
         clearSleepTimer(restoreVolume: true)
-        guard let minutes, minutes > 0 else { return }
-        let ends = Date().addingTimeInterval(TimeInterval(minutes * 60))
+        guard remainingSeconds > 0 else { return }
+        // Set while paused: bank the remainder; resume() rebuilds
+        // the deadline so paused time never counts toward sleep.
+        if !wantsPlayback, !sentences.isEmpty {
+            sleepRemainingWhenPaused = remainingSeconds
+            sleepTimerEndsAt = Date().addingTimeInterval(remainingSeconds)
+            return
+        }
+        let ends = Date().addingTimeInterval(remainingSeconds)
         sleepTimerEndsAt = ends
         let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.sleepTimerEndsAt == ends else { return }
+                // Pause-aware: never expire (or fade) while paused;
+                // pause() banked the remainder for resume().
+                guard self.wantsPlayback else { return }
                 self.updateSleepFade()
                 if Date() >= ends {
                     self.pause()
@@ -1058,6 +1133,7 @@ final class LiveReaderPlayer {
         sleepTimer = nil
         sleepTimerEndsAt = nil
         sleepStopAtSentence = nil
+        sleepRemainingWhenPaused = nil
         if restoreVolume {
             audioEngine?.mainMixerNode.outputVolume = 1
             offlinePlayer?.volume = 1
@@ -1140,7 +1216,17 @@ final class LiveReaderPlayer {
             sentences: sentences.map(\.text),
             currentIndex: currentIndex
         )
-        guard !affected.isEmpty else { return [] }
+        // Current sentence still generating (buffering, unplayed)
+        // and containing the word: regenerate it too.
+        let currentAffected = sentences.indices.contains(currentIndex)
+            && words.contains {
+                ReaderPronunciation.sentence(sentences[currentIndex].text, containsWord: $0)
+            }
+        guard !affected.isEmpty || currentAffected else { return [] }
+        if currentAffected {
+            sentenceGenerationTokens[currentIndex, default: 0] += 1
+            discardMidGeneratedCurrentSentenceIfBuffering()
+        }
         if isOfflinePlayback, let current = settings, engine != nil {
             _ = transitionOfflineToLive(newSettings: current, startHardware: true)
         }
@@ -1161,7 +1247,8 @@ final class LiveReaderPlayer {
             // its token mismatch discards the stale result on completion.
         }
         kickGeneration()
-        return affected
+        return settingsApplyFromCurrentSentence && currentAffected
+            ? [currentIndex] + affected : affected
     }
 
     @discardableResult
@@ -1227,6 +1314,7 @@ final class LiveReaderPlayer {
         }
         settings = newSettings
         settingsVersion += 1
+        discardMidGeneratedCurrentSentenceIfBuffering()
         // Every generation-shaping change — voice and second voice
         // included — invalidates ready/failed sentences after the
         // current one. Keeping old-voice lookahead (the previous
@@ -1262,9 +1350,30 @@ final class LiveReaderPlayer {
             _ = transitionOfflineToLive(newSettings: current, startHardware: true)
         }
         settingsVersion += 1
+        discardMidGeneratedCurrentSentenceIfBuffering()
         let invalidated = invalidateReadyUnplayedSentences()
         kickGeneration()
         return invalidated
+    }
+
+    /// Voice/settings/pronunciation change while the current
+    /// sentence is still generating and not yet audible (buffering):
+    /// that sentence is unplayed, so discard its in-flight old-voice
+    /// audio and regenerate it with the new inputs instead of
+    /// playing one stale sentence. A ready or already-playing
+    /// current sentence is never cut.
+    private func discardMidGeneratedCurrentSentenceIfBuffering() {
+        guard wantsPlayback, !isPlaying, !isOfflinePlayback,
+              generatingIndex == currentIndex,
+              case .generating = states[currentIndex] else { return }
+        generationTask?.cancel()
+        generationTask = nil
+        generationID += 1
+        generatingIndex = nil
+        states[currentIndex] = .pending
+        settingsApplyFromCurrentSentence = true
+        priorityIndex = currentIndex
+        isBuffering = true
     }
 
     /// Marks every ready/failed sentence after the current one
@@ -1418,14 +1527,20 @@ final class LiveReaderPlayer {
     /// Pauses lookahead synthesis when entering background while not actively playing
     /// so iOS does not kill the process for GPU use after expiration.
     func pauseGenerationIfNotPlaying() {
-        guard !isOfflinePlayback, !isPlaying, generationTask != nil else { return }
+        // Buffering is playing intent: background generation must
+        // keep feeding it. Only a real pause stops lookahead.
+        guard !isOfflinePlayback, !wantsPlayback else { return }
         pauseGenerationForBackground()
     }
 
     /// Cancels in-flight lookahead synthesis and marks it to resume on foreground.
     func pauseGenerationForBackground() {
-        guard !isOfflinePlayback, generationTask != nil else { return }
+        guard !isOfflinePlayback else { return }
+        // Set the flag even with no task running, so a later
+        // pause/seek/voice-change kick cannot restart synthesis
+        // in the background (PR #106 P1-11, same semantics here).
         isGenerationPausedForBackground = true
+        guard generationTask != nil else { return }
         generationID += 1
         generationTask?.cancel()
         generationTask = nil
@@ -1453,7 +1568,8 @@ final class LiveReaderPlayer {
     }
 
     private func kickGeneration() {
-        guard !isOfflinePlayback, wantsGeneration, generationTask == nil, settings != nil, engine != nil else { return }
+        guard !isOfflinePlayback, !isGenerationPausedForBackground,
+              wantsGeneration, generationTask == nil, settings != nil, engine != nil else { return }
         let token = sessionToken
         generationID += 1
         let id = generationID
@@ -1518,13 +1634,14 @@ final class LiveReaderPlayer {
                 guard sessionToken == token else { return }
                 // Settings changed while generating an unplayed sentence: discard
                 // stale audio; the loop will regenerate it with new settings.
-                if versionAtStart != settingsVersion, index > currentIndex {
+                if versionAtStart != settingsVersion,
+                   index > currentIndex || (index == currentIndex && wantsPlayback && !isPlaying) {
                     states[index] = .pending
                     return
                 }
                 // Pronunciation edit invalidated this sentence mid-generation.
                 if tokenAtStart != sentenceGenerationTokens[index, default: 0],
-                   index > currentIndex {
+                   index > currentIndex || (index == currentIndex && wantsPlayback && !isPlaying) {
                     states[index] = .pending
                     return
                 }
@@ -1561,12 +1678,13 @@ final class LiveReaderPlayer {
             }
             try Task.checkCancellation()
             guard sessionToken == token else { return }
-            if versionAtStart != settingsVersion, index > currentIndex {
+            if versionAtStart != settingsVersion,
+               index > currentIndex || (index == currentIndex && wantsPlayback && !isPlaying) {
                 states[index] = .pending
                 return
             }
             if tokenAtStart != sentenceGenerationTokens[index, default: 0],
-               index > currentIndex {
+               index > currentIndex || (index == currentIndex && wantsPlayback && !isPlaying) {
                 states[index] = .pending
                 return
             }
@@ -1989,6 +2107,7 @@ final class LiveReaderPlayer {
     }
 
     func advanceAfterSentence(_ index: Int) {
+        settingsApplyFromCurrentSentence = false
         flushListeningClock(keepRunning: false)
         guard index == currentIndex else { return }
         if let stopAt = sleepStopAtSentence, index + 1 >= stopAt {
@@ -2116,6 +2235,15 @@ final class LiveReaderPlayer {
         isPlaying = true
         wantsPlayback = true
         suppressResumePersist = false
+    }
+
+    /// Test seam: mark a sentence mid-generation (buffering).
+    func simulateGeneratingForTesting(index: Int) {
+        generatingIndex = index
+        states[index] = .generating
+        wantsPlayback = true
+        isPlaying = false
+        isBuffering = true
     }
 
     /// Test seam: enter generation-lag buffering with play intent.
@@ -2358,9 +2486,17 @@ final class LiveReaderPlayer {
     private func seekOffline(toTime time: Double, autoplay: Bool) {
         guard let player = offlinePlayer else { return }
         let duration = max(player.duration, 0.1)
-        let clamped = min(max(0, time), duration)
+        // Land before the exact end (like live skipTarget) so a
+        // +15 s skip to the end plays the tail and finishes
+        // naturally instead of sitting finished-but-playing.
+        let clamped = min(max(0, time), max(0, duration - 0.05))
         player.currentTime = clamped
         wantsPlayback = autoplay
+        if autoplay, let remaining = sleepRemainingWhenPaused {
+            sleepRemainingWhenPaused = nil
+            setSleepTimer(remainingSeconds: remaining)
+        }
+        isBuffering = false
         isFinished = false
         applyOfflineTime(clamped)
         if autoplay {
@@ -2392,6 +2528,11 @@ final class LiveReaderPlayer {
         guard isOfflinePlayback, let player = offlinePlayer else { return }
         applyOfflineTime(player.currentTime)
         flushListeningClock(keepRunning: isPlaying)
+        if let stopAt = sleepStopAtSentence, currentIndex >= stopAt, wantsPlayback {
+            sleepStopAtSentence = nil
+            pause()
+            return
+        }
         if !player.isPlaying, wantsPlayback, player.currentTime >= player.duration - 0.08 {
             isPlaying = false
             isFinished = true
@@ -2399,7 +2540,10 @@ final class LiveReaderPlayer {
             offlineTimer?.invalidate()
             offlineTimer = nil
             persistResumeState()
-            onChapterFinished?()
+            updateNowPlaying()
+            // Only a book chapter advances; a finished saved clip
+            // must not fire the chapter-advance callback.
+            if chapterContext != nil { onChapterFinished?() }
         }
         updateNowPlaying(throttled: true)
     }
@@ -2431,8 +2575,14 @@ final class LiveReaderPlayer {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .spokenAudio)
             try session.setActive(true)
+            // Offline reader owns the session/Now Playing like the
+            // live reader (PR #106 P1-6, same semantics here).
+            AudioOwnership.shared.claim(.liveReader)
             return true
         } catch {
+            wantsPlayback = false
+            isPlaying = false
+            isBuffering = false
             errorMessage = "Audio playback could not start: \(error.localizedDescription)"
             return false
         }

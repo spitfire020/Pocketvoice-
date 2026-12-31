@@ -534,6 +534,115 @@ final class BookImportAndReaderTests: XCTestCase {
             thermalState: .nominal, lowPowerMode: false, freeBytes: 1_000_000_000), 60)
     }
 
+    /// State machine: pause/resume on empty or finished sessions
+    /// never resurrect generation; resume after finish restarts.
+    @MainActor
+    func testTransportGuardsEmptyAndFinished() {
+        let empty = LiveReaderPlayer()
+        empty.pause()
+        XCTAssertFalse(empty.isGenerationRequested)
+        empty.resume()
+        XCTAssertFalse(empty.isPlaybackRequested)
+        XCTAssertEqual(empty.playbackState, .paused)
+
+        let player = LiveReaderPlayer()
+        player.loadSentencesForTesting(["One.", "Two."])
+        player.advanceAfterSentence(0)
+        player.advanceAfterSentence(1)
+        XCTAssertTrue(player.isFinished)
+        XCTAssertEqual(player.playbackState, .finished)
+        player.pause()
+        XCTAssertFalse(player.isGenerationRequested, "pause after finish is a no-op")
+        player.resume()
+        XCTAssertFalse(player.isFinished, "resume after finish restarts")
+        XCTAssertEqual(player.currentIndex, 0)
+        XCTAssertTrue(player.isPlaybackRequested)
+    }
+
+    /// Sleep timer counts playing time only: set while paused it
+    /// banks, resume arms it, pause banks the remainder again.
+    @MainActor
+    func testSleepTimerPauseAware() {
+        let player = LiveReaderPlayer()
+        player.configureLiveSessionForTesting(
+            text: "First sentence. Second sentence.",
+            settings: area3Settings(), currentIndex: 0)
+        player.setSleepTimer(minutes: 5)
+        XCTAssertEqual(player.sleepRemainingSeconds ?? -1, 300, accuracy: 1)
+        player.resume()
+        let armed = player.sleepRemainingSeconds ?? -1
+        XCTAssertTrue(armed > 290 && armed <= 300, "resume arms banked sleep time")
+        player.pause()
+        let banked = player.sleepRemainingSeconds ?? -1
+        XCTAssertTrue(banked > 290 && banked <= 300)
+        player.pause()
+        XCTAssertEqual(player.sleepRemainingSeconds ?? -1, banked, accuracy: 0.001,
+                       "second pause does not drain banked sleep time")
+        player.cancelSleepTimer()
+        XCTAssertNil(player.sleepRemainingSeconds)
+        XCTAssertFalse(player.isSleepTimerActive)
+    }
+
+    /// Background generation pause sticks even with no task, and
+    /// buffering (play intent) is not treated as paused.
+    @MainActor
+    func testBackgroundGenerationPauseFlag() {
+        let player = LiveReaderPlayer()
+        player.configureLiveSessionForTesting(
+            text: "First sentence. Second sentence.",
+            settings: area3Settings(), currentIndex: 0)
+        player.pauseGenerationForBackground()
+        XCTAssertTrue(player.isGenerationPausedForBackgroundForTesting)
+        player.resumeGenerationIfNeeded()
+        XCTAssertFalse(player.isGenerationPausedForBackgroundForTesting)
+
+        player.simulateBufferingForTesting()
+        player.pauseGenerationIfNotPlaying()
+        XCTAssertFalse(player.isGenerationPausedForBackgroundForTesting,
+                       "buffering keeps background generation feeding playback")
+    }
+
+    /// Voice change while the current sentence is mid-generation
+    /// (buffering, unplayed) discards it; applies from current.
+    @MainActor
+    func testVoiceChangeMidGeneratedCurrentSentence() {
+        let player = LiveReaderPlayer()
+        player.configureLiveSessionForTesting(
+            text: "First sentence. Second sentence. Third sentence.",
+            settings: area3Settings(), currentIndex: 1, readyIndices: [0, 2])
+        player.simulateGeneratingForTesting(index: 1)
+        var updated = area3Settings()
+        updated.voice = PresetVoices.all[2]
+        player.applySettings(updated)
+        XCTAssertEqual(player.states[1], .pending, "stale in-flight sentence discarded")
+        XCTAssertEqual(player.states[2], .pending, "lookahead invalidated")
+        XCTAssertEqual(player.appliesFromIndex, 1)
+        XCTAssertTrue(player.isPlaybackRequested, "buffering intent preserved")
+        XCTAssertEqual(player.playbackState, .buffering)
+    }
+
+    /// Lock-screen remote actions preserve paused state; rate is
+    /// clamped and non-finite rates fall back to 1x.
+    @MainActor
+    func testRemoteCommandsPreservePausedAndRateClamp() {
+        let player = LiveReaderPlayer()
+        player.loadSentencesForTesting(["One.", "Two.", "Three."])
+        player.pause()
+        XCTAssertTrue(player.handleRemoteCommand(.nextTrack))
+        XCTAssertEqual(player.currentIndex, 1)
+        XCTAssertFalse(player.isPlaybackRequested)
+        XCTAssertTrue(player.handleRemoteCommand(.previousTrack))
+        XCTAssertEqual(player.currentIndex, 0)
+        XCTAssertTrue(player.handleRemoteCommand(.skipForward(seconds: 15)))
+        XCTAssertFalse(player.isPlaybackRequested)
+        XCTAssertTrue(player.handleRemoteCommand(.changeRate(99)))
+        XCTAssertEqual(player.playbackRate, 4.0, accuracy: 0.001)
+        player.playbackRate = .nan
+        XCTAssertEqual(player.playbackRate, 1.0, accuracy: 0.001)
+        XCTAssertTrue(player.handleRemoteCommand(.pause))
+        XCTAssertFalse(player.isPlaybackRequested)
+    }
+
     /// P1-3: ±15 s landing maths — forward skip inside a long
     /// sentence moves forward within it, never backwards.
     func testSkipTargetLandsInsideSentence() {

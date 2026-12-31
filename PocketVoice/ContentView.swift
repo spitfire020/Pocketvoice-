@@ -407,7 +407,9 @@ struct NowPlayingBar: View {
         switch source {
         case .reader:
             let reader = appState.liveReader
-            let state = reader.isBuffering ? "Buffering" : (reader.isPlaying ? "Reading" : "Paused")
+            let state = reader.isFinished ? "Finished"
+                : reader.isBuffering && reader.isPlaybackRequested ? "Buffering"
+                : (reader.showsPauseAffordance ? "Reading" : "Paused")
             return "\(state) · Sentence \(reader.currentIndex + 1) of \(reader.sentences.count)"
         case .clip:
             let duration = appState.player.duration

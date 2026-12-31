@@ -720,7 +720,7 @@ struct LiveReaderView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(isBookMode ? "Previous chapter" : "Previous sentence")
+                .accessibilityLabel(hasPrevChapter ? "Previous chapter" : "Previous sentence")
 
                 Button {
                     haptic()
@@ -795,7 +795,7 @@ struct LiveReaderView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(isBookMode ? "Next chapter" : "Next sentence")
+                .accessibilityLabel(hasNextChapter ? "Next chapter" : "Next sentence")
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 10)
@@ -805,7 +805,7 @@ struct LiveReaderView: View {
             // Row 2: Unified Utility Row (Speed · Voice · Sleep · Mark · AirPlay)
             HStack(spacing: 0) {
                 Menu {
-                    ForEach(rates, id: \.self) { rate in
+                    ForEach(reader.isOfflinePlayback ? rates.filter { $0 <= 2.0 } : rates, id: \.self) { rate in
                         Button {
                             reader.playbackRate = rate
                             if let bookClipID {
@@ -2809,7 +2809,7 @@ struct LiveReaderView: View {
                 Spacer(minLength: 4)
 
                 Menu {
-                    ForEach(rates, id: \.self) { rate in
+                    ForEach(reader.isOfflinePlayback ? rates.filter { $0 <= 2.0 } : rates, id: \.self) { rate in
                         Button {
                             reader.playbackRate = rate
                             if let bookClipID {
@@ -2947,16 +2947,15 @@ struct LiveReaderView: View {
     }
 
     private func sleepLabel(now: Date) -> String {
-        if let ends = reader.sleepTimerEndsAt {
-            return PocketFormatters.time(max(0, ends.timeIntervalSince(now)))
+        if let remaining = reader.sleepRemainingSeconds {
+            return PocketFormatters.time(remaining)
         }
         if reader.sleepStopAtSentence != nil { return "Chapter" }
         return "Sleep"
     }
 
     private var sleepAccessibilityValue: String {
-        if let ends = reader.sleepTimerEndsAt {
-            let remaining = max(0, ends.timeIntervalSinceNow)
+        if let remaining = reader.sleepRemainingSeconds {
             return "On, \(PocketFormatters.time(remaining)) remaining"
         }
         if reader.sleepStopAtSentence != nil { return "On, until end of chapter" }
