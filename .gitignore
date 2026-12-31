@@ -20,3 +20,22 @@ DerivedData/
 !default.mode2v3
 *.perspectivev3
 !default.perspectivev3
+
+# CI / local cloud-build mimics (Area 6 P2-10)
+build-tests/
+build-screenshots/
+Payload/
+screenshots/
+*.xcresult
+voice-previews/
+voice-previews.zip
+PocketVoice-simulator.zip
+.swiftpm/
+# Signing material must never be committed
+*.mobileprovision
+*.provisionprofile
+*.p12
+*.cer
+.env
+.env.*
+!.env.example

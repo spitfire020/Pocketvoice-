@@ -168,8 +168,12 @@ final class SprintAReliabilityTests: XCTestCase {
             text: "About to clear", urlText: "", importedTitle: nil,
             importedSourceURL: nil, updatedAt: Date()))
         store.clear()
-        try await Task.sleep(nanoseconds: 200_000_000)
-        XCTAssertNil(store.load(), "cleared draft must not be resurrected by a queued save")
+        // Poll across 6x the debounce window (Area 6 P2-2): a single
+        // fixed sleep could pass before a resurrected save landed.
+        for _ in 0..<12 {
+            try await Task.sleep(nanoseconds: 25_000_000)
+            XCTAssertNil(store.load(), "cleared draft must not be resurrected by a queued save")
+        }
     }
 
     func testPlayableFileValidation() throws {
@@ -511,7 +515,10 @@ final class SprintBReaderTests: XCTestCase {
         XCTAssertEqual(LibraryStore.normalizeDomain("https://www.Substack.com/p/hello"), "substack.com")
         XCTAssertEqual(LibraryStore.normalizeDomain("www.NYTimes.com/2026/news"), "nytimes.com")
 
-        let store = LibraryStore()
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("library-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = LibraryStore(libraryRoot: root)
         let created = store.saveCollection(name: "Essays Test", icon: "newspaper.fill", rawDomains: "www.paulgraham.com, substack.com")
         defer { if let created { store.deleteCollection(created) } }
         XCTAssertEqual(store.matchingCollectionID(forSourceURL: "https://newsletter.substack.com/p/1"), created?.id)
@@ -521,7 +528,10 @@ final class SprintBReaderTests: XCTestCase {
 
     @MainActor
     func testVoiceStorePerVoicePronunciationsWordBoundary() {
-        let store = VoiceStore()
+        let voicesDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voices-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: voicesDir) }
+        let store = VoiceStore(voicesDirectory: voicesDir)
         let voice = PresetVoices.defaultVoice
         let key = VoiceStore.favouriteKey(for: voice)
         let original = store.tuning(for: voice)

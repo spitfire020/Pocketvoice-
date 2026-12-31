@@ -45,7 +45,9 @@ final class BGTaskCompletionGate: @unchecked Sendable {
 ///
 /// When enabled it bypasses onboarding, clears any last-document resume (the
 /// app must land on Home; the reader is opened explicitly via
-/// `pocketvoice://screenshot/reader`), seeds listening stats, and — only if
+/// `--pocketvoice-screenshot-route=reader`; never `simctl openurl`, which
+/// shows the system "Open in Pocket Reader?" prompt over every capture),
+/// seeds listening stats, and — only if
 /// the library is missing/empty — writes seeded clips/collection/chapter
 /// text. It never overwrites a non-empty library, so accidentally passing
 /// the flag on a real device cannot destroy user data. Seeded clips are
@@ -55,6 +57,28 @@ final class BGTaskCompletionGate: @unchecked Sendable {
 enum ScreenshotSeed {
     static let launchArgument = "--pocketvoice-screenshot-seed"
     static let environmentKey = "POCKETVOICE_SCREENSHOT_SEED"
+    /// Route selected at launch, e.g. `--pocketvoice-screenshot-route=library`
+    /// or `POCKETVOICE_SCREENSHOT_ROUTE=library`. Launch-time routing avoids
+    /// `simctl openurl`, whose system confirmation prompt overlays the app
+    /// and never delivers the deep link in CI (identical Home screenshots).
+    static let routeArgumentPrefix = "--pocketvoice-screenshot-route="
+    static let routeEnvironmentKey = "POCKETVOICE_SCREENSHOT_ROUTE"
+
+    static var requestedRoute: String? {
+        requestedRoute(arguments: ProcessInfo.processInfo.arguments,
+                       environment: ProcessInfo.processInfo.environment)
+    }
+
+    static func requestedRoute(arguments: [String], environment: [String: String]) -> String? {
+        if let arg = arguments.first(where: { $0.hasPrefix(routeArgumentPrefix) }) {
+            let value = String(arg.dropFirst(routeArgumentPrefix.count))
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !value.isEmpty { return value }
+        }
+        let env = environment[routeEnvironmentKey]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return (env?.isEmpty == false) ? env : nil
+    }
 
     static var isEnabled: Bool {
         isEnabled(
@@ -1241,6 +1265,15 @@ final class AppState {
         }
         importCoordinator.appState = self
         Self.shared = self
+        // CI screenshots: apply the seed route synchronously, before the
+        // first frame. Applying it later from the scene's `.task` raced
+        // the capture loop's capture-until-stable polling: on a slow
+        // runner two identical pre-route (Home) frames could be accepted
+        // as "stable" for a routed tab, failing the distinctness/OCR
+        // assertions intermittently (run 287; green on 284/285). The
+        // scene `.task` call remains as an idempotent no-op. No-op
+        // unless the screenshot seed is explicitly enabled.
+        applyScreenshotRouteIfRequested()
     }
 
     deinit {
@@ -1421,6 +1454,21 @@ final class AppState {
         let lastSeen = defaults.integer(forKey: "lastClipboardChangeCount")
         guard pasteboard.changeCount != lastSeen else { return false }
         return pasteboard.contains(pasteboardTypes: [ClipboardSharePayload.pasteboardType])
+    }
+
+    /// CI screenshots: apply `--pocketvoice-screenshot-route=<tab>` at
+    /// launch instead of `simctl openurl` (system prompt blocks delivery).
+    /// Seed-gated and once-only; reuses the deep-link route table.
+    /// Called synchronously from `init` so the first rendered frame is
+    /// already the routed screen (see init); the scene `.task` re-call
+    /// is a no-op.
+    @ObservationIgnored private var didApplyScreenshotRoute = false
+    func applyScreenshotRouteIfRequested() {
+        guard !didApplyScreenshotRoute, ScreenshotSeed.isEnabled,
+              let route = ScreenshotSeed.requestedRoute,
+              let url = URL(string: "pocketvoice://screenshot/\(route)") else { return }
+        didApplyScreenshotRoute = true
+        handleIncomingURL(url)
     }
 
     func handleIncomingURL(_ url: URL) {
@@ -2364,6 +2412,13 @@ final class AppState {
 @main
 struct PocketVoiceApp: App {
     init() {
+        if ScreenshotSeed.isEnabled {
+            // CI screenshots must photograph settled screens, never a
+            // presentation/tab transition frame that happened to repeat
+            // for two captures. Seed launches only; normal launches
+            // keep every animation.
+            UIView.setAnimationsEnabled(false)
+        }
         // New York navigation titles on the Paper Reader canvas.
         // Dynamic colours keep light/dark identical in layout.
         let appearance = UINavigationBarAppearance()
@@ -2470,6 +2525,7 @@ struct PocketVoiceApp: App {
                         }
                     }
                     .task {
+                        appState.applyScreenshotRouteIfRequested()
                         appState.consumeSharedInbox()
                         appState.consumeClipboardShare()
                         if PlatformIntentInbox.consumeContinueListening() {

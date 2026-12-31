@@ -1,7 +1,6 @@
 import AVFoundation
 import CoreMedia
 import Foundation
-import os
 
 /// Optional mastering preset applied when saving/polishing generated speech.
 enum VoicePolishPreset: String, CaseIterable, Identifiable {
@@ -264,9 +263,29 @@ enum AudioProcessing {
             )
         }
 
-        let staging = destination.deletingLastPathComponent()
-            .appendingPathComponent(".\(UUID().uuidString).tmp.m4a")
-        try? FileManager.default.removeItem(at: staging)
+        // Destination/staging root (CI run 287: the combined .m4b
+        // "doesn't exist" after export): never stage as a hidden file
+        // directly in the destination's parent. Callers pass a
+        // destination in the shared temporaryDirectory root, where a
+        // hidden staging file can vanish between finishWriting and the
+        // move (tmp-root cleanup / other writers), surfacing only as a
+        // bare NSCocoa "file doesn't exist" with no paths. Stage inside
+        // a dedicated, owned subdirectory of the destination parent
+        // (same volume, so the final move/replace stays atomic), with a
+        // plain non-hidden filename, and always remove that directory.
+        let destinationParent = destination.deletingLastPathComponent()
+        try FileManager.default.createDirectory(
+            at: destinationParent,
+            withIntermediateDirectories: true
+        )
+        let stagingDirectory = destinationParent
+            .appendingPathComponent(".pocketvoice-m4b-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: stagingDirectory,
+            withIntermediateDirectories: false
+        )
+        defer { try? FileManager.default.removeItem(at: stagingDirectory) }
+        let staging = stagingDirectory.appendingPathComponent("staging.m4a")
 
         let reader = try AVAssetReader(asset: composition)
         let readerSettings: [String: Any] = [
@@ -309,7 +328,19 @@ enum AudioProcessing {
 
         // Common container metadata (title, author, encoding tool, optional cover).
         var containerMeta: [AVMetadataItem] = []
+        // Chapter/container language, in the three forms AVFoundation
+        // uses in three different places — do not conflate them:
+        //  * metadata items: Locale + BCP 47 extendedLanguageTag ("en")
+        //  * the chapter *track* (AVAssetWriterInput.languageCode):
+        //    ISO 639-2/T ("eng"). Setting "en" there throws an
+        //    NSException (invalid language code) and kills the export;
+        //    setting nothing leaves the track language undetermined,
+        //    so availableChapterLocales is empty and the chapters are
+        //    undiscoverable (CI testExportM4B...).
+        let metadataLocale = Locale(identifier: "en")
         let titleItem = AVMutableMetadataItem()
+        titleItem.locale = metadataLocale
+        titleItem.extendedLanguageTag = "en"
         titleItem.identifier = .commonIdentifierTitle
         titleItem.value = title as NSString
         titleItem.dataType = kCMMetadataBaseDataType_UTF8 as String
@@ -317,6 +348,8 @@ enum AudioProcessing {
 
         if let author = author?.trimmingCharacters(in: .whitespacesAndNewlines), !author.isEmpty {
             let artistItem = AVMutableMetadataItem()
+            artistItem.locale = metadataLocale
+            artistItem.extendedLanguageTag = "en"
             artistItem.identifier = .commonIdentifierArtist
             artistItem.value = author as NSString
             artistItem.dataType = kCMMetadataBaseDataType_UTF8 as String
@@ -339,31 +372,34 @@ enum AudioProcessing {
         }
         writer.metadata = containerMeta
 
-        // QuickTime timed chapter track linked via `.chapterList`.
-        let chapterGroups: [AVTimedMetadataGroup] = chapterRanges.map { entry in
-            let item = AVMutableMetadataItem()
-            item.identifier = .commonIdentifierTitle
-            item.value = entry.title as NSString
-            item.dataType = kCMMetadataBaseDataType_UTF8 as String
-            return AVTimedMetadataGroup(items: [item], timeRange: CMTimeRange(start: entry.start, duration: entry.duration))
+        // M4B chapters are a QuickTime TEXT track referenced via
+        // chapterList, not timed metadata (mebx). Timed-metadata input
+        // made the writer fail/delete staging on CI simulator.
+        var chapterFormatDesc: CMFormatDescription?
+        let fmtStatus = CMFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault,
+            mediaType: kCMMediaType_Text,
+            mediaSubType: kCMTextFormatType_QTText,
+            extensions: nil,
+            formatDescriptionOut: &chapterFormatDesc
+        )
+        guard fmtStatus == noErr, let formatDesc = chapterFormatDesc else {
+            throw NSError(domain: "PocketVoice", code: 20, userInfo: [NSLocalizedDescriptionKey: "Could not describe chapter text track."])
         }
-        var metadataInput: AVAssetWriterInput?
-        var metadataAdaptor: AVAssetWriterInputMetadataAdaptor?
-        if let firstGroup = chapterGroups.first,
-           let formatDesc = firstGroup.copyFormatDescription() {
-            let metaIn = AVAssetWriterInput(mediaType: .metadata, outputSettings: nil, sourceFormatHint: formatDesc)
-            metaIn.expectsMediaDataInRealTime = false
-            if writer.canAdd(metaIn) {
-                let adaptor = AVAssetWriterInputMetadataAdaptor(assetWriterInput: metaIn)
-                writer.add(metaIn)
-                let assocType = AVAssetTrack.AssociationType.chapterList.rawValue
-                if audioInput.canAddTrackAssociation(withTrackOf: metaIn, type: assocType) {
-                    audioInput.addTrackAssociation(withTrackOf: metaIn, type: assocType)
-                }
-                metadataInput = metaIn
-                metadataAdaptor = adaptor
-            }
+        let metadataInput = AVAssetWriterInput(mediaType: .text, outputSettings: nil, sourceFormatHint: formatDesc)
+        metadataInput.languageCode = "eng"
+        metadataInput.expectsMediaDataInRealTime = false
+        metadataInput.marksOutputTrackAsEnabled = false
+        metadataInput.mediaDataLocation = .beforeMainMediaDataNotInterleaved
+        guard writer.canAdd(metadataInput) else {
+            throw NSError(domain: "PocketVoice", code: 21, userInfo: [NSLocalizedDescriptionKey: "Could not add chapter track to audiobook export."])
         }
+        writer.add(metadataInput)
+        let assocType = AVAssetTrack.AssociationType.chapterList.rawValue
+        guard audioInput.canAddTrackAssociation(withTrackOf: metadataInput, type: assocType) else {
+            throw NSError(domain: "PocketVoice", code: 22, userInfo: [NSLocalizedDescriptionKey: "Could not link chapter track to audiobook audio."])
+        }
+        audioInput.addTrackAssociation(withTrackOf: metadataInput, type: assocType)
 
         guard writer.startWriting() else {
             try? FileManager.default.removeItem(at: staging)
@@ -393,30 +429,48 @@ enum AudioProcessing {
             }
         }
 
-        if let metadataInput, let metadataAdaptor {
-            let logger = Logger(subsystem: "com.vignesh.pocketvoice", category: "AudioProcessing")
-            var droppedMarkers = 0
-            for group in chapterGroups {
+        for entry in chapterRanges {
+            try Task.checkCancellation()
+            let deadline = Date().addingTimeInterval(10)
+            while !metadataInput.isReadyForMoreMediaData {
+                guard writer.status != .failed, Date() < deadline else {
+                    throw writer.error ?? NSError(domain: "PocketVoice", code: 23, userInfo: [NSLocalizedDescriptionKey: "Chapter track was not ready during audiobook export."])
+                }
+                try await Task.sleep(nanoseconds: 5_000_000)
                 try Task.checkCancellation()
-                var spin = 0
-                while !metadataInput.isReadyForMoreMediaData && spin < 200 {
-                    try? await Task.sleep(nanoseconds: 5_000_000)
-                    try Task.checkCancellation()
-                    spin += 1
-                }
-                if !metadataAdaptor.append(group) {
-                    droppedMarkers += 1
-                    if writer.status == .failed {
-                        logger.error("M4B chapter metadata append failed because writer failed: \(writer.error?.localizedDescription ?? "unknown", privacy: .private)")
-                        break
-                    }
-                }
             }
-            if droppedMarkers > 0 {
-                logger.error("M4B export skipped \(droppedMarkers, privacy: .public) chapter marker(s)")
+            // QuickTime text sample: UInt16 BE length + UTF-8 bytes.
+            let titleBytes = Array(entry.title.utf8.prefix(65_535))
+            var payload = Data()
+            payload.append(UInt8((titleBytes.count >> 8) & 0xFF))
+            payload.append(UInt8(titleBytes.count & 0xFF))
+            payload.append(contentsOf: titleBytes)
+            var blockBuffer: CMBlockBuffer?
+            var status = CMBlockBufferCreateWithMemoryBlock(
+                allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: payload.count,
+                blockAllocator: kCFAllocatorDefault, customBlockSource: nil, offsetToData: 0,
+                dataLength: payload.count, flags: 0, blockBufferOut: &blockBuffer)
+            guard status == noErr, let blockBuffer else {
+                throw NSError(domain: "PocketVoice", code: 24, userInfo: [NSLocalizedDescriptionKey: "Could not allocate chapter marker."])
             }
-            metadataInput.markAsFinished()
+            status = payload.withUnsafeBytes { raw in
+                CMBlockBufferReplaceDataBytes(with: raw.baseAddress!, blockBuffer: blockBuffer, offsetIntoDestination: 0, dataLength: payload.count)
+            }
+            guard status == noErr else {
+                throw NSError(domain: "PocketVoice", code: 24, userInfo: [NSLocalizedDescriptionKey: "Could not write chapter marker bytes."])
+            }
+            var timing = CMSampleTimingInfo(duration: entry.duration, presentationTimeStamp: entry.start, decodeTimeStamp: .invalid)
+            var sampleSize = payload.count
+            var sampleBuffer: CMSampleBuffer?
+            status = CMSampleBufferCreateReady(
+                allocator: kCFAllocatorDefault, dataBuffer: blockBuffer, formatDescription: formatDesc,
+                sampleCount: 1, sampleTimingEntryCount: 1, sampleTimingArray: &timing,
+                sampleSizeEntryCount: 1, sampleSizeArray: &sampleSize, sampleBufferOut: &sampleBuffer)
+            guard status == noErr, let sampleBuffer, metadataInput.append(sampleBuffer) else {
+                throw writer.error ?? NSError(domain: "PocketVoice", code: 24, userInfo: [NSLocalizedDescriptionKey: "Could not write chapter markers during audiobook export."])
+            }
         }
+        metadataInput.markAsFinished()
 
         final class TransferState: @unchecked Sendable {
             private let lock = NSLock()
@@ -532,10 +586,39 @@ enum AudioProcessing {
                 )
             }
             let fm = FileManager.default
-            if fm.fileExists(atPath: destination.path) {
-                _ = try fm.replaceItemAt(destination, withItemAt: staging)
-            } else {
-                try fm.moveItem(at: staging, to: destination)
+            let stagingSize = (try? fm.attributesOfItem(atPath: staging.path)[.size] as? NSNumber)?.int64Value ?? 0
+            guard stagingSize > 0 else {
+                throw NSError(
+                    domain: "PocketVoice",
+                    code: 25,
+                    userInfo: [NSLocalizedDescriptionKey: "Audiobook export produced no file."]
+                )
+            }
+            do {
+                if fm.fileExists(atPath: destination.path) {
+                    _ = try fm.replaceItemAt(destination, withItemAt: staging)
+                } else {
+                    try fm.moveItem(at: staging, to: destination)
+                }
+            } catch {
+                // Name both paths: a bare "file doesn't exist" here is
+                // undiagnosable (CI run 287).
+                throw NSError(
+                    domain: "PocketVoice",
+                    code: 27,
+                    userInfo: [NSLocalizedDescriptionKey:
+                        "Audiobook export could not publish \(destination.path) from staging \(staging.path) (staging exists: \(fm.fileExists(atPath: staging.path))): \(error.localizedDescription)"]
+                )
+            }
+            // Never report success without the destination on disk.
+            let destinationSize = (try? fm.attributesOfItem(atPath: destination.path)[.size] as? NSNumber)?.int64Value ?? 0
+            guard destinationSize > 0 else {
+                throw NSError(
+                    domain: "PocketVoice",
+                    code: 26,
+                    userInfo: [NSLocalizedDescriptionKey:
+                        "Audiobook export finished but destination \(destination.path) is missing or empty."]
+                )
             }
             exportCompleted = true
         } catch {

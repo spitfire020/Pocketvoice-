@@ -15,10 +15,13 @@ Head commit:
 - [ ] `unit-tests` green on head commit
 - [ ] `screenshots` green on head commit (14 seeded PNGs, light + dark),
       artifact viewed — or "no visual change" stated under Mockup below
-- [ ] `build` green, or skipped because this is a PR (IPA builds on
-      push to main / dispatch only, after unit-tests + screenshots)
+- [ ] `build` skipped because this is a PR (expected; it is NOT a
+      required PR check — IPA builds on push to main / dispatch only,
+      after unit-tests + screenshots), or green on push/dispatch
 - [ ] Codemagic: IPA claimed only from a green `ios-unsigned-ipa` run
-      (tests run first in that workflow) — link, or "no IPA claimed":
+      (config checks + tests run first in that workflow) — run link,
+      or "no IPA claimed". PR status check present, or webhook gap
+      stated under Exceptions:
 
 ## What & why
 
@@ -35,7 +38,8 @@ Files touched:
      seen ≠ merged ≠ IPA ≠ on device ≠ verified on device. Do not round up. -->
 
 - [ ] Written (this PR)
-- [ ] Compiled — `build` check green on head commit: <!-- run link -->
+- [ ] Compiled — `unit-tests`/`screenshots` jobs compiled the head
+      commit (PR), or `build` green on push/dispatch: <!-- run link -->
 - [ ] Unit-tested — `unit-tests` check green on head commit: <!-- run link -->
 - [ ] Seen — `screenshots` artifact viewed, light **and** dark, diffed
       against the agreed mockup/skeleton: <!-- artifact link, or

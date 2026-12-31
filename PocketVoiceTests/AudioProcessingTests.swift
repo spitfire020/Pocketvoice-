@@ -3,6 +3,22 @@ import XCTest
 @testable import PocketVoice
 
 final class AudioProcessingTests: XCTestCase {
+    /// Area 6 / P1-4 quarantine, single signal everywhere: the 4 AVAsset
+    /// codec tests below skip ONLY when the runner sets
+    /// POCKETVOICE_HEADLESS_CODEC_SKIP=1 (Codemagic headless CoreAudio HAL
+    /// errors 2003332927 / 268451843; Codemagic passes it as
+    /// TEST_RUNNER_POCKETVOICE_HEADLESS_CODEC_SKIP=1). GitHub Actions and
+    /// local Xcode do not set it, so the tests run there. Quarantined
+    /// 2026-12-31 (audit Area 6, P1-4); review/remove by 2027-01-31 or
+    /// when Codemagic runs them green. No skip-by-name list in CI YAML:
+    /// renaming a test can no longer silently un-skip or break the skip.
+    private func skipIfHeadlessCodecEnvironment() throws {
+        try XCTSkipIf(
+            ProcessInfo.processInfo.environment["POCKETVOICE_HEADLESS_CODEC_SKIP"] == "1",
+            "Headless CoreAudio HAL quarantine (Area 6 P1-4, review by 2027-01-31)"
+        )
+    }
+
     private func makePCM16WAV(samples: [Int16], sampleRate: Int = 24_000) -> Data {
         let channels: UInt16 = 1
         let bitsPerSample: UInt16 = 16
@@ -115,7 +131,7 @@ final class AudioProcessingTests: XCTestCase {
             }
         }
 
-        await fulfillment(of: [firstStarted], timeout: 2.0)
+        await fulfillment(of: [firstStarted], timeout: 10.0)
 
         let second = Task { @MainActor in
             try await engine.withInferenceGate {
@@ -130,8 +146,16 @@ final class AudioProcessingTests: XCTestCase {
             }
         }
 
-        await Task.yield()
-        await Task.yield()
+        // Wait until both queued tasks are actually parked on the gate
+        // (yield-counting raced under load: Area 6 P2-2). Poll the
+        // observable count with a deadline instead; it includes the
+        // current holder, so first+second+third == 3.
+        let deadline = Date().addingTimeInterval(10)
+        while engine.activeForegroundWaiters < 3, Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(engine.activeForegroundWaiters, 3,
+                       "second+third tasks never queued on the inference gate")
         second.cancel()
         releaseFirst?.resume()
 
@@ -190,6 +214,7 @@ final class AudioProcessingTests: XCTestCase {
     }
 
     func testExportM4AWithTmpM4AStagingSuffix() async throws {
+        try skipIfHeadlessCodecEnvironment()
         let rate = 24_000
         let tone = (0..<(rate / 2)).map { idx -> Int16 in
             let s = sin(2.0 * Double.pi * 440.0 * Double(idx) / Double(rate))
@@ -211,6 +236,7 @@ final class AudioProcessingTests: XCTestCase {
     }
 
     func testExportM4APreservesCloneDisclosureMetadata() async throws {
+        try skipIfHeadlessCodecEnvironment()
         let rate = 24_000
         let tone = (0..<(rate / 2)).map { idx -> Int16 in
             let s = sin(2.0 * Double.pi * 440.0 * Double(idx) / Double(rate))
@@ -281,6 +307,7 @@ final class AudioProcessingTests: XCTestCase {
     }
 
     func testCloneSafetyExtractMono24kWAVAndSliceWAV() async throws {
+        try skipIfHeadlessCodecEnvironment()
         let sourceRate = 44_100
         let tone = (0..<(sourceRate * 12)).map { idx -> Int16 in
             Int16(sin(2.0 * Double.pi * 330.0 * Double(idx) / Double(sourceRate)) * 9_000.0)
@@ -311,6 +338,7 @@ final class AudioProcessingTests: XCTestCase {
     }
 
     func testExportM4BCombinesChaptersAndMetadata() async throws {
+        try skipIfHeadlessCodecEnvironment()
         let rate = 24_000
         let ch1Samples = (0..<rate).map { idx -> Int16 in
             Int16(sin(2.0 * Double.pi * 440.0 * Double(idx) / Double(rate)) * 8_000.0)
@@ -318,15 +346,16 @@ final class AudioProcessingTests: XCTestCase {
         let ch2Samples = (0..<rate).map { idx -> Int16 in
             Int16(sin(2.0 * Double.pi * 554.0 * Double(idx) / Double(rate)) * 8_000.0)
         }
+        // Dedicated subdirectory, never the shared temporaryDirectory
+        // root (CI run 287: combined.m4b "doesn't exist" — root-level
+        // files are exposed to tmp cleanup/other writers mid-export).
         let dir = FileManager.default.temporaryDirectory
-        let ch1URL = dir.appendingPathComponent("m4b-ch1-\(UUID().uuidString).wav")
-        let ch2URL = dir.appendingPathComponent("m4b-ch2-\(UUID().uuidString).wav")
-        let outURL = dir.appendingPathComponent("m4b-out-\(UUID().uuidString).m4b")
-        defer {
-            try? FileManager.default.removeItem(at: ch1URL)
-            try? FileManager.default.removeItem(at: ch2URL)
-            try? FileManager.default.removeItem(at: outURL)
-        }
+            .appendingPathComponent("M4BExport-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        let ch1URL = dir.appendingPathComponent("m4b-ch1.wav")
+        let ch2URL = dir.appendingPathComponent("m4b-ch2.wav")
+        let outURL = dir.appendingPathComponent("combined.m4b")
         try makePCM16WAV(samples: ch1Samples, sampleRate: rate).write(to: ch1URL)
         try makePCM16WAV(samples: ch2Samples, sampleRate: rate).write(to: ch2URL)
 
@@ -340,6 +369,11 @@ final class AudioProcessingTests: XCTestCase {
             to: outURL
         )
 
+        let dirContents = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outURL.path),
+                      "combined.m4b missing after export; dir contains: \(dirContents)")
+        XCTAssertTrue(dirContents.allSatisfy { !$0.hasPrefix(".pocketvoice-m4b-") },
+                      "staging directory leaked: \(dirContents)")
         let attrs = try FileManager.default.attributesOfItem(atPath: outURL.path)
         XCTAssertGreaterThan((attrs[.size] as? NSNumber)?.int64Value ?? 0, 0)
 
@@ -358,11 +392,58 @@ final class AudioProcessingTests: XCTestCase {
         XCTAssertTrue(combined.contains("Test Audiobook"), "Expected title metadata, got: \(combined)")
         XCTAssertTrue(combined.contains("Pocket Author"), "Expected author metadata, got: \(combined)")
 
+        // Unconditional (Area 6 P2-2): a conditional check passed with
+        // zero chapters when no locale was reported.
         let locales = try await asset.load(.availableChapterLocales)
-        if let locale = locales.first {
-            let groups = try await asset.loadChapterMetadataGroups(bestMatchingPreferredLanguages: [locale.identifier])
-            XCTAssertEqual(groups.count, 2)
+        let locale = try XCTUnwrap(locales.first, "M4B must report a chapter locale")
+        XCTAssertTrue(locale.identifier.hasPrefix("en"),
+                      "Chapter locale should be English, got \(locale.identifier)")
+        let groups = try await asset.loadChapterMetadataGroups(bestMatchingPreferredLanguages: [locale.identifier])
+        XCTAssertEqual(groups.count, 2)
+        var chapterTitles: [String] = []
+        for group in groups {
+            for item in group.items where item.identifier == .commonIdentifierTitle {
+                if let title = try? await item.load(.stringValue) {
+                    chapterTitles.append(title)
+                }
+            }
         }
+        XCTAssertEqual(chapterTitles, ["Chapter One", "Chapter Two"])
+    }
+
+    /// Regression (CI run 287): destination parent chain does not exist
+    /// yet — export must create it and publish combined.m4b there, with
+    /// no staging directory left behind.
+    func testExportM4BCreatesNestedDestinationDirectory() async throws {
+        try skipIfHeadlessCodecEnvironment()
+        let rate = 24_000
+        let samples = (0..<rate).map { idx -> Int16 in
+            Int16(sin(2.0 * Double.pi * 440.0 * Double(idx) / Double(rate)) * 8_000.0)
+        }
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("M4BNested-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        let chapterURL = dir.appendingPathComponent("chapter.wav")
+        try makePCM16WAV(samples: samples, sampleRate: rate).write(to: chapterURL)
+        let outURL = dir.appendingPathComponent("nested/deeper/combined.m4b")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: outURL.deletingLastPathComponent().path))
+
+        try await AudioProcessing.exportM4B(
+            chapters: [.init(title: "Only Chapter", url: chapterURL)],
+            title: "Nested Audiobook",
+            author: "Pocket Author",
+            to: outURL
+        )
+
+        let parentContents = (try? FileManager.default.contentsOfDirectory(
+            atPath: outURL.deletingLastPathComponent().path)) ?? []
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outURL.path),
+                      "combined.m4b missing in nested destination; contains: \(parentContents)")
+        XCTAssertTrue(parentContents.allSatisfy { !$0.hasPrefix(".pocketvoice-m4b-") },
+                      "staging directory leaked: \(parentContents)")
+        let attrs = try FileManager.default.attributesOfItem(atPath: outURL.path)
+        XCTAssertGreaterThan((attrs[.size] as? NSNumber)?.int64Value ?? 0, 0)
     }
 
     // MARK: - Clone capture / conditioning regressions (garbled raw preview, 2026-12-30)

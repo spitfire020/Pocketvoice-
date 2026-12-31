@@ -60,26 +60,36 @@ Rules:
 
 ## 3. Tests gate — red means stop
 
-Current state (verified against main `43b1982` on GitHub, 2026-12-31):
-`.github/workflows/build-ios.yml` is `workflow_dispatch`-only, so PRs get
-no checks at all; its `screenshots` job photographs stale tabs
-(today/capture/voice/insights/settings) with no seed and no assertions.
-Codemagic publishes an IPA on every main push with tests manual-only and
-no dependency. Phase 1 fixes are prepared in `docs/ci/build-ios.yml`
-(PR/push triggers, `build` needs `unit-tests` + `screenshots`, seeded
-light/dark screenshots with PNG-difference assertions, pinned actions)
-and in `codemagic.yaml` (IPA workflow runs the unit tests first). The
-workflow file itself must be applied via the GitHub web editor (§4);
-until then, and until branch protection below is set, nothing *requires*
-the checks. A check nobody must pass is decoration.
+Current state (verified against main `18a9a5c`, 2026-12-31, Area 6
+audit): `.github/workflows/build-ios.yml` on main is still
+`workflow_dispatch`-only, so PRs get no GitHub checks at all, and its
+`screenshots` job photographs stale tabs unseeded with no assertions.
+PR91–102 all merged with zero GitHub/Codemagic status checks. The gated
+replacement is prepared in `docs/ci/build-ios.yml` (PR/push triggers,
+`build` needs `unit-tests` + `screenshots`, seeded light/dark
+screenshots with distinctness + luminance + Vision-OCR assertions,
+config-invariant gate `scripts/ci/check_config.py`, pinned actions).
+Codemagic's YAML gate is real (IPA workflow runs config checks +
+resolve + unit tests first, same package resolution, push-to-main and
+PR triggers) but unverified as a system: no Codemagic status checks on
+PR91–102 heads, so the GitHub webhook still needs end-to-end proof.
+The workflow file itself must be applied via the GitHub web editor
+(§4, exact steps in the file header); until then, and until branch
+protection below is set, nothing *requires* the checks. A check nobody
+must pass is decoration. Treat main as written+merged, compile/test
+state unproven by CI, until the first green gated run.
 
 Required, one-time, in GitHub → Settings → Branches → branch protection for
 `main` (or Settings → Rules → Rulesets):
 
 1. Require a pull request before merging.
-2. Require status checks to pass before merging, and mark all three required:
-   `build`, `unit-tests`, `screenshots` (exact check names as they appear on a
-   PR). Require branches to be up to date before merging.
+2. Require status checks to pass before merging, and mark exactly
+   `unit-tests` and `screenshots` required (exact check names as they
+   appear on a PR). Do NOT require `build`: it is skipped on PRs by
+   design (IPA only on push to main / dispatch, after both required
+   checks), and requiring a skipped check blocks merges confusingly.
+   Require branches to be up to date before merging. Require CODEOWNERS
+   review (`.github/CODEOWNERS`).
 3. Do not allow bypassing / do not allow force pushes. (If an admin bypass is
    ever used, §6 applies and it is recorded in the PR.)
 4. Block merge while a check is still running — "probably passing" is red.
@@ -112,13 +122,14 @@ screens in light and dark (14 PNGs), asserts every PNG is real, distinct
 within its mode and different between light/dark, and uploads them as
 the `pocketvoice-screenshots` artifact.
 
-> ⚠️ **Status.** Verified 2026-12-31 against main `43b1982`: main's
+> ⚠️ **Status.** Verified 2026-12-31 against main `18a9a5c`: main's
 > workflow is dispatch-only with a stale, unseeded, unasserted
 > screenshots job. Replace `.github/workflows/build-ios.yml` wholesale
 > with `docs/ci/build-ios.yml` via the GitHub web editor (never append —
-> a second `screenshots:` key breaks the workflow), confirm a green PR
-> run + 14-PNG artifact, then make `unit-tests` and `screenshots`
-> required checks (§3) and delete the docs copy.
+> a second `screenshots:` key breaks the workflow), delete the docs
+> copies in the same commit, confirm a green PR run + viewed 14-PNG
+> artifact, then make `unit-tests` and `screenshots` required checks
+> (§3). Exact browser steps are in the `docs/ci/build-ios.yml` header.
 
 Workflow files cannot be pushed through the GitHub connector (403); workflow
 edits go through the GitHub web editor in the browser. That is a routing fact,
@@ -129,13 +140,62 @@ Honest limits of the screenshot job (state them, don't oversell):
 - Seeded Library/Stats/reader are demo data (`ScreenshotSeed`), not a
   real user library; seeded clips have no audio (`isDownloaded == false`)
   and the reader shot is paused, so no synthesis/highlight motion is proven.
-- Screenshots prove layout/skeleton/colour/contrast, not taps or audio.
-  Manual/physical QA (tap flows, scrubbing, highlight sync, interruptions)
-  still applies; scripted checks alone are not enough.
+- Assertions now go past PNG hashes (Area 6 P2-1): capture-until-stable,
+  light luminance must exceed dark, and Vision OCR must find the
+  seeded/expected text per screen with no onboarding CTA. That still
+  proves layout/skeleton/colour/text presence, not taps, audio,
+  VoiceOver, Dynamic Type or mockup-exactness. Manual/physical QA
+  (tap flows, scrubbing, highlight sync, interruptions) still applies;
+  scripted checks alone are not enough.
+- There is no XCUITest/snapshot/accessibility-audit target yet (Area 6
+  P1-2 exception): the seeded OCR screenshot gate is the minimum visual
+  gate; UI-test smoke (launch seeded → tabs → reader → settings) plus
+  an accessibility audit remain owed. Code coverage is enabled in the
+  scheme and published in the xcresult artifact, with no threshold yet.
 
 Reviewer duty: download/open the artifact and actually look at both modes
 against the mockup. A green `screenshots` check with unviewed PNGs is cause
 #2 wearing a new hat.
+
+### Test isolation, signing and config truths (Area 6)
+
+- Parallel testing is OFF in the scheme and both CIs, and coverage is ON.
+  Tests must not construct `LibraryStore()`/`VoiceStore()` with default
+  (real-container) roots or leak `UserDefaults.standard` keys —
+  `scripts/ci/check_config.py` fails CI if default-root stores return.
+  Remaining exception: `AppState()` has no injected temp-root/defaults
+  seam (app-code owned), so AppState tests still touch the real
+  container serially; adding `AppState.makeForTesting()` (or injected
+  roots/defaults) is owed before parallel testing is re-enabled.
+- Signing: `DEVELOPMENT_TEAM` is empty, automatic signing, 4 bundle IDs
+  (`com.vignesh.pocketvoice`, `.ShareExtension`, `.Widgets`, `.tests`),
+  only entitlement is App Group `group.com.vignesh.pocketvoice` (×3).
+  CI IPAs are unsigned (`CODE_SIGNING_ALLOWED=NO`) and therefore carry
+  NO embedded entitlements; sideload re-signing must recreate the App
+  Group plus both extension App IDs. On a free Apple ID that is 3 App
+  IDs against the 10-per-week limit (and 3 sideloaded apps / 7-day
+  expiry): share extension and widgets/Live Activity can silently fail
+  to provision. Paid team path: set `DEVELOPMENT_TEAM` once per target.
+- No iCloud, CarPlay or push entitlement exists. Any iCloud-sync UI is
+  dead until the entitlement + container are added (product decision);
+  CarPlay needs entitlement + scene manifest + delegate verification on
+  device. Do not claim either works.
+- Build identity: CI stamps `CURRENT_PROJECT_VERSION` (GitHub run
+  number / Codemagic build number) and names IPAs
+  `PocketVoice-unsigned-<short-sha>-b<n>.ipa`; `MARKETING_VERSION`
+  stays 1.0 until a release decision. Never deliver an unlabelled IPA.
+- `project.yml` is an XcodeGen fallback only; the committed
+  `.xcodeproj` is the sole CI source. Config checks assert bundle IDs,
+  deployment target and the FluidAudio pin agree across pbxproj,
+  `project.yml`, `Package.resolved` and `codemagic.yaml`. Regenerating
+  from `project.yml` requires diffing against git before committing.
+- Localisation is English-only with a seeded String Catalog
+  (`Localizable.xcstrings`); no CI extraction check yet, so new UI
+  strings must be added to the catalog by hand or the claim drops.
+- Codec-test quarantine: 4 AVAsset tests `XCTSkipIf`
+  `POCKETVOICE_HEADLESS_CODEC_SKIP=1`, set only by Codemagic
+  (headless CoreAudio HAL), quarantined 2026-12-31, review by
+  2027-01-31. GitHub Actions runs them. No skip-by-name lists in YAML.
 
 ## 5. Batch limits — one writer per surface
 
