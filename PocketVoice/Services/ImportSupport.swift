@@ -42,7 +42,7 @@ struct ImportedText: Equatable {
     static func title(fromFileURL url: URL) -> String? {
         let stem = url.deletingPathExtension().lastPathComponent
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return stem.isEmpty ? nil : stem
+        return stem.isEmpty ? nil : String(stem.prefix(500))
     }
 
     /// Returns a copy truncated to `limit` characters. Truncation is
@@ -124,7 +124,8 @@ enum OCRTextProcessor {
         for line in lines {
             let trimmed = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
-            if line.confidence < dropConfidenceThreshold {
+            if !line.confidence.isFinite
+                || line.confidence < dropConfidenceThreshold {
                 dropped += 1
                 continue
             }

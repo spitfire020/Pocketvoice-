@@ -18,6 +18,12 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
         }
     }
 
+    func sceneDidBecomeActive(_ scene: UIScene) {
+        Task { @MainActor [weak self] in
+            self?.reloadRootTemplate(animated: false)
+        }
+    }
+
     func templateApplicationScene(_ templateApplicationScene: CPTemplateApplicationScene,
                                   didDisconnectInterfaceController interfaceController: CPInterfaceController) {
         self.interfaceController = nil
