@@ -321,7 +321,7 @@ enum AudioProcessing {
             withIntermediateDirectories: false
         )
         defer { try? FileManager.default.removeItem(at: stagingDirectory) }
-        let staging = stagingDirectory.appendingPathComponent("staging.m4a")
+        let staging = stagingDirectory.appendingPathComponent("staging.mp4")
 
         let reader = try AVAssetReader(asset: composition)
         let readerSettings: [String: Any] = [
@@ -344,7 +344,14 @@ enum AudioProcessing {
         }
         reader.add(readerOutput)
 
-        let writer = try AVAssetWriter(outputURL: staging, fileType: .m4a)
+        // Container must be MP4-family, not .m4a: AVFileType.m4a is an
+        // audio-only container, so the writer rejects/fails the chapter
+        // *text* track and its chapterList association (writer fails,
+        // staging is deleted, combined.m4b never appears — both M4B CI
+        // tests). An .m4b audiobook IS an MP4 container (AAC audio +
+        // QuickTime chapter text track referenced via tref/chap), so
+        // write staging as .mp4 and publish it under the .m4b name.
+        let writer = try AVAssetWriter(outputURL: staging, fileType: .mp4)
         let outputSettings: [String: Any] = [
             AVFormatIDKey: kAudioFormatMPEG4AAC,
             AVSampleRateKey: 24_000,
@@ -352,6 +359,8 @@ enum AudioProcessing {
             AVEncoderBitRateKey: 64_000,
         ]
         let audioInput = AVAssetWriterInput(mediaType: .audio, outputSettings: outputSettings)
+        audioInput.languageCode = "eng"
+        audioInput.extendedLanguageTag = "en"
         audioInput.expectsMediaDataInRealTime = false
         guard writer.canAdd(audioInput) else {
             throw NSError(
@@ -367,12 +376,14 @@ enum AudioProcessing {
         // Chapter/container language, in the three forms AVFoundation
         // uses in three different places — do not conflate them:
         //  * metadata items: Locale + BCP 47 extendedLanguageTag ("en")
-        //  * the chapter *track* (AVAssetWriterInput.languageCode):
-        //    ISO 639-2/T ("eng"). Setting "en" there throws an
-        //    NSException (invalid language code) and kills the export;
-        //    setting nothing leaves the track language undetermined,
-        //    so availableChapterLocales is empty and the chapters are
-        //    undiscoverable (CI testExportM4B...).
+        //  * the chapter *track*: BOTH forms are required.
+        //    languageCode is ISO 639-2/T ("eng"; "en" there throws an
+        //    NSException) and writes the mdhd packed language, while
+        //    extendedLanguageTag is BCP 47 ("en") and writes the elng
+        //    atom AVFoundation derives availableChapterLocales from.
+        //    Setting only languageCode left availableChapterLocales
+        //    empty, so the chapters were undiscoverable even when the
+        //    file was written (CI testExportM4B...).
         let metadataLocale = Locale(identifier: "en")
         let titleItem = AVMutableMetadataItem()
         titleItem.locale = metadataLocale
@@ -439,6 +450,7 @@ enum AudioProcessing {
         }
         let metadataInput = AVAssetWriterInput(mediaType: .text, outputSettings: nil, sourceFormatHint: formatDesc)
         metadataInput.languageCode = "eng"
+        metadataInput.extendedLanguageTag = "en"
         metadataInput.expectsMediaDataInRealTime = false
         metadataInput.marksOutputTrackAsEnabled = false
         metadataInput.mediaDataLocation = .beforeMainMediaDataNotInterleaved
@@ -490,12 +502,19 @@ enum AudioProcessing {
                 try await Task.sleep(nanoseconds: 5_000_000)
                 try Task.checkCancellation()
             }
-            // QuickTime text sample: UInt16 BE length + UTF-8 bytes.
-            let titleBytes = Array(entry.title.utf8.prefix(65_535))
+            // QuickTime text sample: UInt16 BE length + UTF-8 bytes +
+            // 'encd' text-encoding modifier atom. Without encd the
+            // bytes are read as MacRoman, garbling non-ASCII chapter
+            // titles. Title is capped so length + encd fits the sample.
+            let titleBytes = Array(entry.title.utf8.prefix(65_535 - 12))
             var payload = Data()
             payload.append(UInt8((titleBytes.count >> 8) & 0xFF))
             payload.append(UInt8(titleBytes.count & 0xFF))
             payload.append(contentsOf: titleBytes)
+            // encd atom: size 12, type 'encd', encoding kCFStringEncodingUTF8.
+            payload.append(contentsOf: [0x00, 0x00, 0x00, 0x0C] as [UInt8])
+            payload.append(contentsOf: Array("encd".utf8))
+            payload.append(contentsOf: [0x08, 0x00, 0x01, 0x00] as [UInt8])
             var blockBuffer: CMBlockBuffer?
             var status = CMBlockBufferCreateWithMemoryBlock(
                 allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: payload.count,

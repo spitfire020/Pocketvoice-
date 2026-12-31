@@ -362,7 +362,7 @@ final class AudioProcessingTests: XCTestCase {
         try await AudioProcessing.exportM4B(
             chapters: [
                 .init(title: "Chapter One", url: ch1URL),
-                .init(title: "Chapter Two", url: ch2URL),
+                .init(title: "Chapter Two \u{2014} Caf\u{00E9}", url: ch2URL),
             ],
             title: "Test Audiobook",
             author: "Pocket Author",
@@ -380,6 +380,17 @@ final class AudioProcessingTests: XCTestCase {
         let asset = AVURLAsset(url: outURL)
         let duration = try await asset.load(.duration)
         XCTAssertEqual(duration.seconds, 2.0, accuracy: 0.25)
+
+        // Regression: .m4b is an MP4-family container carrying a chapter
+        // text track. Writing with the audio-only .m4a file type made
+        // the writer fail on that track, so combined.m4b never appeared.
+        let header = try Data(contentsOf: outURL).prefix(12)
+        XCTAssertEqual(String(decoding: header.dropFirst(4).prefix(4), as: UTF8.self), "ftyp",
+                       "M4B must be an MP4-family container")
+        let brand = String(decoding: header.dropFirst(8).prefix(4), as: UTF8.self)
+        XCTAssertFalse(brand.hasPrefix("qt"), "M4B must not be a QuickTime movie, brand: \(brand)")
+        let textTracks = try await asset.loadTracks(withMediaType: .text)
+        XCTAssertEqual(textTracks.count, 1, "M4B must carry exactly one chapter text track")
 
         let common = try await asset.load(.commonMetadata)
         var values: [String] = []
@@ -408,7 +419,7 @@ final class AudioProcessingTests: XCTestCase {
                 }
             }
         }
-        XCTAssertEqual(chapterTitles, ["Chapter One", "Chapter Two"])
+        XCTAssertEqual(chapterTitles, ["Chapter One", "Chapter Two \u{2014} Caf\u{00E9}"])
     }
 
     /// Regression (CI run 287): destination parent chain does not exist
@@ -444,6 +455,25 @@ final class AudioProcessingTests: XCTestCase {
                       "staging directory leaked: \(parentContents)")
         let attrs = try FileManager.default.attributesOfItem(atPath: outURL.path)
         XCTAssertGreaterThan((attrs[.size] as? NSNumber)?.int64Value ?? 0, 0)
+
+        // Chapter track/locale must survive the nested-destination path
+        // too (languageCode "eng" + extendedLanguageTag "en").
+        let asset = AVURLAsset(url: outURL)
+        let locales = try await asset.load(.availableChapterLocales)
+        let locale = try XCTUnwrap(locales.first, "Nested M4B must report a chapter locale")
+        XCTAssertTrue(locale.identifier.hasPrefix("en"),
+                      "Chapter locale should be English, got \(locale.identifier)")
+        let groups = try await asset.loadChapterMetadataGroups(bestMatchingPreferredLanguages: [locale.identifier])
+        XCTAssertEqual(groups.count, 1)
+        var chapterTitles: [String] = []
+        for group in groups {
+            for item in group.items where item.identifier == .commonIdentifierTitle {
+                if let title = try? await item.load(.stringValue) {
+                    chapterTitles.append(title)
+                }
+            }
+        }
+        XCTAssertEqual(chapterTitles, ["Only Chapter"])
     }
 
     // MARK: - Clone capture / conditioning regressions (garbled raw preview, 2026-12-30)
