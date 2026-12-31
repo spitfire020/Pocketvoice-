@@ -179,41 +179,8 @@ jobs:
           path: PocketVoice-simulator.zip
           retention-days: 7
           if-no-files-found: error
-      - name: Capture seeded screenshots (light + dark, until stable)
-        run: |
-          set -euo pipefail
-          SIM_ID="${{ steps.sim.outputs.id }}"
-          mkdir -p screenshots
-          capture_stable() {
-            # $1 = output path. Poll for at least 6s and until at least
-            # two stable captures match their predecessor, or 20 tries;
-            # fixed sleeps photographed transitions (Area 6 P2-1).
-            local out="$1" prev="" hash="" stable=0 start=$SECONDS elapsed=0
-            for _ in $(seq 1 20); do
-              xcrun simctl io "$SIM_ID" screenshot "$out.tmp.png"
-              hash=$(shasum -a 256 "$out.tmp.png" | cut -d' ' -f1)
-              if [ "$hash" = "$prev" ]; then stable=$((stable + 1)); else stable=0; fi; elapsed=$((SECONDS - start)); if [ "$elapsed" -ge 6 ] && [ "$stable" -ge 2 ]; then break; fi
-              prev="$hash"
-              sleep 1
-            done
-            mv "$out.tmp.png" "$out"
-          }
-          for MODE in light dark; do
-            xcrun simctl ui "$SIM_ID" appearance "$MODE" || true
-            xcrun simctl spawn "$SIM_ID" defaults write com.vignesh.pocketvoice hasSeenOnboarding -bool true
-            xcrun simctl spawn "$SIM_ID" defaults write com.vignesh.pocketvoice appearanceMode -string "$MODE"
-            # Seed flag: onboarding bypass + seeded library/collection/stats.
-            SIMCTL_CHILD_POCKETVOICE_SCREENSHOT_SEED=1 \
-              xcrun simctl launch "$SIM_ID" com.vignesh.pocketvoice --pocketvoice-screenshot-seed
-            for TAB in home library voices clone stats about reader; do
-              xcrun simctl terminate "$SIM_ID" com.vignesh.pocketvoice || true
-              SIMCTL_CHILD_POCKETVOICE_SCREENSHOT_SEED=1 SIMCTL_CHILD_POCKETVOICE_SCREENSHOT_ROUTE="$TAB" xcrun simctl launch "$SIM_ID" com.vignesh.pocketvoice --pocketvoice-screenshot-seed --pocketvoice-screenshot-route="$TAB"
-              sleep 2
-              capture_stable "screenshots/$MODE-$TAB.png"
-            done
-            xcrun simctl terminate "$SIM_ID" com.vignesh.pocketvoice || true
-          done
-          ls -lh screenshots
+      - name: Capture seeded screenshots (light + dark, content-gated)
+        run: python3 scripts/ci/capture_screenshots.py --sim-id "${{ steps.sim.outputs.id }}" --out screenshots
       - name: OCR screenshots (Vision)
         run: swift scripts/ci/ocr_screenshots.swift screenshots/*.png > screenshots/ocr.json
       - name: Assert screenshots are real, distinct, themed, seeded screens

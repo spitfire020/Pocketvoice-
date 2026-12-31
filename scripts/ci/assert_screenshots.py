@@ -33,7 +33,9 @@ MODES = ["light", "dark"]
 EXPECTED = {
     "home": ["quiet craft", "weekend notes", "house at the end", "pocket reader"],
     "library": ["quiet craft", "weekend notes", "house at the end", "reading list", "library"],
-    "voices": ["alba", "voices"],
+    # Screen-specific tokens first (segment picker + section heading
+    # only exist on Voices); alba/voices remain as fallbacks.
+    "voices": ["narrators", "designed voices", "alba", "voices"],
     "clone": ["clone"],
     "stats": ["stats", "streak", "listening"],
     "about": ["about", "pocket reader", "storage"],
@@ -180,7 +182,12 @@ def main():
             for tab in TABS:
                 raw = ocr.get(f"{mode}-{tab}.png", "")
                 if len(raw.strip()) < 8:
-                    failures.append(f"{mode}-{tab}: OCR found almost no text ({len(raw.strip())} chars)")
+                    failures.append(
+                        f"{mode}-{tab}: OCR found almost no text "
+                        f"({len(raw.strip())} chars: {raw.strip()!r}) -- "
+                        f"blank/transition frame captured, screen never "
+                        f"rendered (capture must gate on content, see "
+                        f"scripts/ci/capture_screenshots.py)")
                     continue
                 text = normalize(raw)
                 if not any(contains_token(text, token) for token in EXPECTED[tab]):
