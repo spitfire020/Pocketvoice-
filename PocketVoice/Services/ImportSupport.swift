@@ -353,6 +353,10 @@ enum OCRService {
         in cgImage: CGImage,
         orientation: CGImagePropertyOrientation = .up
     ) async throws -> OCRProcessingResult {
+        let (pixels, overflow) = cgImage.width.multipliedReportingOverflow(by: cgImage.height)
+        guard !overflow, pixels > 0, pixels <= maxImagePixels else {
+            throw OCRServiceError.unreadableImage
+        }
         try Task.checkCancellation()
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate

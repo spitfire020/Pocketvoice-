@@ -3,6 +3,39 @@ import Observation
 import SwiftUI
 import UIKit
 
+/// Once-only `BGTask.setTaskCompleted` gate. The expiration handler must
+/// complete the task promptly even when the drain is stuck inside CoreML
+/// and cannot observe cancellation; the drain's own completion then
+/// becomes a no-op instead of a double-complete.
+final class BGTaskCompletionGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var completed = false
+    private let onComplete: @Sendable (Bool) -> Void
+
+    init(onComplete: @escaping @Sendable (Bool) -> Void) {
+        self.onComplete = onComplete
+    }
+
+    @discardableResult
+    func complete(success: Bool) -> Bool {
+        lock.lock()
+        guard !completed else {
+            lock.unlock()
+            return false
+        }
+        completed = true
+        lock.unlock()
+        onComplete(success)
+        return true
+    }
+
+    var isCompleted: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return completed
+    }
+}
+
 enum AppTab: Hashable {
     case home
     case library
@@ -37,6 +70,7 @@ final class AppState {
     /// drives the staged self-heal circuit breaker. Reset on any success.
     @ObservationIgnored private var consecutiveModelFailures = 0
     @ObservationIgnored private var queuePausedForBackground = false
+    @ObservationIgnored private var sharedInboxURLInFlight: String?
     @ObservationIgnored private var pendingOpenTask: Task<Void, Never>?
     var isProcessingOfflineQueue = false
 
@@ -1001,8 +1035,16 @@ final class AppState {
                 return
             }
             if let rawURL, !rawURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                clearInboxKeys()
-                importCoordinator.extractURL(rawURL, shared: true)
+                // Keep the inbox payload until extraction reaches a
+                // terminal outcome; clearing first loses the share if the
+                // process dies mid-extraction. Guard re-entry so repeated
+                // activations don't restart the same extraction.
+                guard sharedInboxURLInFlight != rawURL else { return }
+                sharedInboxURLInFlight = rawURL
+                importCoordinator.extractURL(rawURL, shared: true) { [weak self] in
+                    self?.sharedInboxURLInFlight = nil
+                    clearInboxKeys()
+                }
                 return
             }
             // Empty/whitespace-only payload: discard so it cannot block future shares.
@@ -1636,10 +1678,13 @@ final class AppState {
         try? scheduler.submit(request)
     }
 
-    func runBackgroundProcessingTask(_ task: BGProcessingTask) {
+    func runBackgroundProcessingTask(_ task: BGProcessingTask, gate: BGTaskCompletionGate? = nil) {
+        let completionGate = gate ?? BGTaskCompletionGate { success in
+            task.setTaskCompleted(success: success)
+        }
         let bgTask = Task { @MainActor [weak self] in
             guard let self else {
-                task.setTaskCompleted(success: false)
+                completionGate.complete(success: false)
                 return
             }
             let hasCachedJob = self.offlineQueue.hasPendingJobWithCachedLanguage(
@@ -1648,17 +1693,21 @@ final class AppState {
             )
             guard hasCachedJob,
                   self.offlineQueue.nextPendingJob() != nil else {
-                task.setTaskCompleted(success: true)
+                completionGate.complete(success: true)
                 return
             }
             await self.engine.setBackgroundCPUMode(true)
             let finishedAll = await self.drainOfflineQueue(notifyOnCompletion: true)
             await self.engine.setBackgroundCPUMode(false)
             self.scheduleBackgroundGenerationIfNeeded()
-            task.setTaskCompleted(success: finishedAll)
+            completionGate.complete(success: finishedAll)
         }
         task.expirationHandler = {
             bgTask.cancel()
+            // Complete promptly: a drain stuck in CoreML may never observe
+            // cancellation, and an uncompleted expired task gets the app
+            // killed. The gate makes the drain's later completion a no-op.
+            completionGate.complete(success: false)
         }
     }
 
@@ -1759,8 +1808,25 @@ final class AppState {
         var queueSwitchedLanguageTo: SpeechLanguage?
         var completedAny = false
         var interrupted = false
+        // Per-job cleanup must run between iterations: `defer` inside the
+        // loop body would only run when the whole drain returns, leaving
+        // download progress stuck and temp WAVs accumulating on disk.
+        var activeDownloadClipID: UUID?
+        var tempSynthesisURLs: [URL] = []
+        func cleanupPreviousJob() {
+            if let activeDownloadClipID {
+                libraryStore.endDownload(clipID: activeDownloadClipID)
+            }
+            activeDownloadClipID = nil
+            for url in tempSynthesisURLs {
+                try? FileManager.default.removeItem(at: url)
+            }
+            tempSynthesisURLs = []
+        }
+        defer { cleanupPreviousJob() }
 
         while !Task.isCancelled, let job = offlineQueue.nextPendingJob(respectBackoff: true) {
+            cleanupPreviousJob()
             if isForegroundSynthesisBusy {
                 queueDeferredForForeground = true
                 interrupted = true
@@ -1812,7 +1878,7 @@ final class AppState {
                     chunkTotal: checkpointInfo.chunkTotal
                 )
                 libraryStore.beginDownload(clipID: clip.id, isResuming: isResuming)
-                defer { libraryStore.endDownload(clipID: clip.id) }
+                activeDownloadClipID = clip.id
 
                 do {
                     var capturedTimings: [ParagraphTiming]?
@@ -1828,10 +1894,8 @@ final class AppState {
                         discardCheckpointOnSuccess: false,
                         isBackgroundJob: true
                     )
-                    defer {
-                        if !synthesis.fromCache {
-                            try? FileManager.default.removeItem(at: synthesis.url)
-                        }
+                    if !synthesis.fromCache {
+                        tempSynthesisURLs.append(synthesis.url)
                     }
                     guard libraryStore.clip(withID: job.clipID) != nil else {
                         engine.discardCheckpoint(identity: checkpointID)
@@ -1851,6 +1915,14 @@ final class AppState {
                         disclosureVoiceName: voice.isCloned ? voice.name : nil,
                         paragraphTimings: capturedTimings
                     )
+                    // Text may have been edited while saving; audio for the
+                    // old text must not be marked complete for the new text.
+                    guard (try? libraryStore.chapterText(clipID: job.clipID, chapterIndex: chapterIndex)) == snapshotText else {
+                        libraryStore.removeChapterAudio(clipID: clip.id, chapterIndex: chapterIndex)
+                        engine.discardCheckpoint(identity: checkpointID)
+                        offlineQueue.yieldRunningJobToPending(job.id)
+                        continue
+                    }
                     engine.discardCheckpoint(identity: checkpointID)
                     offlineQueue.markCompleted(job.id)
                     completedAny = true
@@ -1883,7 +1955,7 @@ final class AppState {
                     chunkTotal: checkpointInfo.chunkTotal
                 )
                 libraryStore.beginDownload(clipID: clip.id, isResuming: isResuming)
-                defer { libraryStore.endDownload(clipID: clip.id) }
+                activeDownloadClipID = clip.id
                 do {
                     var capturedTimings: [ParagraphTiming]?
                     let synthesis = try await engine.synthesizeLong(
@@ -1898,10 +1970,8 @@ final class AppState {
                         discardCheckpointOnSuccess: false,
                         isBackgroundJob: true
                     )
-                    defer {
-                        if !synthesis.fromCache {
-                            try? FileManager.default.removeItem(at: synthesis.url)
-                        }
+                    if !synthesis.fromCache {
+                        tempSynthesisURLs.append(synthesis.url)
                     }
                     guard let latestClip = libraryStore.clip(withID: job.clipID) else {
                         engine.discardCheckpoint(identity: checkpointID)
@@ -1919,7 +1989,15 @@ final class AppState {
                         voice: voice,
                         paragraphTimings: capturedTimings
                     )
-                    if restored {
+                    if restored, libraryStore.clip(withID: job.clipID)?.text != snapshotText {
+                        // Edited during the save commit: drop the stale
+                        // audio and requeue for the new text.
+                        if let staleClip = libraryStore.clip(withID: job.clipID) {
+                            libraryStore.deleteDownload(staleClip)
+                        }
+                        engine.discardCheckpoint(identity: checkpointID)
+                        offlineQueue.yieldRunningJobToPending(job.id)
+                    } else if restored {
                         engine.discardCheckpoint(identity: checkpointID)
                         try? await convertClipToM4A(latestClip)
                         offlineQueue.markCompleted(job.id)
@@ -2068,27 +2146,23 @@ struct PocketVoiceApp: App {
                     task.setTaskCompleted(success: false)
                     return
                 }
-                final class ExpirationFlag: @unchecked Sendable {
-                    private let lock = NSLock()
-                    private var value = false
-                    func mark() { lock.lock(); value = true; lock.unlock() }
-                    func isSet() -> Bool { lock.lock(); defer { lock.unlock() }; return value }
+                let gate = BGTaskCompletionGate { success in
+                    processingTask.setTaskCompleted(success: success)
                 }
-                let expired = ExpirationFlag()
                 processingTask.expirationHandler = {
-                    expired.mark()
+                    gate.complete(success: false)
                 }
                 Task { @MainActor in
                     var attempts = 0
-                    while AppState.shared == nil && !expired.isSet() && attempts < 40 {
+                    while AppState.shared == nil && !gate.isCompleted && attempts < 40 {
                         try? await Task.sleep(nanoseconds: 50_000_000)
                         attempts += 1
                     }
-                    guard !expired.isSet(), let state = AppState.shared else {
-                        processingTask.setTaskCompleted(success: false)
+                    guard !gate.isCompleted, let state = AppState.shared else {
+                        gate.complete(success: false)
                         return
                     }
-                    state.runBackgroundProcessingTask(processingTask)
+                    state.runBackgroundProcessingTask(processingTask, gate: gate)
                 }
             }
         }
