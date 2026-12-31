@@ -95,7 +95,7 @@ struct AboutView: View {
                     }
                     .padding(.horizontal, Theme.screenMargin)
                     .padding(.top, 8)
-                    .padding(.bottom, hasActiveAudio ? 156 : 96)
+                    .padding(.bottom, 24)
                 }
                 .scrollDismissesKeyboard(.interactively)
             }
@@ -866,6 +866,8 @@ struct AboutView: View {
                             Text(summary)
                                 .font(.caption)
                                 .foregroundStyle(Theme.textSecondary)
+                                .lineLimit(2)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                         Spacer(minLength: 4)
                         Image(systemName: "chevron.right")

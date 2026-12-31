@@ -587,7 +587,7 @@ struct LibraryView: View {
                     }
                     .padding(.horizontal, Theme.screenMargin)
                     .padding(.top, 8)
-                    .padding(.bottom, 140)
+                    .padding(.bottom, 24)
                 }
                 .scrollDismissesKeyboard(.interactively)
             }
@@ -883,8 +883,12 @@ struct LibraryView: View {
                     .accessibilityAddTraits(selected ? [.isSelected] : [])
                 }
             }
-            .padding(.trailing, 8)
+            // Trailing room + fixed-size labels: last chip ("In
+            // progress"/Favourites) must scroll fully clear of the
+            // screen edge instead of clipping mid-word.
+            .padding(.trailing, 28)
         }
+        .contentMargins(.horizontal, 2, for: .scrollContent)
         .sensoryFeedback(.selection, trigger: filter)
     }
 

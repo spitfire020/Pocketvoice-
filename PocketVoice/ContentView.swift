@@ -249,6 +249,16 @@ struct ContentView: View {
                 tabPages
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // Screenshot review 2026-12-31: floating chrome is an overlay,
+            // so scroll views ran underneath the mini-player/tab bar and
+            // rows (Voices Save, Settings Listening stats/Pacing) were
+            // half-hidden. Reserve the chrome height in the safe area;
+            // pages now scroll clear of it on every tab, light and dark.
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                Color.clear.frame(height: BottomChromeLayout.contentInset(
+                    hasActiveAudio: hasActiveAudio && !appState.presentLiveReader,
+                    keyboardVisible: isKeyboardVisible))
+            }
 
             if showsBottomChrome {
                 VStack(spacing: 10) {
@@ -299,6 +309,17 @@ struct ContentView: View {
 
     private func openNowPlaying() {
         appState.openNowPlayingInReader()
+    }
+}
+
+/// Single bottom-chrome skeleton for phone tabs (screenshot review
+/// 2026-12-31). Tab bar + Add button ≈ 76pt incl. padding; mini-player
+/// adds ≈ 70pt. Content insets by exactly this so no row sits under
+/// floating chrome; keyboard hides chrome, so inset collapses.
+enum BottomChromeLayout {
+    static func contentInset(hasActiveAudio: Bool, keyboardVisible: Bool) -> CGFloat {
+        if keyboardVisible { return 0 }
+        return hasActiveAudio ? 156 : 86
     }
 }
 
@@ -771,7 +792,7 @@ struct HomeView: View {
                     .padding(.top, 10)
                     // Clear the floating tab bar, plus the mini-player
                     // when it is showing, instead of a fixed 140pt.
-                    .padding(.bottom, hasActiveAudio ? 156 : 96)
+                    .padding(.bottom, 24)
                 }
                 .scrollDismissesKeyboard(.interactively)
             }
@@ -1071,14 +1092,14 @@ struct HomeView: View {
                 .font(.system(.title3, design: .serif).weight(.semibold))
                 .foregroundStyle(Theme.textPrimary)
             Card(style: .hero, padding: 16) {
-                HStack(alignment: .center, spacing: 16) {
+                HStack(alignment: .top, spacing: 16) {
                     Button(action: action) {
                         BookCoverArtwork(
                             title: title,
                             badge: nil,
                             durationLabel: nil,
-                            width: 96,
-                            height: 136,
+                            width: 84,
+                            height: 119,
                             cornerRadius: 8,
                             progress: nil,
                             // Cached image only; BookCoverArtwork decodes
@@ -1385,13 +1406,15 @@ struct HomeView: View {
                 .frame(width: 26, height: 26)
                 .accessibilityHidden(true)
 
-                if streakDays > 0 || todayMinutes >= 1 {
+                if todayMinutes >= 1 {
                     Text("\(streakDays)-day streak · \(Int(todayMinutes.rounded())) / \(dailyGoalMinutes) min")
                         .font(.caption.weight(.semibold).monospacedDigit())
                         .foregroundStyle(Theme.textPrimary)
                         .lineLimit(1)
                 } else {
-                    Text("Start your \(dailyGoalMinutes) min daily goal")
+                    Text(streakDays > 0
+                         ? "\(streakDays)-day streak · Start today's \(dailyGoalMinutes) min goal"
+                         : "Start your \(dailyGoalMinutes) min daily goal")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(Theme.textSecondary)
                         .lineLimit(1)
@@ -2544,7 +2567,9 @@ struct ModelStatusView: View {
                     Text(appState.engine.downloadPhaseText.isEmpty
                          ? "Preparing model…" : appState.engine.downloadPhaseText)
                         .font(.caption.weight(.semibold)).foregroundStyle(Theme.textPrimary)
-                        .lineLimit(1)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .layoutPriority(1)
                     Spacer(minLength: 4)
                     if let progress = appState.engine.downloadProgress {
                         Text("\(Int((progress * 100).rounded()))%")

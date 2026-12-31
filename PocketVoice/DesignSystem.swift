@@ -588,6 +588,7 @@ struct Card<Content: View>: View {
 
 /// Primary action: ink fill, background-colour label. Amber means playing/selected.
 struct PrimaryButton: View {
+    @Environment(\.colorScheme) private var colorScheme
     var title: String
     var systemImage: String?
     var isLoading = false
@@ -609,11 +610,20 @@ struct PrimaryButton: View {
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .foregroundStyle(isEnabled ? Theme.backgroundColor : Theme.textSecondary)
+            // Dark mode: pure ink-inverse (near-white) fill glares
+            // against charcoal (Library Import screenshot). Use the
+            // elevated paper tone with primary text instead; light
+            // mode keeps the ink fill.
+            .foregroundStyle(isEnabled
+                             ? (colorScheme == .dark ? Theme.textPrimary : Theme.backgroundColor)
+                             : Theme.textSecondary)
             .frame(maxWidth: .infinity)
             .padding(.horizontal, 16)
             .frame(minHeight: 52)
-            .background(isEnabled ? Theme.textPrimary : Theme.elevatedColor, in: shape)
+            .background(isEnabled
+                        ? (colorScheme == .dark ? Theme.elevatedColor : Theme.textPrimary)
+                        : Theme.elevatedColor, in: shape)
+            .overlay(shape.strokeBorder(Theme.hairline, lineWidth: colorScheme == .dark ? 0.75 : 0))
             .contentShape(shape)
         }
         .buttonStyle(PressableButtonStyle())
@@ -2036,13 +2046,20 @@ struct OnboardingAppearanceButtons: View {
         return Button {
             appearanceMode = mode.rawValue
         } label: {
-            Image(systemName: selected ? "\(icon).fill" : icon)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(selected ? Theme.accentText : Theme.textPrimary)
-                .frame(width: 36, height: 36)
-                .background(Theme.surfaceColor, in: Circle())
-                .overlay(Circle().strokeBorder(selected ? Theme.accentColor.opacity(0.45) : Theme.hairline, lineWidth: 0.75))
-                .contentShape(Circle())
+            // Icon + word: bare sun/moon glyphs read as decoration,
+            // not appearance choices (onboarding screenshot).
+            HStack(spacing: 5) {
+                Image(systemName: selected ? "\(icon).fill" : icon)
+                    .font(.subheadline.weight(.semibold))
+                Text(mode.title)
+                    .font(.caption.weight(.semibold))
+            }
+            .foregroundStyle(selected ? Theme.accentText : Theme.textPrimary)
+            .padding(.horizontal, 12)
+            .frame(minHeight: Theme.minTouchTarget)
+            .background(Theme.surfaceColor, in: Capsule())
+            .overlay(Capsule().strokeBorder(selected ? Theme.accentColor.opacity(0.45) : Theme.hairline, lineWidth: 0.75))
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("\(mode.title) appearance")

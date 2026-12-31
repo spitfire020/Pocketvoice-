@@ -78,7 +78,7 @@ struct VoicesView: View {
                     }
                     .padding(.horizontal, Theme.screenMargin)
                     .padding(.top, 8)
-                    .padding(.bottom, 140)
+                    .padding(.bottom, 24)
                     .animation(.easeInOut(duration: 0.2), value: segment)
                 }
                 .scrollDismissesKeyboard(.interactively)
@@ -475,17 +475,26 @@ struct VoicesView: View {
         return HStack(spacing: 12) {
             AcousticVoiceOrb(name: recipe.name, size: 44, isCloned: true, isActive: saved.map(appState.isSelected) ?? false)
             VStack(alignment: .leading, spacing: 2) {
-                Text("\(recipe.name) · \(recipe.character)")
+                // Name and character on separate lines: the combined
+                // single line truncated to "Rowan · Warm St…" at phone
+                // width once play + Save buttons took their share.
+                Text(recipe.name)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1)
+                Text(recipe.character)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(1)
                 Text(saved == nil
-                     ? "Designed from \(recipe.seedName) · \(recipe.licence) · reference audition"
+                     ? "Designed from \(recipe.seedName) · \(recipe.licence)"
                      : "Saved · Designed from \(recipe.seedName) · \(recipe.licence)")
                     .font(.caption2)
                     .foregroundStyle(Theme.textSecondary)
-                    .lineLimit(1)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
             }
+            .layoutPriority(1)
             Spacer(minLength: 4)
             Button {
                 if isAuditioning || (busy && designedAuditionID == recipe.id) {
