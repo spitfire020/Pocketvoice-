@@ -345,20 +345,18 @@ enum AudioProcessing {
         reader.add(readerOutput)
 
         // Container is MPEG-4 (.mp4 staging), published under the
-        // .m4b name: an .m4b audiobook is AAC + a QuickTime chapter
-        // text track referenced from the audio track (tref/chap).
-        // History, do not re-litigate: writing this pair with the
-        // audio-only M4A file type completes (once the chapter track
-        // carries a real QT text sample description, below) but the
-        // chapter association is not carried into the file, so
-        // readback reports no chapter locales / zero chapters
-        // (CI 2027-01-01, FigExport err=-12785 in the log). The
-        // earlier MPEG-4 attempts failed for a different reason --
-        // the bare text format description (TextDescBridge -12712)
-        // -- and the masking staging-removal ENOENT hid that. With
-        // the real sample description the MPEG-4 writer is the
-        // container that preserves tref/chap. Do not switch the
-        // staging writer back to the audio-only file type.
+        // .m4b name. The writer writes AUDIO ONLY (plus container
+        // metadata: title/author/disclosure/artwork in ilst). The
+        // chapter track is injected afterwards by patching MP4
+        // atoms (injectChapterTrack below): AVFoundation fully
+        // supports *reading* chapter marks but offers no authoring
+        // route -- a .text AVAssetWriterInput with a chapterList
+        // association completes yet the association/samples are
+        // not carried into the file, so readback reported
+        // chapters == [] (CI 2027-01-01, FigExport -12785), and
+        // earlier variants failed in the writer itself
+        // (TextDescBridge -12712). Do not re-add a text writer
+        // input or flip the staging container to chase this.
         let writer = try AVAssetWriter(outputURL: staging, fileType: .mp4)
         let outputSettings: [String: Any] = [
             AVFormatIDKey: kAudioFormatMPEG4AAC,
@@ -442,65 +440,8 @@ enum AudioProcessing {
         }
         writer.metadata = containerMeta
 
-        // M4B chapters are a QuickTime TEXT track referenced via
-        // chapterList, not timed metadata (mebx). Timed-metadata input
-        // made the writer fail/delete staging on CI simulator.
-        // The format description must carry a real QuickTime text
-        // sample description. A bare CMFormatDescriptionCreate
-        // (mediaType/subType, no extensions) has no text sample
-        // description for the writer to bridge into the container:
-        // CI 2026-12-31 logged "TextDescBridge signalled err=-12712"
-        // and the writer failed (status 3, code 19) on every M4B
-        // export. Build the 60-byte big-endian 'text' sample
-        // description (QTFF Text Sample Description) and create the
-        // description from it, the documented route for chapter
-        // text tracks.
-        let textSampleDescription: [UInt8] = [
-            0x00, 0x00, 0x00, 0x3C, // size: 60 bytes
-            0x74, 0x65, 0x78, 0x74, // type: 'text'
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // reserved
-            0x00, 0x01, // data reference index
-            0x00, 0x00, 0x00, 0x01, // display flags
-            0x00, 0x00, 0x00, 0x01, // text justification
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // background colour
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // default text box
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // reserved
-            0x00, 0x00, // font number
-            0x00, 0x00, // font face
-            0x00, // reserved
-            0x00, 0x00, // reserved
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // foreground colour
-            0x00, // null-terminated font name
-        ]
-        var chapterFormatDesc: CMTextFormatDescription?
-        let fmtStatus = textSampleDescription.withUnsafeBufferPointer { buffer in
-            CMTextFormatDescriptionCreateFromBigEndianTextDescriptionData(
-                allocator: kCFAllocatorDefault,
-                bigEndianTextDescriptionData: buffer.baseAddress!,
-                size: buffer.count,
-                flavor: nil,
-                mediaType: kCMMediaType_Text,
-                formatDescriptionOut: &chapterFormatDesc
-            )
-        }
-        guard fmtStatus == noErr, let formatDesc = chapterFormatDesc else {
-            throw NSError(domain: "PocketVoice", code: 20, userInfo: [NSLocalizedDescriptionKey: "Could not describe chapter text track."])
-        }
-        let metadataInput = AVAssetWriterInput(mediaType: .text, outputSettings: nil, sourceFormatHint: formatDesc)
-        metadataInput.languageCode = "eng"
-        metadataInput.extendedLanguageTag = "en"
-        metadataInput.expectsMediaDataInRealTime = false
-        metadataInput.marksOutputTrackAsEnabled = false
-        metadataInput.mediaDataLocation = .beforeMainMediaDataNotInterleaved
-        guard writer.canAdd(metadataInput) else {
-            throw NSError(domain: "PocketVoice", code: 21, userInfo: [NSLocalizedDescriptionKey: "Could not add chapter track to audiobook export."])
-        }
-        writer.add(metadataInput)
-        let assocType = AVAssetTrack.AssociationType.chapterList.rawValue
-        guard audioInput.canAddTrackAssociation(withTrackOf: metadataInput, type: assocType) else {
-            throw NSError(domain: "PocketVoice", code: 22, userInfo: [NSLocalizedDescriptionKey: "Could not link chapter track to audiobook audio."])
-        }
-        audioInput.addTrackAssociation(withTrackOf: metadataInput, type: assocType)
+        // No chapter writer input here (see container comment
+        // above): chapters are atom-injected after finishWriting.
 
         guard writer.startWriting() else {
             if FileManager.default.fileExists(atPath: staging.path) {
@@ -545,55 +486,6 @@ enum AudioProcessing {
             }
         }
 
-        for entry in chapterRanges {
-            try Task.checkCancellation()
-            let deadline = Date().addingTimeInterval(10)
-            while !metadataInput.isReadyForMoreMediaData {
-                guard writer.status != .failed, Date() < deadline else {
-                    throw writer.error ?? NSError(domain: "PocketVoice", code: 23, userInfo: [NSLocalizedDescriptionKey: "Chapter track was not ready during audiobook export."])
-                }
-                try await Task.sleep(nanoseconds: 5_000_000)
-                try Task.checkCancellation()
-            }
-            // QuickTime text sample: UInt16 BE length + UTF-8 bytes +
-            // 'encd' text-encoding modifier atom. Without encd the
-            // bytes are read as MacRoman, garbling non-ASCII chapter
-            // titles. Title is capped so length + encd fits the sample.
-            let titleBytes = Array(entry.title.utf8.prefix(65_535 - 12))
-            var payload = Data()
-            payload.append(UInt8((titleBytes.count >> 8) & 0xFF))
-            payload.append(UInt8(titleBytes.count & 0xFF))
-            payload.append(contentsOf: titleBytes)
-            // encd atom: size 12, type 'encd', encoding kCFStringEncodingUTF8.
-            payload.append(contentsOf: [0x00, 0x00, 0x00, 0x0C] as [UInt8])
-            payload.append(contentsOf: Array("encd".utf8))
-            payload.append(contentsOf: [0x08, 0x00, 0x01, 0x00] as [UInt8])
-            var blockBuffer: CMBlockBuffer?
-            var status = CMBlockBufferCreateWithMemoryBlock(
-                allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: payload.count,
-                blockAllocator: kCFAllocatorDefault, customBlockSource: nil, offsetToData: 0,
-                dataLength: payload.count, flags: 0, blockBufferOut: &blockBuffer)
-            guard status == noErr, let blockBuffer else {
-                throw NSError(domain: "PocketVoice", code: 24, userInfo: [NSLocalizedDescriptionKey: "Could not allocate chapter marker."])
-            }
-            status = payload.withUnsafeBytes { raw in
-                CMBlockBufferReplaceDataBytes(with: raw.baseAddress!, blockBuffer: blockBuffer, offsetIntoDestination: 0, dataLength: payload.count)
-            }
-            guard status == noErr else {
-                throw NSError(domain: "PocketVoice", code: 24, userInfo: [NSLocalizedDescriptionKey: "Could not write chapter marker bytes."])
-            }
-            var timing = CMSampleTimingInfo(duration: entry.duration, presentationTimeStamp: entry.start, decodeTimeStamp: .invalid)
-            var sampleSize = payload.count
-            var sampleBuffer: CMSampleBuffer?
-            status = CMSampleBufferCreateReady(
-                allocator: kCFAllocatorDefault, dataBuffer: blockBuffer, formatDescription: formatDesc,
-                sampleCount: 1, sampleTimingEntryCount: 1, sampleTimingArray: &timing,
-                sampleSizeEntryCount: 1, sampleSizeArray: &sampleSize, sampleBufferOut: &sampleBuffer)
-            guard status == noErr, let sampleBuffer, metadataInput.append(sampleBuffer) else {
-                throw writer.error ?? NSError(domain: "PocketVoice", code: 24, userInfo: [NSLocalizedDescriptionKey: "Could not write chapter markers during audiobook export."])
-            }
-        }
-        metadataInput.markAsFinished()
 
         final class TransferState: @unchecked Sendable {
             private let lock = NSLock()
@@ -700,9 +592,6 @@ enum AudioProcessing {
                 }
             }
             try Task.checkCancellation()
-            // metadataInput was already marked finished after the
-            // chapter loop above; marking an input finished twice is
-            // not part of the writer contract.
             await writer.finishWriting()
             // finishWriting is not cancellation-responsive; honour a
             // cancellation that landed during it instead of committing.
@@ -724,6 +613,20 @@ enum AudioProcessing {
                     userInfo: [NSLocalizedDescriptionKey: "Audiobook export produced no file."]
                 )
             }
+            // Atom-inject the chapter track (tx3g text trak +
+            // tref/chap from the audio track + Nero chpl) into the
+            // finished audio-only staging file, preserving the
+            // writer's ilst metadata (title/author/disclosure).
+            let patched = stagingDirectory.appendingPathComponent("patched.m4b")
+            try Self.injectChapterTrack(
+                from: staging, to: patched,
+                chapters: chapterRanges.map {
+                    (title: $0.title,
+                     startMs: Int(($0.start.seconds * 1000).rounded()),
+                     endMs: Int((($0.start + $0.duration).seconds * 1000).rounded()))
+                })
+            try fm.removeItem(at: staging)
+            try fm.moveItem(at: patched, to: staging)
             do {
                 if fm.fileExists(atPath: destination.path) {
                     _ = try fm.replaceItemAt(destination, withItemAt: staging)
@@ -762,6 +665,353 @@ enum AudioProcessing {
             }
             throw error
         }
+    }
+
+    // MARK: - M4B chapter atom injection
+
+    /// AVFoundation reads MP4 chapter marks but cannot author them:
+    /// a `.text` writer input + `chapterList` association is dropped
+    /// from the finished file (readback `chapters == []`). So the
+    /// chapter track is muxed in afterwards at the atom level,
+    /// mirroring Apple-authored ("golden") chapter files:
+    /// a `tx3g` text trak (1000 Hz, language eng/elng en) referenced
+    /// from the audio trak via `tref/chap`, plus a Nero `chpl` list
+    /// for non-Apple players. The writer's `moov` (including `ilst`
+    /// title/author/disclosure/artwork) is preserved; only chunk
+    /// offsets are shifted for the rebuilt `ftyp`+`mdat`+`moov`
+    /// layout. Audio payload is stream-copied, never loaded whole.
+    private static func injectChapterTrack(
+        from source: URL,
+        to destination: URL,
+        chapters rawChapters: [(title: String, startMs: Int, endMs: Int)]
+    ) throws {
+        func fail(_ message: String) -> NSError {
+            NSError(domain: "PocketVoice", code: 28,
+                    userInfo: [NSLocalizedDescriptionKey: message])
+        }
+        guard !rawChapters.isEmpty else { throw fail("No chapters to embed in audiobook export.") }
+        let baseMs = rawChapters[0].startMs
+        let chapters = rawChapters.map {
+            (title: $0.title, startMs: max(0, $0.startMs - baseMs),
+             endMs: max(0, $0.endMs - baseMs))
+        }
+        let totalMs = max(chapters.last!.endMs, chapters.last!.startMs + 1)
+
+        // -- byte helpers -------------------------------------------------
+        func be16(_ v: UInt16) -> [UInt8] { [UInt8(v >> 8), UInt8(v & 0xFF)] }
+        func be32(_ v: UInt32) -> [UInt8] {
+            [UInt8(v >> 24), UInt8((v >> 16) & 0xFF), UInt8((v >> 8) & 0xFF), UInt8(v & 0xFF)]
+        }
+        func be64(_ v: UInt64) -> [UInt8] { be32(UInt32(v >> 32)) + be32(UInt32(v & 0xFFFF_FFFF)) }
+        func readBE32(_ b: [UInt8], _ o: Int) -> UInt32 {
+            (UInt32(b[o]) << 24) | (UInt32(b[o + 1]) << 16) | (UInt32(b[o + 2]) << 8) | UInt32(b[o + 3])
+        }
+        func readBE64(_ b: [UInt8], _ o: Int) -> UInt64 {
+            (UInt64(readBE32(b, o)) << 32) | UInt64(readBE32(b, o + 4))
+        }
+        func box(_ type: String, _ payload: [UInt8]) -> [UInt8] {
+            be32(UInt32(payload.count + 8)) + Array(type.utf8) + payload
+        }
+        func fullBox(_ type: String, _ version: UInt8, _ flags: UInt32, _ payload: [UInt8]) -> [UInt8] {
+            box(type, [version, UInt8((flags >> 16) & 0xFF), UInt8((flags >> 8) & 0xFF),
+                       UInt8(flags & 0xFF)] + payload)
+        }
+        func truncatedUTF8(_ title: String, maxBytes: Int) -> [UInt8] {
+            var bytes = Array(title.utf8.prefix(maxBytes))
+            while !bytes.isEmpty, String(bytes: bytes, encoding: .utf8) == nil {
+                bytes.removeLast()
+            }
+            return bytes
+        }
+        struct BoxInfo { let type: String; let offset: Int; let size: Int; let headerSize: Int }
+        func parseBoxes(_ b: [UInt8], from: Int, to: Int) -> [BoxInfo] {
+            var out: [BoxInfo] = []
+            var i = from
+            while i + 8 <= to {
+                var size = Int(readBE32(b, i))
+                var header = 8
+                if size == 1 {
+                    guard i + 16 <= to else { break }
+                    let large = readBE64(b, i + 8)
+                    guard large <= UInt64(to - i) else { break }
+                    size = Int(large); header = 16
+                } else if size == 0 {
+                    size = to - i
+                }
+                guard size >= header, i + size <= to else { break }
+                out.append(BoxInfo(type: String(decoding: b[(i + 4)..<(i + 8)], as: UTF8.self),
+                                   offset: i, size: size, headerSize: header))
+                i += size
+            }
+            return out
+        }
+        func children(_ b: [UInt8], _ parent: BoxInfo) -> [BoxInfo] {
+            parseBoxes(b, from: parent.offset + parent.headerSize, to: parent.offset + parent.size)
+        }
+
+        // -- locate top-level boxes in the writer output ------------------
+        let reader = try FileHandle(forReadingFrom: source)
+        defer { try? reader.close() }
+        let fileSize = try reader.seekToEnd()
+        struct TopBox { let type: String; let offset: UInt64; let size: UInt64; let headerSize: UInt64 }
+        var top: [TopBox] = []
+        var cursor: UInt64 = 0
+        while cursor + 8 <= fileSize {
+            try reader.seek(toOffset: cursor)
+            guard let head = try reader.read(upToCount: 16), head.count >= 8 else { break }
+            let headBytes = [UInt8](head)
+            var size = UInt64(readBE32(headBytes, 0))
+            var header: UInt64 = 8
+            if size == 1 {
+                guard head.count >= 16 else { break }
+                size = readBE64(headBytes, 8); header = 16
+            } else if size == 0 {
+                size = fileSize - cursor
+            }
+            guard size >= header, cursor + size <= fileSize else { break }
+            top.append(TopBox(type: String(decoding: headBytes[4..<8], as: UTF8.self),
+                              offset: cursor, size: size, headerSize: header))
+            cursor += size
+        }
+        guard let ftyp = top.first(where: { $0.type == "ftyp" }),
+              let moovBox = top.first(where: { $0.type == "moov" }),
+              let mdat = top.first(where: { $0.type == "mdat" }) else {
+            throw fail("Audiobook export staging file is missing ftyp/moov/mdat; cannot embed chapters.")
+        }
+        guard moovBox.size <= 512 * 1024 * 1024 else {
+            throw fail("Audiobook export metadata is unexpectedly large; cannot embed chapters.")
+        }
+        try reader.seek(toOffset: moovBox.offset)
+        guard let moovData = try reader.read(upToCount: Int(moovBox.size)),
+              moovData.count == Int(moovBox.size) else {
+            throw fail("Could not read audiobook export metadata to embed chapters.")
+        }
+        var moov = [UInt8](moovData)
+
+        // -- chapter samples + rebuilt layout -----------------------------
+        let samples: [[UInt8]] = chapters.map { chapter in
+            let title = truncatedUTF8(chapter.title, maxBytes: 65_535)
+            return be16(UInt16(title.count)) + title
+        }
+        let samplesSize = samples.reduce(0) { $0 + $1.count }
+        let mdatPayloadSize = mdat.size - mdat.headerSize
+        let mdatHeaderSize: UInt64 =
+            (mdatPayloadSize + UInt64(samplesSize) + 8 > UInt64(UInt32.max)) ? 16 : 8
+        // Audio chunk offsets shift by the mdat payload's move.
+        let delta = Int64(ftyp.size + mdatHeaderSize) - Int64(mdat.offset + mdat.headerSize)
+        var chapterOffsets: [UInt64] = []
+        var nextOffset = ftyp.size + mdatHeaderSize + mdatPayloadSize
+        for sample in samples {
+            chapterOffsets.append(nextOffset)
+            nextOffset += UInt64(sample.count)
+        }
+
+        // -- patch moov ----------------------------------------------------
+        let moovChildren = parseBoxes(moov, from: 8, to: moov.count)
+        guard let mvhd = moovChildren.first(where: { $0.type == "mvhd" }) else {
+            throw fail("Audiobook export metadata has no mvhd; cannot embed chapters.")
+        }
+        let mvhdVersion = moov[mvhd.offset + 8]
+        let movieTimescale: UInt32
+        let nextTrackIDOffset: Int
+        if mvhdVersion == 1 {
+            movieTimescale = readBE32(moov, mvhd.offset + 28)
+            nextTrackIDOffset = mvhd.offset + 8 + 4 + 8 + 8 + 4 + 8 + 4 + 2 + 2 + 8 + 36 + 24
+        } else {
+            movieTimescale = readBE32(moov, mvhd.offset + 20)
+            nextTrackIDOffset = mvhd.offset + 8 + 4 + 4 + 4 + 4 + 4 + 4 + 2 + 2 + 8 + 36 + 24
+        }
+        let traks = moovChildren.filter { $0.type == "trak" }
+        var maxTrackID: UInt32 = 0
+        var audioTrakOffset: Int?
+        for trak in traks {
+            let trakChildren = children(moov, trak)
+            if let tkhd = trakChildren.first(where: { $0.type == "tkhd" }) {
+                let idOffset = tkhd.offset + (moov[tkhd.offset + 8] == 1 ? 28 : 20)
+                maxTrackID = max(maxTrackID, readBE32(moov, idOffset))
+            }
+            guard let mdia = trakChildren.first(where: { $0.type == "mdia" }) else { continue }
+            let mdiaChildren = children(moov, mdia)
+            if let hdlr = mdiaChildren.first(where: { $0.type == "hdlr" }),
+               String(decoding: moov[(hdlr.offset + 16)..<(hdlr.offset + 20)], as: UTF8.self) == "soun" {
+                audioTrakOffset = trak.offset
+            }
+            // Shift existing chunk offsets for the rebuilt layout.
+            guard let minf = mdiaChildren.first(where: { $0.type == "minf" }),
+                  let stbl = children(moov, minf).first(where: { $0.type == "stbl" }) else { continue }
+            for table in children(moov, stbl) where table.type == "stco" || table.type == "co64" {
+                let count = Int(readBE32(moov, table.offset + 12))
+                for index in 0..<count {
+                    guard table.offset + 16 + (table.type == "stco" ? 4 : 8) * (index + 1) <= moov.count else {
+                        throw fail("Audiobook chunk table is truncated while embedding chapters.")
+                    }
+                    if table.type == "stco" {
+                        let p = table.offset + 16 + 4 * index
+                        let shifted = Int64(readBE32(moov, p)) + delta
+                        guard shifted >= 0, shifted <= Int64(UInt32.max) else {
+                            throw fail("Audiobook chunk offset out of range while embedding chapters.")
+                        }
+                        moov.replaceSubrange(p..<(p + 4), with: be32(UInt32(shifted)))
+                    } else {
+                        let p = table.offset + 16 + 8 * index
+                        let shifted = Int64(readBE64(moov, p)) + delta
+                        guard shifted >= 0 else {
+                            throw fail("Audiobook chunk offset out of range while embedding chapters.")
+                        }
+                        moov.replaceSubrange(p..<(p + 8), with: be64(UInt64(shifted)))
+                    }
+                }
+            }
+        }
+        guard let audioOffset = audioTrakOffset ?? traks.first?.offset else {
+            throw fail("Audiobook export has no audio track to attach chapters to.")
+        }
+        let chapterTrackID = maxTrackID + 1
+        let currentNext = readBE32(moov, nextTrackIDOffset)
+        moov.replaceSubrange(nextTrackIDOffset..<(nextTrackIDOffset + 4),
+                             with: be32(max(currentNext, chapterTrackID + 1)))
+
+        // Chapter trak, Apple-golden tx3g layout (1000 Hz).
+        let durationMovie = UInt32(min(
+            Int64(UInt32.max),
+            (Int64(totalMs) * Int64(max(movieTimescale, 1)) + 500) / 1000))
+        let tkhd = fullBox("tkhd", 0, 1,
+            be32(0) + be32(0) + be32(chapterTrackID) + be32(0) + be32(durationMovie)
+            + [UInt8](repeating: 0, count: 8)
+            + be16(0) + be16(1) + be16(0) + be16(0) // layer, alternateGroup, volume, reserved
+            + be32(0x0001_0000) + be32(0) + be32(0) + be32(0) + be32(0x0001_0000)
+            + be32(0) + be32(0) + be32(0) + be32(0x4000_0000)
+            + be32(0) + be32(0)) // width, height
+        let packedLanguage: UInt16 =
+            (UInt16(UInt8(ascii: "e") - 0x60) << 10)
+            | (UInt16(UInt8(ascii: "n") - 0x60) << 5)
+            | UInt16(UInt8(ascii: "g") - 0x60)
+        let mdhd = fullBox("mdhd", 0, 0,
+            be32(0) + be32(0) + be32(1000) + be32(UInt32(totalMs))
+            + be16(packedLanguage) + be16(0))
+        let hdlr = fullBox("hdlr", 0, 0,
+            be32(0) + Array("text".utf8) + [UInt8](repeating: 0, count: 12)
+            + Array("Chapter Titles".utf8) + [0])
+        let elng = fullBox("elng", 0, 0, Array("en".utf8) + [0])
+        let nmhd = fullBox("nmhd", 0, 0, [])
+        let dinf = box("dinf", fullBox("dref", 0, 0,
+            be32(1) + fullBox("url ", 0, 1, [])))
+        let ftab = box("ftab", be16(1) + be16(1) + [10] + Array("Sans-Serif".utf8))
+        let tx3g = box("tx3g",
+            [UInt8](repeating: 0, count: 6) + be16(1) // reserved, dataReferenceIndex
+            + be32(0) // displayFlags
+            + [1, 0xFF] // horizontal centre, vertical baseline
+            + [0x1F, 0x1F, 0x1F, 0x00] // background RGBA (transparent)
+            + [UInt8](repeating: 0, count: 8) // default text box
+            + be16(0) + be16(0) + be16(1) + [1, 0x12] // style: start, end, fontID, face, size
+            + [0, 0, 0, 0xFF] // text RGBA
+            + ftab)
+        let stsd = fullBox("stsd", 0, 0, be32(1) + tx3g)
+        var sttsPayload = be32(UInt32(chapters.count))
+        for index in chapters.indices {
+            let end = index + 1 < chapters.count ? chapters[index + 1].startMs : chapters[index].endMs
+            sttsPayload += be32(1) + be32(UInt32(max(1, end - chapters[index].startMs)))
+        }
+        let stts = fullBox("stts", 0, 0, sttsPayload)
+        let stsc = fullBox("stsc", 0, 0, be32(1) + be32(1) + be32(1) + be32(1))
+        var stszPayload = be32(0) + be32(UInt32(samples.count))
+        for sample in samples { stszPayload += be32(UInt32(sample.count)) }
+        let stsz = fullBox("stsz", 0, 0, stszPayload)
+        let chunkTable: [UInt8]
+        if let last = chapterOffsets.last, last > UInt64(UInt32.max) {
+            var payload = be32(UInt32(chapterOffsets.count))
+            for offset in chapterOffsets { payload += be64(offset) }
+            chunkTable = fullBox("co64", 0, 0, payload)
+        } else {
+            var payload = be32(UInt32(chapterOffsets.count))
+            for offset in chapterOffsets { payload += be32(UInt32(offset)) }
+            chunkTable = fullBox("stco", 0, 0, payload)
+        }
+        let stbl = box("stbl", stsd + stts + stsc + stsz + chunkTable)
+        let chapterTrak = box("trak",
+            tkhd + box("mdia", mdhd + hdlr + elng + box("minf", nmhd + dinf + stbl)))
+
+        // Nero chpl for non-Apple players (AVFoundation ignores it).
+        var chplPayload = be32(0) + [UInt8(min(chapters.count, 255))]
+        for chapter in chapters.prefix(255) {
+            let title = truncatedUTF8(chapter.title, maxBytes: 255)
+            chplPayload += be64(UInt64(chapter.startMs) * 10_000) + [UInt8(title.count)] + title
+        }
+        let chpl = fullBox("chpl", 1, 0, chplPayload)
+
+        // Rebuild moov: tref/chap on the audio trak, chapter trak
+        // before udta, chpl inside udta; everything else verbatim.
+        var moovPayload: [UInt8] = []
+        var insertedChapterTrak = false
+        for child in moovChildren {
+            var raw = Array(moov[child.offset..<(child.offset + child.size)])
+            if child.type == "trak", child.offset == audioOffset {
+                let trakChildren = parseBoxes(raw, from: 8, to: raw.count)
+                var parts: [UInt8] = []
+                for trakChild in trakChildren {
+                    let childRaw = Array(raw[trakChild.offset..<(trakChild.offset + trakChild.size)])
+                    if trakChild.type == "tref" {
+                        let kept = parseBoxes(childRaw, from: 8, to: childRaw.count)
+                            .filter { $0.type != "chap" }
+                            .flatMap { Array(childRaw[$0.offset..<($0.offset + $0.size)]) }
+                        parts += box("tref", kept + box("chap", be32(chapterTrackID)))
+                    } else {
+                        parts += childRaw
+                        if trakChild.type == "tkhd",
+                           !trakChildren.contains(where: { $0.type == "tref" }) {
+                            parts += box("tref", box("chap", be32(chapterTrackID)))
+                        }
+                    }
+                }
+                raw = box("trak", parts)
+            }
+            if child.type == "udta" {
+                let kept = parseBoxes(raw, from: 8, to: raw.count)
+                    .filter { $0.type != "chpl" }
+                    .flatMap { Array(raw[$0.offset..<($0.offset + $0.size)]) }
+                moovPayload += chapterTrak
+                insertedChapterTrak = true
+                raw = box("udta", kept + chpl)
+            }
+            moovPayload += raw
+        }
+        if !insertedChapterTrak {
+            moovPayload += chapterTrak + box("udta", chpl)
+        }
+        let patchedMoov = box("moov", moovPayload)
+
+        // -- write rebuilt file: ftyp, mdat (+samples), moov, rest -------
+        FileManager.default.createFile(atPath: destination.path, contents: nil)
+        let writer = try FileHandle(forWritingTo: destination)
+        defer { try? writer.close() }
+        func copyRange(offset: UInt64, length: UInt64) throws {
+            try reader.seek(toOffset: offset)
+            var remaining = length
+            while remaining > 0 {
+                let chunk = Int(min(remaining, 1 << 20))
+                guard let data = try reader.read(upToCount: chunk), !data.isEmpty else {
+                    throw fail("Audiobook export staging file ended early while embedding chapters.")
+                }
+                try writer.write(contentsOf: data)
+                remaining -= UInt64(data.count)
+            }
+        }
+        try copyRange(offset: ftyp.offset, length: ftyp.size)
+        if mdatHeaderSize == 16 {
+            try writer.write(contentsOf: Data(
+                be32(1) + Array("mdat".utf8)
+                + be64(mdatPayloadSize + UInt64(samplesSize) + 16)))
+        } else {
+            try writer.write(contentsOf: Data(
+                be32(UInt32(mdatPayloadSize + UInt64(samplesSize) + 8)) + Array("mdat".utf8)))
+        }
+        try copyRange(offset: mdat.offset + mdat.headerSize, length: mdatPayloadSize)
+        for sample in samples { try writer.write(contentsOf: Data(sample)) }
+        try writer.write(contentsOf: Data(patchedMoov))
+        for other in top where !["ftyp", "mdat", "moov", "free", "wide"].contains(other.type) {
+            try copyRange(offset: other.offset, length: other.size)
+        }
+        try writer.synchronize()
     }
 
     // MARK: - WAV helpers
