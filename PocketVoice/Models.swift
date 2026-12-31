@@ -35,7 +35,8 @@ struct VoiceProfile: Identifiable, Codable, Equatable, Hashable {
         presetID: String? = nil,
         referenceFilename: String? = nil,
         voiceDataFilename: String? = nil,
-        createdAt: Date = Date(timeIntervalSince1970: 0)
+        createdAt: Date = Date(timeIntervalSince1970: 0),
+        designedRecipe: DesignedVoiceRecipe? = nil
     ) {
         self.id = id
         self.name = name
@@ -44,6 +45,7 @@ struct VoiceProfile: Identifiable, Codable, Equatable, Hashable {
         self.referenceFilename = referenceFilename
         self.voiceDataFilename = voiceDataFilename
         self.createdAt = createdAt
+        self.designedRecipe = designedRecipe
     }
 
     init(from decoder: Decoder) throws {
@@ -53,11 +55,12 @@ struct VoiceProfile: Identifiable, Codable, Equatable, Hashable {
         presetID = try container.decodeIfPresent(String.self, forKey: .presetID)
         referenceFilename = try container.decodeIfPresent(String.self, forKey: .referenceFilename)
         voiceDataFilename = try container.decodeIfPresent(String.self, forKey: .voiceDataFilename)
+        designedRecipe = try container.decodeIfPresent(DesignedVoiceRecipe.self, forKey: .designedRecipe)
         if let rawKind = try? container.decode(String.self, forKey: .kind),
            let decodedKind = Kind(rawValue: rawKind) {
             kind = decodedKind
         } else {
-            kind = (referenceFilename != nil || voiceDataFilename != nil) ? .cloned : .preset
+            kind = (referenceFilename != nil || voiceDataFilename != nil || designedRecipe != nil) ? .cloned : .preset
         }
         createdAt = (try? container.decodeIfPresent(Date.self, forKey: .createdAt)) ?? Date(timeIntervalSince1970: 0)
     }

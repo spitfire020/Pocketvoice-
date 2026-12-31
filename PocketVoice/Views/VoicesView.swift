@@ -470,6 +470,7 @@ struct VoicesView: View {
             let wav = try await designedReference(recipe)
             let url = FileManager.default.temporaryDirectory
                 .appendingPathComponent("designed-audition-\(recipe.id).wav")
+            appState.engine.registerActiveTempURL(url)
             try wav.write(to: url, options: .atomic)
             appState.player.play(
                 url: url, key: "designed-audition-\(recipe.id)",
@@ -490,7 +491,11 @@ struct VoicesView: View {
         let voiceDataDestination = AppDirectories.voices.appendingPathComponent(voiceDataFilename)
         let tempURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("designed-reference-\(id.uuidString).wav")
-        defer { try? FileManager.default.removeItem(at: tempURL) }
+        appState.engine.registerActiveTempURL(tempURL)
+        defer {
+            appState.engine.unregisterActiveTempURL(tempURL)
+            try? FileManager.default.removeItem(at: tempURL)
+        }
         do {
             let wav = try await designedReference(recipe)
             try wav.write(to: tempURL, options: .atomic)
