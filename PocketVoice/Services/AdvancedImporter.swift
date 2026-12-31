@@ -93,7 +93,8 @@ enum AdvancedImporter {
             throw ImportError.unreadable("not a valid .docx file")
         }
         var warnings: [String] = []
-        var text = docxText(fromXML: xml)
+        var text = String(docxText(fromXML: xml)
+            .prefix(ArticleExtractor.maxArticleCharacters))
         if let footnotesData = ZipReader.entry(
                 named: "word/footnotes.xml",
                 in: data,
@@ -109,6 +110,24 @@ enum AdvancedImporter {
                 warnings.append(
                     "Included \(footnotes.count) footnote\(footnotes.count == 1 ? "" : "s") at the end of the imported text."
                 )
+            }
+        }
+        // Headers/footers/endnotes were silently dropped; include
+        // them labelled (bounded, same total cap).
+        for (part, label) in [
+            ("word/endnotes.xml", "Endnotes"),
+            ("word/header1.xml", "Header"),
+            ("word/footer1.xml", "Footer"),
+        ] {
+            if let partData = ZipReader.entry(
+                    named: part, in: data, maxOutputBytes: maxDocumentBytes),
+               let partXML = String(data: partData, encoding: .utf8) {
+                let partText = docxText(fromXML: partXML)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !partText.isEmpty, text.count < ArticleExtractor.maxArticleCharacters {
+                    text += "\n\n\(label):\n" + partText
+                    warnings.append("Included the document \(label.lowercased()) at the end.")
+                }
             }
         }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -195,6 +214,7 @@ enum AdvancedImporter {
         var isListItem = false
         var listLevel = 0
         var inProperties = false
+        var isHidden = false
     }
 
     /// Small token scanner over WordprocessingML. A regex over
@@ -203,7 +223,10 @@ enum AdvancedImporter {
     /// explicit paragraph / table state.
     private static func docxBlocks(fromXML xml: String) -> [DOCXBlock] {
         let cleaned = strippingAlternateContentFallback(xml)
-        guard let tagRegex = try? NSRegularExpression(pattern: #"<[^>]+>"#) else {
+        // Quote-aware tag scan: `>` inside an attribute value or a
+        // CDATA section must not end the tag early.
+        guard let tagRegex = try? NSRegularExpression(
+            pattern: #"<!\[CDATA\[[\s\S]*?\]\]>|<(?:"[^"]*"|'[^']*'|[^>"'])*>"#) else {
             return []
         }
         var blocks: [DOCXBlock] = []
@@ -211,9 +234,13 @@ enum AdvancedImporter {
 
         var paragraphStack: [DOCXParagraphContext] = []
         var inTextRun = false
+        var runHidden = false
+        var inRunProperties = false
+        var totalCharacters = 0
 
         func finishParagraph() {
             guard let paragraph = paragraphStack.popLast() else { return }
+            if paragraph.isHidden { return }
             let text = paragraph.text.trimmingCharacters(in: .whitespacesAndNewlines)
             let wasListItem = paragraph.isListItem
             let level = paragraph.listLevel
@@ -254,11 +281,15 @@ enum AdvancedImporter {
             range: NSRange(location: 0, length: ns.length)
         )
         for match in tagMatches {
-            if inTextRun, match.range.location > cursor, !paragraphStack.isEmpty {
+            if inTextRun, !runHidden, match.range.location > cursor,
+               !paragraphStack.isEmpty,
+               totalCharacters < ArticleExtractor.maxArticleCharacters {
                 let raw = ns.substring(
                     with: NSRange(location: cursor, length: match.range.location - cursor)
                 )
-                paragraphStack[paragraphStack.count - 1].text += decodeEntities(raw)
+                let decoded = decodeEntities(raw)
+                totalCharacters += decoded.count
+                paragraphStack[paragraphStack.count - 1].text += decoded
             }
             cursor = match.range.location + match.range.length
             let tag = ns.substring(with: match.range)
@@ -330,6 +361,22 @@ enum AdvancedImporter {
                    let level = Int(value) {
                     paragraphStack[paragraphStack.count - 1].listLevel = max(0, level)
                 }
+            case "w:r":
+                if isClosing || !isSelfClosing {
+                    runHidden = false
+                    inRunProperties = false
+                }
+            case "w:rPr":
+                inRunProperties = !isClosing && !isSelfClosing
+            case "w:vanish", "w:hidden", "w:webHidden":
+                // Hidden runs are not visible text (paywall pattern).
+                if inRunProperties || paragraphStack.last?.inProperties == true {
+                    runHidden = true
+                    if paragraphStack.last?.inProperties == true,
+                       !paragraphStack.isEmpty {
+                        paragraphStack[paragraphStack.count - 1].isHidden = true
+                    }
+                }
             case "w:t":
                 inTextRun = !isClosing && !isSelfClosing
             case "w:tab":
@@ -350,19 +397,22 @@ enum AdvancedImporter {
     }
 
     private static func joinBlocks(_ blocks: [DOCXBlock]) -> String {
-        var result = ""
+        var parts: [String] = []
+        parts.reserveCapacity(blocks.count * 2)
         var previousKind: DOCXBlockKind?
+        var total = 0
         for block in blocks {
-            if result.isEmpty {
-                result = block.text
-            } else {
+            if total >= ArticleExtractor.maxArticleCharacters { break }
+            if previousKind != nil {
                 let tight = (previousKind == .listItem && block.kind == .listItem)
                     || (previousKind == .tableRow && block.kind == .tableRow)
-                result += (tight ? "\n" : "\n\n") + block.text
+                parts.append(tight ? "\n" : "\n\n")
             }
+            parts.append(block.text)
+            total += block.text.count + 2
             previousKind = block.kind
         }
-        return result
+        return parts.joined()
     }
 
     private static func tagName(_ tag: String) -> String {
@@ -393,26 +443,29 @@ enum AdvancedImporter {
         let named: [String: String] = [
             "lt": "<", "gt": ">", "quot": "\"", "apos": "'", "amp": "&", "nbsp": " ",
         ]
-        var result = text
-        let matches = regex.matches(in: result, range: NSRange(result.startIndex..., in: result))
-        for match in matches.reversed() {
-            guard let fullRange = Range(match.range, in: result) else { continue }
+        var result = ""
+        result.reserveCapacity(text.count)
+        var cursor = text.startIndex
+        for match in regex.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+            guard let fullRange = Range(match.range, in: text) else { continue }
             var replacement: String?
-            if let nameRange = Range(match.range(at: 1), in: result) {
-                replacement = named[String(result[nameRange]).lowercased()]
-            } else if let decRange = Range(match.range(at: 2), in: result),
-                      let value = UInt32(result[decRange]),
+            if let nameRange = Range(match.range(at: 1), in: text) {
+                replacement = named[String(text[nameRange]).lowercased()]
+            } else if let decRange = Range(match.range(at: 2), in: text),
+                      let value = UInt32(text[decRange]),
                       let scalar = UnicodeScalar(value) {
                 replacement = String(scalar)
-            } else if let hexRange = Range(match.range(at: 3), in: result),
-                      let value = UInt32(result[hexRange], radix: 16),
+            } else if let hexRange = Range(match.range(at: 3), in: text),
+                      let value = UInt32(text[hexRange], radix: 16),
                       let scalar = UnicodeScalar(value) {
                 replacement = String(scalar)
             }
-            if let replacement {
-                result.replaceSubrange(fullRange, with: replacement)
-            }
+            guard let replacement else { continue }
+            result += text[cursor..<fullRange.lowerBound]
+            result += replacement
+            cursor = fullRange.upperBound
         }
+        result += text[cursor...]
         return result
     }
 
@@ -443,6 +496,8 @@ enum AdvancedImporter {
         var droppedOCRLines = 0
         var stoppedAtCharacterLimit = false
         let pageLimit = min(document.pageCount, maxPDFPages)
+        var ocrPagesUsed = 0
+        var ocrBudgetExhausted = false
         for index in 0..<pageLimit {
             try Task.checkCancellation()
             let pageNumber = index + 1
@@ -453,12 +508,18 @@ enum AdvancedImporter {
             let embedded = (page.string ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             var pageText = embedded
-            if embedded.count < mixedPageTextThreshold {
+            if embedded.count < mixedPageTextThreshold,
+               ocrPagesUsed >= maxOCRPagesPerChapter {
+                ocrBudgetExhausted = true
+            }
+            if embedded.count < mixedPageTextThreshold,
+               ocrPagesUsed < maxOCRPagesPerChapter {
                 // Scanned page, or a mixed page whose text layer may
                 // miss scanned figures/sidebars: OCR the rendered
                 // page and merge by word overlap so text already in
                 // the layer is not duplicated.
                 if let image = render(page: page) {
+                    ocrPagesUsed += 1
                     do {
                         let ocr = try await OCRService.recognizeText(in: image)
                         if ocr.lowConfidenceLineCount > 0 { lowConfidencePages += 1 }
@@ -512,6 +573,10 @@ enum AdvancedImporter {
                 "Import stopped at the \(ArticleExtractor.maxCharacters.formatted())-character limit; the remaining pages were not imported."
             )
         }
+        if ocrBudgetExhausted {
+            warnings.append(
+                "Text recognition was limited to the first \(maxOCRPagesPerChapter) scanned pages.")
+        }
         let text = pages.joined(separator: "\n\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { throw ImportError.noTextFound }
@@ -561,17 +626,41 @@ enum AdvancedImporter {
         var pageNeedsOCR: [Bool] = []
         pageNeedsOCR.reserveCapacity(pageLimit)
 
+        // Stream with the character budget enforced during extraction:
+        // retaining 5,000 pages then checking the cap held GBs in RAM.
+        var retainedCharacters = 0
+        var effectivePageLimit = pageLimit
         for index in 0..<pageLimit {
             try Task.checkCancellation()
-            let embedded = (document.page(at: index)?.string ?? "")
+            var embedded = (document.page(at: index)?.string ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            embeddedTexts.append(embedded)
             pageNeedsOCR.append(embedded.count < mixedPageTextThreshold)
+            if retainedCharacters + embedded.count > maxBookPDFCharacters {
+                let remaining = max(0, maxBookPDFCharacters - retainedCharacters)
+                embedded = String(embedded.prefix(remaining))
+                embeddedTexts.append(embedded)
+                retainedCharacters += embedded.count
+                effectivePageLimit = index + 1
+                warnings.append(
+                    "PDF import stopped at the \(maxBookPDFCharacters.formatted())-character limit; the remaining pages were not imported.")
+                break
+            }
+            retainedCharacters += embedded.count
+            embeddedTexts.append(embedded)
             progress?(index + 1, pageLimit)
         }
+        _ = effectivePageLimit
 
-        let ranges = outlineChapterRanges(for: document, pageLimit: pageLimit)
-            ?? fixedPDFChapterRanges(embeddedTexts: embeddedTexts)
+        let ranges = (outlineChapterRanges(
+                for: document, pageLimit: embeddedTexts.count)
+            ?? fixedPDFChapterRanges(embeddedTexts: embeddedTexts))
+            .filter { $0.start < embeddedTexts.count }
+            .map {
+                PDFChapterRange(
+                    title: String($0.title.prefix(500)),
+                    start: $0.start,
+                    end: min($0.end, embeddedTexts.count - 1))
+            }
 
         var chapters: [ImportedChapter] = []
         var anyNeedsOCR = false
@@ -714,7 +803,29 @@ enum AdvancedImporter {
 
     /// Runs lazy OCR for one PDF book chapter identified by `sourceRef`
     /// (format `"pdf:<1-based-start>-<1-based-end>"`).
+    private static let ocrChapterCacheLock = NSLock()
+    private static var ocrChapterCache: [String: String] = [:]
+
     static func ocrPDFChapter(sourcePDFURL: URL, sourceRef: String) async throws -> String {
+        // Split chapters share one sourceRef; cache so the same pages
+        // are not re-OCR'd per split part.
+        let cacheKey = sourcePDFURL.path + "|" + sourceRef
+        ocrChapterCacheLock.lock()
+        let cached = ocrChapterCache[cacheKey]
+        ocrChapterCacheLock.unlock()
+        if let cached { return cached }
+        let result = try await ocrPDFChapterUncached(
+            sourcePDFURL: sourcePDFURL, sourceRef: sourceRef)
+        ocrChapterCacheLock.lock()
+        if ocrChapterCache.count >= 8 { ocrChapterCache.removeAll() }
+        ocrChapterCache[cacheKey] = result
+        ocrChapterCacheLock.unlock()
+        return result
+    }
+
+    private static func ocrPDFChapterUncached(
+        sourcePDFURL: URL, sourceRef: String
+    ) async throws -> String {
         guard sourceRef.hasPrefix("pdf:") else {
             throw ImportError.unreadable("invalid PDF chapter reference")
         }
@@ -726,12 +837,17 @@ enum AdvancedImporter {
             throw ImportError.unreadable("could not open source PDF for OCR")
         }
         let startIndex = max(0, parts[0] - 1)
-        let endIndex = min(document.pageCount - 1, parts[1] - 1)
+        // Cap the range: an outline chapter can span 5,000 pages.
+        let endIndex = min(
+            document.pageCount - 1, parts[1] - 1,
+            startIndex + maxBookPDFPages - 1)
         guard startIndex <= endIndex else { throw ImportError.noTextFound }
 
         var pageTexts: [String] = []
+        var totalCharacters = 0
         var ocrPagesProcessed = 0
         for index in startIndex...endIndex {
+            if totalCharacters >= ArticleExtractor.maxArticleCharacters { break }
             try Task.checkCancellation()
             guard let page = document.page(at: index) else { continue }
             let embedded = (page.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -749,7 +865,10 @@ enum AdvancedImporter {
                 }
             }
             if !pageText.isEmpty {
-                pageTexts.append(pageText)
+                let remaining = ArticleExtractor.maxArticleCharacters - totalCharacters
+                let capped = String(pageText.prefix(max(0, remaining)))
+                totalCharacters += capped.count
+                pageTexts.append(capped)
             }
         }
         let joined = pageTexts.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -898,6 +1017,7 @@ enum ZipReader {
             else { return nil }
             let flags = readUInt16(data, at: offset + 8)
             let method = readUInt16(data, at: offset + 10)
+            let crc = readUInt32(data, at: offset + 16)
             let compressedRaw = readUInt32(data, at: offset + 20)
             let nameLength = Int(readUInt16(data, at: offset + 28))
             let extraLength = Int(readUInt16(data, at: offset + 30))
@@ -913,13 +1033,14 @@ enum ZipReader {
                 guard (flags & 0x0001) == 0,
                       compressedRaw != 0xFFFF_FFFF,
                       localOffsetRaw != 0xFFFF_FFFF else { return nil }
-                return extract(
+                guard let extracted = extract(
                     data: data,
                     localOffset: Int(localOffsetRaw),
                     method: method,
                     compressedSize: Int(compressedRaw),
                     maxOutputBytes: maxOutputBytes
-                )
+                ), crc32(extracted) == crc else { return nil }
+                return extracted
             }
             let nextOffset = nameStart + nameLength + extraLength + commentLength
             guard nextOffset > offset else { return nil }
@@ -1002,6 +1123,17 @@ enum ZipReader {
             }
         }
         return ok ? output : nil
+    }
+
+    static func crc32(_ data: Data) -> UInt32 {
+        var crc: UInt32 = 0xFFFF_FFFF
+        for byte in data {
+            crc ^= UInt32(byte)
+            for _ in 0..<8 {
+                crc = (crc >> 1) ^ (0xEDB8_8320 & (0 &- (crc & 1)))
+            }
+        }
+        return crc ^ 0xFFFF_FFFF
     }
 
     private static func readUInt16(_ data: Data, at offset: Int) -> UInt16 {

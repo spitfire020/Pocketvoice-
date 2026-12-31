@@ -23,6 +23,11 @@ enum AppGroupResolver {
         if let altGroups = infoDictionary?[altStoreInfoPlistKey] as? [String] {
             for raw in altGroups {
                 let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                // AltStore groups are team-prefixed forms of our own
+                // group; never bind another app's group.
+                guard trimmed == literalGroupID
+                    || trimmed.hasSuffix("." + literalGroupID)
+                    || trimmed.hasSuffix(literalGroupID) else { continue }
                 if !trimmed.isEmpty, !candidates.contains(trimmed) {
                     candidates.append(trimmed)
                 }
@@ -38,11 +43,18 @@ enum AppGroupResolver {
         candidateIDs(infoDictionary: Bundle.main.infoDictionary)
     }
 
+    private static let resolvedLock = NSLock()
+    private static var cachedResolvedID: String??
     /// First candidate the system actually provisioned, or `nil`.
     static var resolvedID: String? {
-        candidateIDs.first {
+        resolvedLock.lock()
+        defer { resolvedLock.unlock() }
+        if let cachedResolvedID { return cachedResolvedID }
+        let resolved = candidateIDs.first {
             FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0) != nil
         }
+        cachedResolvedID = resolved
+        return resolved
     }
 
     static var containerURL: URL? {

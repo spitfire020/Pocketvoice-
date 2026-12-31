@@ -21,7 +21,8 @@ struct NowPlayingProvider: TimelineProvider {
 
     static func resolvedIsPlaying(rawIsPlaying: Bool, updatedAt: Date?, now: Date = .now) -> Bool {
         guard rawIsPlaying else { return false }
-        guard let updatedAt else { return true }
+        // No timestamp = no proof of life; do not show playing forever.
+        guard let updatedAt else { return false }
         guard updatedAt.timeIntervalSince1970.isFinite else { return false }
         let age = now.timeIntervalSince(updatedAt)
         return age >= -60 && age <= stalePlayingThreshold
@@ -55,15 +56,14 @@ struct NowPlayingProvider: TimelineProvider {
                 staleSnapshot.isPlaying = false
                 entries.append(staleSnapshot)
             }
-            if updatedAt != nil {
-                let refreshDate = min(now.addingTimeInterval(60), max(now.addingTimeInterval(15), staleEntryDate))
-                completion(Timeline(entries: entries, policy: .after(refreshDate)))
-            } else {
-                // Without a host-written timestamp, stop at the stale entry until the app reloads timelines.
-                completion(Timeline(entries: entries, policy: .never))
-            }
+            let refreshDate = min(
+                now.addingTimeInterval(60),
+                max(now.addingTimeInterval(15), staleEntryDate))
+            completion(Timeline(entries: entries, policy: .after(refreshDate)))
         } else {
-            completion(Timeline(entries: [snapshot], policy: .never))
+            completion(Timeline(
+                entries: [snapshot],
+                policy: .after(now.addingTimeInterval(3_600))))
         }
     }
 
@@ -98,12 +98,16 @@ struct NowPlayingProvider: TimelineProvider {
         return (
             NowPlayingEntry(
                 date: now,
-                title: defaults.string(forKey: "widgetNowPlayingTitle"),
-                subtitle: defaults.string(forKey: "widgetNowPlayingSubtitle"),
-                chapter: defaults.string(forKey: "widgetNowPlayingChapter"),
+                title: defaults.string(forKey: "widgetNowPlayingTitle")
+                    .map { String($0.prefix(200)) },
+                subtitle: defaults.string(forKey: "widgetNowPlayingSubtitle")
+                    .map { String($0.prefix(200)) },
+                chapter: defaults.string(forKey: "widgetNowPlayingChapter")
+                    .map { String($0.prefix(200)) },
                 progress: safeProgress,
                 isPlaying: isPlaying,
-                upNext: defaults.stringArray(forKey: "widgetUpNextTitles") ?? []
+                upNext: Array((defaults.stringArray(forKey: "widgetUpNextTitles") ?? [])
+                    .prefix(3)).map { String($0.prefix(200)) }
             ),
             rawUpdatedAt
         )

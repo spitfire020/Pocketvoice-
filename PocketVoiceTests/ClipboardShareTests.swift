@@ -43,9 +43,8 @@ final class ClipboardShareTests: XCTestCase {
     }
 
     func testLegacyPayloadWithoutExpiryIsRejected() {
-        // Stricter trust boundary (aligned with PR #104): the
-        // pasteboard type is not authentication, so a payload with
-        // no expiry must not stay importable forever.
+        // Area 5 trust boundary: no-expiry payloads (legacy or forged)
+        // must not stay importable forever.
         let legacy = "PocketVoiceShare:v1\nTitle: Old Share\nURL: https://example.com/a\n---\nLegacy body text."
         XCTAssertEqual(
             ClipboardSharePayload.parse(legacy, now: now), .expired)
@@ -82,6 +81,11 @@ final class ClipboardShareTests: XCTestCase {
             ClipboardSharePayload.parse("https://example.com/story", now: now),
             .notSharePayload,
             "a bare copied URL is not a share payload and must not be read on activation"
+        )
+        XCTAssertEqual(
+            ClipboardSharePayload.parse("PocketVoiceShare:v1\n---\n   ", now: now),
+            .expired,
+            "no Expires header is rejected before the empty-body check"
         )
         let emptyBody = "PocketVoiceShare:v1\nExpires: \(Int(now.timeIntervalSince1970) + 600)\n---\n   "
         XCTAssertEqual(
@@ -197,5 +201,87 @@ final class ClipboardShareTests: XCTestCase {
                 hasSharePayloadType: true, detectedProbableWebURL: true),
             .readSharePayload
         )
+    }
+
+    // MARK: - Area 5 adversarial
+
+    func testFarFutureExpiryRejected() {
+        let forged = "PocketVoiceShare:v1\nExpires: 9999999999\n---\nBody text here."
+        XCTAssertEqual(ClipboardSharePayload.parse(forged, now: now), .expired)
+    }
+
+    func testDuplicateExpiryHeaderRejected() {
+        let expiry = Int(now.addingTimeInterval(600).timeIntervalSince1970)
+        let forged = "PocketVoiceShare:v1\nExpires: \(expiry)\nExpires: \(expiry + 86_400)\n---\nBody."
+        XCTAssertEqual(ClipboardSharePayload.parse(forged, now: now), .expired)
+    }
+
+    func testMarkerMustBeWholeLine() {
+        XCTAssertEqual(
+            ClipboardSharePayload.parse(
+                "PocketVoiceShare:v1evil\nExpires: 9999999999\n---\nBody", now: now),
+            .notSharePayload)
+    }
+
+    func testStoredURLStripsCredentialsAndTokens() {
+        XCTAssertEqual(
+            ClipboardSharePayload.sanitizedStoredURLString(
+                "https://user:pass@example.com/a?api_key=secret&x=1#frag"),
+            "https://example.com/a?x=1")
+        XCTAssertNil(ClipboardSharePayload.sanitizedStoredURLString(
+            "javascript:alert(1)"))
+        XCTAssertNil(ClipboardSharePayload.sanitizedStoredURLString(
+            "file:///etc/passwd"))
+    }
+
+    func testInboxQueueAppendsAndClearsByID() throws {
+        let suite = "area5-test-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let first = SharedInboxRecord(
+            createdAt: now, text: "First share", url: nil,
+            title: nil, sourceURL: nil)
+        let second = SharedInboxRecord(
+            createdAt: now, text: nil, url: "https://example.com/a",
+            title: nil, sourceURL: nil)
+        XCTAssertTrue(SharedInboxQueue.append(first, to: defaults, now: now))
+        XCTAssertTrue(SharedInboxQueue.append(second, to: defaults, now: now))
+        XCTAssertEqual(SharedInboxQueue.load(from: defaults, now: now).count, 2,
+                       "second share must not overwrite the first")
+        SharedInboxQueue.remove(ids: [first.id], from: defaults, now: now)
+        let remaining = SharedInboxQueue.load(from: defaults, now: now)
+        XCTAssertEqual(remaining.map(\.id), [second.id],
+                       "clear-by-ID must not delete a later share")
+        XCTAssertTrue(SharedInboxQueue.load(
+            from: defaults, now: now.addingTimeInterval(3_600)).isEmpty,
+            "queued shares expire")
+    }
+
+    // Crafted/restored queue data bypasses record init caps:
+    // load re-sanitises, dedupes and bounds the count.
+    func testInboxQueueLoadSanitizesCraftedRecords() throws {
+        let suite = "area5-crafted-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var records: [SharedInboxRecord] = []
+        for index in 0..<15 {
+            var record = SharedInboxRecord(
+                createdAt: now, text: "Share \(index)", url: nil,
+                title: String(repeating: "t", count: 900),
+                sourceURL: "https://user:pw@example.com/a?token=secret")
+            record.title = String(repeating: "t", count: 900)
+            record.sourceURL = "https://user:pw@example.com/a?token=secret"
+            records.append(record)
+        }
+        records.append(records[0])
+        defaults.set(try JSONEncoder().encode(records),
+                     forKey: SharedInboxQueue.defaultsKey)
+        let loaded = SharedInboxQueue.load(from: defaults, now: now)
+        XCTAssertEqual(loaded.count, SharedInboxQueue.maxRecords)
+        XCTAssertTrue(loaded.allSatisfy { ($0.title?.count ?? 0) <= 200 })
+        XCTAssertTrue(loaded.allSatisfy {
+            !($0.sourceURL?.contains("secret") ?? false)
+                && !($0.sourceURL?.contains("pw@") ?? false)
+        })
     }
 }

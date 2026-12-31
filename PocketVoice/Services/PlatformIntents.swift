@@ -52,13 +52,26 @@ enum PlatformIntentInbox {
         } else {
             defaults = .standard
         }
-        if let text {
-            defaults.set(text, forKey: "pendingShareSpeakText")
-            defaults.set(title, forKey: "pendingShareSpeakTitle")
-            defaults.set(sourceURL, forKey: "pendingShareSpeakSourceURL")
+        let cleanText = text.map {
+            String($0.prefix(ClipboardSharePayload.maxBodyCharacters))
+        }
+        let cleanTitle = title.map { String($0.prefix(500)) }
+        let cleanSource = ClipboardSharePayload
+            .sanitizedStoredURLString(sourceURL)
+        let cleanURL = ClipboardSharePayload.sanitizedStoredURLString(url)
+        // Queue by ID with TTL; legacy keys kept for current consumer.
+        SharedInboxQueue.append(
+            SharedInboxRecord(
+                text: cleanText, url: cleanText == nil ? cleanURL : nil,
+                title: cleanTitle, sourceURL: cleanSource),
+            to: defaults)
+        if let cleanText {
+            defaults.set(cleanText, forKey: "pendingShareSpeakText")
+            defaults.set(cleanTitle, forKey: "pendingShareSpeakTitle")
+            defaults.set(cleanSource, forKey: "pendingShareSpeakSourceURL")
             defaults.removeObject(forKey: "pendingShareExtractURL")
-        } else if let url {
-            defaults.set(url, forKey: "pendingShareExtractURL")
+        } else if let cleanURL {
+            defaults.set(cleanURL, forKey: "pendingShareExtractURL")
             defaults.removeObject(forKey: "pendingShareSpeakText")
             defaults.removeObject(forKey: "pendingShareSpeakTitle")
             defaults.removeObject(forKey: "pendingShareSpeakSourceURL")

@@ -431,4 +431,69 @@ final class FeedImporterTests: XCTestCase {
             // Expected
         }
     }
+
+    // MARK: - Area 5 adversarial
+
+    func testApplePodcastIDInjectionRejected() {
+        XCTAssertNil(FeedImporter.applePodcastID(
+            from: URL(string: "https://podcasts.apple.com/us/podcast/x?id=123&entity=album")!))
+        XCTAssertNil(FeedImporter.applePodcastID(
+            from: URL(string: "https://podcasts.apple.com/us/podcast/x?id=abc")!))
+        XCTAssertEqual(FeedImporter.applePodcastID(
+            from: URL(string: "https://podcasts.apple.com/us/podcast/x?id=12345")!),
+            "12345")
+    }
+
+    func testSubtitleTimestampValidationAndLongHours() {
+        XCTAssertNil(SubtitleParser.parseTimestamp("00:99:00"))
+        XCTAssertNil(SubtitleParser.parseTimestamp("00:00:99"))
+        XCTAssertEqual(SubtitleParser.parseTimestamp("100:00:00"), 360_000)
+        let single = SubtitleParser.parse(
+            "1\n00:00:01,000 --> 00:00:02,000\nOnly cue.")
+        XCTAssertEqual(single.text, "Only cue.")
+    }
+
+    func testTranscriptFallbackTriesNextLink() async throws {
+        let feed = try FeedImporter.parseFeed(
+            data: Data(rssFixture.utf8),
+            feedURL: URL(string: "https://example.com/feed.xml")!)
+        var episode = feed.episodes[0]
+        episode.transcripts = [
+            FeedTranscriptLink(
+                url: URL(string: "https://example.com/bad.vtt")!,
+                type: "text/vtt", language: "en", rel: nil),
+            FeedTranscriptLink(
+                url: URL(string: "https://example.com/good.srt")!,
+                type: "application/x-subrip", language: "en", rel: nil),
+        ]
+        let importer = FeedImporter { url in
+            if url.absoluteString.contains("bad") {
+                throw FeedImportError.httpStatus(404)
+            }
+            return Data("1\n00:00:01,000 --> 00:00:03,000\nRecovered transcript line.".utf8)
+        }
+        let imported = try await importer.importEpisode(episode, from: feed)
+        XCTAssertTrue(imported.text.contains("Recovered transcript"))
+    }
+
+    func testFeedDateNamedZoneAndTwoDigitYear() {
+        XCTAssertNotNil(FeedImporter.parseFeedDate(
+            "Mon, 01 Jan 24 10:00:00 EST"))
+        XCTAssertNotNil(FeedImporter.parseFeedDate(
+            "Mon, 01 Jan 2024 10:00:00 PST"))
+    }
+
+    func testDuplicateEpisodeIDsDisambiguated() throws {
+        let rss = """
+        <?xml version="1.0"?><rss version="2.0"><channel><title>S</title>
+        <item><title>A</title><guid>same</guid><pubDate>Mon, 01 Jan 2024 10:00:00 +0000</pubDate><description>Notes A here.</description></item>
+        <item><title>B</title><guid>same</guid><pubDate>Mon, 01 Jan 2024 10:00:00 +0000</pubDate><description>Notes B here.</description></item>
+        </channel></rss>
+        """
+        let feed = try FeedImporter.parseFeed(
+            data: Data(rss.utf8),
+            feedURL: URL(string: "https://example.com/feed.xml")!)
+        XCTAssertEqual(Set(feed.episodes.map(\.id)).count, 2)
+    }
+
 }

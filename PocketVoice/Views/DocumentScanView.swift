@@ -87,6 +87,7 @@ struct DocumentScanView: View {
         .task {
             await model.prepareCameraAccess()
         }
+        .interactiveDismissDisabled(model.phase == .processing)
         .onDisappear {
             model.cancelOnDismiss()
         }
@@ -251,13 +252,15 @@ final class DocumentScanModel: ObservableObject {
     func cancelOnDismiss() {
         // Ignore onDisappear triggered while presenting the camera fullScreenCover.
         guard phase != .scanning else { return }
-        dismissed = true
         if phase == .processing {
+            // Swipe-dismiss keeps text recognised so far: request
+            // cancellation but let process() deliver via onImported
+            // instead of discarding everything.
             cancelRequested = true
             processingTask?.cancel()
-            processingTask = nil
-            phase = .finished
+            return
         }
+        dismissed = true
     }
 
     func cameraDidCancel() {

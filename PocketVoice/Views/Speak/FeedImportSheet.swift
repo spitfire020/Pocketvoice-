@@ -26,7 +26,8 @@ struct FeedImportSheet: View {
 
     private static let publishedDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
-        formatter.dateFormat = "MMM d"
+        formatter.locale = Locale.autoupdatingCurrent
+        formatter.dateFormat = "MMM d, yyyy"
         return formatter
     }()
 
@@ -45,6 +46,11 @@ struct FeedImportSheet: View {
                                     .keyboardType(.URL)
                                     .submitLabel(.go)
                                     .onSubmit { loadFeed() }
+                                    .onChange(of: urlText) { _, _ in
+                                        // Edited URL: stale feed must not
+                                        // stay importable underneath.
+                                        if !isLoadingFeed { feed = nil }
+                                    }
                                     .accessibilityLabel("Feed or Apple Podcasts URL")
                                     .font(.subheadline)
                                     .padding(.horizontal, 14)
@@ -53,13 +59,19 @@ struct FeedImportSheet: View {
                                     .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
 
                                 Button {
-                                    loadFeed()
+                                    if isLoadingFeed {
+                                        loadTask?.cancel()
+                                        isLoadingFeed = false
+                                    } else {
+                                        loadFeed()
+                                    }
                                 } label: {
                                     if isLoadingFeed {
-                                        ProgressView()
-                                            .controlSize(.small)
-                                            .tint(Theme.backgroundColor)
-                                            .frame(width: 66, height: 44)
+                                        Text("Cancel")
+                                            .font(.subheadline.weight(.bold))
+                                            .foregroundStyle(Theme.backgroundColor)
+                                            .padding(.horizontal, 18)
+                                            .frame(minHeight: 44)
                                     } else {
                                         Text("Load")
                                             .font(.subheadline.weight(.bold))
@@ -69,8 +81,9 @@ struct FeedImportSheet: View {
                                     }
                                 }
                                 .background(Theme.textPrimary, in: Capsule())
-                                .disabled(isLoadingFeed || importingEpisodeID != nil
-                                    || urlText.trimmingCharacters(in: .whitespaces).isEmpty)
+                                .disabled(importingEpisodeID != nil
+                                    || (!isLoadingFeed
+                                        && urlText.trimmingCharacters(in: .whitespaces).isEmpty))
                                 .opacity(urlText.trimmingCharacters(in: .whitespaces).isEmpty ? 0.45 : 1)
                             }
 
@@ -257,7 +270,8 @@ struct FeedImportSheet: View {
 
     private func loadFeed() {
         let raw = urlText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty, !isLoadingFeed, importingEpisodeID == nil else { return }
+        guard !raw.isEmpty, importingEpisodeID == nil else { return }
+        loadTask?.cancel()
         isURLFieldFocused = false
         // Honest dead ends instead of a confusing fetch failure.
         switch FeedImporter.classify(raw) {

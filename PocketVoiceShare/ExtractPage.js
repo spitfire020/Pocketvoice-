@@ -11,16 +11,26 @@ PocketVoiceExtractPage.prototype = {
         var title = (document.title || "").trim();
         var url = (document.URL || window.location.href || "").trim();
 
+        function safeSlice(text, max) {
+            var sliced = text.slice(0, max);
+            // Do not split a surrogate pair.
+            var code = sliced.charCodeAt(sliced.length - 1);
+            if (code >= 0xD800 && code <= 0xDBFF) {
+                sliced = sliced.slice(0, sliced.length - 1);
+            }
+            return sliced;
+        }
+
         function finish(text) {
             var cleaned = (text || "").replace(/\u00a0/g, " ").trim();
             var wasTruncated = cleaned.length > MAX_CHARS;
             if (wasTruncated) {
-                cleaned = cleaned.slice(0, MAX_CHARS);
+                cleaned = safeSlice(cleaned, MAX_CHARS);
             }
             args.completionFunction({
                 "text": cleaned,
-                "title": title,
-                "url": url,
+                "title": safeSlice(title, 500),
+                "url": safeSlice(url, 4096),
                 "truncated": wasTruncated
             });
         }
@@ -29,7 +39,7 @@ PocketVoiceExtractPage.prototype = {
             // Prefer explicit user selection when present.
             var selection = window.getSelection ? window.getSelection().toString().trim() : "";
             if (selection && selection.length >= 10) {
-                finish(selection);
+                finish(safeSlice(selection, MAX_CHARS));
                 return;
             }
 
@@ -55,7 +65,8 @@ PocketVoiceExtractPage.prototype = {
                 "script", "style", "noscript", "svg", "iframe", "canvas",
                 "nav", "header", "footer", "aside", "form", "button",
                 "select", "textarea", "dialog", "[role='dialog']",
-                "[role='navigation']", "[aria-hidden='true']"
+                "[role='navigation']", "[aria-hidden='true']",
+                "template", "[hidden]"
             ];
             for (var r = 0; r < removeSelectors.length; r++) {
                 var nodes = clone.querySelectorAll(removeSelectors[r]);
@@ -64,6 +75,21 @@ PocketVoiceExtractPage.prototype = {
                     if (node && node.parentNode) {
                         node.parentNode.removeChild(node);
                     }
+                }
+            }
+
+            // Drop display:none / visibility:hidden subtrees: hidden
+            // text is how paywalled full text ships in page source.
+            // (Clone is detached, so check inline style + attributes;
+            // innerText below also skips rendered-hidden text.)
+            var styled = clone.querySelectorAll("[style]");
+            for (var h = styled.length - 1; h >= 0; h--) {
+                var style = (styled[h].getAttribute("style") || "")
+                    .toLowerCase().replace(/\s+/g, "");
+                if ((style.indexOf("display:none") !== -1
+                        || style.indexOf("visibility:hidden") !== -1)
+                    && styled[h].parentNode) {
+                    styled[h].parentNode.removeChild(styled[h]);
                 }
             }
 
@@ -94,8 +120,10 @@ PocketVoiceExtractPage.prototype = {
 
             var blocks = clone.querySelectorAll("h1, h2, h3, h4, h5, h6, p, li, blockquote, pre");
             var lines = [];
+            var totalChars = 0;
             var previousKey = null;
-            for (var k = 0; k < blocks.length; k++) {
+            for (var k = 0; k < blocks.length && k < 20000; k++) {
+                if (totalChars >= MAX_CHARS) { break; }
                 var block = blocks[k];
                 if (block.tagName === "BLOCKQUOTE" && block.querySelector("p")) {
                     continue;
@@ -114,7 +142,8 @@ PocketVoiceExtractPage.prototype = {
                         nested[q].parentNode.removeChild(nested[q]);
                     }
                 }
-                var raw = (source.textContent || "").replace(/\s+/g, " ").trim();
+                var raw = ((source.innerText || source.textContent) || "")
+                    .replace(/\s+/g, " ").trim();
                 if (raw.length < 2) { continue; }
                 // Preserve original structure for the reader.
                 var tag = block.tagName;
@@ -128,13 +157,15 @@ PocketVoiceExtractPage.prototype = {
                 var key = raw.toLowerCase();
                 if (key === previousKey) { continue; }
                 previousKey = key;
+                totalChars += raw.length + 2;
                 lines.push(raw);
             }
 
             var extracted = lines.join("\n\n");
             if (extracted.length < 80) {
-                var fallback = (clone.textContent || "").replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim();
-                finish(fallback);
+                var fallback = ((clone.innerText || clone.textContent) || "")
+                    .replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim();
+                finish(safeSlice(fallback, MAX_CHARS));
                 return;
             }
             finish(extracted);

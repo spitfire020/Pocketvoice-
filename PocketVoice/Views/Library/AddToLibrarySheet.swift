@@ -15,7 +15,7 @@ struct AddToLibrarySheet: View {
                         HStack(spacing: 12) {
                             heroOptionTile(
                                 title: "Import Book / File",
-                                subtitle: "EPUB, PDF, DOCX, TXT, SRT",
+                                subtitle: "EPUB, PDF, DOCX, TXT, MD, SRT, VTT, image",
                                 icon: "book.closed.fill"
                             ) {
                                 choose(.file(subtitlesOnly: false))
@@ -43,7 +43,7 @@ struct AddToLibrarySheet: View {
                                     Divider().overlay(Theme.hairline).padding(.leading, 62)
                                     groupedOptionRow(
                                         title: "Scan Printed Pages",
-                                        subtitle: "Offline camera OCR into chapters",
+                                        subtitle: "Offline camera OCR into your Library",
                                         icon: "doc.viewfinder.fill"
                                     ) {
                                         choose(.scan)
