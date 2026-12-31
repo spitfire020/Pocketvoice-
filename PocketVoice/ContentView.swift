@@ -2191,7 +2191,7 @@ struct OnboardingView: View {
     }
 
     private var onboardingSampleKey: String {
-        "onboarding-sample-\(appState.selectedVoice.presetID ?? appState.selectedVoice.id.uuidString)"
+        "onboarding-sample-\(VoiceStore.favouriteKey(for: appState.selectedVoice))"
     }
 
     private func stopOnboardingSample() {
@@ -2207,7 +2207,7 @@ struct OnboardingView: View {
     }
 
     private func previewOnboardingVoice(_ voice: VoiceProfile) {
-        let key = "onboarding-voice-\(voice.presetID ?? voice.id.uuidString)"
+        let key = "onboarding-voice-\(VoiceStore.favouriteKey(for: voice))"
         if appState.player.playingKey == key, appState.player.isPlaying {
             appState.player.pause()
             return

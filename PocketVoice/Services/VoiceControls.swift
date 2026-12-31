@@ -618,7 +618,7 @@ extension TTSEngine {
                 // voice's checkpointed chunks.
                 let segmentCheckpointID = "controlled-" + String(
                     GenerationStorage.textHash(
-                        "\(voice.presetID ?? voice.id.uuidString)|\(segmentText)"
+                        "\(VoiceStore.favouriteKey(for: voice))|\(segmentText)"
                     ).prefix(24)
                 )
                 let synthesis = try await synthesizeLong(

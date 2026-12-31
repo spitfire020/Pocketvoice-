@@ -179,7 +179,9 @@ final class Area2TTSRegressionTests: XCTestCase {
     func testGenerationGuardIsTrueRefcount() throws {
         let suite = "Guard-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
         let guardInstance = GenerationGuard()
+        guardInstance.applyIdleTimerDisabled = { _ in }
         guardInstance.acquireKeepAwake(reason: "tts-long", defaults: defaults)
         guardInstance.acquireKeepAwake(reason: "tts-long", defaults: defaults)
         guardInstance.releaseKeepAwake(reason: "tts-long")

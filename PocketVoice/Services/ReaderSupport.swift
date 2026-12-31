@@ -2086,7 +2086,9 @@ struct ReaderResumeSettings: Codable, Equatable {
     /// Canonical voice identity: preset ID for presets (their UUIDs
     /// are rebuilt each launch), profile UUID for clones.
     static func voiceKey(for voice: VoiceProfile) -> String {
-        voice.presetID ?? voice.id.uuidString
+        // Clone/designed voices key by UUID even with a seed presetID,
+        // else resume resolves the seed preset instead of the clone.
+        VoiceStore.favouriteKey(for: voice)
     }
 
     init(settings: LiveReaderSettings, playbackRate: Float) {
