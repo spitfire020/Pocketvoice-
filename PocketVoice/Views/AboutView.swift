@@ -22,6 +22,7 @@ struct AboutView: View {
     @State private var showStatsSheet = false
     @State private var previewingID: UUID?
     @State private var previewTask: Task<Void, Never>?
+    @State private var previewGeneration = 0
     @State private var previewError: String?
     private enum DictField { case word, spoken }
     @FocusState private var dictFocus: DictField?
@@ -119,6 +120,7 @@ struct AboutView: View {
                 iCloudChecked = true
             }
             .onDisappear {
+                previewGeneration += 1
                 previewTask?.cancel()
                 previewTask = nil
                 previewingID = nil
@@ -129,6 +131,7 @@ struct AboutView: View {
                     Task { await refreshStorage() }
                 } else {
                     // Keep-alive tab: stop pronunciation preview on leave.
+                    previewGeneration += 1
                     previewTask?.cancel()
                     previewTask = nil
                     if let previewingID,
@@ -214,7 +217,13 @@ struct AboutView: View {
             ) {
                 Button("Delete pack", role: .destructive) {
                     if let languagePackToDelete {
-                        Task { await appState.engine.deleteLanguage(languagePackToDelete) }
+                        // Re-check at action time: the pack may have
+                        // become active while the dialog was up.
+                        if appState.engine.language == languagePackToDelete {
+                            cacheStatus = "The active language pack cannot be deleted."
+                        } else {
+                            Task { await appState.engine.deleteLanguage(languagePackToDelete) }
+                        }
                     }
                     languagePackToDelete = nil
                 }
@@ -243,13 +252,51 @@ struct AboutView: View {
         }
     }
 
-    /// Off-main: deleting the whole preview cache synchronously on a
-    /// settings tap could hitch the UI.
-    private static func clearVoicePreviewsCache() {
+    /// Pure protected-path check, unit-tested: a file is kept if it is,
+    /// contains, or is contained by a protected (playing/queued/active)
+    /// URL. Deleting the whole directory deleted the playing preview.
+    static func isProtected(_ url: URL, protectedPaths: [String]) -> Bool {
+        let path = url.standardizedFileURL.path
+        return protectedPaths.contains {
+            $0 == path || $0.hasPrefix(path + "/") || path.hasPrefix($0 + "/")
+        }
+    }
+
+    /// Atomic file replace for iCloud backup: copy to a sibling temp,
+    /// then replace, so a failed/interrupted copy never destroys the
+    /// previous backup (remove-then-copy did).
+    nonisolated static func replaceFileAtomically(from source: URL, to dest: URL) throws {
+        let fm = FileManager.default
+        let temp = dest.deletingLastPathComponent()
+            .appendingPathComponent(".pv-replace-\(UUID().uuidString)")
+        do {
+            try fm.copyItem(at: source, to: temp)
+            if fm.fileExists(atPath: dest.path) {
+                _ = try fm.replaceItemAt(dest, withItemAt: temp)
+            } else {
+                try fm.moveItem(at: temp, to: dest)
+            }
+        } catch {
+            try? fm.removeItem(at: temp)
+            throw error
+        }
+    }
+
+    /// Deletes preview-cache files except protected ones (playing /
+    /// queued / active synthesis). Enumerated on the main actor so a
+    /// preview that starts during the clear writes a new file that is
+    /// not in the deletion list and survives.
+    private func clearVoicePreviewsCache() {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        let dir = caches.appendingPathComponent("VoicePreviews", isDirectory: true)
+        let protectedPaths = appState.protectedTempURLs.map { $0.standardizedFileURL.path }
+        let files = (try? FileManager.default.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: nil)) ?? []
+        let deletable = files.filter { !Self.isProtected($0, protectedPaths: protectedPaths) }
         Task.detached(priority: .utility) {
-            let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            try? FileManager.default.removeItem(
-                at: caches.appendingPathComponent("VoicePreviews", isDirectory: true))
+            for file in deletable {
+                try? FileManager.default.removeItem(at: file)
+            }
         }
     }
 
@@ -406,7 +453,7 @@ struct AboutView: View {
         let libraryDir = AppDirectories.library
         let voicesDir = AppDirectories.voices
         let documentsDir = AppDirectories.documents
-        let result: Result<Int, Error> = await Task.detached(priority: .utility) {
+        let result: Result<(copied: Int, foundAny: Bool), Error> = await Task.detached(priority: .utility) {
             let fm = FileManager.default
             let remote = container.appendingPathComponent("Documents/PocketVoiceSync", isDirectory: true)
             let sources: [(local: URL, name: String, hasData: Bool)] = [
@@ -420,15 +467,10 @@ struct AboutView: View {
             do {
                 try fm.createDirectory(at: remote, withIntermediateDirectories: true)
                 var copied = 0
-                for source in sources where fm.fileExists(atPath: source.local.path) {
-                    let dest = remote.appendingPathComponent(source.name)
-                    if !source.hasData && fm.fileExists(atPath: dest.path) {
-                        continue
-                    }
-                    let data = try Data(contentsOf: source.local)
-                    try data.write(to: dest, options: .atomic)
-                    copied += 1
-                }
+                var foundAny = false
+                // Payload before metadata (mirrors restore): an
+                // interrupted backup must not leave clips.json /
+                // voices.json referencing audio that never arrived.
                 // Audio + cloned voice data files (.bin), one folder each.
                 let folders: [(dir: URL, name: String, extensions: Set<String>)] = [
                     (libraryDir, "LibraryAudio", ["wav", "m4a"]),
@@ -452,11 +494,9 @@ struct AboutView: View {
                             || srcVals?.fileSize != dstVals?.fileSize
                             || (srcVals?.contentModificationDate ?? .distantPast)
                                 > (dstVals?.contentModificationDate ?? .distantPast)
+                        foundAny = true
                         if changed {
-                            if fm.fileExists(atPath: dest.path) {
-                                try fm.removeItem(at: dest)
-                            }
-                            try fm.copyItem(at: file, to: dest)
+                            try Self.replaceFileAtomically(from: file, to: dest)
                             copied += 1
                         }
                     }
@@ -465,18 +505,34 @@ struct AboutView: View {
                 copied += try ICloudBookSync.backupBooks(from: libraryDir, to: remote)
                 copied += try ICloudBookSync.backupTexts(from: libraryDir, to: remote)
                 copied += try ICloudBookSync.backupCovers(from: libraryDir, to: remote)
-                return .success(copied)
+                // Metadata last, atomically.
+                for source in sources where fm.fileExists(atPath: source.local.path) {
+                    let dest = remote.appendingPathComponent(source.name)
+                    if !source.hasData {
+                        // Empty local metadata never overwrites a backup,
+                        // and does not count as a successful backup alone.
+                        continue
+                    }
+                    foundAny = true
+                    let data = try Data(contentsOf: source.local)
+                    try data.write(to: dest, options: .atomic)
+                    copied += 1
+                }
+                return .success((copied: copied, foundAny: foundAny))
             } catch {
                 return .failure(error)
             }
         }.value
         switch result {
-        case .success(let copied):
-            if copied > 0 {
+        case .success(let outcome):
+            if outcome.copied > 0 {
                 iCloudLastSync = Date().timeIntervalSince1970
-                iCloudStatus = "Backed up \(copied) item\(copied == 1 ? "" : "s") to iCloud."
+                iCloudStatus = "Backed up \(outcome.copied) item\(outcome.copied == 1 ? "" : "s") to iCloud."
+            } else if outcome.foundAny {
+                iCloudLastSync = Date().timeIntervalSince1970
+                iCloudStatus = "iCloud backup is already up to date."
             } else {
-                // Never record a successful sync when nothing copied.
+                // Never record a successful sync when nothing was found.
                 iCloudStatus = "Nothing was backed up — no library, voice or settings files were found to copy."
             }
         case .failure(let error):
@@ -886,7 +942,7 @@ struct AboutView: View {
                     ForEach(TTSEngine.Expressiveness.allCases) { exp in
                         Button {
                             appState.engine.expressiveness = exp
-                            Self.clearVoicePreviewsCache()
+                            clearVoicePreviewsCache()
                         } label: {
                             if appState.engine.expressiveness == exp {
                                 Label(exp.title, systemImage: "checkmark")
@@ -1220,29 +1276,13 @@ struct AboutView: View {
                         .focused($dictFocus, equals: .spoken)
                         .accessibilityLabel("Sounds like")
                         .submitLabel(.done)
-                        .onSubmit {
-                            if !newWord.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !newSpoken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                appState.pronunciationStore.add(word: newWord, spoken: newSpoken)
-                                Self.clearVoicePreviewsCache()
-                                newWord = ""
-                                newSpoken = ""
-                                showAddPronunciation = false
-                                dictFocus = nil
-                            }
-                        }
+                        .onSubmit { addPronunciationVerified() }
                         .paperField()
                     PrimaryButton(
                         title: "Add pronunciation",
                         systemImage: "plus.circle.fill",
                         isEnabled: !newWord.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !newSpoken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    ) {
-                        appState.pronunciationStore.add(word: newWord, spoken: newSpoken)
-                        Self.clearVoicePreviewsCache()
-                        newWord = ""
-                        newSpoken = ""
-                        showAddPronunciation = false
-                        dictFocus = nil
-                    }
+                    ) { addPronunciationVerified() }
                 }
             } else {
                 Button("+ Add pronunciation") {
@@ -1380,6 +1420,30 @@ struct AboutView: View {
 
     // MARK: - Helpers
 
+    /// Returns true only if the stored entry matches intent; fields
+    /// are cleared by callers only then (store rolls back silently).
+    @discardableResult
+    private func addPronunciationVerified() -> Bool {
+        let word = newWord.trimmingCharacters(in: .whitespacesAndNewlines)
+        let spoken = newSpoken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !word.isEmpty, !spoken.isEmpty else { return false }
+        appState.pronunciationStore.add(word: word, spoken: spoken)
+        let stored = appState.pronunciationStore.entries.contains {
+            $0.word.localizedCaseInsensitiveCompare(word) == .orderedSame
+                && $0.spoken == spoken
+        }
+        if stored {
+            clearVoicePreviewsCache()
+            newWord = ""
+            newSpoken = ""
+            showAddPronunciation = false
+            dictFocus = nil
+        } else {
+            previewError = "Pronunciation could not be saved. Your entry is kept; try again."
+        }
+        return stored
+    }
+
     private func deletePronunciation(_ entry: PronunciationEntry) {
         if previewingID == entry.id {
             previewTask?.cancel()
@@ -1391,10 +1455,16 @@ struct AboutView: View {
             appState.player.stop(persistPosition: false)
         }
         appState.pronunciationStore.delete(entry)
-        Self.clearVoicePreviewsCache()
+        if appState.pronunciationStore.entries.contains(where: { $0.id == entry.id }) {
+            previewError = "Pronunciation could not be deleted. Try again."
+        } else {
+            clearVoicePreviewsCache()
+        }
     }
 
     private func preview(_ entry: PronunciationEntry) {
+        previewGeneration += 1
+        let generation = previewGeneration
         previewTask?.cancel()
         previewError = nil
         let targetID = entry.id
@@ -1402,14 +1472,16 @@ struct AboutView: View {
         previewingID = targetID
         previewTask = Task {
             defer {
-                if previewingID == targetID {
+                if generation == previewGeneration, previewingID == targetID {
                     previewingID = nil
                 }
             }
             do {
                 let data = try await appState.engine.synthesize(text: entry.word, voice: voice)
                 try Task.checkCancellation()
-                guard previewingID == targetID else { return }
+                guard generation == previewGeneration, previewingID == targetID,
+                      appState.pronunciationStore.entries.contains(where: { $0.id == targetID })
+                else { return }
                 let url = FileManager.default.temporaryDirectory
                     .appendingPathComponent("pron-preview-\(targetID.uuidString).wav")
                 try data.write(to: url, options: .atomic)
@@ -1422,7 +1494,7 @@ struct AboutView: View {
             } catch is CancellationError {
                 return
             } catch {
-                if previewingID == targetID {
+                if generation == previewGeneration, previewingID == targetID {
                     previewError = TTSEngine.friendlyMessage(for: error)
                 }
             }
@@ -1542,13 +1614,20 @@ struct AboutView: View {
         let cacheProtected = protectedNow.contains {
             $0 == cacheDir || $0.hasPrefix(cacheDir + "/") || cacheDir.hasPrefix($0 + "/")
         }
+        let previewCaches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("VoicePreviews", isDirectory: true)
+        let previewFiles = (try? FileManager.default.contentsOfDirectory(
+            at: previewCaches, includingPropertiesForKeys: nil)) ?? []
+        let deletablePreviews = previewFiles.filter {
+            !Self.isProtected($0, protectedPaths: protectedNow)
+        }
         await Task.detached(priority: .utility) {
             if !cacheProtected {
                 TTSEngine.clearSynthesisCache()
             }
-            let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            try? FileManager.default.removeItem(
-                at: caches.appendingPathComponent("VoicePreviews", isDirectory: true))
+            for file in deletablePreviews {
+                try? FileManager.default.removeItem(at: file)
+            }
             LiveReaderDiskStore().pruneAdHocCaches(
                 maxAgeDays: 0,
                 maxTotalBytes: 0,

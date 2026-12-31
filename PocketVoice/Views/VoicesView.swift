@@ -17,6 +17,7 @@ struct VoicesView: View {
     @State private var isPreviewingActive = false
     @State private var designedBusyIDs: Set<String> = []
     @State private var designedError: String?
+    @State private var voicesError: String?
     @State private var designedReferenceCache: [String: Data] = [:]
     @State private var designedAuditionTask: Task<Void, Never>?
     @State private var designedAuditionID: String?
@@ -107,16 +108,24 @@ struct VoicesView: View {
                 titleVisibility: .visible
             ) {
                 Button(deleteClipsTitle, role: .destructive) {
-                    if let voiceToDelete {
+                    // Voice first, verified: deleting clips first meant a
+                    // rolled-back voice delete still destroyed the clips.
+                    if let voiceToDelete, deleteVoice() {
                         let clipsToDelete = appState.libraryStore.clips.filter { $0.voiceID == voiceToDelete.id }
+                        var remaining = 0
                         for clip in clipsToDelete {
                             appState.deleteClip(clip)
+                            if appState.libraryStore.clips.contains(where: { $0.id == clip.id }) {
+                                remaining += 1
+                            }
+                        }
+                        if remaining > 0 {
+                            voicesError = "Voice deleted, but \(remaining) clip\(remaining == 1 ? "" : "s") could not be deleted and remain in your library."
                         }
                     }
-                    deleteVoice()
                 }
                 if deleteClipCount > 0 {
-                    Button("Delete voice only", role: .destructive) { deleteVoice() }
+                    Button("Delete voice only", role: .destructive) { _ = deleteVoice() }
                 }
                 Button("Cancel", role: .cancel) { voiceToDelete = nil }
             } message: {
@@ -457,6 +466,9 @@ struct VoicesView: View {
             Text("New narrators designed on-device from licensed preset seeds. Audition, then save — the saved voice reads like any clone.")
                 .font(.caption)
                 .foregroundStyle(Theme.textSecondary)
+            if let voicesError {
+                ErrorBanner(message: voicesError)
+            }
             if let designedError {
                 ErrorBanner(message: designedError)
             }
@@ -623,6 +635,14 @@ struct VoicesView: View {
                 voiceDataFilename: voiceDataFilename,
                 createdAt: Date(), designedRecipe: recipe)
             appState.voiceStore.add(voice)
+            guard appState.voiceStore.clonedVoices.contains(where: { $0.id == id }) else {
+                // Silent store rollback: do not select a missing voice
+                // or leave its files orphaned.
+                try? FileManager.default.removeItem(at: referenceDestination)
+                try? FileManager.default.removeItem(at: voiceDataDestination)
+                designedError = "\(recipe.name) could not be saved on this device. Try again."
+                return
+            }
             let versionedDest = TTSEngine.cachedVoiceDataURL(
                 for: id, language: appState.engine.language)
             if versionedDest.standardizedFileURL != voiceDataDestination.standardizedFileURL {
@@ -657,7 +677,9 @@ struct VoicesView: View {
             : "The reference recording, cloned voice data and \(deleteClipCount) saved \(deleteClipCount == 1 ? "clip" : "clips") will be removed from this phone."
     }
 
-    private func deleteVoice() {
+    @discardableResult
+    private func deleteVoice() -> Bool {
+        var deleted = false
         if let voiceToDelete {
             // Picker/active-strip keys are suffixed with language,
             // expressiveness and tuning — stop by voice prefix, and a
@@ -676,11 +698,19 @@ struct VoicesView: View {
                     try? FileManager.default.removeItem(at: file)
                 }
             }
-            if appState.isSelected(voiceToDelete) { appState.select(PresetVoices.defaultVoice) }
-            appState.handleDeletedClonedVoice(voiceToDelete.id)
             appState.voiceStore.delete(voiceToDelete)
+            deleted = !appState.voiceStore.clonedVoices.contains(where: { $0.id == voiceToDelete.id })
+            if deleted {
+                // Only now reset selection / cancel queue work: a
+                // rolled-back delete must leave the voice fully usable.
+                if appState.isSelected(voiceToDelete) { appState.select(PresetVoices.defaultVoice) }
+                appState.handleDeletedClonedVoice(voiceToDelete.id)
+            } else {
+                voicesError = "\"\(voiceToDelete.name)\" could not be deleted. It is still available; try again."
+            }
         }
         voiceToDelete = nil
+        return deleted
     }
 }
 
@@ -705,6 +735,7 @@ private struct VoiceStudioSheet: View {
     @State private var showReplaceSample = false
     @State private var initialTuning = VoiceStudioTuning()
     @State private var previewTask: Task<Void, Never>?
+    @State private var previewGeneration = 0
     @State private var rateBeforePreview: Float?
 
     private var selectedStyle: Binding<TTSEngine.Expressiveness> {
@@ -712,12 +743,29 @@ private struct VoiceStudioSheet: View {
             get: { TTSEngine.Expressiveness(rawValue: tuning.stylePresetRaw) ?? .natural },
             set: { newValue in
                 tuning.stylePresetRaw = newValue.rawValue
-                appState.voiceStore.setTuning(tuning, for: voice)
-                if appState.isSelected(voice) {
+                if commitTuningVerified(), appState.isSelected(voice) {
                     appState.engine.expressiveness = newValue
                 }
             }
         )
+    }
+
+    /// setTuning rolls back silently on save failure; local state and
+    /// engine/player side-effects must follow stored state, not intent.
+    @discardableResult
+    private func commitTuningVerified() -> Bool {
+        appState.voiceStore.setTuning(tuning, for: voice)
+        let stored = appState.voiceStore.tuning(for: voice)
+        // Store sanitises pronunciations, so compare audible fields and
+        // adopt the stored (sanitised) tuning as local truth.
+        let ok = stored.pace == tuning.pace
+            && stored.stylePresetRaw == tuning.stylePresetRaw
+            && stored.pronunciations == PronunciationStore.sanitized(tuning.pronunciations)
+        tuning = stored
+        if !ok {
+            errorMessage = "Voice settings could not be saved. Try again."
+        }
+        return ok
     }
 
     var body: some View {
@@ -843,8 +891,7 @@ private struct VoiceStudioSheet: View {
                 if tuning != initialTuning {
                     Button("Revert changes") {
                         tuning = initialTuning
-                        appState.voiceStore.setTuning(tuning, for: voice)
-                        if appState.isSelected(voice) {
+                        if commitTuningVerified(), appState.isSelected(voice) {
                             appState.engine.expressiveness =
                                 TTSEngine.Expressiveness(rawValue: tuning.stylePresetRaw) ?? .natural
                             appState.player.playbackRate = tuning.pace
@@ -878,8 +925,7 @@ private struct VoiceStudioSheet: View {
                         get: { Double(tuning.pace) },
                         set: { newVal in
                             tuning.pace = Float(newVal)
-                            appState.voiceStore.setTuning(tuning, for: voice)
-                            if appState.isSelected(voice) {
+                            if commitTuningVerified(), appState.isSelected(voice) {
                                 appState.player.playbackRate = tuning.pace
                             }
                         }
@@ -1014,7 +1060,7 @@ private struct VoiceStudioSheet: View {
                             Spacer()
                             Button(role: .destructive) {
                                 tuning.pronunciations.removeAll { $0.id == entry.id }
-                                appState.voiceStore.setTuning(tuning, for: voice)
+                                commitTuningVerified()
                             } label: {
                                 Image(systemName: "trash")
                                     .font(.caption)
@@ -1040,9 +1086,16 @@ private struct VoiceStudioSheet: View {
                     guard !w.isEmpty, !s.isEmpty else { return }
                     tuning.pronunciations.removeAll { $0.word.localizedCaseInsensitiveCompare(w) == .orderedSame }
                     tuning.pronunciations.append(PronunciationEntry(word: w, spoken: s))
-                    appState.voiceStore.setTuning(tuning, for: voice)
-                    newWord = ""
-                    newSpoken = ""
+                    if commitTuningVerified(),
+                       tuning.pronunciations.contains(where: {
+                           $0.word.localizedCaseInsensitiveCompare(w) == .orderedSame
+                               && $0.spoken == s
+                       }) {
+                        newWord = ""
+                        newSpoken = ""
+                    } else {
+                        errorMessage = "Pronunciation could not be saved. Your entry is kept above; try again."
+                    }
                 }
                 .font(.caption.weight(.bold))
                 .foregroundStyle(Theme.backgroundColor)
@@ -1057,12 +1110,19 @@ private struct VoiceStudioSheet: View {
         let trimmed = nameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard voice.isCloned, !trimmed.isEmpty, trimmed != voice.name else { return }
         appState.voiceStore.rename(voice, to: trimmed)
-        if notifyParent, let updated = appState.voiceStore.clonedVoices.first(where: { $0.id == voice.id }) {
+        guard let updated = appState.voiceStore.clonedVoices.first(where: { $0.id == voice.id }),
+              updated.name == trimmed else {
+            errorMessage = "Voice name could not be saved. Try again."
+            nameDraft = voice.name
+            return
+        }
+        if notifyParent {
             onVoiceUpdated(updated)
         }
     }
 
     private func stopStudioPreview() {
+        previewGeneration += 1
         previewTask?.cancel()
         previewTask = nil
         isPreviewingA = false
@@ -1082,8 +1142,14 @@ private struct VoiceStudioSheet: View {
             sampleText.trimmingCharacters(in: .whitespacesAndNewlines).prefix(240))
         guard !textToSpeak.isEmpty else { return }
         errorMessage = nil
+        previewGeneration += 1
+        let generation = previewGeneration
         if isA { isPreviewingA = true } else { isPreviewingB = true }
-        defer { if isA { isPreviewingA = false } else { isPreviewingB = false } }
+        defer {
+            if generation == previewGeneration {
+                if isA { isPreviewingA = false } else { isPreviewingB = false }
+            }
+        }
 
         let targetTuning = appState.voiceStore.tuning(for: target)
         let styleOverride = TTSEngine.Expressiveness(rawValue: targetTuning.stylePresetRaw)
@@ -1095,8 +1161,12 @@ private struct VoiceStudioSheet: View {
                 expressivenessOverride: styleOverride
             )
             try Task.checkCancellation()
+            guard generation == previewGeneration,
+                  !target.isCloned
+                    || appState.voiceStore.clonedVoices.contains(where: { $0.id == target.id })
+            else { return }
             let url = FileManager.default.temporaryDirectory
-                .appendingPathComponent("studio-preview-\(isA ? "a" : "b")-\(target.id.uuidString).wav")
+                .appendingPathComponent("studio-preview-\(isA ? "a" : "b")-\(target.id.uuidString)-\(UUID().uuidString).wav")
             appState.engine.registerActiveTempURL(url)
             try wav.write(to: url, options: .atomic)
             if rateBeforePreview == nil {
@@ -1112,7 +1182,9 @@ private struct VoiceStudioSheet: View {
         } catch is CancellationError {
             return
         } catch {
-            errorMessage = "Preview failed: \(TTSEngine.friendlyMessage(for: error))"
+            if generation == previewGeneration {
+                errorMessage = "Preview failed: \(TTSEngine.friendlyMessage(for: error))"
+            }
         }
     }
 }

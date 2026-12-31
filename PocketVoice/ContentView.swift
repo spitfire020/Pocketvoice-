@@ -6,6 +6,19 @@ import UserNotifications
 /// above a floating mini-player + tab bar; iPad gets a split view.
 /// The live reader is presented from here (hoisted in AppState) so
 /// minimising it keeps playback alive in the mini-player.
+/// Daily-goal bounds: stored value can be stale/corrupt (older build,
+/// restored defaults), so every read clamps to the stepper's range.
+enum DailyGoalLogic {
+    static func clamped(_ minutes: Int) -> Int { min(120, max(5, minutes)) }
+    static func stepped(_ minutes: Int, by delta: Int) -> Int {
+        clamped(clamped(minutes) + delta)
+    }
+    static func fraction(todayMinutes: Double, goalMinutes: Int) -> Double {
+        guard todayMinutes.isFinite, todayMinutes > 0 else { return 0 }
+        return min(1, todayMinutes / Double(clamped(goalMinutes)))
+    }
+}
+
 struct ContentView: View {
     @Environment(AppState.self) private var appState
     @AppStorage("hasSeenOnboarding") private var hasSeenOnboarding = false
@@ -45,17 +58,20 @@ struct ContentView: View {
             // links) set `presentSettings`; convert that request into a
             // tab selection so there is never a second live Settings
             // instance racing the tab over iCloud/cache/preview state.
-            .onChange(of: appState.presentSettings) { _, requested in
-                guard requested else { return }
-                appState.presentSettings = false
-                visitedTabs.insert(.about)
-                appState.selectedTab = .about
+            .onChange(of: appState.presentSettings) { _, _ in
+                consumePresentSettingsIfNeeded()
+            }
+            .onChange(of: hasSeenOnboarding) { _, seen in
+                if seen { consumePresentSettingsIfNeeded() }
             }
             // One cover only: two fullScreenCover modifiers on the same
             // view conflict in SwiftUI presentation. Onboarding and the
             // reader are mutually exclusive, so they share one cover.
             .fullScreenCover(isPresented: coverPresentationBinding) { coverContent }
             .task {
+                // A settings request set before this view appeared
+                // never fires onChange; consume it here too.
+                consumePresentSettingsIfNeeded()
                 if appState.pendingLibraryFilter != nil {
                     visitedTabs.insert(.library)
                 }
@@ -80,6 +96,15 @@ struct ContentView: View {
     // type-checks as its own expression instead of one long modifier
     // chain (the inline `Binding(get:set:)` closures plus cover content
     // in a single chain are a classic type-checker timeout / exit 65).
+
+    private func consumePresentSettingsIfNeeded() {
+        // Defer while onboarding covers the shell: switching tabs
+        // behind the cover would hijack the post-onboarding route.
+        guard appState.presentSettings, hasSeenOnboarding else { return }
+        appState.presentSettings = false
+        visitedTabs.insert(.about)
+        appState.selectedTab = .about
+    }
 
     private var coverPresentationBinding: Binding<Bool> {
         Binding(
@@ -731,8 +756,7 @@ struct HomeView: View {
     }
 
     private var goalFraction: Double {
-        guard dailyGoalMinutes > 0 else { return 0 }
-        return min(1, todayMinutes / Double(dailyGoalMinutes))
+        DailyGoalLogic.fraction(todayMinutes: todayMinutes, goalMinutes: dailyGoalMinutes)
     }
 
     private var showActiveModelStatus: Bool {
@@ -1248,8 +1272,12 @@ struct HomeView: View {
             }
             ForEach(Array(displayedReader.enumerated()), id: \.element.id) { idx, clip in
                 Button {
+                    // Resolve fresh: a clip deleted since render must
+                    // not be opened, and its queue entry is pruned.
                     appState.readerQueue.removeAll { $0 == clip.id }
-                    appState.openLibraryClip(clip)
+                    if let fresh = appState.libraryStore.clip(withID: clip.id) {
+                        appState.openLibraryClip(fresh)
+                    }
                 } label: {
                     HStack(spacing: 12) {
                         Text(String(format: "%02d", idx + 1))
@@ -1536,8 +1564,7 @@ struct StatsView: View {
         appState.listeningMinutes(onDayKey: AppState.dayKey())
     }
     private var goalFraction: Double {
-        guard dailyGoalMinutes > 0 else { return 0 }
-        return min(1, todayMinutes / Double(dailyGoalMinutes))
+        DailyGoalLogic.fraction(todayMinutes: todayMinutes, goalMinutes: dailyGoalMinutes)
     }
 
     var body: some View {
@@ -1740,7 +1767,7 @@ struct StatsView: View {
                 Spacer(minLength: 4)
                 HStack(spacing: 8) {
                     Button {
-                        dailyGoalMinutes = max(5, dailyGoalMinutes - 5)
+                        dailyGoalMinutes = DailyGoalLogic.stepped(dailyGoalMinutes, by: -5)
                     } label: {
                         Image(systemName: "minus")
                             .font(.caption.weight(.bold))
@@ -1752,13 +1779,13 @@ struct StatsView: View {
                     .disabled(dailyGoalMinutes <= 5)
                     .accessibilityLabel("Decrease daily goal by 5 minutes")
 
-                    Text("\(dailyGoalMinutes)m")
+                    Text("\(DailyGoalLogic.clamped(dailyGoalMinutes))m")
                         .font(.caption.weight(.bold).monospacedDigit())
                         .foregroundStyle(Theme.textPrimary)
                         .frame(minWidth: 34)
 
                     Button {
-                        dailyGoalMinutes = min(120, dailyGoalMinutes + 5)
+                        dailyGoalMinutes = DailyGoalLogic.stepped(dailyGoalMinutes, by: 5)
                     } label: {
                         Image(systemName: "plus")
                             .font(.caption.weight(.bold))
@@ -1837,6 +1864,7 @@ struct OnboardingView: View {
     @State private var downloadStartProgress: Double = 0
     @State private var sampleState: SampleState = .idle
     @State private var sampleTask: Task<Void, Never>?
+    @State private var sampleGeneration = 0
     @State private var showSampleDownloadConfirm = false
     @State private var notificationsAsked = false
     @State private var onboardingPreviewMessage: String?
@@ -2165,6 +2193,7 @@ struct OnboardingView: View {
     }
 
     private func stopOnboardingSample() {
+        sampleGeneration += 1
         sampleTask?.cancel()
         sampleTask = nil
         sampleState = .idle
@@ -2182,7 +2211,8 @@ struct OnboardingView: View {
             return
         }
         if let bundledURL = PresetVoices.bundledPreviewURL(for: voice) {
-            sampleTask?.cancel()
+            sampleGeneration += 1
+        sampleTask?.cancel()
             sampleTask = nil
             sampleState = .idle
             appState.player.play(
@@ -2203,17 +2233,21 @@ struct OnboardingView: View {
             return
         }
         onboardingPreviewMessage = nil
+        sampleGeneration += 1
         sampleTask?.cancel()
+        let generation = sampleGeneration
         sampleTask = Task { @MainActor in
-            defer { sampleTask = nil }
+            defer { if generation == sampleGeneration { sampleTask = nil } }
             do {
                 let data = try await appState.engine.synthesize(
                     text: "Hello. This is \(voice.name), reading with Pocket Reader.",
                     voice: voice
                 )
                 try Task.checkCancellation()
+                guard generation == sampleGeneration,
+                      appState.isSelected(voice) else { return }
                 let url = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("\(key).wav")
+                    .appendingPathComponent("\(key)-\(UUID().uuidString).wav")
                 try data.write(to: url, options: .atomic)
                 appState.player.play(url: url, key: key, title: "\(voice.name) preview", subtitle: voice.name)
             } catch is CancellationError {
@@ -2360,7 +2394,8 @@ struct OnboardingView: View {
         }
         if !appState.engine.isReady {
             if let bundledURL = PresetVoices.bundledPreviewURL(for: appState.selectedVoice) {
-                sampleTask?.cancel()
+                sampleGeneration += 1
+        sampleTask?.cancel()
                 sampleTask = nil
                 sampleState = .idle
                 appState.player.play(
@@ -2378,12 +2413,14 @@ struct OnboardingView: View {
     }
 
     private func startSampleSynthesis() {
+        sampleGeneration += 1
         sampleTask?.cancel()
+        let generation = sampleGeneration
         sampleState = .preparing
         let voice = appState.selectedVoice
         let key = onboardingSampleKey
         sampleTask = Task { @MainActor in
-            defer { sampleTask = nil }
+            defer { if generation == sampleGeneration { sampleTask = nil } }
             await appState.engine.prepare()
             guard !Task.isCancelled else {
                 sampleState = .idle
@@ -2394,11 +2431,15 @@ struct OnboardingView: View {
                     text: "The mind that comes to rest grows still, like a quiet shore.",
                     voice: voice)
                 try Task.checkCancellation()
+                guard generation == sampleGeneration, appState.isSelected(voice) else {
+                    if generation == sampleGeneration { sampleState = .idle }
+                    return
+                }
                 let url = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("\(key).wav")
+                    .appendingPathComponent("\(key)-\(UUID().uuidString).wav")
                 try data.write(to: url, options: .atomic)
-                guard !Task.isCancelled else {
-                    sampleState = .idle
+                guard !Task.isCancelled, generation == sampleGeneration else {
+                    if generation == sampleGeneration { sampleState = .idle }
                     return
                 }
                 sampleState = .idle

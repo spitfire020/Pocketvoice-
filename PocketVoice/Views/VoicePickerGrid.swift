@@ -42,6 +42,7 @@ struct VoicePickerGrid: View {
     @State private var compareA: VoiceProfile?
     @State private var compareB: VoiceProfile?
     @State private var previewTask: Task<Void, Never>?
+    @State private var previewGeneration = 0
     @State private var armedExpiryTask: Task<Void, Never>?
     /// The only player key this picker instance started; stopPreview
     /// must never stop another surface's preview by prefix.
@@ -157,6 +158,7 @@ struct VoicePickerGrid: View {
                     Spacer(minLength: 0)
                     if compareA != nil || compareB != nil {
                         Button("Clear compare") {
+                            stopPreview()
                             compareA = nil
                             compareB = nil
                             AccessibilityAnnouncer.announce("Compare cleared")
@@ -233,7 +235,10 @@ struct VoicePickerGrid: View {
             if !visible { searchText = "" }
         }
         .onChange(of: compareMode) { _, active in
-            if !active { compareA = nil; compareB = nil }
+            if !active {
+                stopPreview()
+                compareA = nil; compareB = nil
+            }
         }
         .onChange(of: appState.voiceStore.clonedVoices) { _, voices in
             let validIDs = Set(voices.map(\.id))
@@ -580,7 +585,7 @@ struct VoicePickerGrid: View {
             .accessibilityAction(named: "Use voice") { handleUseVoice(voice) }
             .accessibilityAction(named: "Preview") { handlePreview(voice) }
             .accessibilityAction(named: appState.voiceStore.isFavourite(voice) ? "Unfavourite" : "Favourite") {
-                appState.voiceStore.toggleFavourite(voice)
+                toggleFavouriteVerified(voice)
             }
 
             HStack(alignment: .center, spacing: 6) {
@@ -769,7 +774,7 @@ struct VoicePickerGrid: View {
             }
         }
         Button {
-            appState.voiceStore.toggleFavourite(voice)
+            toggleFavouriteVerified(voice)
         } label: {
             Label(
                 appState.voiceStore.isFavourite(voice) ? "Unfavourite" : "Favourite",
@@ -801,7 +806,7 @@ struct VoicePickerGrid: View {
     }
 
     static func isArmedFresh(armedAt: Date?, now: Date = Date()) -> Bool {
-        armedAt.map { now.timeIntervalSince($0) < 10 } ?? false
+        armedAt.map { let age = now.timeIntervalSince($0); return age >= 0 && age < 10 } ?? false
     }
 
     private var armedIsFresh: Bool {
@@ -920,6 +925,14 @@ struct VoicePickerGrid: View {
         AccessibilityAnnouncer.announce("\(voice.name) selected")
     }
 
+    private func toggleFavouriteVerified(_ voice: VoiceProfile) {
+        let wasFavourite = appState.voiceStore.isFavourite(voice)
+        appState.voiceStore.toggleFavourite(voice)
+        if appState.voiceStore.isFavourite(voice) == wasFavourite {
+            errorMessage = "Favourite could not be saved. Try again."
+        }
+    }
+
     /// Context-menu / compare "Use" selects directly, no preview gate.
     private func handleUseVoice(_ voice: VoiceProfile) {
         stopPreview()
@@ -1027,6 +1040,7 @@ struct VoicePickerGrid: View {
     }
 
     private func stopPreview() {
+        previewGeneration += 1
         previewTask?.cancel()
         previewTask = nil
         armedExpiryTask?.cancel()
@@ -1102,6 +1116,10 @@ struct VoicePickerGrid: View {
     }
 
     private func startPreview(_ voice: VoiceProfile, key: String) {
+        // Generation token: a same-voice restart reuses the same key, so
+        // key equality alone let a cancelled synthesis play/write late.
+        previewGeneration += 1
+        let generation = previewGeneration
         previewTask?.cancel()
         previewTask = nil
         synthesizingKey = nil
@@ -1133,20 +1151,22 @@ struct VoicePickerGrid: View {
         }
         synthesizingKey = key
         previewTask = Task {
-            await preview(voice, key: key, cacheURL: cachedURL)
+            await preview(voice, key: key, cacheURL: cachedURL, generation: generation)
         }
     }
 
-    private func preview(_ voice: VoiceProfile, key: String, cacheURL: URL) async {
+    private func preview(
+        _ voice: VoiceProfile, key: String, cacheURL: URL, generation: Int
+    ) async {
         defer {
-            if synthesizingKey == key {
+            if generation == previewGeneration, synthesizingKey == key {
                 synthesizingKey = nil
             }
         }
         do {
             let wavData = try await appState.engine.synthesize(text: previewSentence, voice: voice)
             try Task.checkCancellation()
-            guard synthesizingKey == key else { return }
+            guard generation == previewGeneration, synthesizingKey == key else { return }
             if voice.isCloned && !appState.voiceStore.clonedVoices.contains(where: { $0.id == voice.id }) {
                 return
             }
@@ -1155,7 +1175,7 @@ struct VoicePickerGrid: View {
         } catch is CancellationError {
             return
         } catch {
-            if synthesizingKey == key {
+            if generation == previewGeneration, synthesizingKey == key {
                 errorMessage = TTSEngine.friendlyMessage(for: error)
                 if armedKey == key { armedKey = nil }
             }

@@ -26,6 +26,27 @@ struct LibraryView: View {
         case longest = "Longest first"
     }
 
+    /// Store mutators roll back silently on persistence failure, so
+    /// callers verify stored state before claiming success (matrix
+    /// storage-integrity precedence). Pure checks, unit-tested.
+    static func renameVerified(clips: [LibraryClip], id: UUID, title: String) -> Bool {
+        clips.first(where: { $0.id == id })?.title == title
+    }
+    static func deletionVerified(clips: [LibraryClip], id: UUID) -> Bool {
+        !clips.contains(where: { $0.id == id })
+    }
+    static func collectionMoveVerified(
+        clips: [LibraryClip], id: UUID, collectionID: UUID?
+    ) -> Bool {
+        guard let clip = clips.first(where: { $0.id == id }) else { return false }
+        return clip.collectionID == collectionID
+    }
+    static func collectionDeletionVerified(
+        collections: [LibraryCollection], id: UUID
+    ) -> Bool {
+        !collections.contains(where: { $0.id == id })
+    }
+
     @State private var filter: Filter = .all
     @State private var sortOrder: SortOrder = .newest
     @State private var searchText = ""
@@ -262,6 +283,22 @@ struct LibraryView: View {
 
     private var undownloadedLibraryClips: [LibraryClip] {
         appState.libraryStore.clips.filter { missingChapterCount(for: $0) > 0 }
+    }
+
+    private func toggleFavouriteVerified(_ clip: LibraryClip) {
+        let wasFavourite = appState.libraryStore.clip(withID: clip.id)?.isFavourite ?? clip.isFavourite
+        appState.libraryStore.toggleFavourite(clip)
+        if appState.libraryStore.clip(withID: clip.id)?.isFavourite == wasFavourite {
+            errorMessage = "Favourite could not be saved. Try again."
+        }
+    }
+
+    private func moveClip(_ clip: LibraryClip, to collectionID: UUID?) {
+        appState.libraryStore.setCollection(collectionID, for: clip)
+        if !Self.collectionMoveVerified(
+            clips: appState.libraryStore.clips, id: clip.id, collectionID: collectionID) {
+            errorMessage = "\"\(clip.displayTitle)\" could not be moved. Try again."
+        }
     }
 
     private func enqueueOffline(_ clip: LibraryClip) {
@@ -666,6 +703,11 @@ struct LibraryView: View {
                     let trimmed = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
                     if let clipToRename, !trimmed.isEmpty {
                         appState.libraryStore.rename(clipToRename, to: trimmed)
+                        if !Self.renameVerified(
+                            clips: appState.libraryStore.clips,
+                            id: clipToRename.id, title: trimmed) {
+                            errorMessage = "Rename could not be saved. Try again."
+                        }
                     }
                     clipToRename = nil
                 }
@@ -685,6 +727,10 @@ struct LibraryView: View {
                        role: .destructive) {
                     if let clipToDelete {
                         appState.deleteClip(clipToDelete)
+                        if !Self.deletionVerified(
+                            clips: appState.libraryStore.clips, id: clipToDelete.id) {
+                            errorMessage = "\"\(clipToDelete.displayTitle)\" could not be deleted. It is still in your library; try again."
+                        }
                     }
                     clipToDelete = nil
                 }
@@ -703,10 +749,16 @@ struct LibraryView: View {
             ) {
                 Button("Delete collection", role: .destructive) {
                     if let collectionToDelete {
-                        if selectedCollectionID == collectionToDelete.id {
-                            selectedCollectionID = nil
-                        }
                         appState.libraryStore.deleteCollection(collectionToDelete)
+                        if Self.collectionDeletionVerified(
+                            collections: appState.libraryStore.collections,
+                            id: collectionToDelete.id) {
+                            if selectedCollectionID == collectionToDelete.id {
+                                selectedCollectionID = nil
+                            }
+                        } else {
+                            errorMessage = "Collection \"\(collectionToDelete.name)\" could not be deleted. Try again."
+                        }
                     }
                     collectionToDelete = nil
                 }
@@ -726,6 +778,10 @@ struct LibraryView: View {
                 Button("Delete downloaded copy", role: .destructive) {
                     if let clipDownloadToDelete {
                         appState.deleteClipDownload(clipDownloadToDelete)
+                        if !clipDownloadToDelete.isBook,
+                           appState.libraryStore.clip(withID: clipDownloadToDelete.id)?.isDownloaded == true {
+                            errorMessage = "Downloaded copy of \"\(clipDownloadToDelete.displayTitle)\" could not be deleted. Try again."
+                        }
                     }
                     clipDownloadToDelete = nil
                 }
@@ -1038,6 +1094,9 @@ struct LibraryView: View {
                 AppBackground()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
+                        if let errorMessage {
+                            ErrorBanner(message: errorMessage)
+                        }
                         VStack(alignment: .leading, spacing: 8) {
                             Text("COLLECTION NAME")
                                 .font(.caption2.weight(.bold)).tracking(1.1)
@@ -1205,7 +1264,7 @@ struct LibraryView: View {
                             }
                             return nil
                         }()
-                        appState.libraryStore.saveCollection(
+                        let saved = appState.libraryStore.saveCollection(
                             id: editingCollection?.id,
                             name: collectionNameDraft.trimmingCharacters(in: .whitespacesAndNewlines),
                             icon: collectionIconDraft,
@@ -1215,7 +1274,13 @@ struct LibraryView: View {
                             preferredVoiceName: chosenVoice?.name,
                             preferredRate: collectionRateDraft
                         )
-                        activeLibrarySheet = nil
+                        if saved == nil {
+                            // Keep the editor (and the user's draft) open
+                            // instead of dismissing as if it saved.
+                            errorMessage = "Collection could not be saved. Try again."
+                        } else {
+                            activeLibrarySheet = nil
+                        }
                     }
                     .fontWeight(.semibold)
                     .foregroundStyle(Theme.accentText)
@@ -1600,7 +1665,15 @@ struct LibraryView: View {
                                             Spacer(minLength: 4)
                                             if job.status != .running {
                                                 Button {
-                                                    queue.removeJob(id: job.id)
+                                                    // Re-check at tap time: the
+                                                    // job may have started since
+                                                    // render; running jobs are
+                                                    // cancelled via delete/pause,
+                                                    // never silently removed.
+                                                    if let current = queue.jobs.first(where: { $0.id == job.id }),
+                                                       current.status != .running {
+                                                        queue.removeJob(id: job.id)
+                                                    }
                                                 } label: {
                                                     Image(systemName: "xmark.circle.fill")
                                                         .font(.body)
@@ -2202,7 +2275,7 @@ struct LibraryView: View {
                             queueClipNext(clip)
                         },
                         onToggleFavourite: {
-                            appState.libraryStore.toggleFavourite(clip)
+                            toggleFavouriteVerified(clip)
                         },
                         onDelete: {
                             clipToDelete = clip
@@ -2547,7 +2620,7 @@ struct LibraryView: View {
     @ViewBuilder
     private func clipMenuContent(clip: LibraryClip, url: URL, isBusy: Bool, isConverting: Bool) -> some View {
         Button {
-            appState.libraryStore.toggleFavourite(clip)
+            toggleFavouriteVerified(clip)
         } label: {
             Label(clip.isFavourite ? "Unfavourite" : "Favourite", systemImage: clip.isFavourite ? "heart.slash" : "heart")
         }
@@ -2770,7 +2843,7 @@ struct LibraryView: View {
         if !appState.libraryStore.collections.isEmpty {
             Menu {
                 Button {
-                    appState.libraryStore.setCollection(nil, for: clip)
+                    moveClip(clip, to: nil)
                 } label: {
                     if clip.collectionID == nil {
                         Label("None", systemImage: "checkmark")
@@ -2780,7 +2853,7 @@ struct LibraryView: View {
                 }
                 ForEach(appState.libraryStore.collections) { col in
                     Button {
-                        appState.libraryStore.setCollection(col.id, for: clip)
+                        moveClip(clip, to: col.id)
                     } label: {
                         if clip.collectionID == col.id {
                             Label(col.name, systemImage: "checkmark")

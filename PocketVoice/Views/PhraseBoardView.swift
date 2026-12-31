@@ -128,6 +128,7 @@ struct PhraseBoardView: View {
     @State private var newCategory = "Everyday"
     @State private var speakingID: UUID?
     @State private var speakTask: Task<Void, Never>?
+    @State private var speakGeneration = 0
     @State private var errorMessage: String?
     @State private var phraseToDelete: SavedPhrase?
 
@@ -288,6 +289,7 @@ struct PhraseBoardView: View {
             Text(phraseToDelete?.text ?? "")
         }
         .onDisappear {
+            speakGeneration += 1
             speakTask?.cancel()
             speakTask = nil
             // Stop phrase audio this board started; cancelling the
@@ -300,7 +302,8 @@ struct PhraseBoardView: View {
         }
         .onChange(of: appState.selectedTab) { _, tab in
             if tab != .voices {
-                speakTask?.cancel()
+                speakGeneration += 1
+            speakTask?.cancel()
                 speakTask = nil
                 if let speakingID,
                    appState.player.playingKey == "phrase-\(speakingID.uuidString)" {
@@ -417,6 +420,7 @@ struct PhraseBoardView: View {
     private func deletePhrase(_ phrase: SavedPhrase) {
         let key = "phrase-\(phrase.id.uuidString)"
         if speakingID == phrase.id {
+            speakGeneration += 1
             speakTask?.cancel()
             speakTask = nil
             speakingID = nil
@@ -428,6 +432,9 @@ struct PhraseBoardView: View {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("phrase-\(phrase.id.uuidString).wav")
         try? FileManager.default.removeItem(at: url)
         store.delete(phrase)
+        if store.phrases.contains(where: { $0.id == phrase.id }) {
+            errorMessage = "That phrase could not be deleted. Try again."
+        }
         if let selectedCategory, !store.categories.contains(selectedCategory) {
             self.selectedCategory = nil
         }
@@ -436,6 +443,7 @@ struct PhraseBoardView: View {
     private func speak(_ phrase: SavedPhrase) {
         let key = "phrase-\(phrase.id.uuidString)"
         if speakingID == phrase.id {
+            speakGeneration += 1
             speakTask?.cancel()
             speakTask = nil
             speakingID = nil
@@ -449,28 +457,32 @@ struct PhraseBoardView: View {
             }
             return
         }
-        speakTask?.cancel()
+        speakGeneration += 1
+            speakTask?.cancel()
         speakingID = phrase.id
         errorMessage = nil
         let targetID = phrase.id
         let voice = appState.selectedVoice
+        let generation = speakGeneration
         speakTask = Task {
             defer {
-                if speakingID == targetID {
+                if generation == speakGeneration, speakingID == targetID {
                     speakingID = nil
                 }
             }
             do {
                 let wav = try await appState.engine.synthesize(text: phrase.text, voice: voice)
                 try Task.checkCancellation()
-                guard speakingID == targetID else { return }
+                // Same-phrase restart reuses the ID; generation decides.
+                guard generation == speakGeneration, speakingID == targetID,
+                      store.phrases.contains(where: { $0.id == targetID }) else { return }
                 let url = FileManager.default.temporaryDirectory.appendingPathComponent("phrase-\(targetID.uuidString).wav")
                 try wav.write(to: url, options: .atomic)
                 appState.player.play(url: url, key: key, title: phrase.text, text: phrase.text)
             } catch is CancellationError {
                 return
             } catch {
-                if speakingID == targetID {
+                if generation == speakGeneration, speakingID == targetID {
                     errorMessage = error.localizedDescription
                 }
             }
