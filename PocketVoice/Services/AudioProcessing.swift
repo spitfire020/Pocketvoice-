@@ -1,7 +1,6 @@
 import AVFoundation
 import CoreMedia
 import Foundation
-import os
 
 /// Optional mastering preset applied when saving/polishing generated speech.
 enum VoicePolishPreset: String, CaseIterable, Identifiable {
@@ -309,9 +308,15 @@ enum AudioProcessing {
 
         // Common container metadata (title, author, encoding tool, optional cover).
         var containerMeta: [AVMetadataItem] = []
-        // Chapter/container locale: without an explicit language the
-        // QuickTime chapter track reports no availableChapterLocales,
-        // so chapter groups are undiscoverable (CI testExportM4B...).
+        // Chapter/container language, in the three forms AVFoundation
+        // uses in three different places — do not conflate them:
+        //  * metadata items: Locale + BCP 47 extendedLanguageTag ("en")
+        //  * the chapter *track* (AVAssetWriterInput.languageCode):
+        //    ISO 639-2/T ("eng"). Setting "en" there throws an
+        //    NSException (invalid language code) and kills the export;
+        //    setting nothing leaves the track language undetermined,
+        //    so availableChapterLocales is empty and the chapters are
+        //    undiscoverable (CI testExportM4B...).
         let metadataLocale = Locale(identifier: "en")
         let titleItem = AVMutableMetadataItem()
         titleItem.locale = metadataLocale
@@ -357,24 +362,52 @@ enum AudioProcessing {
             item.dataType = kCMMetadataBaseDataType_UTF8 as String
             return AVTimedMetadataGroup(items: [item], timeRange: CMTimeRange(start: entry.start, duration: entry.duration))
         }
-        var metadataInput: AVAssetWriterInput?
-        var metadataAdaptor: AVAssetWriterInputMetadataAdaptor?
-        if let firstGroup = chapterGroups.first,
-           let formatDesc = firstGroup.copyFormatDescription() {
-            let metaIn = AVAssetWriterInput(mediaType: .metadata, outputSettings: nil, sourceFormatHint: formatDesc)
-            metaIn.languageCode = "en"
-            metaIn.expectsMediaDataInRealTime = false
-            if writer.canAdd(metaIn) {
-                let adaptor = AVAssetWriterInputMetadataAdaptor(assetWriterInput: metaIn)
-                writer.add(metaIn)
-                let assocType = AVAssetTrack.AssociationType.chapterList.rawValue
-                if audioInput.canAddTrackAssociation(withTrackOf: metaIn, type: assocType) {
-                    audioInput.addTrackAssociation(withTrackOf: metaIn, type: assocType)
-                }
-                metadataInput = metaIn
-                metadataAdaptor = adaptor
-            }
+        // Chapters are part of the export contract: every step below
+        // fails loudly instead of silently producing a chapterless
+        // .m4b. chapterRanges is non-empty here, so chapterGroups is too.
+        guard let firstGroup = chapterGroups.first,
+              let formatDesc = firstGroup.copyFormatDescription() else {
+            throw NSError(
+                domain: "PocketVoice",
+                code: 20,
+                userInfo: [NSLocalizedDescriptionKey: "Could not describe chapter metadata for audiobook export."]
+            )
         }
+        // The format hint is derived from the first group, so it covers
+        // every group: all share identifier/dataType/language, only the
+        // title value and time range differ.
+        let metadataInput = AVAssetWriterInput(mediaType: .metadata, outputSettings: nil, sourceFormatHint: formatDesc)
+        metadataInput.languageCode = "eng" // ISO 639-2/T; "en" throws
+        metadataInput.extendedLanguageTag = "en" // BCP 47
+        metadataInput.expectsMediaDataInRealTime = false
+        // Chapter tracks are not rendered directly; players surface
+        // them through the chapter list, so the track stays disabled.
+        metadataInput.marksOutputTrackAsEnabled = false
+        // All chapter groups are appended up front, before any audio;
+        // this is the layout Apple recommends for chapter name tracks.
+        metadataInput.mediaDataLocation = .beforeMainMediaDataNotInterleaved
+        guard writer.canAdd(metadataInput) else {
+            throw NSError(
+                domain: "PocketVoice",
+                code: 21,
+                userInfo: [NSLocalizedDescriptionKey: "Could not add chapter track to audiobook export."]
+            )
+        }
+        writer.add(metadataInput)
+        // Association is not symmetric: the receiver is the renderable
+        // (audio) track, the parameter holds the chapter metadata.
+        // Without it the chapter track is undiscoverable, so a refusal
+        // here is an export failure, not a warning.
+        let assocType = AVAssetTrack.AssociationType.chapterList.rawValue
+        guard audioInput.canAddTrackAssociation(withTrackOf: metadataInput, type: assocType) else {
+            throw NSError(
+                domain: "PocketVoice",
+                code: 22,
+                userInfo: [NSLocalizedDescriptionKey: "Could not link chapter track to audiobook audio."]
+            )
+        }
+        audioInput.addTrackAssociation(withTrackOf: metadataInput, type: assocType)
+        let metadataAdaptor = AVAssetWriterInputMetadataAdaptor(assetWriterInput: metadataInput)
 
         guard writer.startWriting() else {
             try? FileManager.default.removeItem(at: staging)
@@ -404,30 +437,33 @@ enum AudioProcessing {
             }
         }
 
-        if let metadataInput, let metadataAdaptor {
-            let logger = Logger(subsystem: "com.vignesh.pocketvoice", category: "AudioProcessing")
-            var droppedMarkers = 0
-            for group in chapterGroups {
+        // Append every chapter group before the audio (matching
+        // .beforeMainMediaDataNotInterleaved above). A dropped marker
+        // is an export failure: never log-and-continue into a
+        // chapterless file.
+        for group in chapterGroups {
+            try Task.checkCancellation()
+            let deadline = Date().addingTimeInterval(10)
+            while !metadataInput.isReadyForMoreMediaData {
+                guard writer.status != .failed, Date() < deadline else {
+                    throw writer.error ?? NSError(
+                        domain: "PocketVoice",
+                        code: 23,
+                        userInfo: [NSLocalizedDescriptionKey: "Chapter track was not ready during audiobook export."]
+                    )
+                }
+                try await Task.sleep(nanoseconds: 5_000_000)
                 try Task.checkCancellation()
-                var spin = 0
-                while !metadataInput.isReadyForMoreMediaData && spin < 200 {
-                    try? await Task.sleep(nanoseconds: 5_000_000)
-                    try Task.checkCancellation()
-                    spin += 1
-                }
-                if !metadataAdaptor.append(group) {
-                    droppedMarkers += 1
-                    if writer.status == .failed {
-                        logger.error("M4B chapter metadata append failed because writer failed: \(writer.error?.localizedDescription ?? "unknown", privacy: .private)")
-                        break
-                    }
-                }
             }
-            if droppedMarkers > 0 {
-                logger.error("M4B export skipped \(droppedMarkers, privacy: .public) chapter marker(s)")
+            guard metadataAdaptor.append(group) else {
+                throw writer.error ?? NSError(
+                    domain: "PocketVoice",
+                    code: 24,
+                    userInfo: [NSLocalizedDescriptionKey: "Could not write chapter markers during audiobook export."]
+                )
             }
-            metadataInput.markAsFinished()
         }
+        metadataInput.markAsFinished()
 
         final class TransferState: @unchecked Sendable {
             private let lock = NSLock()

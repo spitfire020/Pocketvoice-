@@ -390,8 +390,19 @@ final class AudioProcessingTests: XCTestCase {
         // zero chapters when no locale was reported.
         let locales = try await asset.load(.availableChapterLocales)
         let locale = try XCTUnwrap(locales.first, "M4B must report a chapter locale")
+        XCTAssertTrue(locale.identifier.hasPrefix("en"),
+                      "Chapter locale should be English, got \(locale.identifier)")
         let groups = try await asset.loadChapterMetadataGroups(bestMatchingPreferredLanguages: [locale.identifier])
         XCTAssertEqual(groups.count, 2)
+        var chapterTitles: [String] = []
+        for group in groups {
+            for item in group.items where item.identifier == .commonIdentifierTitle {
+                if let title = try? await item.load(.stringValue) {
+                    chapterTitles.append(title)
+                }
+            }
+        }
+        XCTAssertEqual(chapterTitles, ["Chapter One", "Chapter Two"])
     }
 
     // MARK: - Clone capture / conditioning regressions (garbled raw preview, 2026-12-30)
