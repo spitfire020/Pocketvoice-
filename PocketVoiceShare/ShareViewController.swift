@@ -390,9 +390,10 @@ final class ShareViewController: UIViewController {
                     // Parse off the main actor: regex passes over a
                     // hostile page must not hang/jetsam the extension UI.
                     let capped = String(html.prefix(Self.maxAttachmentBytes))
-                    if let text = await Task.detached(priority: .userInitiated) {
+                    let parseTask = Task.detached(priority: .userInitiated) {
                         Self.text(fromHTML: capped)
-                    }.value {
+                    }
+                    if let text = await parseTask.value {
                         return text
                     }
                 }
@@ -400,9 +401,10 @@ final class ShareViewController: UIViewController {
                    data.count <= Self.maxAttachmentBytes,
                    let html = Self.htmlString(fromData: data) {
                     let capped = String(html.prefix(Self.maxAttachmentBytes))
-                    if let text = await Task.detached(priority: .userInitiated) {
+                    let parseTask = Task.detached(priority: .userInitiated) {
                         Self.text(fromHTML: capped)
-                    }.value {
+                    }
+                    if let text = await parseTask.value {
                         return text
                     }
                 }
