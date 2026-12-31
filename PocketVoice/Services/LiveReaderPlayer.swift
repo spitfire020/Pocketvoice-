@@ -183,6 +183,33 @@ final class LiveReaderPlayer {
     /// True when the transport should offer Pause (playing or
     /// buffering toward playing), false only for a real pause.
     var showsPauseAffordance: Bool { wantsPlayback && !isFinished }
+    /// Generation intent is separate from play intent: pausing
+    /// playback never pauses generation. Only stop/cancelGeneration
+    /// (or finishing) clears this.
+    private(set) var isGenerationRequested = false
+
+    /// Paused prebuffer policy: while playback is paused, generation
+    /// keeps banking saved audio ahead, bounded by thermal state,
+    /// Low Power Mode and free storage. Returns target seconds of
+    /// consecutive saved audio from the playhead, nil = do not
+    /// generate ahead while paused (current sentence still allowed).
+    nonisolated static func pausedGenerationTargetSeconds(
+        thermalState: ProcessInfo.ThermalState,
+        lowPowerMode: Bool,
+        freeBytes: Int64?
+    ) -> Double? {
+        if let freeBytes, freeBytes < 500_000_000 { return nil }
+        let base: Double
+        switch thermalState {
+        case .nominal: base = lowPowerMode ? 45 : 180
+        case .fair: base = lowPowerMode ? 30 : 90
+        case .serious, .critical: return nil
+        @unknown default: base = 60
+        }
+        if let freeBytes, freeBytes < 2_000_000_000 { return min(base, 60) }
+        return base
+    }
+    static let pausedPrebufferMaxSentences = 32
 
     /// Sentences generated ahead of (and including) the playhead.
     static let maxLookaheadSentences = 8
@@ -356,6 +383,7 @@ final class LiveReaderPlayer {
     @ObservationIgnored private var sleepTimer: Timer?
     @ObservationIgnored private var gapTask: Task<Void, Never>?
     @ObservationIgnored private var wantsPlayback = false
+    @ObservationIgnored private var wantsGeneration = false
     /// Per-sentence generation token, bumped by selective invalidation
     /// (pronunciation edits) so stale in-flight audio is discarded only
     /// for the sentences that actually contain the changed word.
@@ -606,6 +634,8 @@ final class LiveReaderPlayer {
         pendingStartOffset = 0
         isFinished = false
         wantsPlayback = true
+        wantsGeneration = true
+        isGenerationRequested = true
         ensureAudioEngine()
         kickGeneration()
         playCurrentIfReady()
@@ -708,6 +738,8 @@ final class LiveReaderPlayer {
         generatingIndex = nil
         priorityIndex = nil
         wantsPlayback = false
+        wantsGeneration = false
+        isGenerationRequested = false
         wasPlayingBeforeInterruption = false
         isPlaying = false
         isBuffering = false
@@ -794,6 +826,11 @@ final class LiveReaderPlayer {
         wantsPlayback = false
         isPlaying = false
         isBuffering = false
+        // Pause is playback-only: generation keeps prebuffering and
+        // saving ahead (bounded by pausedGenerationTargetSeconds).
+        wantsGeneration = true
+        isGenerationRequested = true
+        kickGeneration()
         positionTimer?.invalidate()
         positionTimer = nil
         playerNode?.pause()
@@ -804,6 +841,9 @@ final class LiveReaderPlayer {
     }
 
     func resume() {
+        wantsGeneration = true
+        isGenerationRequested = true
+        kickGeneration()
         let pausedDuration = pausedAt.map { Date().timeIntervalSince($0) } ?? 0
         pausedAt = nil
         wantsPlayback = true
@@ -902,6 +942,8 @@ final class LiveReaderPlayer {
         wantsPlayback = autoplay
         if !wantsPlayback { isBuffering = false }
         priorityIndex = index
+        wantsGeneration = true
+        isGenerationRequested = true
         kickGeneration()
         playCurrentIfReady()
         updateNowPlaying()
@@ -1196,6 +1238,11 @@ final class LiveReaderPlayer {
             states[currentIndex] = .pending
             errorMessage = nil
         }
+        // Voice change while paused: unplayed lookahead was just
+        // invalidated above; regenerate it ahead in the new voice
+        // without resuming playback.
+        wantsGeneration = true
+        isGenerationRequested = true
         kickGeneration()
         // Voice/settings change mid-buffer: intent unchanged; if the
         // current sentence is not audible, stay buffering and
@@ -1282,11 +1329,26 @@ final class LiveReaderPlayer {
     }
 
     private func nextGenerationTarget() -> Int? {
+        guard wantsGeneration else { return nil }
+        // Paused: bank saved audio ahead up to the thermal/battery/
+        // storage-bounded target, then idle. The current sentence
+        // always generates so resume is instant.
+        let paused = !wantsPlayback
+        if paused, isReady(currentIndex) {
+            guard let target = Self.pausedGenerationTargetSeconds(
+                thermalState: ProcessInfo.processInfo.thermalState,
+                lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
+                freeBytes: freeStorageBytes),
+                bufferedAheadSeconds < target
+            else { return nil }
+        }
         // Bounded lookahead only: current sentence plus the next few.
         // Earlier ungenerated sentences (skipped by a seek) wait until the
         // playhead returns to them; the window slides as playback advances.
         let window = Self.generationWindow(
-            currentIndex: currentIndex, sentenceCount: sentences.count)
+            currentIndex: currentIndex, sentenceCount: sentences.count,
+            lookahead: paused ? Self.pausedPrebufferMaxSentences
+                              : Self.maxLookaheadSentences)
         // A sentence in the window marked ready whose cache file vanished
         // (temp purge) goes back to pending so it regenerates instead of
         // stalling. Scoped to the window so this stays O(lookahead).
@@ -1314,6 +1376,43 @@ final class LiveReaderPlayer {
     private func isReady(_ index: Int) -> Bool {
         if case .ready = states[index] { return true }
         return false
+    }
+
+    /// Explicit user stop of generation, distinct from pause():
+    /// cancels in-flight synthesis and does not restart it until
+    /// play/resume/seek/voice-change asks again. Saved audio stays.
+    func cancelGeneration() {
+        wantsGeneration = false
+        isGenerationRequested = false
+        generationID += 1
+        generationTask?.cancel()
+        generationTask = nil
+        if let generatingIndex, case .generating = states[generatingIndex] {
+            states[generatingIndex] = .pending
+        }
+        generatingIndex = nil
+        BackgroundGeneration.shared.endKeepalive(key: "live-reader")
+        onGenerationIdle?()
+    }
+
+    /// Seconds of consecutive saved audio from the playhead.
+    var bufferedAheadSeconds: Double {
+        var total = 0.0
+        var index = currentIndex
+        while sentences.indices.contains(index), isReady(index), hasCachedAudio(index) {
+            total += duration(of: index)
+            index += 1
+        }
+        return max(0, total - positionInSentence)
+    }
+
+    private var freeStorageBytes: Int64? {
+        let url = cacheDirectory ?? FileManager.default.urls(
+            for: .documentDirectory, in: .userDomainMask).first
+        guard let url else { return nil }
+        return try? url.resourceValues(
+            forKeys: [.volumeAvailableCapacityForImportantUsageKey]
+        ).volumeAvailableCapacityForImportantUsage
     }
 
     /// Pauses lookahead synthesis when entering background while not actively playing
@@ -1354,7 +1453,7 @@ final class LiveReaderPlayer {
     }
 
     private func kickGeneration() {
-        guard !isOfflinePlayback, generationTask == nil, settings != nil, engine != nil else { return }
+        guard !isOfflinePlayback, wantsGeneration, generationTask == nil, settings != nil, engine != nil else { return }
         let token = sessionToken
         generationID += 1
         let id = generationID

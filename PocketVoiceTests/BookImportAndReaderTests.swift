@@ -489,6 +489,51 @@ final class BookImportAndReaderTests: XCTestCase {
         XCTAssertFalse(player.showsPauseAffordance)
     }
 
+    /// Pause is playback-only: generation intent survives pause and
+    /// voice change while paused; only cancelGeneration clears it.
+    @MainActor
+    func testPauseDoesNotPauseGeneration() {
+        let player = LiveReaderPlayer()
+        player.configureLiveSessionForTesting(
+            text: "First sentence. Second sentence. Third sentence.",
+            settings: area3Settings(), currentIndex: 0, readyIndices: [0, 1, 2])
+        player.simulateBufferingForTesting()
+        player.togglePlayPause() // real pause
+        XCTAssertEqual(player.playbackState, .paused)
+        XCTAssertFalse(player.isPlaybackRequested)
+        XCTAssertTrue(player.isGenerationRequested)
+
+        // Voice change while paused keeps generation requested
+        // (unplayed lookahead invalidated + regenerated ahead).
+        var updated = area3Settings()
+        updated.voice = PresetVoices.all[2]
+        player.applySettings(updated)
+        XCTAssertFalse(player.isPlaybackRequested)
+        XCTAssertTrue(player.isGenerationRequested)
+
+        // Explicit cancel is distinct from pause.
+        player.cancelGeneration()
+        XCTAssertFalse(player.isGenerationRequested)
+    }
+
+    func testPausedGenerationPolicyBounds() {
+        typealias P = LiveReaderPlayer
+        XCTAssertEqual(P.pausedGenerationTargetSeconds(
+            thermalState: .nominal, lowPowerMode: false, freeBytes: nil), 180)
+        XCTAssertEqual(P.pausedGenerationTargetSeconds(
+            thermalState: .nominal, lowPowerMode: true, freeBytes: nil), 45)
+        XCTAssertEqual(P.pausedGenerationTargetSeconds(
+            thermalState: .fair, lowPowerMode: false, freeBytes: nil), 90)
+        XCTAssertNil(P.pausedGenerationTargetSeconds(
+            thermalState: .serious, lowPowerMode: false, freeBytes: nil))
+        XCTAssertNil(P.pausedGenerationTargetSeconds(
+            thermalState: .critical, lowPowerMode: false, freeBytes: nil))
+        XCTAssertNil(P.pausedGenerationTargetSeconds(
+            thermalState: .nominal, lowPowerMode: false, freeBytes: 100_000_000))
+        XCTAssertEqual(P.pausedGenerationTargetSeconds(
+            thermalState: .nominal, lowPowerMode: false, freeBytes: 1_000_000_000), 60)
+    }
+
     /// P1-3: ±15 s landing maths — forward skip inside a long
     /// sentence moves forward within it, never backwards.
     func testSkipTargetLandsInsideSentence() {
