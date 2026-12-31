@@ -547,6 +547,21 @@ final class ScreenshotSeedTests: XCTestCase {
             arguments: ["PocketVoice"], environment: [ScreenshotSeed.environmentKey: "0"]))
     }
 
+    func testScreenshotRouteFromLaunchArgumentOrEnvironment() {
+        // Launch-arg routing replaces simctl openurl (system prompt).
+        XCTAssertEqual(ScreenshotSeed.requestedRoute(
+            arguments: ["PocketVoice", "--pocketvoice-screenshot-route=Library"],
+            environment: [:]), "library")
+        XCTAssertEqual(ScreenshotSeed.requestedRoute(
+            arguments: ["PocketVoice"],
+            environment: [ScreenshotSeed.routeEnvironmentKey: "reader"]), "reader")
+        XCTAssertNil(ScreenshotSeed.requestedRoute(
+            arguments: ["PocketVoice", "--pocketvoice-screenshot-route="],
+            environment: [:]))
+        XCTAssertNil(ScreenshotSeed.requestedRoute(
+            arguments: ["PocketVoice"], environment: [:]))
+    }
+
     func testDisabledSeedWritesNothing() {
         XCTAssertFalse(ScreenshotSeed.applyIfRequested(
             enabled: false, defaults: defaults, libraryRoot: tempRoot))

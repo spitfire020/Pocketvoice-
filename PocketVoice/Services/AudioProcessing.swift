@@ -309,7 +309,13 @@ enum AudioProcessing {
 
         // Common container metadata (title, author, encoding tool, optional cover).
         var containerMeta: [AVMetadataItem] = []
+        // Chapter/container locale: without an explicit language the
+        // QuickTime chapter track reports no availableChapterLocales,
+        // so chapter groups are undiscoverable (CI testExportM4B...).
+        let metadataLocale = Locale(identifier: "en")
         let titleItem = AVMutableMetadataItem()
+        titleItem.locale = metadataLocale
+        titleItem.extendedLanguageTag = "en"
         titleItem.identifier = .commonIdentifierTitle
         titleItem.value = title as NSString
         titleItem.dataType = kCMMetadataBaseDataType_UTF8 as String
@@ -317,6 +323,8 @@ enum AudioProcessing {
 
         if let author = author?.trimmingCharacters(in: .whitespacesAndNewlines), !author.isEmpty {
             let artistItem = AVMutableMetadataItem()
+            artistItem.locale = metadataLocale
+            artistItem.extendedLanguageTag = "en"
             artistItem.identifier = .commonIdentifierArtist
             artistItem.value = author as NSString
             artistItem.dataType = kCMMetadataBaseDataType_UTF8 as String
@@ -342,6 +350,8 @@ enum AudioProcessing {
         // QuickTime timed chapter track linked via `.chapterList`.
         let chapterGroups: [AVTimedMetadataGroup] = chapterRanges.map { entry in
             let item = AVMutableMetadataItem()
+            item.locale = metadataLocale
+            item.extendedLanguageTag = "en"
             item.identifier = .commonIdentifierTitle
             item.value = entry.title as NSString
             item.dataType = kCMMetadataBaseDataType_UTF8 as String
@@ -352,6 +362,7 @@ enum AudioProcessing {
         if let firstGroup = chapterGroups.first,
            let formatDesc = firstGroup.copyFormatDescription() {
             let metaIn = AVAssetWriterInput(mediaType: .metadata, outputSettings: nil, sourceFormatHint: formatDesc)
+            metaIn.languageCode = "en"
             metaIn.expectsMediaDataInRealTime = false
             if writer.canAdd(metaIn) {
                 let adaptor = AVAssetWriterInputMetadataAdaptor(assetWriterInput: metaIn)

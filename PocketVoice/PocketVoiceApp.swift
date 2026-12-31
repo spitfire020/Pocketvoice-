@@ -45,7 +45,9 @@ final class BGTaskCompletionGate: @unchecked Sendable {
 ///
 /// When enabled it bypasses onboarding, clears any last-document resume (the
 /// app must land on Home; the reader is opened explicitly via
-/// `pocketvoice://screenshot/reader`), seeds listening stats, and — only if
+/// `--pocketvoice-screenshot-route=reader`; never `simctl openurl`, which
+/// shows the system "Open in Pocket Reader?" prompt over every capture),
+/// seeds listening stats, and — only if
 /// the library is missing/empty — writes seeded clips/collection/chapter
 /// text. It never overwrites a non-empty library, so accidentally passing
 /// the flag on a real device cannot destroy user data. Seeded clips are
@@ -55,6 +57,28 @@ final class BGTaskCompletionGate: @unchecked Sendable {
 enum ScreenshotSeed {
     static let launchArgument = "--pocketvoice-screenshot-seed"
     static let environmentKey = "POCKETVOICE_SCREENSHOT_SEED"
+    /// Route selected at launch, e.g. `--pocketvoice-screenshot-route=library`
+    /// or `POCKETVOICE_SCREENSHOT_ROUTE=library`. Launch-time routing avoids
+    /// `simctl openurl`, whose system confirmation prompt overlays the app
+    /// and never delivers the deep link in CI (identical Home screenshots).
+    static let routeArgumentPrefix = "--pocketvoice-screenshot-route="
+    static let routeEnvironmentKey = "POCKETVOICE_SCREENSHOT_ROUTE"
+
+    static var requestedRoute: String? {
+        requestedRoute(arguments: ProcessInfo.processInfo.arguments,
+                       environment: ProcessInfo.processInfo.environment)
+    }
+
+    static func requestedRoute(arguments: [String], environment: [String: String]) -> String? {
+        if let arg = arguments.first(where: { $0.hasPrefix(routeArgumentPrefix) }) {
+            let value = String(arg.dropFirst(routeArgumentPrefix.count))
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !value.isEmpty { return value }
+        }
+        let env = environment[routeEnvironmentKey]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return (env?.isEmpty == false) ? env : nil
+    }
 
     static var isEnabled: Bool {
         isEnabled(
@@ -1423,6 +1447,18 @@ final class AppState {
         return pasteboard.contains(pasteboardTypes: [ClipboardSharePayload.pasteboardType])
     }
 
+    /// CI screenshots: apply `--pocketvoice-screenshot-route=<tab>` at
+    /// launch instead of `simctl openurl` (system prompt blocks delivery).
+    /// Seed-gated and once-only; reuses the deep-link route table.
+    @ObservationIgnored private var didApplyScreenshotRoute = false
+    func applyScreenshotRouteIfRequested() {
+        guard !didApplyScreenshotRoute, ScreenshotSeed.isEnabled,
+              let route = ScreenshotSeed.requestedRoute,
+              let url = URL(string: "pocketvoice://screenshot/\(route)") else { return }
+        didApplyScreenshotRoute = true
+        handleIncomingURL(url)
+    }
+
     func handleIncomingURL(_ url: URL) {
         guard let scheme = url.scheme?.lowercased(),
               scheme == "pocketvoice" || scheme == "pocketreader",
@@ -2470,6 +2506,7 @@ struct PocketVoiceApp: App {
                         }
                     }
                     .task {
+                        appState.applyScreenshotRouteIfRequested()
                         appState.consumeSharedInbox()
                         appState.consumeClipboardShare()
                         if PlatformIntentInbox.consumeContinueListening() {

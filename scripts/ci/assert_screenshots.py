@@ -33,7 +33,7 @@ EXPECTED = {
     "about": ["about", "pocket reader", "storage"],
     "reader": ["quiet craft", "listening is a craft", "good reader"],
 }
-FORBIDDEN = ["get started", "continue while it downloads"]
+FORBIDDEN = ["get started", "continue while it downloads", "open in \"pocket reader\"", "open in pocket reader"]
 
 
 def mean_luminance(data):
@@ -147,7 +147,7 @@ def main():
                         f"{mode}-{tab}: OCR has none of {EXPECTED[tab]}; saw: {text[:200]!r}")
                 for bad in FORBIDDEN:
                     if bad in text:
-                        failures.append(f"{mode}-{tab}: onboarding text {bad!r} visible (seed failed?)")
+                        failures.append(f"{mode}-{tab}: forbidden text {bad!r} visible (seed/route failed?)")
     if failures:
         print("Screenshot assertions FAILED:")
         for failure in failures:
