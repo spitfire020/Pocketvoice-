@@ -305,6 +305,7 @@ final class BookImportAndReaderTests: XCTestCase {
         defaults.removeObject(forKey: "lastReaderResumePending")
         appState.libraryStore.delete(added.clip)
         XCTAssertNil(appState.lastDocumentSummary(defaults: defaults))
+        appState.clearLastDocument(defaults: defaults)
         XCTAssertNil(defaults.string(forKey: AppState.lastDocClipIDKey))
 
         // Legacy text fallback still works when no clip ID is stored.

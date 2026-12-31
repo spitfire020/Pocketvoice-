@@ -26,8 +26,8 @@ enum AppGroupResolver {
                 // AltStore groups are team-prefixed forms of our own
                 // group; never bind another app's group.
                 guard trimmed == literalGroupID
-                    || trimmed.hasSuffix("." + literalGroupID)
-                    || trimmed.hasSuffix(literalGroupID) else { continue }
+                    || (trimmed.hasPrefix("group.")
+                        && trimmed.hasSuffix(".com.vignesh.pocketvoice")) else { continue }
                 if !trimmed.isEmpty, !candidates.contains(trimmed) {
                     candidates.append(trimmed)
                 }

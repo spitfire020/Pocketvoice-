@@ -1180,7 +1180,7 @@ final class LiveReaderPlayer {
         var cursor = 0.0
         for (index, duration) in durations.enumerated() {
             let clampedDuration = max(0, duration)
-            if target < cursor + clampedDuration || index == durations.count - 1 {
+            if target <= cursor + clampedDuration || index == durations.count - 1 {
                 return (index, min(max(0, target - cursor),
                                     max(0, clampedDuration - 0.05)))
             }

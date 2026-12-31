@@ -39,5 +39,18 @@
 	<array>
 		<string>com.vignesh.pocketvoice.generation</string>
 	</array>
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.vignesh.pocketvoice.share-payload</string>
+			<key>UTTypeDescription</key>
+			<string>Pocket Reader share payload</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+		</dict>
+	</array>
 </dict>
 </plist>

@@ -812,8 +812,9 @@ final class AppState {
     }
 
     var lastDocumentClip: LibraryClip? {
-        if let clipID = readerResumeStore.lastSession?.clipID {
-            return libraryStore.clip(withID: clipID)
+        if let clipID = readerResumeStore.lastSession?.clipID,
+           let clip = libraryStore.clip(withID: clipID) {
+            return clip
         }
         guard let idString = UserDefaults.standard.string(forKey: Self.lastDocClipIDKey),
               let uuid = UUID(uuidString: idString) else {
@@ -2279,6 +2280,8 @@ final class AppState {
 
     func deleteClip(_ clip: LibraryClip) {
         let stored = libraryStore.clip(withID: clip.id) ?? clip
+        let wasLastDocument = lastDocumentClip?.id == clip.id
+            || UserDefaults.standard.string(forKey: Self.lastDocClipIDKey) == clip.id.uuidString
         // I8+I9: commit the library delete first. If it rolls back
         // (save failure / corrupt-load refusal), playback, queue,
         // resume and annotations must remain exactly as they were;
@@ -2308,7 +2311,7 @@ final class AppState {
             pendingOpenClipID = nil
         }
         readerQueue.removeAll { $0 == clip.id }
-        if lastDocumentClip?.id == clip.id {
+        if wasLastDocument {
             clearLastDocument()
         }
         readerResumeStore.clearBook(clip.id)

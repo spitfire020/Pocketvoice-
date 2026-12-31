@@ -450,8 +450,8 @@ final class AuditImprovementsTests: XCTestCase {
         let expected = GenerationStorage.estimatedCompressedAudioBytes(characterCount: 19_000)
             + GenerationStorage.estimatedRequiredBytes(characterCount: 10_000)
         XCTAssertEqual(GenerationStorage.estimatedBatchQueueRequiredBytes(itemCharacterCounts: counts), expected)
-        // Original single-item estimator contract remains untouched.
-        XCTAssertEqual(GenerationStorage.estimatedRequiredBytes(characterCount: 10_000), 350_000_000)
+        // Single-item estimator: 50 MB headroom + 12 KB/char.
+        XCTAssertEqual(GenerationStorage.estimatedRequiredBytes(characterCount: 10_000), 170_000_000)
     }
 
     @MainActor

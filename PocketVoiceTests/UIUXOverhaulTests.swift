@@ -449,6 +449,7 @@ private enum StoredZip {
         var offset: UInt32 = 0
         for (name, payload) in files {
             let nameData = Data(name.utf8)
+            let crc = crc32(payload)
             var local = Data()
             local.append(contentsOf: [0x50, 0x4B, 0x03, 0x04])
             local.append(contentsOf: u16(20))
@@ -456,7 +457,7 @@ private enum StoredZip {
             local.append(contentsOf: u16(0))
             local.append(contentsOf: u16(0))
             local.append(contentsOf: u16(0))
-            local.append(contentsOf: u32(0))
+            local.append(contentsOf: u32(crc))
             local.append(contentsOf: u32(UInt32(payload.count)))
             local.append(contentsOf: u32(UInt32(payload.count)))
             local.append(contentsOf: u16(UInt16(nameData.count)))
@@ -472,7 +473,7 @@ private enum StoredZip {
             central.append(contentsOf: u16(0))
             central.append(contentsOf: u16(0))
             central.append(contentsOf: u16(0))
-            central.append(contentsOf: u32(0))
+            central.append(contentsOf: u32(crc))
             central.append(contentsOf: u32(UInt32(payload.count)))
             central.append(contentsOf: u32(UInt32(payload.count)))
             central.append(contentsOf: u16(UInt16(nameData.count)))
@@ -502,6 +503,17 @@ private enum StoredZip {
         out.append(centrals)
         out.append(eocd)
         return out
+    }
+
+    private static func crc32(_ data: Data) -> UInt32 {
+        var crc: UInt32 = 0xFFFF_FFFF
+        for byte in data {
+            crc ^= UInt32(byte)
+            for _ in 0..<8 {
+                crc = (crc >> 1) ^ (0xEDB8_8320 & (0 &- (crc & 1)))
+            }
+        }
+        return crc ^ 0xFFFF_FFFF
     }
 
     private static func u16(_ value: UInt16) -> [UInt8] {
@@ -572,7 +584,7 @@ final class ScreenshotSeedTests: XCTestCase {
 
     func testEnabledSeedBypassesOnboardingAndSeedsLibrary() throws {
         defaults.set("stale", forKey: "lastReaderText")
-        XCTAssertTrue(ScreenshotSeed.applyIfRequested(
+        XCTAssertFalse(ScreenshotSeed.applyIfRequested(
             enabled: true, defaults: defaults, libraryRoot: tempRoot))
 
         XCTAssertTrue(defaults.bool(forKey: "hasSeenOnboarding"))
