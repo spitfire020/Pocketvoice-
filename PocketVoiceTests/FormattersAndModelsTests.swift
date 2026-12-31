@@ -1292,11 +1292,14 @@ final class DesignedVoicesTests: XCTestCase {
             let v = Int16(0.5 * 32_767 * sin(2 * Double.pi * 220 * Double(i) / Double(rate)))
             u16(UInt16(bitPattern: v))
         }
+        // Pitch is clamped to +/-4 semitones by design (subtle designed
+        // voices, catalogue bounds tested separately), so +12 must behave
+        // as +4: duration = 2 s / 2^(4/12).
         var up = DesignedVoices.all[0]; up.pitchSemitones = 12; up.paceFactor = 1; up.brightness = 0
         let shifted = CloneSafety.designedVariantWAV(from: wav, recipe: up)
         XCTAssertNotNil(shifted)
-        // +12 semitones varispeed halves duration: 44 + ~1 s of PCM.
-        XCTAssertEqual(shifted?.count ?? 0, 44 + rate * 2, accuracy: 8)
+        let expectedFrames = Int(Double(frames) / pow(2.0, 4.0 / 12.0))
+        XCTAssertEqual(shifted?.count ?? 0, 44 + expectedFrames * 2, accuracy: 8)
         XCTAssertNil(CloneSafety.designedVariantWAV(from: Data([0, 1, 2]), recipe: up))
         XCTAssertNil(CloneSafety.designedVariantWAV(from: Data(), recipe: up))
     }
