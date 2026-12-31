@@ -185,14 +185,14 @@ jobs:
           SIM_ID="${{ steps.sim.outputs.id }}"
           mkdir -p screenshots
           capture_stable() {
-            # $1 = output path. Poll until two consecutive captures are
-            # byte-identical (animation settled) or 20 tries elapse;
+            # $1 = output path. Poll for at least 6s and until at least
+            # two stable captures match their predecessor, or 20 tries;
             # fixed sleeps photographed transitions (Area 6 P2-1).
-            local out="$1" prev="" hash=""
+            local out="$1" prev="" hash="" stable=0 start=$SECONDS elapsed=0
             for _ in $(seq 1 20); do
               xcrun simctl io "$SIM_ID" screenshot "$out.tmp.png"
               hash=$(shasum -a 256 "$out.tmp.png" | cut -d' ' -f1)
-              if [ "$hash" = "$prev" ]; then break; fi
+              if [ "$hash" = "$prev" ]; then stable=$((stable + 1)); else stable=0; fi; elapsed=$((SECONDS - start)); if [ "$elapsed" -ge 6 ] && [ "$stable" -ge 2 ]; then break; fi
               prev="$hash"
               sleep 1
             done
