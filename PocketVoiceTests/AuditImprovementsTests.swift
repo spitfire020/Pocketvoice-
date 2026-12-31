@@ -1034,7 +1034,9 @@ final class AuditImprovementsTests: XCTestCase {
             chapters: [ImportedChapter(title: "Ch 1", text: "Chapter one text.")],
             voice: PresetVoices.defaultVoice
         )
-        XCTAssertEqual(book.filename, "")
+        // PR #98: async books store the canonical per-clip filename, never ""
+        // (empty resolved to the library root and delete wiped the library).
+        XCTAssertEqual(book.filename, "\(book.id.uuidString).wav")
 
         store.delete(book)
         XCTAssertTrue(FileManager.default.fileExists(atPath: libDir.path))
@@ -1073,6 +1075,12 @@ final class AuditImprovementsTests: XCTestCase {
         let seededData = try encoder.encode([traversalClip, emptyClip])
         try seededData.write(to: edgeLibDir.appendingPathComponent("clips.json"), options: .atomic)
         let edgeStore = LibraryStore(libraryRoot: edgeLibDir)
+
+        // Load-time sanitisation rewrites empty/traversing persisted
+        // filenames to the canonical per-clip name, so no later delete,
+        // update, attach or restore can resolve outside the library.
+        XCTAssertEqual(edgeStore.clip(withID: traversalClip.id)?.filename, "\(traversalClip.id.uuidString).wav")
+        XCTAssertEqual(edgeStore.clip(withID: emptyClip.id)?.filename, "\(emptyClip.id.uuidString).wav")
 
         edgeStore.deleteDownload(traversalClip)
         edgeStore.deleteDownload(emptyClip)
