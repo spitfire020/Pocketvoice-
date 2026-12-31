@@ -6,9 +6,13 @@ options:
   deploymentTarget:
     iOS: "18.0"
 packages:
+  # FluidAudio version single source: exactVersion here, in
+  # PocketVoice.xcodeproj/project.pbxproj, in codemagic.yaml (preview
+  # generator) and in the committed Package.resolved must always match.
+  # Bump all four together in one PR; CI asserts pbxproj == Package.resolved.
   FluidAudio:
     url: https://github.com/FluidInference/FluidAudio.git
-    from: 0.17.7
+    exactVersion: 0.18.8
 targets:
   PocketVoice:
     type: application

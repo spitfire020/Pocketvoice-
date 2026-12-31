@@ -1,10 +1,97 @@
+# PocketVoice Codemagic workflows (Robustness Phase 1 CI gating).
+#
+# Gate rule: no IPA on red tests. Codemagic has no built-in workflow DAG /
+# depends_on between workflows, so `ios-unsigned-ipa` runs the exact same
+# anchored resolve + unit-test scripts first, in the same workflow; a test
+# failure stops the workflow before the IPA build/package steps run. The
+# IPA build also reuses the tested package resolution
+# (build-tests/SourcePackages, -disableAutomaticPackageResolution), so the
+# shipped binary is built from the dependency versions the tests ran
+# against (FluidAudio exact pin + committed Package.resolved).
+#
+# `unit-tests` additionally triggers on pull requests targeting main.
+# That needs the Codemagic GitHub webhook enabled for pull_request events;
+# if it is not, PR gating still happens via GitHub Actions
+# (docs/ci/build-ios.yml) and this workflow remains manually runnable.
+definitions:
+  scripts:
+    - &resolve-swift-packages
+      name: Resolve Swift packages
+      script: |
+        set -euo pipefail
+        xcodebuild -version
+        mkdir -p build-tests
+        for attempt in 1 2; do
+          echo "SPM resolve attempt $attempt"
+          if xcodebuild -resolvePackageDependencies \
+            -project PocketVoice.xcodeproj \
+            -scheme PocketVoice \
+            -derivedDataPath build-tests \
+            -clonedSourcePackagesDirPath build-tests/SourcePackages; then
+            exit 0
+          fi
+          echo "Attempt $attempt failed; retrying in 5s..."
+          sleep 5
+        done
+        exit 1
+    - &run-unit-tests
+      name: Run PocketVoiceTests on iPhone Simulator
+      script: |
+        set -euo pipefail
+        SIM_INFO=$(xcrun simctl list devices available 'iPhone' -j | python3 -c "
+        import json, sys
+        data = json.load(sys.stdin)
+        candidates = []
+        for rt, devs in data.get('devices', {}).items():
+            if 'iOS' not in rt: continue
+            for d in devs:
+                name = d.get('name', '')
+                if d.get('isAvailable') and 'iPhone' in name:
+                    standard = ('Duo' not in name and 'Fold' not in name and 'SE' not in name and 'Air' not in name)
+                    candidates.append((standard, rt, 'Pro' not in name, name, d['udid']))
+        candidates.sort(reverse=True)
+        if candidates:
+            c = candidates[0]
+            print(f'{c[4]}|{c[3]}|{c[1]}')
+        ")
+        SIM_ID="${SIM_INFO%%|*}"
+        echo "Selected Simulator: $SIM_INFO"
+        test -n "$SIM_ID"
+        xcrun simctl boot "$SIM_ID" || true
+        xcrun simctl bootstatus "$SIM_ID" -b
+        # Skip 4 AVAsset audio-codec tests that hit headless VM CoreAudio HAL
+        # errors (2003332927 / 268451843) on Codemagic; they remain enabled
+        # in PocketVoiceTests for local Xcode and device runs.
+        xcodebuild \
+          -project PocketVoice.xcodeproj \
+          -scheme PocketVoice \
+          -configuration Debug \
+          -destination "platform=iOS Simulator,id=$SIM_ID" \
+          -derivedDataPath build-tests \
+          -clonedSourcePackagesDirPath build-tests/SourcePackages \
+          -disableAutomaticPackageResolution \
+          -resultBundlePath build-tests/TestResults.xcresult \
+          -parallel-testing-enabled NO \
+          -test-timeouts-enabled YES \
+          -default-test-execution-time-allowance 60 \
+          -maximum-test-execution-time-allowance 120 \
+          -skip-testing:PocketVoiceTests/AudioProcessingTests/testCloneSafetyExtractMono24kWAVAndSliceWAV \
+          -skip-testing:PocketVoiceTests/AudioProcessingTests/testExportM4APreservesCloneDisclosureMetadata \
+          -skip-testing:PocketVoiceTests/AudioProcessingTests/testExportM4AWithTmpM4AStagingSuffix \
+          -skip-testing:PocketVoiceTests/AudioProcessingTests/testExportM4BCombinesChaptersAndMetadata \
+          ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
+          test
+
 workflows:
   ios-unsigned-ipa:
-    name: PocketVoice unsigned IPA
+    name: PocketVoice unsigned IPA (tests gate IPA)
     instance_type: mac_mini_m2
-    max_build_duration: 30
+    max_build_duration: 45
     environment:
       xcode: "26.4"
+    cache:
+      cache_paths:
+        - build-tests/SourcePackages
     triggering:
       events:
         - push
@@ -12,28 +99,39 @@ workflows:
         - pattern: main
           include: true
           source: true
+      cancel_previous_builds: true
     scripts:
-      - name: Build unsigned iOS app
+      # Gate: identical anchored scripts as the unit-tests workflow.
+      # If either fails, Codemagic stops and no IPA is built or published.
+      - *resolve-swift-packages
+      - *run-unit-tests
+      - name: Build unsigned iOS app (tested package resolution)
         script: |
+          set -euo pipefail
           xcodebuild build \
             -project PocketVoice.xcodeproj \
             -scheme PocketVoice \
             -destination 'generic/platform=iOS' \
             -configuration Release \
             -derivedDataPath build \
+            -clonedSourcePackagesDirPath build-tests/SourcePackages \
+            -disableAutomaticPackageResolution \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY=""
       - name: Package unsigned IPA
         script: |
+          set -euo pipefail
           rm -rf Payload PocketVoice-unsigned.ipa
           mkdir Payload
           cp -R build/Build/Products/Release-iphoneos/PocketVoice.app Payload/
           zip -r PocketVoice-unsigned.ipa Payload
           rm -rf Payload
           ls -lh PocketVoice-unsigned.ipa
+          shasum -a 256 PocketVoice-unsigned.ipa
     artifacts:
       - PocketVoice-unsigned.ipa
+      - build-tests/TestResults.xcresult
       - /tmp/xcodebuild_logs/*.log
 
   generate-voice-previews:
@@ -58,7 +156,7 @@ workflows:
               name: "PreviewGen",
               platforms: [.macOS(.v14)],
               dependencies: [
-                  .package(url: "https://github.com/FluidInference/FluidAudio.git", exact: "0.18.8"),
+                  .package(url: "https://github.com/FluidInference/FluidAudio.git", exact: "0.18.8"),  // FluidAudio pin: keep in sync with project.pbxproj exactVersion + Package.resolved
               ],
               targets: [
                   .executableTarget(
@@ -127,71 +225,19 @@ workflows:
     cache:
       cache_paths:
         - build-tests/SourcePackages
+    triggering:
+      events:
+        - pull_request
+      branch_patterns:
+        # Target branch is main (source: false = pattern matches the PR
+        # target), so PRs into main run tests on the proposed merge.
+        - pattern: main
+          include: true
+          source: false
+      cancel_previous_builds: true
     scripts:
-      - name: Resolve Swift packages
-        script: |
-          set -euo pipefail
-          xcodebuild -version
-          mkdir -p build-tests
-          for attempt in 1 2; do
-            echo "SPM resolve attempt $attempt"
-            if xcodebuild -resolvePackageDependencies \
-              -project PocketVoice.xcodeproj \
-              -scheme PocketVoice \
-              -derivedDataPath build-tests \
-              -clonedSourcePackagesDirPath build-tests/SourcePackages; then
-              exit 0
-            fi
-            echo "Attempt $attempt failed; retrying in 5s..."
-            sleep 5
-          done
-          exit 1
-      - name: Run PocketVoiceTests on iPhone Simulator
-        script: |
-          set -euo pipefail
-          SIM_INFO=$(xcrun simctl list devices available 'iPhone' -j | python3 -c "
-          import json, sys
-          data = json.load(sys.stdin)
-          candidates = []
-          for rt, devs in data.get('devices', {}).items():
-              if 'iOS' not in rt: continue
-              for d in devs:
-                  name = d.get('name', '')
-                  if d.get('isAvailable') and 'iPhone' in name:
-                      standard = ('Duo' not in name and 'Fold' not in name and 'SE' not in name and 'Air' not in name)
-                      candidates.append((standard, rt, 'Pro' not in name, name, d['udid']))
-          candidates.sort(reverse=True)
-          if candidates:
-              c = candidates[0]
-              print(f'{c[4]}|{c[3]}|{c[1]}')
-          ")
-          SIM_ID="${SIM_INFO%%|*}"
-          echo "Selected Simulator: $SIM_INFO"
-          test -n "$SIM_ID"
-          xcrun simctl boot "$SIM_ID" || true
-          xcrun simctl bootstatus "$SIM_ID" -b
-          # Skip 4 AVAsset audio-codec tests that hit headless VM CoreAudio HAL
-          # errors (2003332927 / 268451843) on Codemagic; they remain enabled
-          # in PocketVoiceTests for local Xcode and device runs.
-          xcodebuild \
-            -project PocketVoice.xcodeproj \
-            -scheme PocketVoice \
-            -configuration Debug \
-            -destination "platform=iOS Simulator,id=$SIM_ID" \
-            -derivedDataPath build-tests \
-            -clonedSourcePackagesDirPath build-tests/SourcePackages \
-            -disableAutomaticPackageResolution \
-            -resultBundlePath build-tests/TestResults.xcresult \
-            -parallel-testing-enabled NO \
-            -test-timeouts-enabled YES \
-            -default-test-execution-time-allowance 60 \
-            -maximum-test-execution-time-allowance 120 \
-            -skip-testing:PocketVoiceTests/AudioProcessingTests/testCloneSafetyExtractMono24kWAVAndSliceWAV \
-            -skip-testing:PocketVoiceTests/AudioProcessingTests/testExportM4APreservesCloneDisclosureMetadata \
-            -skip-testing:PocketVoiceTests/AudioProcessingTests/testExportM4AWithTmpM4AStagingSuffix \
-            -skip-testing:PocketVoiceTests/AudioProcessingTests/testExportM4BCombinesChaptersAndMetadata \
-            ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
-            test
+      - *resolve-swift-packages
+      - *run-unit-tests
     artifacts:
       - build-tests/TestResults.xcresult
       - /tmp/xcodebuild_logs/*.log
