@@ -209,7 +209,7 @@ struct VoicesView: View {
         Menu {
             ForEach(SpeechLanguage.allCases) { lang in
                 Button {
-                    Task { await appState.engine.setLanguage(lang, autoPrepare: true) }
+                    Task { await appState.engine.setLanguage(lang, autoPrepare: true, userInitiated: true) }
                 } label: {
                     let cached = appState.engine.isLanguageCached(lang)
                     let label = cached ? lang.displayName : "\(lang.displayName) (Download)"
@@ -521,6 +521,7 @@ private struct VoiceStudioSheet: View {
     @State private var isPreviewingB = false
     @State private var errorMessage: String?
     @State private var showReplaceSample = false
+    @State private var pronunciationToDelete: PronunciationEntry?
     @State private var initialTuning = VoiceStudioTuning()
     @State private var previewTask: Task<Void, Never>?
     @State private var previewGeneration = 0
@@ -588,6 +589,26 @@ private struct VoiceStudioSheet: View {
                     }
                     .padding(Theme.screenMargin)
                 }
+            }
+            .confirmationDialog(
+                "Remove pronunciation rule?",
+                isPresented: Binding(
+                    get: { pronunciationToDelete != nil },
+                    set: { if !$0 { pronunciationToDelete = nil } }),
+                titleVisibility: .visible
+            ) {
+                Button("Remove", role: .destructive) {
+                    if let entry = pronunciationToDelete {
+                        tuning.pronunciations.removeAll { $0.id == entry.id }
+                        commitTuningVerified()
+                    }
+                    pronunciationToDelete = nil
+                }
+                Button("Cancel", role: .cancel) { pronunciationToDelete = nil }
+            } message: {
+                Text(pronunciationToDelete.map {
+                    "\($0.word) will no longer be spoken as “\($0.spoken)” for this voice."
+                } ?? "")
             }
             .navigationTitle("Voice Studio")
             .navigationBarTitleDisplayMode(.inline)
@@ -855,8 +876,7 @@ private struct VoiceStudioSheet: View {
                                 .lineLimit(1)
                             Spacer()
                             Button(role: .destructive) {
-                                tuning.pronunciations.removeAll { $0.id == entry.id }
-                                commitTuningVerified()
+                                pronunciationToDelete = entry
                             } label: {
                                 Image(systemName: "trash")
                                     .font(.caption)

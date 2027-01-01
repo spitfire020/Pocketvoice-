@@ -38,6 +38,10 @@ struct LiveReaderView: View {
     @State private var prosodyDraft = ReaderProsodySettings.load()
     @State private var chapterGapTask: Task<Void, Never>?
     @State private var showHint = false
+    @State private var showStopConfirm = false
+    @State private var pronunciationToDelete: PronunciationEntry?
+    @State private var highlightToDelete: ReaderHighlight?
+    @State private var bookmarkToDelete: ReaderBookmark?
     @Namespace private var rotorNamespace
 
     let text: String
@@ -185,9 +189,23 @@ struct LiveReaderView: View {
     private var isBookMode: Bool {
         !bookChapters.isEmpty
     }
+    /// `currentChapterIndex` is chapter IDENTITY (`BookChapter.index`,
+    /// also the file name), not array position: sparse books (deleted
+    /// chapters) made position arithmetic load the wrong chapter,
+    /// strand advance, and mislabel "Ch n of m" (F18).
+    private var currentChapterPosition: Int? {
+        bookChapters.firstIndex { $0.index == currentChapterIndex }
+    }
     private var currentBookChapter: BookChapter? {
-        guard bookChapters.indices.contains(currentChapterIndex) else { return nil }
-        return bookChapters[currentChapterIndex]
+        bookChapters.first { $0.index == currentChapterIndex }
+    }
+    private var nextChapterIdentity: Int? {
+        LiveReaderPlayer.nextChapterIdentity(
+            after: currentChapterIndex, in: bookChapters.map(\.index))
+    }
+    private var previousChapterIdentity: Int? {
+        LiveReaderPlayer.previousChapterIdentity(
+            before: currentChapterIndex, in: bookChapters.map(\.index))
     }
     private var documentID: String {
         if let bookClipID, isBookMode {
@@ -358,7 +376,7 @@ struct LiveReaderView: View {
                         completed: true,
                         forceSave: true
                     )
-                    if currentChapterIndex >= bookChapters.count - 1 {
+                    if nextChapterIdentity == nil {
                         appState.clearLastDocument()
                     }
                 } else {
@@ -373,6 +391,20 @@ struct LiveReaderView: View {
                     _ = appState.advanceReaderQueueIfNeeded(finishedClipID: bookClipID)
                 }
             }
+        }
+        .confirmationDialog(
+            "Stop and close reader?",
+            isPresented: $showStopConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Stop and close", role: .destructive) {
+                reader.stop()
+                appState.player.readerRemoteHandler = nil
+                dismiss()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Playback stops and the reader closes. Your place is saved.")
         }
         .onChange(of: reader.isPlaying) { _, playing in
             if playing && listeningMode != .focus && !isAudioDisplayMode { scheduleChromeFade() } else { showChrome() }
@@ -611,9 +643,10 @@ struct LiveReaderView: View {
         let chapterLabel: String = {
             if isBookMode {
                 let chTitle = currentBookChapter?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let position = (currentChapterPosition ?? 0) + 1
                 return chTitle.isEmpty
-                    ? "Ch \(currentChapterIndex + 1) of \(max(1, bookChapters.count))"
-                    : "Ch \(currentChapterIndex + 1) of \(max(1, bookChapters.count)) · \(chTitle)"
+                    ? "Ch \(position) of \(max(1, bookChapters.count))"
+                    : "Ch \(position) of \(max(1, bookChapters.count)) · \(chTitle)"
             }
             return "Sentence \(currentIdx + 1) of \(count)"
         }()
@@ -750,8 +783,8 @@ struct LiveReaderView: View {
 
     private var audioBottomDeck: some View {
         let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
-        let hasPrevChapter = isBookMode && currentChapterIndex > 0 && !isRunningLazyOCR
-        let hasNextChapter = isBookMode && currentChapterIndex + 1 < bookChapters.count && !isRunningLazyOCR
+        let hasPrevChapter = isBookMode && previousChapterIdentity != nil && !isRunningLazyOCR
+        let hasNextChapter = isBookMode && nextChapterIdentity != nil && !isRunningLazyOCR
 
         return VStack(spacing: 0) {
             // Row 1: Clean 5-button thumb transport (no duplicate "15s" labels)
@@ -759,7 +792,7 @@ struct LiveReaderView: View {
                 Button {
                     haptic()
                     if hasPrevChapter {
-                        loadAndStartBookChapter(currentChapterIndex - 1, autoplay: reader.isPlaybackRequested)
+                        if let previousChapterIdentity { loadAndStartBookChapter(previousChapterIdentity, autoplay: reader.isPlaybackRequested) }
                     } else {
                         reader.previous()
                     }
@@ -834,7 +867,7 @@ struct LiveReaderView: View {
                 Button {
                     haptic()
                     if hasNextChapter {
-                        loadAndStartBookChapter(currentChapterIndex + 1, autoplay: reader.isPlaybackRequested)
+                        if let nextChapterIdentity { loadAndStartBookChapter(nextChapterIdentity, autoplay: reader.isPlaybackRequested) }
                     } else {
                         reader.next()
                     }
@@ -936,18 +969,20 @@ struct LiveReaderView: View {
         }
         .accessibilityLabel("Sleep timer")
 
-        audioDockItem(
-            icon: isBookmarked ? "bookmark.fill" : "bookmark",
-            title: "Mark",
-            subtitle: nil,
-            tint: isBookmarked ? Theme.accentText : Theme.textSecondary
-        )
-        .contentShape(Rectangle())
-        .onTapGesture {
+        Button {
             if reader.sentences.indices.contains(reader.currentIndex) {
                 toggleBookmark(reader.sentences[reader.currentIndex])
             }
+        } label: {
+            audioDockItem(
+                icon: isBookmarked ? "bookmark.fill" : "bookmark",
+                title: "Mark",
+                subtitle: nil,
+                tint: isBookmarked ? Theme.accentText : Theme.textSecondary
+            )
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
         .onLongPressGesture(minimumDuration: 0.45) {
             haptic()
             if reader.sentences.indices.contains(reader.currentIndex) {
@@ -960,13 +995,17 @@ struct LiveReaderView: View {
                 activeSheet = .highlightNote
             }
         }
-        .accessibilityElement(children: .ignore)
-        .accessibilityAddTraits(.isButton)
         .accessibilityLabel(isBookmarked ? "Remove bookmark" : "Bookmark sentence")
         .accessibilityHint("Long press to add a note")
-        .accessibilityAction {
+        .accessibilityAction(named: "Add note") {
             if reader.sentences.indices.contains(reader.currentIndex) {
-                toggleBookmark(reader.sentences[reader.currentIndex])
+                noteSentenceIndex = reader.currentIndex
+                noteDraft = highlightStore.highlight(
+                    documentID: documentID,
+                    sentenceIndex: reader.currentIndex,
+                    chapterIndex: isBookMode ? currentChapterIndex : nil
+                )?.note ?? ""
+                activeSheet = .highlightNote
             }
         }
 
@@ -1221,7 +1260,8 @@ struct LiveReaderView: View {
                         Image(systemName: "xmark")
                             .font(.caption2.weight(.bold))
                             .foregroundStyle(Theme.textSecondary)
-                            .frame(width: 28, height: 28)
+                            .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Dismiss offline notice")
@@ -1238,7 +1278,7 @@ struct LiveReaderView: View {
                         scrollRequest = reader.currentIndex
                     } label: {
                         let destLabel = isBookMode
-                            ? "Jump to playing · Ch \(currentChapterIndex + 1)"
+                            ? "Jump to playing · Ch \((currentChapterPosition ?? 0) + 1)"
                             : "Jump to playing"
                         Label(destLabel, systemImage: "arrow.down")
                             .font(.caption.weight(.semibold))
@@ -1449,6 +1489,7 @@ struct LiveReaderView: View {
             title: title,
             settings: settings,
             engine: appState.engine,
+            autoplay: autoplay,
             persistenceIdentity: GenerationStorage.liveReaderIdentity(
                 clipID: appState.liveReaderClipID,
                 chapterIndex: appState.liveReaderChapterIndex,
@@ -1574,7 +1615,7 @@ struct LiveReaderView: View {
             // tapped during the wait.
             if let pending = reader.pendingChapterAdvance,
                pending.clipID == bookClipID,
-               bookChapters.indices.contains(pending.toChapterIndex),
+               bookChapters.contains(where: { $0.index == pending.toChapterIndex }),
                reader.chapterContext?.chapterIndex != pending.toChapterIndex {
                 currentChapterIndex = pending.fromChapterIndex
                 loadAndStartBookChapter(
@@ -1584,14 +1625,16 @@ struct LiveReaderView: View {
                 let readerRef = reader
                 reader.onRemoteNextChapter = { [self] autoplay in
                     let idx = readerRef.chapterContext?.chapterIndex ?? currentChapterIndex
-                    if idx + 1 < bookChapters.count {
-                        loadAndStartBookChapter(idx + 1, autoplay: autoplay)
+                    if let next = LiveReaderPlayer.nextChapterIdentity(
+                        after: idx, in: bookChapters.map(\.index)) {
+                        loadAndStartBookChapter(next, autoplay: autoplay)
                     }
                 }
                 reader.onRemotePreviousChapter = { [self] autoplay in
                     let idx = readerRef.chapterContext?.chapterIndex ?? currentChapterIndex
-                    if idx > 0 {
-                        loadAndStartBookChapter(idx - 1, autoplay: autoplay)
+                    if let previous = LiveReaderPlayer.previousChapterIdentity(
+                        before: idx, in: bookChapters.map(\.index)) {
+                        loadAndStartBookChapter(previous, autoplay: autoplay)
                     }
                 }
                 reader.nowPlayingArtwork = bookClip.flatMap { CoverArt.image(for: $0) }
@@ -1602,7 +1645,10 @@ struct LiveReaderView: View {
                 appState.markResumeAppeared()
                 return
             }
-            let targetIndex = min(max(0, initialChapterIndex ?? currentChapterIndex), bookChapters.count - 1)
+            let requestedIndex = initialChapterIndex ?? currentChapterIndex
+            let targetIndex = bookChapters.contains(where: { $0.index == requestedIndex })
+                ? requestedIndex
+                : (bookChapters.first?.index ?? requestedIndex)
             let hadExistingSession = !reader.sentences.isEmpty && !reader.isFinished
                 && reader.chapterContext?.clipID == bookClipID
                 && reader.chapterContext?.chapterIndex == targetIndex
@@ -1645,14 +1691,16 @@ struct LiveReaderView: View {
             // next/previous sentence.
             reader.onRemoteNextChapter = { [self] autoplay in
                 let idx = readerRef.chapterContext?.chapterIndex ?? currentChapterIndex
-                if idx + 1 < bookChapters.count {
-                    loadAndStartBookChapter(idx + 1, autoplay: autoplay)
+                if let next = LiveReaderPlayer.nextChapterIdentity(
+                    after: idx, in: bookChapters.map(\.index)) {
+                    loadAndStartBookChapter(next, autoplay: autoplay)
                 }
             }
             reader.onRemotePreviousChapter = { [self] autoplay in
                 let idx = readerRef.chapterContext?.chapterIndex ?? currentChapterIndex
-                if idx > 0 {
-                    loadAndStartBookChapter(idx - 1, autoplay: autoplay)
+                if let previous = LiveReaderPlayer.previousChapterIdentity(
+                    before: idx, in: bookChapters.map(\.index)) {
+                    loadAndStartBookChapter(previous, autoplay: autoplay)
                 }
             }
             reader.nowPlayingArtwork = bookClip.flatMap { CoverArt.image(for: $0) }
@@ -1800,8 +1848,7 @@ struct LiveReaderView: View {
             completed: true,
             forceSave: true
         )
-        let nextIndex = currentChapterIndex + 1
-        guard nextIndex < bookChapters.count else {
+        guard let nextIndex = nextChapterIdentity else {
             appState.clearLastDocument()
             _ = appState.advanceReaderQueueIfNeeded(finishedClipID: bookClipID)
             return
@@ -1838,7 +1885,9 @@ struct LiveReaderView: View {
         autoplay: Bool = true,
         onlyIfNewSession: Bool = false
     ) {
-        guard let bookClipID, bookChapters.indices.contains(index) else { return }
+        guard let bookClipID,
+              let chapterMeta = bookChapters.first(where: { $0.index == index })
+        else { return }
         // A manual jump to a different chapter supersedes a pending
         // advance; loading the pending target consumes it in
         // startChapterSession/reader.start.
@@ -1861,7 +1910,6 @@ struct LiveReaderView: View {
             )
         }
 
-        let chapterMeta = bookChapters[index]
         let targetSentence = resumeSentence ?? chapterMeta.lastSentence
 
         if chapterMeta.needsOCR, let sourceRef = chapterMeta.sourceRef {
@@ -1931,7 +1979,7 @@ struct LiveReaderView: View {
                 reader.clearPendingChapterAdvance()
                 if reader.isPlaybackRequested { reader.pause() }
             }
-            lazyOCRError = "Chapter \(index + 1) has no readable text."
+            lazyOCRError = "Chapter \((bookChapters.firstIndex { $0.index == index } ?? 0) + 1) has no readable text."
             return
         }
         startChapterSession(
@@ -1957,14 +2005,14 @@ struct LiveReaderView: View {
         appState.liveReaderChapterIndex = chapterIndex
         activeChapterText = chapterText
         appState.liveReaderText = chapterText
-        let chapterTitle = bookChapters.indices.contains(chapterIndex)
-            ? bookChapters[chapterIndex].title
-            : "Chapter \(chapterIndex + 1)"
+        let chapterTitle = bookChapters.first(where: { $0.index == chapterIndex })?.title
+            ?? "Chapter \(chapterIndex + 1)"
         let sessionTitle = "\(title) — \(chapterTitle)"
         let ctx = LiveReaderPlayer.ChapterContext(
             clipID: clipID,
             chapterIndex: chapterIndex,
-            chapterCount: bookChapters.count
+            chapterCount: bookChapters.count,
+            chapterIndices: bookChapters.map(\.index)
         )
         let isNewSession = !onlyIfNewSession
             || reader.sentences.isEmpty
@@ -2064,7 +2112,7 @@ struct LiveReaderView: View {
                             Text("Aa")
                                 .font(.system(size: 19, weight: .regular, design: .serif))
                                 .foregroundStyle(isSepia ? sepiaText : Theme.textPrimary)
-                                .frame(width: 36, height: Theme.minTouchTarget)
+                                .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(PressableButtonStyle())
@@ -2150,7 +2198,7 @@ struct LiveReaderView: View {
                         Button { activeSheet = .shareSentence } label: {
                             Label("Share current sentence", systemImage: "square.and.arrow.up")
                         }
-                        if reader.allGenerated, let onSave {
+                        if reader.allGeneratedWithCurrentSettings, let onSave {
                             Button(saved ? "Saved" : (isSavingAudio ? "Saving…" : "Save audio")) {
                                 guard !saved, !isSavingAudio else { return }
                                 isSavingAudio = true
@@ -2171,9 +2219,7 @@ struct LiveReaderView: View {
                         }
                         Divider()
                         Button(role: .destructive) {
-                            reader.stop()
-                            appState.player.readerRemoteHandler = nil
-                            dismiss()
+                            showStopConfirm = true
                         } label: {
                             Label("Stop and close", systemImage: "xmark.circle")
                         }
@@ -2181,7 +2227,7 @@ struct LiveReaderView: View {
                         Image(systemName: "ellipsis")
                             .font(.system(size: 18, weight: .semibold))
                             .foregroundStyle(isSepia ? sepiaText : Theme.textPrimary)
-                            .frame(width: isAudioDisplayMode ? Theme.minTouchTarget : 32, height: Theme.minTouchTarget)
+                            .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
                             .contentShape(Rectangle())
                     }
                     .accessibilityLabel("Reader options")
@@ -2791,8 +2837,8 @@ struct LiveReaderView: View {
             Button {
                 haptic()
                 if isBookMode {
-                    if currentChapterIndex > 0 {
-                        loadAndStartBookChapter(currentChapterIndex - 1, autoplay: reader.isPlaybackRequested)
+                    if previousChapterIdentity != nil {
+                        if let previousChapterIdentity { loadAndStartBookChapter(previousChapterIdentity, autoplay: reader.isPlaybackRequested) }
                     }
                 } else {
                     reader.previous()
@@ -2801,11 +2847,11 @@ struct LiveReaderView: View {
                 Image(systemName: "chevron.left")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(Theme.textPrimary)
-                    .frame(width: 32, height: 32)
+                    .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
-            .disabled(isBookMode ? (currentChapterIndex <= 0 || isRunningLazyOCR) : reader.currentIndex <= 0)
+            .disabled(isBookMode ? (previousChapterIdentity == nil || isRunningLazyOCR) : reader.currentIndex <= 0)
             .accessibilityLabel(isBookMode ? "Previous chapter" : "Previous sentence")
 
             Button {
@@ -2818,7 +2864,7 @@ struct LiveReaderView: View {
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                    .frame(maxWidth: .infinity, minHeight: 28)
+                    .frame(maxWidth: .infinity, minHeight: Theme.minTouchTarget)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Choose chapter")
@@ -2826,8 +2872,8 @@ struct LiveReaderView: View {
             Button {
                 haptic()
                 if isBookMode {
-                    if currentChapterIndex + 1 < bookChapters.count {
-                        loadAndStartBookChapter(currentChapterIndex + 1, autoplay: reader.isPlaybackRequested)
+                    if nextChapterIdentity != nil {
+                        if let nextChapterIdentity { loadAndStartBookChapter(nextChapterIdentity, autoplay: reader.isPlaybackRequested) }
                     }
                 } else {
                     reader.next()
@@ -2836,12 +2882,12 @@ struct LiveReaderView: View {
                 Image(systemName: "chevron.right")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(Theme.textPrimary)
-                    .frame(width: 32, height: 32)
+                    .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .disabled(isBookMode
-                      ? (currentChapterIndex + 1 >= bookChapters.count || isRunningLazyOCR)
+                      ? (nextChapterIdentity == nil || isRunningLazyOCR)
                       : reader.currentIndex >= max(0, reader.sentences.count - 1))
             .accessibilityLabel(isBookMode ? "Next chapter" : "Next sentence")
         }
@@ -2849,7 +2895,7 @@ struct LiveReaderView: View {
 
     private var chapterBarTitle: String {
         if isBookMode {
-            return "Ch \(currentChapterIndex + 1)/\(bookChapters.count) · \(currentBookChapter?.title ?? title)"
+            return "Ch \((currentChapterPosition ?? 0) + 1)/\(bookChapters.count) · \(currentBookChapter?.title ?? title)"
         }
         return "Sentence \(reader.currentIndex + 1)/\(max(1, reader.sentences.count)) · \(title)"
     }
@@ -3632,7 +3678,7 @@ struct LiveReaderView: View {
                                                 appState.libraryStore.setPreferredLanguage(clipID: bookClipID, language: lang)
                                             }
                                             Task { @MainActor in
-                                                await appState.engine.setLanguage(lang)
+                                                await appState.engine.setLanguage(lang, userInitiated: true)
                                                 // Regenerate unplayed sentences in
                                                 // the new language; already-played
                                                 // and current sentences are untouched.
@@ -3848,9 +3894,11 @@ struct LiveReaderView: View {
                     }
                     Spacer()
                     Button(role: .destructive) {
-                        deletePronunciation(entry)
+                        pronunciationToDelete = entry
                     } label: {
                         Image(systemName: "trash")
+                            .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
+                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel("Delete pronunciation for \(entry.word)")
                 }
@@ -3868,6 +3916,25 @@ struct LiveReaderView: View {
                 .paperField()
                 .accessibilityLabel("Sounds like")
             Button("Add pronunciation") { addPronunciation() }
+                .confirmationDialog(
+                    "Delete pronunciation?",
+                    isPresented: Binding(
+                        get: { pronunciationToDelete != nil },
+                        set: { if !$0 { pronunciationToDelete = nil } }),
+                    titleVisibility: .visible
+                ) {
+                    Button("Delete", role: .destructive) {
+                        if let entry = pronunciationToDelete {
+                            deletePronunciation(entry)
+                        }
+                        pronunciationToDelete = nil
+                    }
+                    Button("Cancel", role: .cancel) { pronunciationToDelete = nil }
+                } message: {
+                    Text(pronunciationToDelete.map {
+                        "\($0.word) will no longer be spoken as \u{201C}\($0.spoken)\u{201D}."
+                    } ?? "")
+                }
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(Theme.accentText)
                 .disabled(newPronunciationWord.trimmingCharacters(in: .whitespaces).isEmpty
@@ -4166,7 +4233,7 @@ struct LiveReaderView: View {
                 Image(systemName: isPreviewing ? "stop.fill" : "play.fill")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(isPreviewing ? Theme.onAccent : Theme.accentText)
-                    .frame(width: 32, height: 32)
+                    .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
                     .background(isPreviewing ? Theme.accentColor : Theme.accentColor.opacity(0.14), in: Circle())
             }
             .buttonStyle(.plain)
@@ -4376,10 +4443,7 @@ struct LiveReaderView: View {
                                 }
                                 .buttonStyle(.plain)
                                 Button(role: .destructive) {
-                                    highlightStore.remove(documentID: documentID, highlightID: highlight.id)
-                                    if let error = highlightStore.errorMessage {
-                                        AccessibilityAnnouncer.announce(error)
-                                    }
+                                    highlightToDelete = highlight
                                 } label: {
                                     Image(systemName: "trash")
                                         .foregroundStyle(Theme.danger)
@@ -4396,6 +4460,26 @@ struct LiveReaderView: View {
                     .padding(16)
                 }
             }
+        }
+        .confirmationDialog(
+            "Delete highlight?",
+            isPresented: Binding(
+                get: { highlightToDelete != nil },
+                set: { if !$0 { highlightToDelete = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button("Delete", role: .destructive) {
+                if let highlight = highlightToDelete {
+                    highlightStore.remove(documentID: documentID, highlightID: highlight.id)
+                    if let error = highlightStore.errorMessage {
+                        AccessibilityAnnouncer.announce(error)
+                    }
+                }
+                highlightToDelete = nil
+            }
+            Button("Cancel", role: .cancel) { highlightToDelete = nil }
+        } message: {
+            Text(highlightToDelete.map { "“\($0.snippet)” and its note will be removed." } ?? "")
         }
     }
 
@@ -4491,7 +4575,7 @@ struct LiveReaderView: View {
                             }
                             .foregroundStyle(Color.white)
                             .padding(.horizontal, 10)
-                            .frame(minHeight: 28)
+                            .frame(minHeight: Theme.minTouchTarget)
                             .background(Theme.accentColor, in: Capsule())
                         }
                         .buttonStyle(PressableButtonStyle())
@@ -4578,13 +4662,13 @@ struct LiveReaderView: View {
                                 ProgressView()
                                     .controlSize(.mini)
                                     .tint(accent)
-                                    .frame(width: 34, height: 34)
+                                    .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
                                     .accessibilityLabel("Chapter \(ch.index + 1) queued. \(appState.offlineQueueWaitingReason)")
                             } else if isSaved {
                                 Image(systemName: "arrow.down.circle.fill")
                                     .font(.body)
                                     .foregroundStyle(Theme.success(for: effectiveColorScheme))
-                                    .frame(width: 34, height: 34)
+                                    .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
                                     .accessibilityLabel("Chapter \(ch.index + 1) ready offline")
                             } else if !ch.needsOCR {
                                 Button {
@@ -4594,7 +4678,7 @@ struct LiveReaderView: View {
                                     Image(systemName: "arrow.down.circle")
                                         .font(.body)
                                         .foregroundStyle(Theme.accentText)
-                                        .frame(width: 34, height: 34)
+                                        .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
                                         .contentShape(Circle())
                                 }
                                 .buttonStyle(.plain)
@@ -4750,14 +4834,7 @@ struct LiveReaderView: View {
                                 .accessibilityLabel(
                                     "Bookmark at sentence \(bookmark.sentenceIndex + 1). \(bookmark.snippet)")
                                 Button(role: .destructive) {
-                                    bookmarkStore.remove(
-                                        documentID: documentID, bookmarkID: bookmark.id)
-                                    if let error = bookmarkStore.errorMessage {
-                                        AccessibilityAnnouncer.announce(error)
-                                    } else {
-                                        AccessibilityAnnouncer.announce(
-                                            "Bookmark removed from sentence \(bookmark.sentenceIndex + 1)")
-                                    }
+                                    bookmarkToDelete = bookmark
                                 } label: {
                                     Image(systemName: "trash")
                                         .foregroundStyle(Theme.danger)
@@ -4774,6 +4851,30 @@ struct LiveReaderView: View {
                     .padding(16)
                 }
             }
+        }
+        .confirmationDialog(
+            "Delete bookmark?",
+            isPresented: Binding(
+                get: { bookmarkToDelete != nil },
+                set: { if !$0 { bookmarkToDelete = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button("Delete", role: .destructive) {
+                if let bookmark = bookmarkToDelete {
+                    bookmarkStore.remove(
+                        documentID: documentID, bookmarkID: bookmark.id)
+                    if let error = bookmarkStore.errorMessage {
+                        AccessibilityAnnouncer.announce(error)
+                    } else {
+                        AccessibilityAnnouncer.announce(
+                            "Bookmark removed from sentence \(bookmark.sentenceIndex + 1)")
+                    }
+                }
+                bookmarkToDelete = nil
+            }
+            Button("Cancel", role: .cancel) { bookmarkToDelete = nil }
+        } message: {
+            Text(bookmarkToDelete.map { "Sentence \($0.sentenceIndex + 1): “\($0.snippet)”" } ?? "")
         }
     }
 

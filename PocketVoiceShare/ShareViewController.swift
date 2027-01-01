@@ -134,7 +134,11 @@ final class ShareViewController: UIViewController {
         copyButton.isHidden = true
         copyButton.addTarget(self, action: #selector(copyFallback), for: .touchUpInside)
 
-        doneButton.setTitle("Open in Pocket Reader", for: .normal)
+        // Disabled until the share is stored (V9): an early tap
+        // used to complete the request and discard the share.
+        doneButton.setTitle("Preparing…", for: .normal)
+        doneButton.isEnabled = false
+        doneButton.alpha = 0.5
         doneButton.titleLabel?.font = .preferredFont(forTextStyle: .headline)
         doneButton.titleLabel?.adjustsFontForContentSizeCategory = true
         doneButton.setTitleColor(UIColor { traits in
@@ -331,6 +335,16 @@ final class ShareViewController: UIViewController {
         }
 
         statusLabel.text = "Nothing readable was shared."
+        enableDoneButton()
+    }
+
+    private func enableDoneButton() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.doneButton.setTitle("Done", for: .normal)
+            self.doneButton.isEnabled = true
+            self.doneButton.alpha = 1
+        }
     }
 
     private func loadPreprocessedPage(from providers: [NSItemProvider]) async -> (text: String, title: String?, url: String?)? {
@@ -806,6 +820,7 @@ final class ShareViewController: UIViewController {
             copyButton.setTitle(storedInAppGroup ? "Copy text" : "Copy to clipboard", for: .normal)
         }
         copyButton.isHidden = fallbackCopyValue == nil
+        enableDoneButton()
         return storedInAppGroup
     }
 

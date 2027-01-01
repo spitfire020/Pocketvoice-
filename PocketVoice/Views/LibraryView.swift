@@ -52,6 +52,8 @@ struct LibraryView: View {
     @State private var searchText = ""
     @State private var showSearchField = false
     @State private var clipToRename: LibraryClip?
+    @State private var showClearFailedConfirm = false
+    @State private var showClearCompletedConfirm = false
     @State private var renameText = ""
     private enum ActiveFileExport {
         case clip(LibraryClip)
@@ -775,6 +777,18 @@ struct LibraryView: View {
                 }
                 .disabled(renameText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 Button("Cancel", role: .cancel) { clipToRename = nil }
+            }
+            .confirmationDialog(
+                "Clear failed downloads?",
+                isPresented: $showClearFailedConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("Clear failed", role: .destructive) {
+                    appState.clearFailedOfflineJobs()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Failed jobs are removed from the queue. Downloaded audio is kept.")
             }
             .confirmationDialog(
                 clipToDelete.map { "Delete \($0.isBook ? "book" : "clip") \"\($0.displayTitle)\"?" }
@@ -1531,7 +1545,7 @@ struct LibraryView: View {
                         .buttonStyle(PressableButtonStyle())
 
                         Button("Clear") {
-                            appState.clearFailedOfflineJobs()
+                            showClearFailedConfirm = true
                         }
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(Theme.danger)
@@ -1703,7 +1717,7 @@ struct LibraryView: View {
                                 .buttonStyle(.plain)
 
                                 Button {
-                                    appState.clearFailedOfflineJobs()
+                                    showClearFailedConfirm = true
                                 } label: {
                                     Text("Clear (\(queue.failedCount))")
                                         .font(.subheadline.weight(.semibold))
@@ -1782,7 +1796,7 @@ struct LibraryView: View {
 
                         if completedJobs > 0 {
                             Button("Clear \(completedJobs) completed history items") {
-                                queue.clearCompleted()
+                                showClearCompletedConfirm = true
                             }
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(Theme.textSecondary)
@@ -1791,6 +1805,30 @@ struct LibraryView: View {
                     }
                     .padding(Theme.screenMargin)
                 }
+            }
+            .confirmationDialog(
+                "Clear failed downloads?",
+                isPresented: $showClearFailedConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("Clear failed", role: .destructive) {
+                    appState.clearFailedOfflineJobs()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Failed jobs are removed from the queue. Downloaded audio is kept.")
+            }
+            .confirmationDialog(
+                "Clear completed history?",
+                isPresented: $showClearCompletedConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("Clear history", role: .destructive) {
+                    appState.offlineQueue.clearCompleted()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Only the history list is cleared. Downloaded audio is kept.")
             }
             .navigationTitle("Offline Queue")
             .navigationBarTitleDisplayMode(.inline)

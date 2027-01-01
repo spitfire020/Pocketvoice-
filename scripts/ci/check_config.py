@@ -285,6 +285,61 @@ check("keyboardDoneToolbar" in content_view
       "keyboard Done toolbar + dismissal on tab change present")
 
 
+# PR #116 matrix prevention gates (buttons V1-V13, generation
+# F1-F23): each pins a fixed violation class so it cannot return.
+app_state = read("PocketVoice/PocketVoiceApp.swift")
+player = read("PocketVoice/Services/LiveReaderPlayer.swift")
+queue_src = read("PocketVoice/Services/BackgroundGeneration.swift")
+widgets = read("PocketVoiceWidgets/PocketVoiceWidgets.swift")
+share = read("PocketVoiceShare/ShareViewController.swift")
+check("PlayerView.swift" not in pbx and "presentPlayer" not in app_state,
+      "V1 dead PlayerView out of target, no presentPlayer")
+check("showStopConfirm" in content_view and "Stop and close player?" in content_view,
+      "V2 mini-player stop confirms")
+check("showsTabChrome" in content_view
+      and "keyboardVisible: true), 70" in all_tests,
+      "V3 keyboard keeps mini-player transport")
+check("Title area only (V4)" in content_view
+      and 'accessibilityHint("Tap the title to open the reader.")\n        // Stop is destructive' in content_view,
+      "V4 mini-player context menu scoped to title only")
+check('accessibilityAction(named: "Add note")' in live_reader,
+      "V5 bookmark VoiceOver add-note action")
+check("coverPresented" in read("PocketVoice/Views/Import/ImportHostModifier.swift")
+      and "!appState.presentLiveReader" in content_view,
+      "V6 alerts gated under fullScreenCover")
+check("Choose model size on step 3" in content_view
+      and 'Picker("Model size"' in content_view,
+      "V7 onboarding model choice exists and copy is truthful")
+check("pronunciationToDelete" in live_reader
+      and "showClearFailedConfirm" in library,
+      "V8 destructive deletes/clears confirm")
+check("doneButton.isEnabled = false" in share
+      and "enableDoneButton()" in share,
+      "V9 share extension cannot discard before storing")
+check("Opens Write studio" in content_view,
+      "V10 live mini-player hint names Write studio")
+check("width: 44, height: 44" in widgets
+      and widgets.count('accessibilityLabel(entry.isPlaying ? "Pause" : "Play")') >= 2,
+      "V11/V12 widget 44pt targets with play/pause labels")
+check("allGeneratedWithCurrentSettings" in app_state
+      and "allGeneratedWithCurrentSettings" in live_reader,
+      "F2 promote/save gate on uniform settings version")
+check("heardSentenceIndices" in player
+      and "invalidateStaleVersionSentences" in player,
+      "F1/F4 seek-back and never-heard current regenerate")
+check("queueDeferredForUserSettingsSwitch" in app_state
+      and "onUserInitiatedSettingsSwitch" in tts,
+      "F7 user settings switch defers queue restart")
+check("generationSettingsTag" in stores and "audioContentHash" in stores,
+      "F8/F10 fingerprint carries settings tag + content hash")
+check("pauseOriginRaw" in queue_src and "func resumeJob" in queue_src,
+      "F13 pause origin tracked, per-job resume explicit")
+check("nextChapterIdentity" in player and "chapterIndices" in live_reader,
+      "F18 chapter advance by identity")
+check("autoplay: autoplay," in live_reader,
+      "F17 paused reopen passes autoplay into start")
+
+
 if failures:
     print(f"\n{len(failures)} config check(s) FAILED")
     sys.exit(1)

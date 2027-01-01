@@ -177,6 +177,11 @@ final class TTSEngine {
     /// While poisoned, `prepare()` refuses to create a second manager (E5RT abort).
     @ObservationIgnored private var inferencePoisoned = false
     @ObservationIgnored var onForegroundIdle: (() -> Void)?
+    /// Fired before a user-initiated language/precision/compat
+    /// switch cancels background jobs, so the host can defer the
+    /// offline queue instead of its restart immediately switching
+    /// the engine back to the job's language (F7).
+    @ObservationIgnored var onUserInitiatedSettingsSwitch: (() -> Void)?
     @ObservationIgnored private(set) var activeTempURLs: Set<URL> = []
     /// Unload the resident model after this long without synthesis.
     private static let idleUnloadSeconds: UInt64 = 180
@@ -259,8 +264,9 @@ final class TTSEngine {
     }
 
     /// Toggles ANE-free compute units (CPU/GPU for FlowLM/decoder, CPU for Mimi).
-    func setCompatibilityComputeUnits(_ enabled: Bool) async {
+    func setCompatibilityComputeUnits(_ enabled: Bool, userInitiated: Bool = false) async {
         guard enabled != useCompatibilityComputeUnits else { return }
+        if userInitiated { onUserInitiatedSettingsSwitch?() }
         switchGeneration += 1
         let generation = switchGeneration
         if let prepareTask {
@@ -292,11 +298,12 @@ final class TTSEngine {
 
     /// Switches model precision (Compact int8 / Full fp16), persisting the
     /// choice. Both packs may stay on disk; switching back needs no download.
-    func setPrecision(_ newPrecision: ModelPrecision) async {
+    func setPrecision(_ newPrecision: ModelPrecision, userInitiated: Bool = false) async {
         guard newPrecision != precision else {
             if modelState != .ready { await prepare() }
             return
         }
+        if userInitiated { onUserInitiatedSettingsSwitch?() }
         switchGeneration += 1
         let generation = switchGeneration
         if let prepareTask {
@@ -539,11 +546,12 @@ final class TTSEngine {
     }
 
     /// Switches the active speech language pack and optionally loads/downloads it immediately.
-    func setLanguage(_ newLanguage: SpeechLanguage, autoPrepare: Bool = true) async {
+    func setLanguage(_ newLanguage: SpeechLanguage, autoPrepare: Bool = true, userInitiated: Bool = false) async {
         guard newLanguage != language else {
             if autoPrepare && modelState != .ready { await prepare() }
             return
         }
+        if userInitiated { onUserInitiatedSettingsSwitch?() }
         switchGeneration += 1
         let generation = switchGeneration
         if let prepareTask {
@@ -573,8 +581,8 @@ final class TTSEngine {
     }
 
     /// Opt-in download for an extra language pack (also makes it active).
-    func downloadLanguage(_ target: SpeechLanguage) async {
-        await setLanguage(target, autoPrepare: true)
+    func downloadLanguage(_ target: SpeechLanguage, userInitiated: Bool = false) async {
+        await setLanguage(target, autoPrepare: true, userInitiated: userInitiated)
     }
 
     /// Removes a downloaded language pack from disk to reclaim storage,
@@ -614,6 +622,17 @@ final class TTSEngine {
             }
             UserDefaults.standard.removeObject(forKey: key)
             refreshDownloadedLanguages()
+            return
+        }
+        // Non-active pack: a queue drain may be switching to /
+        // generating in this language right now. Cancel background
+        // jobs and drain inference before deleting its files, like
+        // the active-pack path, instead of racing the drain (F22).
+        // The drain then pauses on the missing pack with attempts
+        // untouched, or skips to a cached-language job (F6).
+        cancelAllBackgroundJobs()
+        guard await awaitInferenceTail(),
+              await awaitPendingStreamCleanup(maxWaitSeconds: 4.0) else {
             return
         }
         if let storedPath, Self.isSafeModelPackPath(storedPath) {
@@ -1130,6 +1149,30 @@ final class TTSEngine {
     /// the input text or voice: pronunciation dictionary and voice
     /// tunings. Empty when neither file exists, preserving legacy
     /// cache keys for users who never edited them.
+    /// Generation-settings identity for saved-audio fingerprints
+    /// (F8): pronunciation/tunings tag + expressiveness + precision
+    /// + compatibility + prosody gaps + model version, read from
+    /// persisted prefs so stamp and match agree without an engine
+    /// instance. Changing any of these makes saved audio stale
+    /// instead of silently serving the old render as downloaded.
+    nonisolated static func generationSettingsTag(
+        defaults: UserDefaults = .standard
+    ) -> String {
+        let precision = defaults.string(forKey: precisionDefaultsKey) ?? ModelPrecision.full.rawValue
+        let expressiveness = defaults.string(forKey: expressivenessDefaultsKey)
+            ?? Expressiveness.natural.rawValue
+        let compat = defaults.bool(forKey: compatDefaultsKey)
+        let prosody = ReaderProsodySettings.preferred
+        return [
+            modelVersionTag,
+            "precision=\(precision)",
+            "expressiveness=\(expressiveness)",
+            "compat=\(compat)",
+            "gaps=\(prosody.sentenceGapSeconds)/\(prosody.paragraphGapSeconds)/\(prosody.chapterGapSeconds)",
+            "spoken\(spokenTextSettingsTag())",
+        ].joined(separator: "|")
+    }
+
     nonisolated static func spokenTextSettingsTag() -> String {
         func tag(_ url: URL) -> String? {
             guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }

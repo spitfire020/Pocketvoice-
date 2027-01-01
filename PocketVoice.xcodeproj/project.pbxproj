@@ -42,7 +42,6 @@
 		CC10000530A749A8FD887964 /* VoicePickerGrid.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC10000630A749A8FD887965 /* VoicePickerGrid.swift */; };
 		AA2460F6BFA3BB134EFBADC0 /* LibraryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EC4FE78CF3BA4820EB58B582 /* LibraryView.swift */; };
 		D7CF671E0515E22660B704B8 /* AboutView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 43E964B4B05E14E2D0DD1C90 /* AboutView.swift */; };
-		D6357E6D44167A160EE3BB49 /* PlayerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4B999AD3E6E86E514C447F71 /* PlayerView.swift */; };
 		A6070B9CF28E71610AA267AE /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A790BB479B2477E3A634A1EB /* Assets.xcassets */; };
 		70E2D22D181D98587D326D83 /* FluidAudio in Frameworks */ = {isa = PBXBuildFile; productRef = 049C6438C9FC554EC1B45D0C /* FluidAudio */; };
 		B970088EEAF0BD22E61B301F /* ShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 960853BAAC23CE1F163D1D52 /* ShareViewController.swift */; };
@@ -171,7 +170,6 @@
 		CC10000630A749A8FD887965 /* VoicePickerGrid.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoicePickerGrid.swift; sourceTree = "<group>"; };
 		EC4FE78CF3BA4820EB58B582 /* LibraryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryView.swift; sourceTree = "<group>"; };
 		43E964B4B05E14E2D0DD1C90 /* AboutView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AboutView.swift; sourceTree = "<group>"; };
-		4B999AD3E6E86E514C447F71 /* PlayerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerView.swift; sourceTree = "<group>"; };
 		A790BB479B2477E3A634A1EB /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		C7406AD5F185423691E6286F /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		41DDDF3777C0C54515F15558 /* PocketVoice.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = PocketVoice.entitlements; sourceTree = "<group>"; };
@@ -324,7 +322,6 @@
 				CC10000630A749A8FD887965 /* VoicePickerGrid.swift */,
 				EC4FE78CF3BA4820EB58B582 /* LibraryView.swift */,
 				43E964B4B05E14E2D0DD1C90 /* AboutView.swift */,
-				4B999AD3E6E86E514C447F71 /* PlayerView.swift */,
 				EBDB21B957B9871A0AB7AAC7 /* DocumentScanView.swift */,
 				6E73F7EFAA21622E629FD050 /* PhraseBoardView.swift */,
 				BB20000430A749A8FD887914 /* TranscriptHighlightView.swift */,
@@ -637,7 +634,6 @@
 				CC10000530A749A8FD887964 /* VoicePickerGrid.swift in Sources */,
 				AA2460F6BFA3BB134EFBADC0 /* LibraryView.swift in Sources */,
 				D7CF671E0515E22660B704B8 /* AboutView.swift in Sources */,
-				D6357E6D44167A160EE3BB49 /* PlayerView.swift in Sources */,
 				88A21021B3BEEC8BE38B51A8 /* NowPlayingAttributes.swift in Sources */,
 				76FBFD00F27BA49BA2C197B2 /* NowPlayingActivity.swift in Sources */,
 				4E6126F2265B6954EFD930CE /* PlatformIntents.swift in Sources */,

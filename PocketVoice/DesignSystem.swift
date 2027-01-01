@@ -1,3 +1,5 @@
+import AVFoundation
+import AVKit
 import Observation
 import SwiftUI
 import UIKit
@@ -321,50 +323,6 @@ enum AccessibilityAnnouncer {
 
 /// Every page: eyebrow + serif title left, one round action right.
 /// Body scrolls below; shell owns the fixed mini-player + tab bar.
-struct PageHeader: View {
-    var eyebrow: String
-    var title: String
-    var actionIcon: String? = nil
-    var actionLabel: String? = nil
-    var action: (() -> Void)? = nil
-    var showAppearanceToggle = false
-    /// Serif title scales with Dynamic Type instead of fixed 34pt.
-    @ScaledMetric(relativeTo: .largeTitle) private var titleSize: CGFloat = 34
-
-    var body: some View {
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(eyebrow.uppercased())
-                    .font(.caption2.weight(.bold)).tracking(1.2)
-                    .foregroundStyle(Theme.accentText)
-                    .lineLimit(1).truncationMode(.tail)
-                Text(title)
-                    .font(.system(size: titleSize, weight: .semibold, design: .serif))
-                    .foregroundStyle(Theme.textPrimary)
-                    .lineLimit(2).minimumScaleFactor(0.7)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityAddTraits(.isHeader)
-            }
-            Spacer(minLength: 0)
-            if showAppearanceToggle {
-                AppearanceToggleButton()
-            } else if let actionIcon, let action {
-                Button(action: action) {
-                    Image(systemName: actionIcon)
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(Theme.textPrimary)
-                        .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
-                        .background(Theme.surfaceColor, in: Circle())
-                        .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
-                        .contentShape(Circle())
-                }
-                .buttonStyle(PressableButtonStyle())
-                .accessibilityLabel(actionLabel ?? title)
-            }
-        }
-        .accessibilityElement(children: .contain)
-    }
-}
 
 // MARK: - Background & cards
 
@@ -666,34 +624,6 @@ struct StatusPill: View {
 }
 
 /// 44pt action chip. Active = amber (interactive state only).
-struct QuickActionChip: View {
-    var title: String
-    var systemImage: String? = nil
-    var isActive = false
-    var action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 6) {
-                if let systemImage {
-                    Image(systemName: systemImage).font(.subheadline.weight(.semibold))
-                }
-                Text(title).font(.subheadline.weight(.semibold)).lineLimit(1)
-            }
-            .foregroundStyle(isActive ? Theme.accentText : Theme.textPrimary)
-            .padding(.horizontal, 14)
-            .frame(minHeight: Theme.minTouchTarget)
-            .background(isActive ? Theme.accentColor.opacity(0.14) : Theme.elevatedColor,
-                        in: Capsule())
-            .overlay(Capsule().strokeBorder(
-                isActive ? Theme.accentColor.opacity(0.45) : Theme.hairline, lineWidth: 0.75))
-            .contentShape(Capsule())
-        }
-        .buttonStyle(PressableButtonStyle())
-        .accessibilityLabel(title)
-        .accessibilityAddTraits(isActive ? [.isSelected] : [])
-    }
-}
 
 /// Numbered Paper Reader stepper: amber current circle, quiet upcoming
 /// circles, labels under each step (Clone studio mockup).
@@ -997,34 +927,6 @@ struct PaperProgressBar: View {
 }
 
 /// Serif section title with an amber "See all ›" trailing action.
-struct SectionHeaderRow: View {
-    var title: String
-    var actionTitle: String? = "See all"
-    var action: (() -> Void)? = nil
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text(title)
-                .font(.system(.title3, design: .serif).weight(.semibold))
-                .foregroundStyle(Theme.textPrimary)
-                .lineLimit(2).minimumScaleFactor(0.8)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityAddTraits(.isHeader)
-            Spacer(minLength: 0)
-            if let actionTitle, let action {
-                Button(action: action) {
-                    Text("\(actionTitle) ›")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Theme.accentText)
-                        .frame(minHeight: Theme.minTouchTarget)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("\(actionTitle), \(title)")
-            }
-        }
-    }
-}
 
 // MARK: - Rounded sentence / word highlighting
 
@@ -1954,59 +1856,8 @@ struct PaperChromeButton: View {
 }
 
 /// Subtle LIVE / SAVED pill under the reader title.
-struct LiveStatusPill: View {
-    var title: String
-    var isLive: Bool
-
-    var body: some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(isLive ? Theme.accentColor : Theme.successColor)
-                .frame(width: 6, height: 6)
-            Text(title)
-                .font(.caption2.weight(.bold))
-                .tracking(0.8)
-                .foregroundStyle(isLive ? Theme.accentText : Theme.successColor)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background(Theme.surfaceColor, in: Capsule())
-        .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
-        .accessibilityLabel(title)
-    }
-}
 
 /// Home Quick Add tile: white paper capsule, icon over label.
-struct QuickAddTile: View {
-    var title: String
-    var systemImage: String
-    var action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            VStack(spacing: 6) {
-                Image(systemName: systemImage)
-                    .font(.headline.weight(.medium))
-                    .foregroundStyle(Theme.textPrimary)
-                Text(title)
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(Theme.textPrimary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.horizontal, 2)
-            .padding(.vertical, 13)
-            .background(Theme.surfaceColor, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(Theme.hairline, lineWidth: 0.75))
-            .shadow(color: Color.black.opacity(0.04), radius: 8, x: 0, y: 3)
-            .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-        }
-        .buttonStyle(PressableButtonStyle())
-        .accessibilityLabel(title)
-    }
-}
 
 /// Paper section used instead of system Form grouped boxes.
 struct PaperSheetSection<Content: View>: View {
@@ -2053,7 +1904,10 @@ struct OnboardingAppearanceButtons: View {
                     .font(.subheadline.weight(.semibold))
                 Text(mode.title)
                     .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
+            .fixedSize(horizontal: true, vertical: false)
             .foregroundStyle(selected ? Theme.accentText : Theme.textPrimary)
             .padding(.horizontal, 12)
             .frame(minHeight: Theme.minTouchTarget)
@@ -2064,5 +1918,65 @@ struct OnboardingAppearanceButtons: View {
         .buttonStyle(.plain)
         .accessibilityLabel("\(mode.title) appearance")
         .accessibilityAddTraits(selected ? [.isSelected] : [])
+    }
+}
+
+// MARK: - AirPlay (moved from deleted PlayerView, V1)
+
+/// System AirPlay route picker that tracks the active Studio Palette live.
+struct AirPlayButton: UIViewRepresentable {
+    var accentColor: UIColor
+
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let view = AVRoutePickerView()
+        view.tintColor = accentColor
+        view.activeTintColor = accentColor
+        view.prioritizesVideoDevices = false
+        return view
+    }
+
+    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {
+        uiView.tintColor = accentColor
+        uiView.activeTintColor = accentColor
+    }
+}
+
+/// Tracks whether audio is currently routed to an external output (AirPlay,
+/// Bluetooth, headphones, CarPlay, USB, etc.) so AirPlay controls can tint active.
+@Observable
+@MainActor
+final class AudioRouteMonitor {
+    private(set) var isExternalOutputActive = false
+    private(set) var routeName: String?
+    @ObservationIgnored private var observer: NSObjectProtocol?
+
+    init() {
+        refresh()
+        observer = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.refresh()
+            }
+        }
+    }
+
+    deinit {
+        if let observer {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    func refresh() {
+        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+        if let external = outputs.first(where: { $0.portType != .builtInSpeaker && $0.portType != .builtInReceiver }) {
+            isExternalOutputActive = true
+            routeName = external.portName
+        } else {
+            isExternalOutputActive = false
+            routeName = nil
+        }
     }
 }

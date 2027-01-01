@@ -663,6 +663,9 @@ struct LibraryClip: Identifiable, Codable, Equatable, Sendable {
     /// staged `.pending` sidecar only when the metadata commit that
     /// references it actually landed (see LibraryStore persistence).
     var externalTextFingerprint: String? = nil
+    /// When the text was last edited (F9 legacy-adoption proof:
+    /// audio older than this must not be adopted as current-text).
+    var textEditedAt: Date? = nil
 
     var isBook: Bool { chapters?.isEmpty == false }
 

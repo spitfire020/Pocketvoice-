@@ -1160,3 +1160,79 @@ final class MatrixFix2QueueTests: XCTestCase {
         XCTAssertFalse(engine.isBackgroundCPUMode)
     }
 }
+
+/// PR #116 matrix fixes (F6, F12, F13, F16): queue behaviour.
+final class Matrix116QueueTests: XCTestCase {
+    private func makeTempDir(_ prefix: String) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        return dir
+    }
+
+    private func makeQueue(in dir: URL) -> OfflineGenerationQueue {
+        OfflineGenerationQueue(
+            queueURL: dir.appendingPathComponent("generation-queue.json"))
+    }
+
+    /// F13: resumeAll releases global pauses only; an individually
+    /// paused job stays paused until explicitly resumed.
+    func testResumeAllLeavesIndividuallyPausedJob() throws {
+        let queue = makeQueue(in: try makeTempDir("Matrix116Resume"))
+        let clipA = UUID(), clipB = UUID()
+        XCTAssertTrue(queue.enqueue(clipID: clipA, chapterIndex: nil, title: "A",
+                                    voice: PresetVoices.defaultVoice))
+        XCTAssertTrue(queue.enqueue(clipID: clipB, chapterIndex: nil, title: "B",
+                                    voice: PresetVoices.defaultVoice))
+        let idA = try XCTUnwrap(queue.jobs.first { $0.clipID == clipA }?.id)
+        let idB = try XCTUnwrap(queue.jobs.first { $0.clipID == clipB }?.id)
+        queue.markPaused(idA)
+        queue.pauseAll()
+        queue.resumeAll()
+        XCTAssertEqual(queue.jobs.first { $0.id == idA }?.status, .paused,
+                       "individual pause survives resumeAll")
+        XCTAssertEqual(queue.jobs.first { $0.id == idB }?.status, .pending,
+                       "global pause released by resumeAll")
+        XCTAssertTrue(queue.resumeJob(id: idA))
+        XCTAssertEqual(queue.jobs.first { $0.id == idA }?.status, .pending)
+    }
+
+    /// F6: missing-language head can be skipped for a runnable job.
+    func testNextPendingJobSkipsExcludedHead() throws {
+        let queue = makeQueue(in: try makeTempDir("Matrix116Skip"))
+        let clipA = UUID(), clipB = UUID()
+        XCTAssertTrue(queue.enqueue(clipID: clipA, chapterIndex: nil, title: "FR",
+                                    voice: PresetVoices.defaultVoice, languageRaw: "fr"))
+        XCTAssertTrue(queue.enqueue(clipID: clipB, chapterIndex: nil, title: "EN",
+                                    voice: PresetVoices.defaultVoice, languageRaw: "en"))
+        let head = try XCTUnwrap(queue.nextPendingJob())
+        XCTAssertEqual(head.clipID, clipA)
+        let skipped = queue.nextPendingJob(excludingIDs: [head.id], respectBackoff: true)
+        XCTAssertEqual(skipped?.clipID, clipB,
+                       "cached-language job runs behind missing-pack head")
+    }
+
+    /// F12/F16: re-enqueue of a running job with a changed snapshot
+    /// appends a follow-up; running jobs count as schedulable.
+    func testRunningReenqueueChangedVoiceAppendsFollowUp() throws {
+        let queue = makeQueue(in: try makeTempDir("Matrix116FollowUp"))
+        let clip = UUID()
+        XCTAssertTrue(queue.enqueue(clipID: clip, chapterIndex: 0, title: "Ch",
+                                    voice: PresetVoices.all[0]))
+        let runningID = try XCTUnwrap(queue.jobs.first?.id)
+        XCTAssertTrue(queue.markRunning(runningID))
+        XCTAssertEqual(queue.schedulableCount, 1, "running counts for BG scheduling")
+        XCTAssertTrue(queue.hasSchedulableJobWithCachedLanguage(
+            { _ in true }, fallbackLanguage: .english))
+        XCTAssertTrue(queue.enqueue(clipID: clip, chapterIndex: 0, title: "Ch",
+                                    voice: PresetVoices.all[2]),
+                      "changed snapshot while running queues a follow-up")
+        XCTAssertEqual(queue.jobs.count, 2)
+        XCTAssertEqual(queue.jobs.filter { $0.status == .running }.count, 1)
+        XCTAssertEqual(queue.jobs.filter { $0.status == .pending }.count, 1)
+        XCTAssertFalse(queue.enqueue(clipID: clip, chapterIndex: 0, title: "Ch",
+                                     voice: PresetVoices.all[2]),
+                       "identical follow-up snapshot dedupes")
+    }
+}

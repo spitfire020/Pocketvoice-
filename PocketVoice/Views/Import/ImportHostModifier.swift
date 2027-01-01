@@ -6,6 +6,15 @@ import UniformTypeIdentifiers
 /// Library's "+" sheet, Safari Share, and Shortcuts work from any tab.
 struct ImportHostModifier: ViewModifier {
     @Environment(AppState.self) private var appState
+    @AppStorage("hasSeenOnboarding") private var hasSeenOnboarding = false
+
+    /// Presentations attached to the shell are swallowed under
+    /// the onboarding/reader fullScreenCover (V6): gate them and
+    /// let the pending state present when the cover closes.
+    /// Setters must not cancel pending work while gated.
+    private var coverPresented: Bool {
+        !hasSeenOnboarding || appState.presentLiveReader
+    }
 
     func body(content: Content) -> some View {
         content
@@ -62,23 +71,27 @@ struct ImportHostModifier: ViewModifier {
 
     private var activeSheetBinding: Binding<ImportCoordinator.ActiveSheet?> {
         Binding(
-            get: { appState.importCoordinator.activeSheet },
-            set: { appState.importCoordinator.activeSheet = $0 }
+            get: { coverPresented ? nil : appState.importCoordinator.activeSheet },
+            set: { if !coverPresented { appState.importCoordinator.activeSheet = $0 } }
         )
     }
 
     private var fileImporterBinding: Binding<Bool> {
         Binding(
-            get: { appState.importCoordinator.isPresentingFileImporter },
-            set: { appState.importCoordinator.isPresentingFileImporter = $0 }
+            get: { !coverPresented && appState.importCoordinator.isPresentingFileImporter },
+            set: { if !coverPresented { appState.importCoordinator.isPresentingFileImporter = $0 } }
         )
     }
 
     private var pendingExternalBinding: Binding<Bool> {
         Binding(
-            get: { appState.importCoordinator.pendingExternalImport != nil },
+            get: {
+                !coverPresented
+                    && appState.importCoordinator.pendingExternalImport != nil
+            },
             set: { presented in
-                if !presented,
+                // Gated dismissal is not a user cancel (V6).
+                if !presented, !coverPresented,
                    appState.importCoordinator.pendingExternalImport != nil {
                     appState.importCoordinator.cancelPendingExternalImport()
                 }
@@ -88,8 +101,8 @@ struct ImportHostModifier: ViewModifier {
 
     private var youtubeHelpBinding: Binding<Bool> {
         Binding(
-            get: { appState.importCoordinator.showYouTubeHelp },
-            set: { appState.importCoordinator.showYouTubeHelp = $0 }
+            get: { !coverPresented && appState.importCoordinator.showYouTubeHelp },
+            set: { if !coverPresented { appState.importCoordinator.showYouTubeHelp = $0 } }
         )
     }
 

@@ -15,6 +15,7 @@ struct AboutView: View {
     @State private var newWord = ""
     @State private var newSpoken = ""
     @State private var showAddPronunciation = false
+    @State private var pronunciationToDelete: PronunciationEntry?
     @State private var showSafariSettings = false
     @State private var showNotificationSettings = false
     @State private var notificationState: NotificationPermissionState?
@@ -178,6 +179,25 @@ struct AboutView: View {
     private func settingsPresentations<Content: View>(_ content: Content) -> some View {
         content
             .confirmationDialog(
+                "Delete pronunciation?",
+                isPresented: Binding(
+                    get: { pronunciationToDelete != nil },
+                    set: { if !$0 { pronunciationToDelete = nil } }),
+                titleVisibility: .visible
+            ) {
+                Button("Delete", role: .destructive) {
+                    if let entry = pronunciationToDelete {
+                        deletePronunciation(entry)
+                    }
+                    pronunciationToDelete = nil
+                }
+                Button("Cancel", role: .cancel) { pronunciationToDelete = nil }
+            } message: {
+                Text(pronunciationToDelete.map {
+                    "\($0.word) will no longer be spoken as “\($0.spoken)”."
+                } ?? "")
+            }
+            .confirmationDialog(
                 "Back up to iCloud?",
                 isPresented: Binding(
                     get: { showICloudBackupConfirm },
@@ -222,7 +242,7 @@ struct AboutView: View {
             ) {
                 Button("Switch and download if needed") {
                     if let pendingPrecision {
-                        Task { await appState.engine.setPrecision(pendingPrecision) }
+                        Task { await appState.engine.setPrecision(pendingPrecision, userInitiated: true) }
                     }
                     pendingPrecision = nil
                 }
@@ -242,7 +262,7 @@ struct AboutView: View {
             ) {
                 Button("Download") {
                     if let pendingLanguageDownload {
-                        Task { await appState.engine.downloadLanguage(pendingLanguageDownload) }
+                        Task { await appState.engine.downloadLanguage(pendingLanguageDownload, userInitiated: true) }
                     }
                     pendingLanguageDownload = nil
                 }
@@ -914,7 +934,7 @@ struct AboutView: View {
                                         StatusPill(title: "Active")
                                     } else {
                                         Button("Use") {
-                                            Task { await appState.engine.setLanguage(lang) }
+                                            Task { await appState.engine.setLanguage(lang, userInitiated: true) }
                                         }
                                         .font(.caption.weight(.bold))
                                         .foregroundStyle(Theme.accentText)
@@ -1153,7 +1173,7 @@ struct AboutView: View {
                 Toggle(isOn: Binding(
                     get: { appState.engine.useCompatibilityComputeUnits },
                     set: { enabled in
-                        Task { await appState.engine.setCompatibilityComputeUnits(enabled) }
+                        Task { await appState.engine.setCompatibilityComputeUnits(enabled, userInitiated: true) }
                     }
                 )) {
                     VStack(alignment: .leading, spacing: 1) {
@@ -1420,7 +1440,7 @@ struct AboutView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Preview \(entry.word)")
-                    Button(role: .destructive) { deletePronunciation(entry) } label: {
+                    Button(role: .destructive) { pronunciationToDelete = entry } label: {
                         Image(systemName: "trash")
                             .font(.caption)
                             .foregroundStyle(Theme.danger)
@@ -1467,6 +1487,8 @@ struct AboutView: View {
                 }
                 .font(.caption.weight(.bold))
                 .foregroundStyle(Theme.accentText)
+                .frame(minHeight: Theme.minTouchTarget)
+                .contentShape(Rectangle())
                 .buttonStyle(.plain)
             }
         }
@@ -1544,6 +1566,8 @@ struct AboutView: View {
                 Label("Export diagnostics", systemImage: "square.and.arrow.up")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(Theme.accentText)
+                    .frame(minHeight: Theme.minTouchTarget)
+                    .contentShape(Rectangle())
             }
         }
     }

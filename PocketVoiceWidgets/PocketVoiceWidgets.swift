@@ -166,8 +166,11 @@ struct NowPlayingWidgetView: View {
                             .foregroundStyle(WidgetPalette.onAccent(for: colorScheme))
                             .frame(width: 28, height: 28)
                             .background(accent, in: Circle())
+                            .frame(width: 44, height: 44)
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(entry.isPlaying ? "Pause" : "Play")
                 }
             }
             Spacer(minLength: 0)
@@ -222,8 +225,11 @@ struct NowPlayingWidgetView: View {
                         .offset(x: entry.isPlaying ? 0 : 1)
                         .frame(width: 38, height: 38)
                         .background(accent, in: Circle())
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(entry.isPlaying ? "Pause" : "Play")
             } else {
                 Image(systemName: "book.pages.fill")
                     .font(.headline)
@@ -295,7 +301,7 @@ struct NowPlayingWidgetView: View {
                 Label(title, systemImage: icon)
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(inkPrimary)
-                    .frame(maxWidth: .infinity, minHeight: 36)
+                    .frame(maxWidth: .infinity, minHeight: 44)
                     .background(cardSurface, in: Capsule())
             }
         }
@@ -352,7 +358,7 @@ struct PocketVoiceLiveActivity: Widget {
                         Image(systemName: "gobackward.15")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.white)
-                            .frame(width: 40, height: 40)
+                            .frame(width: 44, height: 44)
                             .background(Color.white.opacity(0.16), in: Circle())
                             .contentShape(Circle())
                     }
@@ -401,7 +407,7 @@ struct PocketVoiceLiveActivity: Widget {
                             Image(systemName: "gobackward.15")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.white)
-                                .frame(minWidth: 36, minHeight: 44)
+                                .frame(minWidth: 44, minHeight: 44)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -410,7 +416,7 @@ struct PocketVoiceLiveActivity: Widget {
                         Button(intent: TogglePlaybackIntent()) {
                             Image(systemName: effectivelyPlaying ? "pause.fill" : "play.fill")
                                 .foregroundStyle(WidgetPalette.accentColor(for: .dark))
-                                .frame(minWidth: 40, minHeight: 44)
+                                .frame(minWidth: 44, minHeight: 44)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)

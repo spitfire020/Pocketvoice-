@@ -1620,3 +1620,93 @@ final class BookImportAndReaderTests: XCTestCase {
         buffering.pause()
     }
 }
+
+/// PR #116 matrix fixes (F1-F4, F18, M5): reader generation identity.
+final class Matrix116ReaderTests: XCTestCase {
+    private func settings(voiceIndex: Int = 0) -> LiveReaderSettings {
+        LiveReaderSettings(
+            voice: PresetVoices.all[voiceIndex],
+            secondVoice: PresetVoices.all[1],
+            controls: VoiceControls(speed: 1.0, pitchSemitones: 0),
+            expressiveness: .natural,
+            dialogue: false
+        )
+    }
+
+    /// F4: ready-but-never-heard current sentence regenerates on
+    /// voice change instead of playing in the old voice.
+    @MainActor
+    func testReadyNeverHeardCurrentRegeneratesOnVoiceChange() {
+        let player = LiveReaderPlayer()
+        player.configureLiveSessionForTesting(
+            text: "First sentence. Second sentence. Third sentence.",
+            settings: settings(), currentIndex: 1, heardIndices: [0])
+        var updated = settings()
+        updated.voice = PresetVoices.all[2]
+        player.applySettings(updated)
+        XCTAssertEqual(player.states[0], .ready(duration: 1.0), "heard sentence untouched")
+        XCTAssertEqual(player.states[1], .pending, "never-heard current regenerates")
+        XCTAssertEqual(player.states[2], .pending)
+    }
+
+    /// F1/F2: after a voice change, seeking back to an old-voice
+    /// sentence invalidates it; mixed-version assembly is not
+    /// "all generated with current settings".
+    @MainActor
+    func testSeekBackAfterVoiceChangeRegeneratesOldSentences() {
+        let player = LiveReaderPlayer()
+        player.configureLiveSessionForTesting(
+            text: "First sentence. Second sentence. Third sentence. Fourth sentence.",
+            settings: settings(), currentIndex: 2)
+        XCTAssertTrue(player.allGeneratedWithCurrentSettings)
+        var updated = settings()
+        updated.voice = PresetVoices.all[2]
+        player.applySettings(updated)
+        XCTAssertFalse(player.allGeneratedWithCurrentSettings,
+                       "mixed old/new voice must not promote (F2)")
+        player.seek(toSentence: 0, autoplay: false)
+        XCTAssertEqual(player.states[0], .pending,
+                       "seek-back target regenerates in current voice (F1)")
+        XCTAssertEqual(player.states[1], .pending)
+    }
+
+    /// F3: announcement re-arms after invalidation/suppression lift.
+    @MainActor
+    func testAllGeneratedAnnouncementRefiresAfterReset() {
+        let player = LiveReaderPlayer()
+        player.configureLiveSessionForTesting(
+            text: "First sentence. Second sentence.",
+            settings: settings(), currentIndex: 0)
+        var announcements = 0
+        player.onAllGenerated = { announcements += 1 }
+        player.resetAllGeneratedAnnouncement()
+        XCTAssertEqual(announcements, 1)
+        player.resetAllGeneratedAnnouncement()
+        XCTAssertEqual(announcements, 2, "re-armed announcement fires again")
+    }
+
+    /// F18: sparse chapter identities advance by identity, not +1.
+    func testSparseChapterAdvanceIdentity() {
+        let indices = [0, 2, 5]
+        XCTAssertEqual(LiveReaderPlayer.nextChapterIdentity(after: 0, in: indices), 2)
+        XCTAssertEqual(LiveReaderPlayer.nextChapterIdentity(after: 2, in: indices), 5)
+        XCTAssertNil(LiveReaderPlayer.nextChapterIdentity(after: 5, in: indices))
+        XCTAssertEqual(LiveReaderPlayer.previousChapterIdentity(before: 5, in: indices), 2)
+        XCTAssertNil(LiveReaderPlayer.previousChapterIdentity(before: 0, in: indices))
+    }
+
+    /// M5: seeking to/past the sleep stop parks paused immediately.
+    @MainActor
+    func testSeekPastSleepStopParksPaused() {
+        let player = LiveReaderPlayer()
+        player.configureLiveSessionForTesting(
+            text: "First sentence. Second sentence. Third sentence. Fourth sentence.",
+            settings: settings(), currentIndex: 0)
+        player.setSleepTimer(stopAtSentence: 2)
+        XCTAssertEqual(player.sleepStopAtSentence, 2)
+        player.seek(toSentence: 3, autoplay: true)
+        XCTAssertNil(player.sleepStopAtSentence)
+        XCTAssertFalse(player.isPlaybackRequested,
+                       "seek past sleep stop must not keep playing")
+    }
+}

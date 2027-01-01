@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Observation
 
@@ -462,6 +463,14 @@ struct SavedAudioFingerprint: Codable, Equatable, Sendable {
     /// Size of the audio file at stamp time; catches truncation and
     /// same-name replacement even when text/voice still match.
     var audioByteCount: Int64?
+    /// Generation-settings identity at stamp time (F8:
+    /// pronunciation/expressiveness/precision/compatibility/
+    /// prosody/model version via `TTSEngine.generationSettingsTag`).
+    /// Nil on pre-F8 records, which still validate (legacy).
+    var generationSettingsTag: String?
+    /// Head+tail content hash (F10): byte count alone let a
+    /// same-size replacement/corruption validate as downloaded.
+    var audioContentHash: String?
     /// True when adopted from pre-fingerprint audio on first
     /// validation (trust-on-first-use against the then-recorded
     /// narrator/text; see `LibraryStore` legacy handling).
@@ -480,6 +489,8 @@ struct SavedAudioFingerprint: Codable, Equatable, Sendable {
         dialogue: Bool = false,
         languageRaw: String? = nil,
         audioByteCount: Int64? = nil,
+        generationSettingsTag: String? = nil,
+        audioContentHash: String? = nil,
         legacyAdopted: Bool = false,
         createdAt: Date = Date()
     ) {
@@ -494,6 +505,8 @@ struct SavedAudioFingerprint: Codable, Equatable, Sendable {
         self.dialogue = dialogue
         self.languageRaw = languageRaw
         self.audioByteCount = audioByteCount
+        self.generationSettingsTag = generationSettingsTag
+        self.audioContentHash = audioContentHash
         self.legacyAdopted = legacyAdopted
         self.createdAt = createdAt
     }
@@ -513,6 +526,8 @@ struct SavedAudioFingerprint: Codable, Equatable, Sendable {
         dialogue = try container.decodeIfPresent(Bool.self, forKey: .dialogue) ?? false
         languageRaw = try container.decodeIfPresent(String.self, forKey: .languageRaw)
         audioByteCount = try container.decodeIfPresent(Int64.self, forKey: .audioByteCount)
+        generationSettingsTag = try container.decodeIfPresent(String.self, forKey: .generationSettingsTag)
+        audioContentHash = try container.decodeIfPresent(String.self, forKey: .audioContentHash)
         legacyAdopted = try container.decodeIfPresent(Bool.self, forKey: .legacyAdopted) ?? false
         createdAt = (try? container.decodeIfPresent(Date.self, forKey: .createdAt)) ?? nil
             ?? Date(timeIntervalSince1970: 0)
@@ -1791,6 +1806,27 @@ final class LibraryStore {
         return true
     }
 
+    /// SHA-256 over size + first/last 64 KB: catches same-size
+    /// replacement without hashing a whole book chapter on every
+    /// downloaded check (F10).
+    static func audioContentHash(at url: URL) -> String? {
+        guard let size = fileSize(at: url), size > 0,
+              let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        hasher.update(data: Data("\(size):".utf8))
+        if let head = try? handle.read(upToCount: 65_536) {
+            hasher.update(data: head)
+        }
+        if size > 65_536 {
+            try? handle.seek(toOffset: UInt64(size - 65_536))
+            if let tail = try? handle.read(upToCount: 65_536) {
+                hasher.update(data: tail)
+            }
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
     private func fingerprintRecord(
         clipID: UUID,
         chapterIndex: Int?,
@@ -1815,6 +1851,8 @@ final class LibraryStore {
             dialogue: dialogue,
             languageRaw: languageRaw,
             audioByteCount: Self.fileSize(at: audioURL),
+            generationSettingsTag: TTSEngine.generationSettingsTag(),
+            audioContentHash: Self.audioContentHash(at: audioURL),
             legacyAdopted: legacyAdopted
         )
     }
@@ -1847,6 +1885,11 @@ final class LibraryStore {
            recordFingerprint != expectedVoiceFingerprint {
             return false
         }
+        // F11: a record asserting dialogue/second-voice/language
+        // the caller did not assert must not validate for a
+        // caller expecting plain single-voice audio. Callers that
+        // only ask "is it downloaded" pass the stored language;
+        // dialogue records validate only for dialogue callers.
         if let expectedDialogue {
             guard record.dialogue == expectedDialogue else { return false }
             if expectedDialogue, let expectedSecondVoice {
@@ -1858,13 +1901,28 @@ final class LibraryStore {
                 else { return false }
             }
         }
-        if let recordLanguage = record.languageRaw,
-           let expectedLanguageRaw,
-           recordLanguage != expectedLanguageRaw {
-            return false
+        // Dialogue unasserted = downloaded-existence query (no
+        // stored dialogue expectation exists on the clip);
+        // playback callers assert dialogue/second-voice above.
+        if let recordLanguage = record.languageRaw {
+            guard let expectedLanguageRaw, recordLanguage == expectedLanguageRaw else {
+                return false
+            }
         }
         if let byteCount = record.audioByteCount,
            byteCount != Self.fileSize(at: audioURL) {
+            return false
+        }
+        // F8: generation settings changed since the render
+        // (pronunciation/expressiveness/precision/compat/prosody/
+        // model) -> stale, regenerate instead of serving it.
+        if let tag = record.generationSettingsTag,
+           tag != TTSEngine.generationSettingsTag() {
+            return false
+        }
+        // F10: same-size replacement/corruption.
+        if let hash = record.audioContentHash,
+           hash != Self.audioContentHash(at: audioURL) {
             return false
         }
         return true
@@ -1895,6 +1953,28 @@ final class LibraryStore {
     /// Legacy audio (no sidecar) is adopted once against the
     /// recorded narrator/text; it never validates for a different
     /// explicitly-expected voice.
+    /// Language a caller implicitly expects when it does not
+    /// assert one: clip preference, else the current speech
+    /// language. Makes the fingerprint language check strict
+    /// (F11) without breaking downloaded-existence queries.
+    private func defaultExpectedLanguageRaw(for clip: LibraryClip) -> String {
+        clip.preferredLanguageRaw
+            ?? UserDefaults.standard.string(forKey: SpeechLanguage.defaultsKey)
+            ?? SpeechLanguage.english.rawValue
+    }
+
+    /// Legacy adoption proof (F9): pre-fingerprint audio is only
+    /// adopted when the text was not edited after the audio file
+    /// was written. A newer text edit means the audio may be a
+    /// render of the old text; treat as not downloaded.
+    private func legacyAdoptionAllowed(audioURL: URL, textEditedAt: Date?) -> Bool {
+        guard let textEditedAt else { return true }
+        let audioModified = (try? audioURL.resourceValues(
+            forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        guard let audioModified else { return false }
+        return textEditedAt <= audioModified
+    }
+
     func validatedClipAudioURL(
         for clip: LibraryClip,
         expectedVoice: VoiceProfile? = nil,
@@ -1929,7 +2009,7 @@ final class LibraryStore {
                 expectedVoiceFingerprint: expectedVoice.map { TTSEngine.voiceFingerprintKey(for: $0) },
                 expectedSecondVoice: expectedSecondVoice,
                 expectedDialogue: expectedDialogue,
-                expectedLanguageRaw: expectedLanguageRaw ?? stored.preferredLanguageRaw
+                expectedLanguageRaw: expectedLanguageRaw ?? defaultExpectedLanguageRaw(for: stored)
             ) ? audioURL : nil
         }
         // Legacy adoption: trust-on-first-use, but only for the
@@ -1939,11 +2019,13 @@ final class LibraryStore {
             recordKey: recorded.key, recordName: recorded.name,
             expectedKey: expectedKey, expectedName: expectedName)
         else { return nil }
+        guard legacyAdoptionAllowed(audioURL: audioURL, textEditedAt: stored.textEditedAt)
+        else { return nil }
         let adopted = fingerprintRecord(
             clipID: stored.id, chapterIndex: nil, audioURL: audioURL, text: text,
             voice: expectedVoice, recordedIdentity: recorded,
             secondVoice: expectedSecondVoice, dialogue: expectedDialogue ?? false,
-            languageRaw: expectedLanguageRaw ?? stored.preferredLanguageRaw,
+            languageRaw: expectedLanguageRaw ?? defaultExpectedLanguageRaw(for: stored),
             legacyAdopted: true)
         writeAudioFingerprint(adopted, to: sidecarURL)
         return audioURL
@@ -2164,7 +2246,7 @@ final class LibraryStore {
                     },
                     expectedSecondVoice: expectedSecondVoice,
                     expectedDialogue: expectedDialogue,
-                    expectedLanguageRaw: expectedLanguageRaw ?? stored.preferredLanguageRaw)
+                    expectedLanguageRaw: expectedLanguageRaw ?? defaultExpectedLanguageRaw(for: stored))
             }
         }
         // Legacy adoption, recorded narrator only.
@@ -2173,6 +2255,12 @@ final class LibraryStore {
             expectedKey: expectedKey, expectedName: expectedName)
         else { return nil }
         guard let audioURL = candidates.first else { return nil }
+        let chapterTextURL = AppDirectories.chapterTextURL(
+            clipID: clipID, index: chapterIndex, under: libraryRoot)
+        let textModified = (try? chapterTextURL.resourceValues(
+            forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        guard legacyAdoptionAllowed(audioURL: audioURL, textEditedAt: textModified)
+        else { return nil }
         let text = expectedText
             ?? (try? chapterText(clipID: clipID, chapterIndex: chapterIndex))
         if let text {
@@ -2181,7 +2269,7 @@ final class LibraryStore {
                 text: text, voice: expectedVoice, recordedIdentity: recorded,
                 secondVoice: expectedSecondVoice,
                 dialogue: expectedDialogue ?? false,
-                languageRaw: expectedLanguageRaw ?? stored.preferredLanguageRaw,
+                languageRaw: expectedLanguageRaw ?? defaultExpectedLanguageRaw(for: stored),
                 legacyAdopted: true)
             writeAudioFingerprint(adopted, to: sidecarURL)
         }
@@ -2667,6 +2755,7 @@ final class LibraryStore {
                 if var record = priorRecord {
                     record.audioFilename = dest.lastPathComponent
                     record.audioByteCount = Self.fileSize(at: dest)
+                    record.audioContentHash = Self.audioContentHash(at: dest)
                     writeAudioFingerprint(
                         record,
                         to: AppDirectories.chapterAudioFingerprintURL(
@@ -3557,6 +3646,7 @@ final class LibraryStore {
             if var record = priorRecord {
                 record.audioFilename = newName
                 record.audioByteCount = Self.fileSize(at: destination)
+                record.audioContentHash = Self.audioContentHash(at: destination)
                 writeAudioFingerprint(
                     record,
                     to: AppDirectories.clipAudioFingerprintURL(
@@ -3650,6 +3740,7 @@ final class LibraryStore {
         let staleAudioFilename: String? = existing.filename
         let ok = update(clipID) { clip in
             clip.text = trimmed
+            clip.textEditedAt = Date()
             if clip.isDownloaded {
                 clip.isDownloaded = false
                 clip.durationSeconds = nil
