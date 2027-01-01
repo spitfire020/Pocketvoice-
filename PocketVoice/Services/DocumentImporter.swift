@@ -341,7 +341,9 @@ enum DocumentImporter {
         limit: Int = maxChapterCharacters
     ) -> [ImportedChapter] {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count > limit else {
+        // A non-positive limit made the slicing loop below spin
+        // forever (tentativeEnd == start); never split then.
+        guard limit > 0, trimmed.count > limit else {
             return [ImportedChapter(title: title, text: trimmed, sourceRef: sourceRef, needsOCR: needsOCR)]
         }
 

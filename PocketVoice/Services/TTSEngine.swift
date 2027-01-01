@@ -20,6 +20,74 @@ fileprivate extension SpeechLanguage {
     }
 }
 
+/// Pure model-pack / compute-unit decisions, extracted so language
+/// pack completeness, cache keys and compatibility-mode precedence
+/// are unit testable without FluidAudio or a downloaded pack.
+enum ModelPackLogic {
+    enum ComputeChoice: Equatable {
+        /// Background generation: CPU only, whatever Settings say.
+        case cpuOnly
+        /// Compatibility mode: skip the Neural Engine.
+        case avoidNeuralEngine
+        case standard
+    }
+
+    /// Precedence: background CPU mode wins over compatibility mode,
+    /// which wins over the standard (ANE-eligible) placement. A
+    /// background refill must never submit GPU/ANE work even when
+    /// the user enabled compatibility mode for foreground stalls.
+    static func computeChoice(
+        backgroundCPUMode: Bool, compatibilityMode: Bool
+    ) -> ComputeChoice {
+        if backgroundCPUMode { return .cpuOnly }
+        if compatibilityMode { return .avoidNeuralEngine }
+        return .standard
+    }
+
+    /// Defaults key holding a pack's on-disk root. English keeps the
+    /// legacy unsuffixed key so existing installs find their pack.
+    static func cacheRootKey(
+        precisionRawValue: String, language: SpeechLanguage
+    ) -> String {
+        language == .english
+            ? "cachedModelRoot_\(precisionRawValue)"
+            : "cachedModelRoot_\(precisionRawValue)_\(language.rawValue)"
+    }
+
+    /// Marker model that must exist for a pack to count as present.
+    static func markerFilename(precisionRawValue: String) -> String {
+        precisionRawValue == "int8"
+            ? "flowlm_stepv2.mlmodelc" : "flowlm_step.mlmodelc"
+    }
+
+    static let minPackFileCount = 3
+    static let minPackBytes: Int64 = 200_000_000
+
+    /// A single marker file is not a usable pack: completeness also
+    /// requires a plausible file count and total size, so a partial
+    /// download is repaired instead of failing initialize forever.
+    static func isPackComplete(
+        markerExists: Bool, fileCount: Int, totalBytes: Int64
+    ) -> Bool {
+        markerExists && fileCount >= minPackFileCount
+            && totalBytes >= minPackBytes
+    }
+
+    /// Free-space preflight for a pack download (pack + headroom).
+    static func requiredFreeBytes(approximateMB: Int) -> Int64 {
+        Int64(max(0, approximateMB) + 200) * 1_000_000
+    }
+
+    static func hasSufficientStorage(
+        freeBytes: Int64?, approximateMB: Int
+    ) -> Bool {
+        // Unknown free space must not block the download attempt;
+        // the downloader surfaces a real out-of-space error.
+        guard let freeBytes else { return true }
+        return freeBytes >= requiredFreeBytes(approximateMB: approximateMB)
+    }
+}
+
 /// Adapter around FluidAudio's Pocket TTS manager.
 ///
 /// This is the ONLY file that talks to FluidAudio, so if the upstream API
@@ -161,6 +229,11 @@ final class TTSEngine {
     /// managers; new gate work waits instead of starting inference on
     /// the old manager while a second manager is created.
     @ObservationIgnored private var isSwitchingModel = false
+    /// >0 only while a switch/delete path itself is preparing the
+    /// replacement manager; external prepare() calls wait out the
+    /// switch instead of creating a second manager/download (or
+    /// resurrecting a pack being deleted) beside it.
+    @ObservationIgnored private var switchPrepareDepth = 0
     @ObservationIgnored private var idleUnloadTask: Task<Void, Never>?
     @ObservationIgnored private var memoryWarningObserver: NSObjectProtocol?
     @ObservationIgnored private var switchGeneration = 0
@@ -177,6 +250,11 @@ final class TTSEngine {
     /// While poisoned, `prepare()` refuses to create a second manager (E5RT abort).
     @ObservationIgnored private var inferencePoisoned = false
     @ObservationIgnored var onForegroundIdle: (() -> Void)?
+    /// Fired before a user-initiated language/precision/compat
+    /// switch cancels background jobs, so the host can defer the
+    /// offline queue instead of its restart immediately switching
+    /// the engine back to the job's language (F7).
+    @ObservationIgnored var onUserInitiatedSettingsSwitch: (() -> Void)?
     @ObservationIgnored private(set) var activeTempURLs: Set<URL> = []
     /// Unload the resident model after this long without synthesis.
     private static let idleUnloadSeconds: UInt64 = 180
@@ -259,8 +337,9 @@ final class TTSEngine {
     }
 
     /// Toggles ANE-free compute units (CPU/GPU for FlowLM/decoder, CPU for Mimi).
-    func setCompatibilityComputeUnits(_ enabled: Bool) async {
+    func setCompatibilityComputeUnits(_ enabled: Bool, userInitiated: Bool = false) async {
         guard enabled != useCompatibilityComputeUnits else { return }
+        if userInitiated { onUserInitiatedSettingsSwitch?() }
         switchGeneration += 1
         let generation = switchGeneration
         if let prepareTask {
@@ -287,16 +366,17 @@ final class TTSEngine {
         downloadProgress = nil
         downloadPhaseText = "Preparing download…"
         modelState = .notPrepared
-        await prepare()
+        await prepareForSwitch()
     }
 
     /// Switches model precision (Compact int8 / Full fp16), persisting the
     /// choice. Both packs may stay on disk; switching back needs no download.
-    func setPrecision(_ newPrecision: ModelPrecision) async {
+    func setPrecision(_ newPrecision: ModelPrecision, userInitiated: Bool = false) async {
         guard newPrecision != precision else {
             if modelState != .ready { await prepare() }
             return
         }
+        if userInitiated { onUserInitiatedSettingsSwitch?() }
         switchGeneration += 1
         let generation = switchGeneration
         if let prepareTask {
@@ -320,7 +400,7 @@ final class TTSEngine {
         downloadPhaseText = "Preparing download…"
         modelState = .notPrepared
         refreshDownloadedLanguages()
-        await prepare()
+        await prepareForSwitch()
     }
 
     /// Drops the resident manager after a model-level prediction failure and
@@ -350,7 +430,7 @@ final class TTSEngine {
         downloadProgress = nil
         downloadPhaseText = "Preparing download…"
         modelState = .notPrepared
-        await prepare()
+        await prepareForSwitch()
         return modelState == .ready
     }
 
@@ -484,16 +564,15 @@ final class TTSEngine {
     }
 
     private static func cacheRootKey(for precision: ModelPrecision, language: SpeechLanguage) -> String {
-        language == .english
-            ? "cachedModelRoot_\(precision.rawValue)"
-            : "cachedModelRoot_\(precision.rawValue)_\(language.rawValue)"
+        ModelPackLogic.cacheRootKey(
+            precisionRawValue: precision.rawValue, language: language)
     }
 
     private static func isModelCached(for precision: ModelPrecision, language: SpeechLanguage) -> Bool {
         guard let rootPath = UserDefaults.standard.string(forKey: cacheRootKey(for: precision, language: language)) else {
             return false
         }
-        let marker = precision == .compact ? "flowlm_stepv2.mlmodelc" : "flowlm_step.mlmodelc"
+        let marker = ModelPackLogic.markerFilename(precisionRawValue: precision.rawValue)
         return FileManager.default.fileExists(atPath: URL(fileURLWithPath: rootPath).appendingPathComponent(marker).path)
     }
 
@@ -523,7 +602,8 @@ final class TTSEngine {
                 totalBytes += Int64(values?.fileSize ?? 0)
             }
         }
-        return fileCount >= 3 && totalBytes >= 200_000_000
+        return ModelPackLogic.isPackComplete(
+            markerExists: true, fileCount: fileCount, totalBytes: totalBytes)
     }
 
     var isModelPackCompleteOnDisk: Bool {
@@ -539,11 +619,12 @@ final class TTSEngine {
     }
 
     /// Switches the active speech language pack and optionally loads/downloads it immediately.
-    func setLanguage(_ newLanguage: SpeechLanguage, autoPrepare: Bool = true) async {
+    func setLanguage(_ newLanguage: SpeechLanguage, autoPrepare: Bool = true, userInitiated: Bool = false) async {
         guard newLanguage != language else {
             if autoPrepare && modelState != .ready { await prepare() }
             return
         }
+        if userInitiated { onUserInitiatedSettingsSwitch?() }
         switchGeneration += 1
         let generation = switchGeneration
         if let prepareTask {
@@ -568,13 +649,13 @@ final class TTSEngine {
         modelState = .notPrepared
         refreshDownloadedLanguages()
         if autoPrepare {
-            await prepare()
+            await prepareForSwitch()
         }
     }
 
     /// Opt-in download for an extra language pack (also makes it active).
-    func downloadLanguage(_ target: SpeechLanguage) async {
-        await setLanguage(target, autoPrepare: true)
+    func downloadLanguage(_ target: SpeechLanguage, userInitiated: Bool = false) async {
+        await setLanguage(target, autoPrepare: true, userInitiated: userInitiated)
     }
 
     /// Removes a downloaded language pack from disk to reclaim storage,
@@ -609,18 +690,56 @@ final class TTSEngine {
             modelState = .notPrepared
             isSwitchingModel = true
             defer { isSwitchingModel = false }
-            if let storedPath, Self.isSafeModelPackPath(storedPath) {
-                try? FileManager.default.removeItem(at: URL(fileURLWithPath: storedPath))
-            }
-            UserDefaults.standard.removeObject(forKey: key)
+            removePackFiles(storedPath: storedPath, defaultsKey: key)
             refreshDownloadedLanguages()
             return
         }
-        if let storedPath, Self.isSafeModelPackPath(storedPath) {
-            try? FileManager.default.removeItem(at: URL(fileURLWithPath: storedPath))
+        // Non-active pack: a queue drain may be switching to /
+        // generating in this language right now. Cancel background
+        // jobs and drain inference before deleting its files, like
+        // the active-pack path, instead of racing the drain (F22).
+        // Hold the switch gate through deletion too: without it a
+        // concurrent prepare()/generation could start after the
+        // drain and re-download/resurrect the pack mid-delete.
+        // The drain then pauses on the missing pack with attempts
+        // untouched, or skips to a cached-language job (F6).
+        switchGeneration += 1
+        isSwitchingModel = true
+        defer { isSwitchingModel = false }
+        if let prepareTask {
+            prepareTask.cancel()
+            await prepareTask.value
         }
-        UserDefaults.standard.removeObject(forKey: key)
+        cancelAllBackgroundJobs()
+        guard await awaitInferenceTail(),
+              await awaitPendingStreamCleanup(maxWaitSeconds: 4.0) else {
+            return
+        }
+        removePackFiles(storedPath: storedPath, defaultsKey: key)
         refreshDownloadedLanguages()
+    }
+
+    /// Deletes pack files and only then forgets the cache root:
+    /// removing the defaults key after a failed file deletion
+    /// orphaned ~550-767 MB on disk while Settings reported the
+    /// pack deleted. An unsafe/missing path still forgets the key
+    /// (nothing of ours to delete there).
+    private func removePackFiles(storedPath: String?, defaultsKey key: String) {
+        guard let storedPath, Self.isSafeModelPackPath(storedPath) else {
+            UserDefaults.standard.removeObject(forKey: key)
+            return
+        }
+        let url = URL(fileURLWithPath: storedPath)
+        do {
+            try FileManager.default.removeItem(at: url)
+            UserDefaults.standard.removeObject(forKey: key)
+        } catch {
+            if !FileManager.default.fileExists(atPath: url.path) {
+                UserDefaults.standard.removeObject(forKey: key)
+            } else {
+                Self.logError("Could not delete model pack at \(storedPath): \(error.localizedDescription)")
+            }
+        }
     }
 
     /// Canonical containment for pack deletion: the standardized,
@@ -648,9 +767,28 @@ final class TTSEngine {
         return false
     }
 
+    /// Switch/delete paths prepare their replacement manager
+    /// through here so prepare()'s switch-wait does not deadlock
+    /// against the switch that owns it.
+    private func prepareForSwitch() async {
+        switchPrepareDepth += 1
+        defer { switchPrepareDepth -= 1 }
+        await prepare()
+    }
+
     /// Downloads (first launch) and loads the active Pocket TTS language model.
     /// Safe to call repeatedly; concurrent calls await the same in-flight task.
     func prepare() async {
+        // Wait out a model switch/delete that has drained
+        // inference and is swapping managers or deleting a pack,
+        // instead of creating a second manager/download beside it.
+        var switchWaitSeconds = 0.0
+        while isSwitchingModel, switchPrepareDepth == 0, prepareTask == nil {
+            if switchWaitSeconds >= 30 { return }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            if Task.isCancelled { return }
+            switchWaitSeconds += 0.1
+        }
         // Loading a GPU-eligible manager in the background can submit
         // GPU work during initialize; only the CPU-only background
         // manager may prepare there. Foreground resume re-prepares.
@@ -716,14 +854,20 @@ final class TTSEngine {
                     )
                 }
                 if !packComplete, let freeBytes = Self.freeStorageBytes() {
-                    let requiredBytes = Int64(selectedPrecision.approximateMB + 200) * 1_000_000
-                    if freeBytes < requiredBytes {
+                    if !ModelPackLogic.hasSufficientStorage(
+                        freeBytes: freeBytes,
+                        approximateMB: selectedPrecision.approximateMB) {
                         throw EngineError.insufficientStorage("Not enough free storage to download the \(selectedLanguage.displayName) pack (needs \(selectedPrecision.title) plus headroom; \(freeBytes / 1_000_000) MB free). Free up space and try again.")
                     }
                 }
-                let computeUnits: PocketTtsComputeUnits = bgCPUMode
-                    ? .uniform(.cpuOnly)
-                    : (useCompat ? .avoidNeuralEngine : .default)
+                let computeUnits: PocketTtsComputeUnits
+                switch ModelPackLogic.computeChoice(
+                    backgroundCPUMode: bgCPUMode,
+                    compatibilityMode: useCompat) {
+                case .cpuOnly: computeUnits = .uniform(.cpuOnly)
+                case .avoidNeuralEngine: computeUnits = .avoidNeuralEngine
+                case .standard: computeUnits = .default
+                }
                 // `placement` only selects the model variant (.gpu pairs with
                 // .avoidNeuralEngine / CPU-only per FluidAudio docs); actual
                 // compute placement is governed by `computeUnits` above, so
@@ -736,8 +880,17 @@ final class TTSEngine {
                 )
                 // Download first so progress can be shown; initialize() then loads from cache.
                 // Retry transient network failures with backoff (2s, 4s).
+                // Background CPU mode with a complete pack skips
+                // ensureModels entirely: it is a network-capable
+                // repair/download path and must never run inside a
+                // BGProcessingTask window.
                 var languageRoot: URL?
-                for attempt in 0..<3 {
+                if bgCPUMode, packComplete,
+                   let rootPath = UserDefaults.standard.string(
+                       forKey: Self.cacheRootKey(for: selectedPrecision, language: selectedLanguage)) {
+                    languageRoot = URL(fileURLWithPath: rootPath)
+                }
+                for attempt in 0..<(languageRoot == nil ? 3 : 0) {
                     try Task.checkCancellation()
                     guard generation == self.switchGeneration else { throw CancellationError() }
                     do {
@@ -1130,6 +1283,117 @@ final class TTSEngine {
     /// the input text or voice: pronunciation dictionary and voice
     /// tunings. Empty when neither file exists, preserving legacy
     /// cache keys for users who never edited them.
+    /// Generation-settings identity for saved-audio fingerprints
+    /// (F8): pronunciation/tunings tag + expressiveness + precision
+    /// + compatibility + prosody gaps + model version, read from
+    /// persisted prefs so stamp and match agree without an engine
+    /// instance. Changing any of these makes saved audio stale
+    /// instead of silently serving the old render as downloaded.
+    nonisolated static func generationSettingsTag(
+        defaults: UserDefaults = .standard
+    ) -> String {
+        let precision = defaults.string(forKey: precisionDefaultsKey) ?? ModelPrecision.full.rawValue
+        let expressiveness = defaults.string(forKey: expressivenessDefaultsKey)
+            ?? Expressiveness.natural.rawValue
+        let compat = defaults.bool(forKey: compatDefaultsKey)
+        let prosody = ReaderProsodySettings.preferred
+        return [
+            modelVersionTag,
+            "precision=\(precision)",
+            "expressiveness=\(expressiveness)",
+            "compat=\(compat)",
+            "gaps=\(prosody.sentenceGapSeconds)/\(prosody.paragraphGapSeconds)/\(prosody.chapterGapSeconds)",
+            "spoken\(spokenTextSettingsTag())",
+        ].joined(separator: "|")
+    }
+
+    /// Prefix distinguishing per-render scoped tags (F8) from
+    /// the legacy global tag, which hashed the whole
+    /// pronunciation dictionary and every voice's tunings: any
+    /// edit, however unrelated, invalidated every download.
+    nonisolated static let scopedSettingsTagPrefix = "scoped1|"
+
+    /// Per-render settings identity: global scalars that truly
+    /// apply to every render (model/precision/expressiveness/
+    /// compat/prosody gaps) plus only (a) pronunciation entries
+    /// whose word occurs in `text` and (b) pace/style/relevant
+    /// pronunciations of `voiceKeys`. Editing another voice's
+    /// tuning or a dictionary word absent from this text leaves
+    /// the tag unchanged, so only affected downloads go stale.
+    /// An undecodable settings file falls back to a whole-file
+    /// hash part (fail-safe: edits still invalidate).
+    nonisolated static func generationSettingsTag(
+        voiceKeys: [String],
+        text: String,
+        defaults: UserDefaults = .standard,
+        pronunciationsURL: URL = AppDirectories.documents
+            .appendingPathComponent("pronunciations.json"),
+        tuningsURL: URL = AppDirectories.voices
+            .appendingPathComponent("voice_tunings.json")
+    ) -> String {
+        func occurs(_ word: String) -> Bool {
+            let w = word.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !w.isEmpty else { return false }
+            // Whole-word, case-insensitive, matching how
+            // PronunciationStore.apply replaces whole words.
+            let pattern = "(?<![\\p{L}\\p{N}])"
+                + NSRegularExpression.escapedPattern(for: w)
+                + "(?![\\p{L}\\p{N}])"
+            guard let regex = try? NSRegularExpression(
+                pattern: pattern, options: [.caseInsensitive]) else {
+                return text.localizedCaseInsensitiveContains(w)
+            }
+            return regex.firstMatch(
+                in: text, range: NSRange(text.startIndex..., in: text)) != nil
+        }
+        func relevant(_ entries: [PronunciationEntry]) -> String {
+            PronunciationStore.sanitized(entries)
+                .filter { occurs($0.word) }
+                .map { "\($0.word.lowercased())=\($0.spoken)" }
+                .sorted().joined(separator: ",")
+        }
+        func fileHash(_ url: URL) -> String {
+            guard let data = try? Data(contentsOf: url), !data.isEmpty
+            else { return "absent" }
+            return SHA256.hash(data: data).prefix(8)
+                .map { String(format: "%02x", $0) }.joined()
+        }
+        var parts = [generationSettingsTag(defaults: defaults)
+            .components(separatedBy: "|spoken").first ?? ""]
+        if let data = try? Data(contentsOf: pronunciationsURL), !data.isEmpty {
+            if let entries = try? JSONDecoder().decode(
+                [PronunciationEntry].self, from: data) {
+                parts.append("pron[\(relevant(entries))]")
+            } else {
+                parts.append("pronFile=\(fileHash(pronunciationsURL))")
+            }
+        } else {
+            parts.append("pron[]")
+        }
+        var tunings: [String: VoiceStudioTuning] = [:]
+        var tuningsDecodable = true
+        if let data = try? Data(contentsOf: tuningsURL), !data.isEmpty {
+            if let decoded = try? JSONDecoder().decode(
+                [String: VoiceStudioTuning].self, from: data) {
+                tunings = decoded
+            } else {
+                tuningsDecodable = false
+            }
+        }
+        if tuningsDecodable {
+            for key in Set(voiceKeys).sorted() {
+                let tuning = tunings[key] ?? VoiceStudioTuning()
+                parts.append(
+                    "voice[\(key):pace=\(tuning.pace)"
+                    + ":style=\(tuning.stylePresetRaw)"
+                    + ":pron=\(relevant(tuning.pronunciations))]")
+            }
+        } else {
+            parts.append("tuningsFile=\(fileHash(tuningsURL))")
+        }
+        return scopedSettingsTagPrefix + parts.joined(separator: "|")
+    }
+
     nonisolated static func spokenTextSettingsTag() -> String {
         func tag(_ url: URL) -> String? {
             guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
@@ -1644,6 +1908,8 @@ final class TTSEngine {
            let cached = try? Data(contentsOf: cacheURL), !cached.isEmpty {
             return cached
         }
+        let spokenTagBefore = Self.spokenTextSettingsTag()
+        let voiceKeyBefore = Self.voiceFingerprintKey(for: voice)
         let wav = try await withInferenceGate {
             try await self.synthesizeLocked(
                 preparedText: trimmed,
@@ -1653,9 +1919,32 @@ final class TTSEngine {
         }
         // Disclosure (cloned voices) is already embedded by
         // synthesizeLocked, so the cached copy carries provenance.
-        if !Self.storeInSynthesisCache(
-            wavData: wav, cacheURL: cacheURL, excluding: activeTempURLs) {
-            Self.logError("Could not save generated audio to the durable cache; it will regenerate next time.")
+        // The gate may have waited out a language/precision/
+        // expressiveness switch: synthesizeLocked renders with the
+        // *current* settings, so store under the current-settings
+        // key, never the pre-gate key (wrong-language audio under
+        // the old fingerprint). If pronunciation/tunings or the
+        // voice sample changed mid-gate, the prepared text/voice
+        // no longer matches any key we can compute: skip caching.
+        if Self.spokenTextSettingsTag() == spokenTagBefore,
+           Self.voiceFingerprintKey(for: voice) == voiceKeyBefore {
+            let actualBaseURL = Self.synthesisCacheURL(
+                text: trimmed,
+                voice: voice,
+                precision: precision,
+                expressiveness: expressivenessOverride ?? expressiveness,
+                normalized: normalizeText,
+                language: language,
+                compatibilityComputeUnits: useCompatibilityComputeUnits
+            )
+            let actualCacheURL = Self.synthesisCacheURL(
+                forKeyMaterial: "short-v1|\(actualBaseURL.lastPathComponent)")
+            if !Self.storeInSynthesisCache(
+                wavData: wav, cacheURL: actualCacheURL, excluding: activeTempURLs) {
+                Self.logError("Could not save generated audio to the durable cache; it will regenerate next time.")
+            }
+        } else {
+            Self.logError("Voice/pronunciation settings changed during generation; generated audio was not cached under a stale fingerprint.")
         }
         return wav
     }

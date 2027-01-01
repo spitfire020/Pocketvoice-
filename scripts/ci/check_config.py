@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Area 6 prevention gate: config/docs/test-isolation invariants.
 
-Run by GitHub Actions (docs/ci/build-ios.yml, pasted to
-.github/workflows/build-ios.yml) and by Codemagic before any build.
+Run by GitHub Actions (.github/workflows/build-ios.yml) and by
+Codemagic before any build.
 Fails loudly on the exact drift classes the 2026-12-31 Area 6 audit
 found, so they cannot silently return. No third-party deps.
 """
@@ -117,7 +117,7 @@ check("`unit-tests` and `screenshots`" in quality,
 test_sources = sorted((ROOT / "PocketVoiceTests").glob("*.swift"))
 all_tests = "\n".join(p.read_text() for p in test_sources)
 count = len(re.findall(r"func test\w+\s*\(", all_tests))
-check(count >= 287, f"test count >= 287 (found {count})")
+check(count >= 540, f"test count >= 540 (found {count}; 554 at PR #117 head)")
 check("LibraryStore()" not in all_tests, "no test constructs LibraryStore() with the real root")
 check("VoiceStore()" not in all_tests, "no test constructs VoiceStore() with the real directory")
 
@@ -244,10 +244,17 @@ check("libraryPresentations<Content: View>(accent: Color," in library
 # after failure or publish. NSURL-cached fileSize accepted truncated
 # cached WAVs rewritten in place at the same URL.
 audio_processing = read("PocketVoice/Services/AudioProcessing.swift")
-check('appendingPathComponent("staging.mp4")' in audio_processing
-      and "fileType: .mp4" in audio_processing
-      and 'appendingPathComponent("staging.m4a")' not in audio_processing
-      and "fileType: .m4a" not in audio_processing,
+# Scope to exportM4B: exportM4A legitimately stages "staging.m4a"
+# (single-clip AAC export, no chapters); the MPEG-4 staging rule is
+# only about the M4B writer dropping the chapterList association.
+m4b_start = audio_processing.find("static func exportM4B(")
+m4b_end = audio_processing.find("// MARK: - M4B chapter atom injection")
+m4b_body = audio_processing[m4b_start:m4b_end] if 0 <= m4b_start < m4b_end else ""
+check(bool(m4b_body)
+      and 'appendingPathComponent("staging.mp4")' in m4b_body
+      and "fileType: .mp4" in m4b_body
+      and 'appendingPathComponent("staging.m4a")' not in m4b_body
+      and "fileType: .m4a" not in m4b_body,
       "M4B staging writer is MPEG-4 audio-only (chapters atom-injected)")
 check("if writer.status == .writing { writer.cancelWriting() }" in audio_processing,
       "M4B cleanup cancels only a live writer (no double-remove)")
@@ -283,6 +290,136 @@ check("keyboardDoneToolbar" in content_view
       and "resignFirstResponder" in content_view
       and "onChange(of: appState.selectedTab)" in content_view,
       "keyboard Done toolbar + dismissal on tab change present")
+
+
+# PR #116 matrix prevention gates (buttons V1-V13, generation
+# F1-F23): each pins a fixed violation class so it cannot return.
+app_state = read("PocketVoice/PocketVoiceApp.swift")
+player = read("PocketVoice/Services/LiveReaderPlayer.swift")
+queue_src = read("PocketVoice/Services/BackgroundGeneration.swift")
+widgets = read("PocketVoiceWidgets/PocketVoiceWidgets.swift")
+share = read("PocketVoiceShare/ShareViewController.swift")
+check("PlayerView.swift" not in pbx and "presentPlayer" not in app_state,
+      "V1 dead PlayerView out of target, no presentPlayer")
+check("showStopConfirm" in content_view and "Stop and close player?" in content_view,
+      "V2 mini-player stop confirms")
+check("showsTabChrome" in content_view
+      and "keyboardVisible: true), 70" in all_tests,
+      "V3 keyboard keeps mini-player transport")
+check("Title area only (V4)" in content_view
+      and 'accessibilityHint("Tap the title to open the reader.")\n        // Stop is destructive' in content_view,
+      "V4 mini-player context menu scoped to title only")
+check('accessibilityAction(named: "Add note")' in live_reader,
+      "V5 bookmark VoiceOver add-note action")
+check("coverPresented" in read("PocketVoice/Views/Import/ImportHostModifier.swift")
+      and "!appState.presentLiveReader" in content_view,
+      "V6 alerts gated under fullScreenCover")
+check("Choose model size on step 3" in content_view
+      and 'Picker("Model size"' in content_view,
+      "V7 onboarding model choice exists and copy is truthful")
+check("pronunciationToDelete" in live_reader
+      and "showClearFailedConfirm" in library,
+      "V8 destructive deletes/clears confirm")
+check("doneButton.isEnabled = false" in share
+      and "enableDoneButton()" in share,
+      "V9 share extension cannot discard before storing")
+check("Opens Write studio" in content_view,
+      "V10 live mini-player hint names Write studio")
+check("width: 44, height: 44" in widgets
+      and widgets.count('accessibilityLabel(entry.isPlaying ? "Pause" : "Play")') >= 2,
+      "V11/V12 widget 44pt targets with play/pause labels")
+check("allGeneratedWithCurrentSettings" in app_state
+      and "allGeneratedWithCurrentSettings" in live_reader,
+      "F2 promote/save gate on uniform settings version")
+check("heardSentenceIndices" in player
+      and "invalidateStaleVersionSentences" in player,
+      "F1/F4 seek-back and never-heard current regenerate")
+check("queueDeferredForUserSettingsSwitch" in app_state
+      and "onUserInitiatedSettingsSwitch" in tts,
+      "F7 user settings switch defers queue restart")
+check("generationSettingsTag" in stores and "audioContentHash" in stores,
+      "F8/F10 fingerprint carries settings tag + content hash")
+check("scopedSettingsTagPrefix" in tts and "voiceKeys:" in stores
+      and "hasDownloadedClipAudioForExistence" in stores
+      and "hasDownloadedChapterAudioForExistence" in stores
+      and "existenceOnly: true" in stores,
+      "F11/F8 strict playback vs Bool-only existence + scoped tag")
+check("pauseOriginRaw" in queue_src and "func resumeJob" in queue_src,
+      "F13 pause origin tracked, per-job resume explicit")
+check("nextChapterIdentity" in player and "chapterIndices" in live_reader,
+      "F18 chapter advance by identity")
+check("autoplay: autoplay," in live_reader,
+      "F17 paused reopen passes autoplay into start")
+live_stream = read("PocketVoice/Services/LiveStreamPlayer.swift")
+check("onPlaybackEnded" in live_stream
+      and "reason: .natural" in live_stream
+      and "pause(reason: .preview)" in app_state
+      and "DeferredReaderResumePolicy" in app_state
+      and "resumeDeferredAfterStreamEnd" in player
+      and "parkDeferredIntentAfterStreamEnd" in player
+      and "testPreviewRestoreReaderBufferingAndStreamBoth" in all_tests,
+      "F14 stream-end callback resumes deferred reader, explicit stop/pause parks it")
+
+
+# Dead-as-shipped honesty (iCloud #60 / CarPlay #58 / PlayerView V1):
+# no paid entitlements are added, so dead code/UI must not return.
+# These file-absence checks require the deletions to land in the
+# same push as this gate (see NOTES DELETIONS list).
+check(not (ROOT / "PocketVoice/Views/PlayerView.swift").exists(),
+      "V1 PlayerView stub file deleted, not just out of target")
+check(not (ROOT / "PocketVoice/Services/CarPlaySceneDelegate.swift").exists()
+      and "CarPlaySceneDelegate" not in pbx,
+      "#58 dead CarPlay scene deleted and out of pbxproj")
+entitlements = read("PocketVoice/PocketVoice.entitlements")
+check("com.apple.developer.icloud" not in entitlements
+      and "com.apple.developer.carplay" not in entitlements
+      and "ubiquity" not in entitlements,
+      "no iCloud/CarPlay entitlement smuggled in (paid-team decision)")
+info_text = read("PocketVoice/Info.plist")
+check("CarPlay" not in info_text and "CPTemplate" not in info_text,
+      "Info.plist registers no dead CarPlay scene")
+about = read("PocketVoice/Views/AboutView.swift")
+check("iCloudChecked && iCloudContainerURL != nil && iCloudSyncEnabled" in about
+      and ".disabled(!iCloudChecked || iCloudContainerURL == nil)" in about
+      and "iCloud backup isn't available on this install" in about,
+      "#60 iCloud toggle effective-off + disabled + unavailable copy "
+      "when no container (stored On never displays as On)")
+design = read("PocketVoice/DesignSystem.swift")
+check("struct AirPlayButton" in design and "final class AudioRouteMonitor" in design,
+      "V1 live AirPlayButton/AudioRouteMonitor live in DesignSystem")
+check("First actionable reason wins (M1)" in queue_src
+      and "missingLanguagePackName" in queue_src
+      and "individuallyPausedCount" in queue_src
+      and "missingLanguagePackName: missingPackName" in app_state,
+      "M1/M4 pause-reason upgrade + job-language waiting reason present")
+
+# Area5 line-by-line (PR #117): duplicated resolver must not drift,
+# widget quick links use the tested URL builder, share Done cannot
+# stay disabled forever, xcresult floor cannot silently shrink.
+check(read("PocketVoice/Services/AppGroupResolver.swift")
+      == read("PocketVoiceShare/AppGroupResolver.swift"),
+      "AppGroupResolver app/share copies are identical")
+check("WidgetSnapshotLogic.tabURL" in widgets
+      and "pocketvoice://tab/" not in widgets,
+      "widget quick links use WidgetSnapshotLogic.tabURL (no hardcoded drift)")
+check("enableDoneButtonWatchdog" in share,
+      "share Preparing state has a watchdog (Done cannot trap the user)")
+check("MIN_TESTS = 500" in read("scripts/ci/assert_test_results.py"),
+      "xcresult assertion floor is 500 (554 tests at PR #117 head)")
+check("UncoveredFeaturesTests.swift in Sources" in pbx,
+      "UncoveredFeaturesTests is in the test target Sources phase")
+
+area2_tests = read("PocketVoiceTests/Area2TTSRegressionTests.swift")
+check("@MainActor\nfinal class Matrix116QueueTests" in area2_tests,
+      "Matrix116QueueTests is @MainActor (OfflineGenerationQueue is "
+      "main-actor-isolated; nonisolated tests fail to compile)")
+
+area1_tests = read("PocketVoiceTests/Area1LineByLineFixTests.swift")
+check("@MainActor\nfinal class Area1LineByLineFixTests" in area1_tests,
+      "Area1LineByLineFixTests is @MainActor (LibraryStore statics are "
+      "main-actor-isolated; nonisolated tests fail to compile)")
+check("pairIndices.first(where: { self.jobs[$0].status" in queue_src,
+      "queue pair lookup uses explicit self.jobs in closure")
 
 
 if failures:

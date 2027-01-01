@@ -11,8 +11,8 @@ import Foundation
 /// `UserDefaults(suiteName:)` alone succeeds even for unprovisioned groups,
 /// which would silently write into a container no other process can read.
 ///
-/// This is the share-extension copy; the identical original lives in
-/// PocketVoice/Services and is compiled into the app and widget targets.
+/// Identical copies of this file are compiled into the app, widget and
+/// share extension targets; keep them byte-identical (check_config gate).
 enum AppGroupResolver {
     static let literalGroupID = "group.com.vignesh.pocketvoice"
     static let altStoreInfoPlistKey = "ALTAppGroups"
@@ -25,6 +25,8 @@ enum AppGroupResolver {
                 let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
                 // AltStore groups are team-prefixed forms of our own
                 // group; never bind another app's group.
+                // AltStore form inserts the team ID after "group.":
+                // group.TEAMID.com.vignesh.pocketvoice
                 guard trimmed == literalGroupID
                     || (trimmed.hasPrefix("group.")
                         && trimmed.hasSuffix(".com.vignesh.pocketvoice")) else { continue }

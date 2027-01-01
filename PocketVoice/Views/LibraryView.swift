@@ -52,6 +52,9 @@ struct LibraryView: View {
     @State private var searchText = ""
     @State private var showSearchField = false
     @State private var clipToRename: LibraryClip?
+    @State private var showClearFailedConfirm = false
+    @State private var showClearFailedConfirmInSheet = false
+    @State private var showClearCompletedConfirm = false
     @State private var renameText = ""
     private enum ActiveFileExport {
         case clip(LibraryClip)
@@ -219,7 +222,7 @@ struct LibraryView: View {
             isBook: clip.isBook,
             // Fingerprint-validated, not the stored flag: stale
             // wrong-voice/text audio is not offline-ready.
-            isDownloaded: appState.libraryStore.isClipAudioDownloaded(clip),
+            isDownloaded: appState.libraryStore.hasDownloadedClipAudioForExistence(clip),
             relevantChapters: stats?.relevant ?? 0,
             missingChapters: stats?.missing ?? 0,
             savedChapters: stats?.saved ?? 0)
@@ -245,7 +248,7 @@ struct LibraryView: View {
 
     private func isClipOfflineReady(_ clip: LibraryClip) -> Bool {
         guard clip.isBook else {
-            return appState.libraryStore.isClipAudioDownloaded(clip)
+            return appState.libraryStore.hasDownloadedClipAudioForExistence(clip)
         }
         let stats = chapterAudioStats(for: clip, skipFrontMatter: skipFrontMatter)
         return Self.isOfflineReady(
@@ -281,7 +284,7 @@ struct LibraryView: View {
             return ChapterAudioStats(missing: 0, saved: 0, relevant: 0, missingCharacterCount: 0)
         }
         guard clip.isBook, let chapters = clip.chapters, !chapters.isEmpty else {
-            let downloaded = appState.libraryStore.isClipAudioDownloaded(clip)
+            let downloaded = appState.libraryStore.hasDownloadedClipAudioForExistence(clip)
             return ChapterAudioStats(
                 missing: downloaded ? 0 : 1,
                 saved: downloaded ? 1 : 0,
@@ -303,7 +306,7 @@ struct LibraryView: View {
         var saved = 0
         var missingCharacters = 0
         for chapter in relevant {
-            if appState.libraryStore.savedChapterAudioURL(clipID: clip.id, chapterIndex: chapter.index) != nil {
+            if appState.libraryStore.hasDownloadedChapterAudioForExistence(clipID: clip.id, chapterIndex: chapter.index) {
                 saved += 1
             } else {
                 missingCharacters += max(0, chapter.characterCount)
@@ -546,7 +549,7 @@ struct LibraryView: View {
                                     if !showSearchField { searchText = "" }
                                 }
                             } label: {
-                                Image(systemName: (showSearchField || !searchText.isEmpty) ? "xmark" : "magnifyingglass")
+                                Image(systemName: showSearchField ? "xmark" : "magnifyingglass")
                                     .font(.system(size: 19, weight: .medium))
                                     .foregroundStyle(Theme.textPrimary)
                                     .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
@@ -777,6 +780,18 @@ struct LibraryView: View {
                 Button("Cancel", role: .cancel) { clipToRename = nil }
             }
             .confirmationDialog(
+                "Clear failed downloads?",
+                isPresented: $showClearFailedConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("Clear failed", role: .destructive) {
+                    appState.clearFailedOfflineJobs()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Failed jobs are removed from the queue. Downloaded audio is kept.")
+            }
+            .confirmationDialog(
                 clipToDelete.map { "Delete \($0.isBook ? "book" : "clip") \"\($0.displayTitle)\"?" }
                     ?? "Delete this item?",
                 isPresented: Binding(
@@ -851,12 +866,12 @@ struct LibraryView: View {
                         // while file cleanup retries.
                         let stillDownloaded = appState.libraryStore
                             .clip(withID: clipDownloadToDelete.id)
-                            .map { appState.libraryStore.isClipAudioDownloaded($0) } == true
+                            .map { appState.libraryStore.hasDownloadedClipAudioForExistence($0) } == true
                         let savedChaptersRemain = clipDownloadToDelete.isBook
                             && (clipDownloadToDelete.chapters ?? []).contains {
-                                appState.libraryStore.savedChapterAudioURL(
+                                appState.libraryStore.hasDownloadedChapterAudioForExistence(
                                     clipID: clipDownloadToDelete.id,
-                                    chapterIndex: $0.index) != nil
+                                    chapterIndex: $0.index)
                             }
                         if stillDownloaded || savedChaptersRemain {
                             errorMessage = "Downloaded copy of \"\(clipDownloadToDelete.displayTitle)\" could not be deleted. Try again."
@@ -1272,6 +1287,8 @@ struct LibraryView: View {
                                             .font(.caption2.weight(.semibold))
                                             .foregroundStyle(Theme.textSecondary)
                                     }
+                                    .frame(minHeight: Theme.minTouchTarget)
+                                    .contentShape(Rectangle())
                                 }
                             }
                             .padding(.vertical, 6)
@@ -1308,6 +1325,8 @@ struct LibraryView: View {
                                             .font(.caption2.weight(.semibold))
                                             .foregroundStyle(Theme.textSecondary)
                                     }
+                                    .frame(minHeight: Theme.minTouchTarget)
+                                    .contentShape(Rectangle())
                                 }
                             }
                             .padding(.vertical, 6)
@@ -1405,6 +1424,8 @@ struct LibraryView: View {
             }
             .font(.caption.weight(.semibold))
             .foregroundStyle(Theme.textSecondary)
+            .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
+            .contentShape(Rectangle())
         }
         .padding(12)
         .background(Theme.surfaceColor,
@@ -1531,7 +1552,7 @@ struct LibraryView: View {
                         .buttonStyle(PressableButtonStyle())
 
                         Button("Clear") {
-                            appState.clearFailedOfflineJobs()
+                            showClearFailedConfirm = true
                         }
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(Theme.danger)
@@ -1590,7 +1611,7 @@ struct LibraryView: View {
                                 }
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(Theme.accentText)
-                                .frame(minHeight: Theme.minTouchTarget)
+                                .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
@@ -1703,7 +1724,7 @@ struct LibraryView: View {
                                 .buttonStyle(.plain)
 
                                 Button {
-                                    appState.clearFailedOfflineJobs()
+                                    showClearFailedConfirmInSheet = true
                                 } label: {
                                     Text("Clear (\(queue.failedCount))")
                                         .font(.subheadline.weight(.semibold))
@@ -1782,7 +1803,7 @@ struct LibraryView: View {
 
                         if completedJobs > 0 {
                             Button("Clear \(completedJobs) completed history items") {
-                                queue.clearCompleted()
+                                showClearCompletedConfirm = true
                             }
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(Theme.textSecondary)
@@ -1791,6 +1812,30 @@ struct LibraryView: View {
                     }
                     .padding(Theme.screenMargin)
                 }
+            }
+            .confirmationDialog(
+                "Clear failed downloads?",
+                isPresented: $showClearFailedConfirmInSheet,
+                titleVisibility: .visible
+            ) {
+                Button("Clear failed", role: .destructive) {
+                    appState.clearFailedOfflineJobs()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Failed jobs are removed from the queue. Downloaded audio is kept.")
+            }
+            .confirmationDialog(
+                "Clear completed history?",
+                isPresented: $showClearCompletedConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("Clear history", role: .destructive) {
+                    appState.offlineQueue.clearCompleted()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Only the history list is cleared. Downloaded audio is kept.")
             }
             .navigationTitle("Offline Queue")
             .navigationBarTitleDisplayMode(.inline)
@@ -1840,6 +1885,8 @@ struct LibraryView: View {
             }
             .font(.subheadline.weight(.semibold))
             .foregroundStyle(Theme.accentText)
+            .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
+            .contentShape(Rectangle())
         }
         .padding(12)
         .background(Theme.surfaceColor,
@@ -2040,6 +2087,7 @@ struct LibraryView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .frame(minHeight: Theme.minTouchTarget)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -2147,7 +2195,7 @@ struct LibraryView: View {
                     let frac = fraction(of: clip)
                     let shortDur = clip.durationSeconds.flatMap { d in
                         d >= 60 ? "\(Int((d / 60).rounded()))m" : (d > 0 ? "\(Int(d.rounded()))s" : nil)
-                    } ?? (appState.libraryStore.isClipAudioDownloaded(clip) ? "Audio" : "Read")
+                    } ?? (appState.libraryStore.hasDownloadedClipAudioForExistence(clip) ? "Audio" : "Read")
                     let chapterLabel = bookChapterProgressLabel(for: clip)
                     ZStack(alignment: .topTrailing) {
                         Button { openClip(clip) } label: {
@@ -2230,7 +2278,8 @@ struct LibraryView: View {
                     Button("See all") { filter = .books }
                         .font(.caption.weight(.medium))
                         .foregroundStyle(Theme.textSecondary)
-                        .frame(minHeight: Theme.minTouchTarget)
+                        .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
+                        .contentShape(Rectangle())
                 }
             }
             VStack(spacing: 0) {
@@ -2341,12 +2390,14 @@ struct LibraryView: View {
                     Button("See all") { filter = .articles }
                         .font(.caption.weight(.medium))
                         .foregroundStyle(Theme.textSecondary)
-                        .frame(minHeight: Theme.minTouchTarget)
+                        .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
+                        .contentShape(Rectangle())
                 } else if playable.count > 1 {
                     Button("Play all") { playAll(playable) }
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(accent)
-                        .frame(minHeight: Theme.minTouchTarget)
+                        .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
+                        .contentShape(Rectangle())
                 }
             }
             // Lazy: rows (cover, menus, swipe actions) are only built

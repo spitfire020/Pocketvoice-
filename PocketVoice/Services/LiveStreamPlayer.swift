@@ -31,6 +31,35 @@ final class LiveStreamPlayer {
     }
     var errorMessage: String?
 
+    /// Why a stream ended. Only `.natural` (buffered tail played
+    /// out / watchdog) may hand playback back to a deferred owner
+    /// (F14); explicit user stop, a superseding stream/playback and
+    /// system stops (interruption, engine config change) win over
+    /// any deferred intent.
+    enum EndReason: Equatable {
+        case natural
+        case explicitStop
+        case superseded
+        case systemStop
+    }
+
+    /// Why a stream paused. Only `.explicit` (user transport:
+    /// mini-player, Speak card, remote, toggle) cancels deferred
+    /// reader intent; preview and route-loss pauses preserve it.
+    enum PauseReason: Equatable {
+        case explicit
+        case preview
+        case system
+    }
+
+    /// Fired once after teardown (ownership/Now Playing released)
+    /// when an active stream ends, so the host can resume a reader
+    /// whose intent was deferred behind this stream (F14).
+    @ObservationIgnored var onPlaybackEnded: ((EndReason) -> Void)?
+    /// Fired when the user explicitly pauses; the host parks any
+    /// deferred reader intent so it cannot auto-resume later.
+    @ObservationIgnored var onExplicitlyPaused: (() -> Void)?
+
     /// Bounded live-stream queue (~30 s at 24 kHz mono Float32 ≈ 2.88 MB) so fast
     /// producers or paused playback cannot grow memory unboundedly.
     static let maxBufferedFrames = 375
@@ -98,7 +127,7 @@ final class LiveStreamPlayer {
     /// Returns `false` if audio output could not start (synthesis can still continue).
     @discardableResult
     func start(title: String, subtitle: String? = nil, estimatedDuration: TimeInterval = 0) -> Bool {
-        stop(deactivateSession: false)
+        stop(deactivateSession: false, reason: .superseded)
         errorMessage = nil
 
         guard let format = AVAudioFormat(
@@ -115,11 +144,17 @@ final class LiveStreamPlayer {
         let localNode = AVAudioPlayerNode()
         let localTimePitch = AVAudioUnitTimePitch()
         localTimePitch.rate = playbackRate
+        var claimedOwnership = false
         do {
             let session = AVAudioSession.sharedInstance()
+            // Claim before touching the shared session (as the
+            // recorder does), so a failure path releases through
+            // the ownership coordinator and never reconfigures
+            // another owner's session unclaimed.
+            AudioOwnership.shared.claim(.liveStream)
+            claimedOwnership = true
             try session.setCategory(.playback, mode: .spokenAudio)
             try session.setActive(true)
-            AudioOwnership.shared.claim(.liveStream)
 
             localEngine.attach(localNode)
             localEngine.attach(localTimePitch)
@@ -156,10 +191,12 @@ final class LiveStreamPlayer {
             localNode.stop()
             localEngine.stop()
             errorMessage = "Live playback unavailable: \(error.localizedDescription)"
-            // Session was activated/claimed before the failure point;
-            // release it even though isActive never became true.
-            _ = AudioOwnership.shared.release(
-                .liveStream, deactivateSession: true, clearNowPlaying: true)
+            // Release only a claim this start actually made, even
+            // though isActive never became true.
+            if claimedOwnership {
+                _ = AudioOwnership.shared.release(
+                    .liveStream, deactivateSession: true, clearNowPlaying: true)
+            }
             stop(deactivateSession: true)
             return false
         }
@@ -170,13 +207,16 @@ final class LiveStreamPlayer {
         estimatedDuration = max(estimatedDuration, seconds)
     }
 
-    func pause() {
+    func pause(reason: PauseReason = .explicit) {
         guard isActive, !isPaused else { return }
         flushElapsedAnchor(keepRunning: false)
         isPaused = true
         playerNode?.pause()
         stopProgressTimer()
         updateNowPlayingInfo()
+        if reason == .explicit {
+            onExplicitlyPaused?()
+        }
     }
 
     /// Preview-end restore for a paused stream: reclaim ownership
@@ -286,7 +326,7 @@ final class LiveStreamPlayer {
         if spooledSamples == 0 {
             cleanupSpool()
             if didFinishScheduling, inFlightBuffers == 0, isActive {
-                stop(deactivateSession: true)
+                stop(deactivateSession: true, reason: .natural)
             }
         }
     }
@@ -338,7 +378,7 @@ final class LiveStreamPlayer {
                 self.drainSpool()
                 if self.didFinishScheduling && self.inFlightBuffers == 0
                     && self.spooledSamples == 0 {
-                    self.stop(deactivateSession: true)
+                    self.stop(deactivateSession: true, reason: .natural)
                 }
             }
         }
@@ -357,10 +397,12 @@ final class LiveStreamPlayer {
         guard isActive else { return }
         didFinishScheduling = true
         drainSpool()
+        // drainSpool may already have ended the stream naturally.
+        guard isActive else { return }
         if (scheduledCount == 0 && spooledSamples == 0)
             || (inFlightBuffers == 0 && spooledSamples == 0)
             || (engine?.isRunning != true && spooledSamples == 0) {
-            stop(deactivateSession: true)
+            stop(deactivateSession: true, reason: .natural)
             return
         }
         if !isPaused && !hasStartedNode, let playerNode {
@@ -370,41 +412,46 @@ final class LiveStreamPlayer {
         }
         let token = sessionToken
         tailWatchdog?.cancel()
-        let rate = Double(max(0.5, playbackRate))
-        let queuedSeconds = Double(bufferedSamples + spooledSamples) / sampleRate
-        let remainingSeconds = max(3.0, queuedSeconds / rate + 3.0)
+        // Remaining audio is debited at the *current* rate each
+        // tick: a fixed wall-clock budget computed at the old rate
+        // truncated the tail when the user slowed playback
+        // (2x -> 0.5x quadruples the tail's wall time). 3 s grace
+        // after the estimated end covers engine drain lag.
+        let queuedAudioSeconds = Double(bufferedSamples + spooledSamples) / sampleRate
         tailWatchdog = Task { [weak self] in
-            var waited: Double = 0
-            while waited < remainingSeconds {
+            var remainingAudioSeconds = queuedAudioSeconds
+            while remainingAudioSeconds > -3.0 {
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 guard !Task.isCancelled else { return }
-                let stillPaused = await MainActor.run { [weak self] in
-                    guard let self, self.sessionToken == token, self.isActive else { return false }
-                    return self.isPaused
+                let tick = await MainActor.run { [weak self] () -> (active: Bool, paused: Bool, rate: Double) in
+                    guard let self, self.sessionToken == token, self.isActive else {
+                        return (false, false, 1)
+                    }
+                    return (true, self.isPaused, Double(max(0.5, self.playbackRate)))
                 }
-                if !stillPaused {
-                    waited += 0.5
+                if !tick.active { return }
+                if !tick.paused {
+                    remainingAudioSeconds -= 0.5 * tick.rate
                 }
-                let active = await MainActor.run { [weak self] in
-                    guard let self else { return false }
-                    return self.sessionToken == token && self.isActive
-                }
-                if !active { return }
             }
             await MainActor.run { [weak self] in
                 guard let self, self.sessionToken == token, self.isActive else { return }
-                self.stop(deactivateSession: true)
+                self.stop(deactivateSession: true, reason: .natural)
             }
         }
     }
 
     /// Stops live playback immediately and releases audio resources.
-    func stop(deactivateSession: Bool = true) {
+    /// `reason` defaults to explicit: every transport/clip-takeover
+    /// call site is a deliberate stop unless it passes `.natural`,
+    /// `.superseded` or `.systemStop`.
+    func stop(deactivateSession: Bool = true, reason: EndReason = .explicitStop) {
         let wasActive = isActive || engine != nil
         sessionToken += 1
         inFlightBuffers = 0
         bufferedSamples = 0
-        droppedFrames = 0
+        // droppedFrames/didDropAudio survive stop() so the host can
+        // report loss after teardown; start() resets them.
         scheduledCount = 0
         hasStartedNode = false
         didFinishScheduling = false
@@ -434,6 +481,13 @@ final class LiveStreamPlayer {
             deactivateSession: deactivateSession && wasActive,
             clearNowPlaying: wasActive
         )
+        // After release, so a deferred reader resumed by the host
+        // can claim ownership/Now Playing without being cleared by
+        // this teardown. Inactive stops (e.g. failed start) do not
+        // fire: nothing ended.
+        if wasActive {
+            onPlaybackEnded?(reason)
+        }
     }
 
     private func flushElapsedAnchor(keepRunning: Bool = true) {
@@ -522,7 +576,7 @@ final class LiveStreamPlayer {
                       let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
                 if type == .began {
                     let hadQueuedAudio = self.bufferedSamples > 0 || self.spooledSamples > 0
-                    self.stop(deactivateSession: false)
+                    self.stop(deactivateSession: false, reason: .systemStop)
                     if hadQueuedAudio {
                         self.didDropAudio = true
                         self.errorMessage = "Live playback was interrupted; the generated file will still be saved."
@@ -540,7 +594,7 @@ final class LiveStreamPlayer {
                 guard let self, self.isActive, let rawReason,
                       let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason) else { return }
                 if reason == .oldDeviceUnavailable {
-                    self.pause()
+                    self.pause(reason: .system)
                 }
             }
         }
@@ -556,7 +610,7 @@ final class LiveStreamPlayer {
                       let engine = self.engine,
                       senderID == ObjectIdentifier(engine) else { return }
                 let hadQueuedAudio = self.bufferedSamples > 0 || self.spooledSamples > 0
-                self.stop(deactivateSession: false)
+                self.stop(deactivateSession: false, reason: .systemStop)
                 if hadQueuedAudio {
                     self.didDropAudio = true
                     self.errorMessage = "Live playback stopped after an audio route change; the generated file will still be saved."

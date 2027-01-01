@@ -111,7 +111,11 @@ final class AudioRecorder {
         let generation = startGeneration
         defer { isStarting = false }
         errorMessage = nil
-        guard await requestPermission() else {
+        let granted = await requestPermission()
+        // Stop/reset/interruption during the permission prompt must
+        // not then claim the session and start capture anyway.
+        guard !Task.isCancelled, !startCancelled, startGeneration == generation else { return }
+        guard granted else {
             errorMessage = "Microphone access is off. Enable it in Settings > Privacy & Security > Microphone, or import an audio file instead."
             return
         }

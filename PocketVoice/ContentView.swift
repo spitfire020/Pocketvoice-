@@ -148,7 +148,14 @@ struct ContentView: View {
 
     private var serviceErrorPresentationBinding: Binding<Bool> {
         Binding(
-            get: { appState.activeServiceError != nil },
+            // Gate under the fullScreenCover (V6): an alert attached
+            // to the obscured shell is swallowed/delayed. The error
+            // stays in AppState and presents when the cover closes.
+            get: {
+                appState.activeServiceError != nil
+                    && hasSeenOnboarding
+                    && !appState.presentLiveReader
+            },
             set: { if !$0 { appState.dismissActiveServiceError() } }
         )
     }
@@ -282,7 +289,10 @@ struct ContentView: View {
             || appState.liveStream.isActive
     }
 
-    private var showsBottomChrome: Bool {
+    /// Tab bar/FAB hide with the keyboard, but the mini-player
+    /// transport stays reachable above it (V3): pausing while
+    /// searching/editing must not require dismissing the keyboard.
+    private var showsTabChrome: Bool {
         !isKeyboardVisible
     }
 
@@ -296,11 +306,9 @@ struct ContentView: View {
                 // safe-area inset, not an overlay with a clear spacer:
                 // scroll content ends above the mini-player/tab bar
                 // and can never run underneath either. Keyboard hides
-                // chrome and collapses the inset to zero.
+                // tab/FAB only; the mini-player stays above it (V3).
                 .safeAreaInset(edge: .bottom, spacing: 0) {
-                    if showsBottomChrome {
-                        bottomChrome
-                    }
+                    bottomChrome
                 }
         }
         .background(Theme.backgroundColor)
@@ -313,6 +321,7 @@ struct ContentView: View {
                     .matchedTransitionSource(id: "playback", in: playbackZoom)
                     .transition(reduceMotionPhone ? .opacity : .move(edge: .bottom).combined(with: .opacity))
             }
+            if showsTabChrome {
             HStack(spacing: 10) {
                 FloatingTabBar()
                 Button {
@@ -345,6 +354,7 @@ struct ContentView: View {
                 .accessibilityLabel("Add to Library")
                 .accessibilityHint("Import a book, article, link, scan, or text")
             }
+            }
         }
         .padding(.horizontal, 16)
         .padding(.bottom, 8)
@@ -363,10 +373,12 @@ struct ContentView: View {
 /// Bottom-chrome heights for phone tabs. Chrome lives in the layout
 /// safe-area inset (Limrun QA 2027-01-01), so these document the
 /// reserved space, kept honest by the unit test: tab bar + padding
-/// ≈ 86pt, mini-player adds ≈ 70pt, keyboard collapses to 0.
+/// ≈ 86pt, mini-player adds ≈ 70pt; keyboard keeps the mini-player.
 enum BottomChromeLayout {
     static func contentInset(hasActiveAudio: Bool, keyboardVisible: Bool) -> CGFloat {
-        if keyboardVisible { return 0 }
+        // Keyboard hides tab/FAB only; mini-player transport stays
+        // above it when audio is active (V3).
+        if keyboardVisible { return hasActiveAudio ? 70 : 0 }
         return hasActiveAudio ? 156 : 86
     }
 }
@@ -386,7 +398,7 @@ private struct NowPlayingBarInset: ViewModifier {
     func body(content: Content) -> some View {
         content
             .safeAreaInset(edge: .bottom) {
-                if hasActiveAudio && !appState.presentLiveReader && !isKeyboardVisible {
+                if hasActiveAudio && !appState.presentLiveReader {
                     NowPlayingBar(onOpen: {
                         appState.openNowPlayingInReader()
                     })
@@ -438,6 +450,8 @@ private struct TabPage<Content: View>: View, Equatable {
 struct NowPlayingBar: View {
     @Environment(AppState.self) private var appState
     @Environment(\.colorScheme) private var colorScheme
+    @State private var showStopConfirm = false
+    @State private var stopSource: Source?
     var onOpen: () -> Void
 
     private enum Source { case reader, clip, live }
@@ -558,7 +572,24 @@ struct NowPlayingBar: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Now playing: \(title), \(subtitle)")
-            .accessibilityHint(source == .reader ? "Reopens the reader" : "Opens full player")
+            .accessibilityHint(source == .reader ? "Reopens the reader"
+                               : source == .live ? "Opens Write studio"
+                               : "Opens full player")
+            // Title area only (V4): long-pressing transport buttons
+            // must not summon this menu over their own press.
+            .contextMenu {
+                if source == .reader || source == .clip {
+                    Button { skip(by: -15) } label: {
+                        Label("Back 15 seconds", systemImage: "gobackward.15")
+                    }
+                    Button { skip(by: 15) } label: {
+                        Label("Forward 15 seconds", systemImage: "goforward.15")
+                    }
+                }
+                Button(role: .destructive) { stopSource = source; showStopConfirm = true } label: {
+                    Label("Stop and close", systemImage: "xmark.circle")
+                }
+            }
 
             if source == .reader || source == .clip {
                 Button {
@@ -574,7 +605,7 @@ struct NowPlayingBar: View {
                 .accessibilityLabel("Back 15 seconds")
             }
 
-            Button { stop() } label: {
+            Button { stopSource = source; showStopConfirm = true } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 13, weight: .bold))
                     .foregroundStyle(Theme.textSecondary)
@@ -602,18 +633,17 @@ struct NowPlayingBar: View {
         .floatingGlass(isCapsule: true)
         .padding(.horizontal, 10)
         .accessibilityHint("Tap the title to open the reader.")
-        .contextMenu {
-            if source == .reader || source == .clip {
-                Button { skip(by: -15) } label: {
-                    Label("Back 15 seconds", systemImage: "gobackward.15")
-                }
-                Button { skip(by: 15) } label: {
-                    Label("Forward 15 seconds", systemImage: "goforward.15")
-                }
-            }
-            Button(role: .destructive) { stop() } label: {
-                Label("Stop and close", systemImage: "xmark.circle")
-            }
+        // Stop is destructive and sits beside play/pause (V2):
+        // confirm instead of one-tap session kill.
+        .confirmationDialog(
+            "Stop and close player?",
+            isPresented: $showStopConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Stop and close", role: .destructive) { stop() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Playback stops and the mini-player closes. Your place is saved.")
         }
     }
 
@@ -636,7 +666,10 @@ struct NowPlayingBar: View {
     }
 
     private func stop() {
-        switch source {
+        // Act on the source the user confirmed, not whichever source
+        // became current while the dialog was up (e.g. a preview
+        // ending and the reader resuming behind the dialog).
+        switch stopSource ?? source {
         case .reader: appState.liveReader.stop()
         case .clip: appState.player.stop()
         case .live: appState.liveStream.stop()
@@ -644,7 +677,7 @@ struct NowPlayingBar: View {
     }
 }
 
-/// Floating translucent warm-glass 3-tab capsule paired beside the detached amber + FAB.
+/// Floating translucent warm-glass 4-tab capsule paired beside the detached amber + FAB.
 struct FloatingTabBar: View {
     @Environment(AppState.self) private var appState
     @Environment(\.colorScheme) private var colorScheme
@@ -929,6 +962,7 @@ struct HomeView: View {
                     }
                     Spacer(minLength: 4)
                 }
+                .frame(minHeight: Theme.minTouchTarget)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1283,7 +1317,8 @@ struct HomeView: View {
                     }
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Theme.textSecondary)
-                    .frame(minHeight: Theme.minTouchTarget)
+                    .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
+                    .contentShape(Rectangle())
                     .confirmationDialog(
                         "Clear Up Next?",
                         isPresented: $showClearUpNextConfirm,
@@ -1412,6 +1447,7 @@ struct HomeView: View {
                         .font(.caption.weight(.bold))
                         .foregroundStyle(Theme.accentText)
                 }
+                .frame(minHeight: Theme.minTouchTarget)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1837,9 +1873,10 @@ struct StatsView: View {
 
     private var goalText: String {
         let done = Int(todayMinutes.rounded())
-        let remaining = max(0, dailyGoalMinutes - done)
-        if remaining == 0 { return "\(done) of \(dailyGoalMinutes) min today · goal reached" }
-        return "\(done) of \(dailyGoalMinutes) min today · \(remaining) min left"
+        let goal = DailyGoalLogic.clamped(dailyGoalMinutes)
+        let remaining = max(0, goal - done)
+        if remaining == 0 { return "\(done) of \(goal) min today · goal reached" }
+        return "\(done) of \(goal) min today · \(remaining) min left"
     }
 
     private func weekCard(days: [WeekDay]) -> some View {
@@ -1887,6 +1924,7 @@ struct StatsView: View {
 /// Pick your narrator & offline model download.
 struct OnboardingView: View {
     @Environment(AppState.self) private var appState
+    @AppStorage(AppearanceMode.storageKey) private var appearanceModeRaw = AppearanceMode.system.rawValue
     var onFinish: () -> Void
     @State private var page = 0
     @State private var downloadStartedAt: Date?
@@ -1933,6 +1971,11 @@ struct OnboardingView: View {
         .onDisappear {
             stopOnboardingSample()
         }
+        // Cover content must honour appearance itself: the shell's
+        // preferredColorScheme does not reliably re-apply inside a
+        // presented cover, so Dark -> Light did not revert (Limrun).
+        .preferredColorScheme(
+            (AppearanceMode(rawValue: appearanceModeRaw) ?? .system).colorScheme)
         .confirmationDialog(
             "Download voice model?",
             isPresented: $showSampleDownloadConfirm,
@@ -1941,7 +1984,7 @@ struct OnboardingView: View {
             Button("Download \(appState.engine.precision.shortTitle) & play sample") {
                 startSampleSynthesis()
             }
-            Button("Choose model on step 3") {
+            Button("Choose model size on step 3") {
                 withAnimation { page = 2 }
             }
             Button("Cancel", role: .cancel) {}
@@ -2385,7 +2428,7 @@ struct OnboardingView: View {
                 .foregroundStyle(notificationsAsked ? Theme.textSecondary : Theme.accentText)
                 .frame(minWidth: 64, minHeight: Theme.minTouchTarget)
                 .disabled(notificationsAsked)
-                .accessibilityLabel(notificationsAsked ? "Notifications enabled" : "Allow notifications when speech is ready")
+                .accessibilityLabel(notificationsAsked ? "Notifications enabled" : notificationsDenied ? "Open Settings to allow notifications" : "Allow notifications when speech is ready")
             }
         }
         .task {
@@ -2500,7 +2543,7 @@ struct OnboardingView: View {
         Card(style: .standard, padding: 14) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .firstTextBaseline) {
-                    Text("Full English speech model")
+                    Text("\(appState.engine.precision == .compact ? "Compact" : "Full") English speech model")
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(Theme.textPrimary)
                     Spacer()
@@ -2508,6 +2551,28 @@ struct OnboardingView: View {
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(Theme.textSecondary)
                 }
+                // Real model choice on step 3 (V7): the sample
+                // dialog promises it, so it must exist here.
+                Picker("Model size", selection: Binding(
+                    get: { appState.engine.precision },
+                    set: { newPrecision in
+                        if newPrecision != appState.engine.precision {
+                            Task {
+                                await appState.engine.setPrecision(
+                                    newPrecision, userInitiated: true)
+                            }
+                        }
+                    }
+                )) {
+                    ForEach(TTSEngine.ModelPrecision.allCases) { precision in
+                        Text(precision == .compact ? "Compact ~550 MB" : "Full ~767 MB")
+                            .tag(precision)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .disabled(appState.engine.modelState == .loading
+                          || appState.engine.modelState == .preparing)
+                .accessibilityLabel("Model size")
                 switch appState.engine.modelState {
                 case .ready:
                     Label("On-device model ready · works offline", systemImage: "checkmark.circle.fill")
@@ -2558,12 +2623,15 @@ struct OnboardingView: View {
                                 .foregroundStyle(notificationsAsked ? Theme.textSecondary : Theme.textPrimary)
                         }
                         .buttonStyle(.plain)
+                        .frame(minHeight: Theme.minTouchTarget)
+                        .contentShape(Rectangle())
                         .disabled(notificationsAsked)
                         Spacer()
                         Button("Cancel", role: .destructive) {
                             appState.engine.cancelPrepare()
                         }
                         .font(.caption.weight(.semibold))
+                        .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
                     }
                 case .loading:
                     HStack(spacing: 12) {
@@ -2608,7 +2676,7 @@ struct ModelStatusView: View {
                     .foregroundStyle(Theme.accentText)
                 Text(appState.engine.isCachedOnDisk
                      ? "Voice model cached · ready to wake"
-                     : "Full voice model · ~\(TTSEngine.ModelPrecision.full.approximateMB) MB")
+                     : "\(appState.engine.precision.title) voice model · ~\(appState.engine.precision.approximateMB) MB")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(Theme.textSecondary)
                     .lineLimit(1)
@@ -2647,10 +2715,12 @@ struct ModelStatusView: View {
                     }
                     Button("Cancel", role: .destructive) { appState.engine.cancelPrepare() }
                         .font(.caption.weight(.semibold))
+                        .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
+                        .contentShape(Rectangle())
                 }
                 if let progress = appState.engine.downloadProgress {
                     ProgressView(value: progress).tint(Theme.accentColor)
-                    Text("\(Int((progress * Double(TTSEngine.ModelPrecision.full.approximateMB)).rounded())) of ~\(TTSEngine.ModelPrecision.full.approximateMB) MB")
+                    Text("\(Int((progress * Double(appState.engine.precision.approximateMB)).rounded())) of ~\(appState.engine.precision.approximateMB) MB")
                         .font(.caption2.monospacedDigit()).foregroundStyle(Theme.textSecondary)
                 }
             }

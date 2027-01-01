@@ -119,16 +119,23 @@ struct ClipboardSharePayload: Equatable {
         }
         components.user = nil
         components.password = nil
-        return components.url ?? url
+        // Never fall back to the credential-bearing original.
+        return components.url ?? sanitizedStoredURL(url) ?? url
+            .deletingLastPathComponent()
     }
 
     /// Query keys that commonly carry credentials/tracking tokens and
     /// must never be persisted in a stored source/feed URL.
     static let sensitiveQueryKeys: Set<String> = [
-        "api_key", "apikey", "access_token", "auth", "auth_token", "token",
+        "api_key", "apikey", "api-key", "x-api-key", "access_token",
+        "accesstoken", "auth", "auth_token", "authtoken", "token",
+        "refresh_token", "refreshtoken", "id_token", "idtoken",
+        "client_secret", "clientsecret", "private_key", "privatekey",
+        "jwt", "bearer", "credential", "credentials",
         "key", "secret", "password", "passwd", "session", "sessionid",
-        "sig", "signature", "expires", "x-amz-signature", "x-amz-credential",
-        "x-amz-security-token", "awsaccesskeyid", "googleaccessid",
+        "session_id", "sig", "signature", "expires", "x-amz-signature",
+        "x-amz-credential", "x-amz-security-token", "awsaccesskeyid",
+        "googleaccessid",
     ]
 
     /// Stored-URL form: http(s) only, no userinfo, no sensitive query

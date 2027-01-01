@@ -663,6 +663,9 @@ struct LibraryClip: Identifiable, Codable, Equatable, Sendable {
     /// staged `.pending` sidecar only when the metadata commit that
     /// references it actually landed (see LibraryStore persistence).
     var externalTextFingerprint: String? = nil
+    /// When the text was last edited (F9 legacy-adoption proof:
+    /// audio older than this must not be adopted as current-text).
+    var textEditedAt: Date? = nil
 
     var isBook: Bool { chapters?.isEmpty == false }
 
@@ -701,7 +704,8 @@ struct LibraryClip: Identifiable, Codable, Equatable, Sendable {
         hasCustomVoice: Bool = false,
         preferredLanguageRaw: String? = nil,
         hasExternalText: Bool = false,
-        externalTextFingerprint: String? = nil
+        externalTextFingerprint: String? = nil,
+        textEditedAt: Date? = nil
     ) {
         self.id = id
         self.text = text
@@ -730,6 +734,7 @@ struct LibraryClip: Identifiable, Codable, Equatable, Sendable {
         self.preferredLanguageRaw = preferredLanguageRaw
         self.hasExternalText = hasExternalText
         self.externalTextFingerprint = externalTextFingerprint
+        self.textEditedAt = textEditedAt
     }
 
     init(from decoder: Decoder) throws {
@@ -766,11 +771,22 @@ struct LibraryClip: Identifiable, Codable, Equatable, Sendable {
         preferredLanguageRaw = try container.decodeIfPresent(String.self, forKey: .preferredLanguageRaw)
         hasExternalText = try container.decodeIfPresent(Bool.self, forKey: .hasExternalText) ?? false
         externalTextFingerprint = try container.decodeIfPresent(String.self, forKey: .externalTextFingerprint)
+        // F9: without decoding this, every relaunch reset the
+        // legacy-adoption proof to nil (= allowed), so pre-
+        // fingerprint audio for pre-edit text could be adopted
+        // as current-text audio after a text edit + relaunch.
+        textEditedAt = try container.decodeIfPresent(Date.self, forKey: .textEditedAt)
     }
 
     var displayTitle: String {
-        if let title, !title.isEmpty { return title }
-        if let sourceTitle, !sourceTitle.isEmpty { return sourceTitle }
+        if let title {
+            let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        if let sourceTitle {
+            let trimmed = sourceTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
         // Preview from a bounded prefix only: splitting a whole book's
         // hydrated text per render is wasted work for 60 characters.
         let head = text.prefix(240)
@@ -936,5 +952,250 @@ enum AppDirectories {
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         try? mutableURL.setResourceValues(values)
+    }
+}
+
+// MARK: - Share clip / quote card (pure model)
+
+/// Render inputs for the share-sentence card and its plain-text form.
+/// A whitespace-only sentence (or an out-of-range current index, which
+/// the reader maps to "") must never produce a shareable empty quote,
+/// and a blank title must not leave a dangling "— , via" attribution.
+struct QuoteShareCard: Equatable {
+    /// Upper bound so a pathological "sentence" cannot produce an
+    /// unbounded share payload; truncation is marked, never silent.
+    static let maxSentenceCharacters = 2_000
+    static let maxTitleCharacters = 200
+
+    var sentence: String
+    var title: String
+
+    init?(sentence: String, title: String) {
+        let cleanSentence = sentence
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard !cleanSentence.isEmpty else { return nil }
+        self.sentence = cleanSentence.count > Self.maxSentenceCharacters
+            ? String(cleanSentence.prefix(Self.maxSentenceCharacters)) + "…"
+            : cleanSentence
+        let cleanTitle = title
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        self.title = String(cleanTitle.prefix(Self.maxTitleCharacters))
+    }
+
+    /// First letter for the card's cover tile; never empty.
+    var initial: String {
+        title.first.map { String($0).uppercased() } ?? "P"
+    }
+
+    var shareText: String {
+        title.isEmpty
+            ? "\u{201C}\(sentence)\u{201D}\n— via Pocket Reader"
+            : "\u{201C}\(sentence)\u{201D}\n— \(title), via Pocket Reader"
+    }
+
+    /// "Sentence 3 of 12 · Alba" caption; indices are clamped into
+    /// range so a stale current index cannot render "Sentence 0 of 0"
+    /// or a position past the end.
+    static func positionCaption(
+        currentIndex: Int, sentenceCount: Int, voiceName: String
+    ) -> String {
+        guard sentenceCount > 0 else { return voiceName }
+        let clamped = min(max(0, currentIndex), sentenceCount - 1)
+        return "Sentence \(clamped + 1) of \(sentenceCount) · \(voiceName)"
+    }
+}
+
+/// Bounds for sharing one sentence's audio file: the index must be in
+/// range, the sentence must be ready (not pending/generating/failed,
+/// whose file may be stale), and the file must still exist on disk.
+enum SentenceShareSelection {
+    static func isShareable(
+        index: Int, sentenceCount: Int, isReady: Bool, fileExists: Bool
+    ) -> Bool {
+        index >= 0 && index < sentenceCount && isReady && fileExists
+    }
+}
+
+// MARK: - Listening streak (pure day-boundary logic)
+
+/// Day keys and streak counting, extracted from `AppState` so the
+/// day-boundary, time-zone and corrupt-store behaviour is unit
+/// testable without constructing the whole app state.
+enum ListeningStreakLogic {
+    static let maxStoredDays = 400
+    /// One record call can credit at most 4 hours (a stuck timer or a
+    /// restored backup must not mint a day of listening at once).
+    static let maxSecondsPerRecord: Double = 14_400
+
+    /// `yyyy-MM-dd` in the given time zone on a pinned Gregorian
+    /// calendar, so keys never shift under a non-Gregorian device
+    /// calendar. The time zone is the user's local zone by default:
+    /// a streak day is a local calendar day.
+    static func dayKey(
+        for date: Date, timeZone: TimeZone = .current
+    ) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.string(from: date)
+    }
+
+    static func isValidDayKey(_ key: String) -> Bool {
+        let parts = key.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 3,
+              parts[0].count == 4, parts[1].count == 2, parts[2].count == 2,
+              let year = Int(parts[0]), let month = Int(parts[1]),
+              let day = Int(parts[2]),
+              (1...12).contains(month), (1...31).contains(day), year >= 1
+        else { return false }
+        // Round-trip through a Gregorian calendar so impossible dates
+        // (2027-02-30) are rejected, not just out-of-range fields.
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0) ?? .current
+        guard let date = calendar.date(
+            from: DateComponents(year: year, month: month, day: day))
+        else { return false }
+        let roundTrip = calendar.dateComponents([.year, .month, .day], from: date)
+        return roundTrip.year == year && roundTrip.month == month
+            && roundTrip.day == day
+    }
+
+    /// Drops corrupt/future keys and bounds the stored set, keeping
+    /// the most recent days. Future keys (clock moved backwards, or a
+    /// restored backup from another device) would otherwise sort
+    /// last and evict real recent days at the 400-day cap.
+    static func sanitizedDays(
+        _ days: Set<String>, todayKey: String
+    ) -> Set<String> {
+        let valid = days.filter { isValidDayKey($0) && $0 <= todayKey }
+        return Set(valid.sorted().suffix(maxStoredDays))
+    }
+
+    static func sanitizedSecondsByDay(
+        _ seconds: [String: Double], todayKey: String
+    ) -> [String: Double] {
+        var clean: [String: Double] = [:]
+        for (key, value) in seconds
+        where isValidDayKey(key) && key <= todayKey
+            && value.isFinite && value > 0 {
+            clean[key] = min(value, 86_400)
+        }
+        if clean.count > maxStoredDays {
+            for oldKey in clean.keys.sorted().prefix(clean.count - maxStoredDays) {
+                clean.removeValue(forKey: oldKey)
+            }
+        }
+        return clean
+    }
+
+    /// Seconds credited for one record call; nil means "ignore".
+    static func creditedSeconds(_ seconds: Double) -> Double? {
+        guard seconds.isFinite, seconds > 0 else { return nil }
+        return min(seconds, maxSecondsPerRecord)
+    }
+
+    /// Consecutive listened days ending today, or yesterday if today
+    /// has not been listened to yet (the streak is not broken until
+    /// a full day is missed). Day stepping is calendar arithmetic in
+    /// the streak time zone, so DST transitions (23/25-hour days)
+    /// neither skip nor double-count a day.
+    static func currentStreak(
+        days: Set<String>, now: Date, timeZone: TimeZone = .current
+    ) -> Int {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        var date = now
+        if !days.contains(dayKey(for: date, timeZone: timeZone)) {
+            guard let yesterday = calendar.date(
+                byAdding: .day, value: -1, to: date) else { return 0 }
+            date = yesterday
+        }
+        var count = 0
+        while days.contains(dayKey(for: date, timeZone: timeZone)) {
+            count += 1
+            guard let previous = calendar.date(
+                byAdding: .day, value: -1, to: date) else { break }
+            date = previous
+        }
+        return count
+    }
+}
+
+// MARK: - Language-pack / settings row policy (pure)
+
+/// What a Settings language row may offer. English is the fallback
+/// pack and is never deletable from Settings; the active pack cannot
+/// be deleted out from under the engine; a busy engine (preparing /
+/// loading) disables every mutation.
+enum LanguagePackPolicy {
+    struct RowState: Equatable {
+        var isActive: Bool
+        var isDownloaded: Bool
+        var showsUse: Bool
+        var showsDownload: Bool
+        var showsDelete: Bool
+        var mutationsEnabled: Bool
+    }
+
+    static func rowState(
+        language: SpeechLanguage,
+        active: SpeechLanguage,
+        downloaded: Set<SpeechLanguage>,
+        isBusy: Bool
+    ) -> RowState {
+        let isActive = language == active
+        let isDownloaded = downloaded.contains(language)
+        return RowState(
+            isActive: isActive,
+            isDownloaded: isDownloaded,
+            showsUse: isDownloaded && !isActive,
+            showsDownload: !isDownloaded,
+            showsDelete: isDownloaded && !isActive && language != .english,
+            mutationsEnabled: !isBusy)
+    }
+
+    /// "English · 2/6" summary; the downloaded count can never exceed
+    /// the catalogue even if a stale set carries unknown languages
+    /// (it cannot by type, but the active language must count as
+    /// downloaded once its pack is on disk).
+    static func summary(
+        active: SpeechLanguage, downloaded: Set<SpeechLanguage>
+    ) -> String {
+        let known = downloaded.intersection(Set(SpeechLanguage.allCases))
+        return "\(active.displayName) · \(known.count)/\(SpeechLanguage.allCases.count)"
+    }
+}
+
+// MARK: - Auto-play next unread (pure selection)
+
+/// Selection half of "Auto-play next unread": when a session finishes
+/// naturally, the next uncompleted, non-converting clip, preferring
+/// the finished clip's collection. Queue handling stays in AppState.
+enum AutoAdvancePolicy {
+    static func nextClip(
+        clips: [LibraryClip],
+        finishedClipID: UUID?,
+        convertingIDs: Set<UUID>,
+        enabled: Bool
+    ) -> LibraryClip? {
+        guard enabled else { return nil }
+        let candidates = clips.filter { clip in
+            !clip.isCompleted && clip.id != finishedClipID
+                && !convertingIDs.contains(clip.id)
+        }
+        let finishedCollection = finishedClipID
+            .flatMap { id in clips.first(where: { $0.id == id })?.collectionID }
+        if let collectionID = finishedCollection,
+           let sameCollection = candidates.first(
+               where: { $0.collectionID == collectionID }) {
+            return sameCollection
+        }
+        return candidates.first
     }
 }

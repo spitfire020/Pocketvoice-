@@ -15,6 +15,7 @@ struct AboutView: View {
     @State private var newWord = ""
     @State private var newSpoken = ""
     @State private var showAddPronunciation = false
+    @State private var pronunciationToDelete: PronunciationEntry?
     @State private var showSafariSettings = false
     @State private var showNotificationSettings = false
     @State private var notificationState: NotificationPermissionState?
@@ -178,6 +179,25 @@ struct AboutView: View {
     private func settingsPresentations<Content: View>(_ content: Content) -> some View {
         content
             .confirmationDialog(
+                "Delete pronunciation?",
+                isPresented: Binding(
+                    get: { pronunciationToDelete != nil },
+                    set: { if !$0 { pronunciationToDelete = nil } }),
+                titleVisibility: .visible
+            ) {
+                Button("Delete", role: .destructive) {
+                    if let entry = pronunciationToDelete {
+                        deletePronunciation(entry)
+                    }
+                    pronunciationToDelete = nil
+                }
+                Button("Cancel", role: .cancel) { pronunciationToDelete = nil }
+            } message: {
+                Text(pronunciationToDelete.map {
+                    "\($0.word) will no longer be spoken as “\($0.spoken)”."
+                } ?? "")
+            }
+            .confirmationDialog(
                 "Back up to iCloud?",
                 isPresented: Binding(
                     get: { showICloudBackupConfirm },
@@ -222,7 +242,7 @@ struct AboutView: View {
             ) {
                 Button("Switch and download if needed") {
                     if let pendingPrecision {
-                        Task { await appState.engine.setPrecision(pendingPrecision) }
+                        Task { await appState.engine.setPrecision(pendingPrecision, userInitiated: true) }
                     }
                     pendingPrecision = nil
                 }
@@ -242,7 +262,7 @@ struct AboutView: View {
             ) {
                 Button("Download") {
                     if let pendingLanguageDownload {
-                        Task { await appState.engine.downloadLanguage(pendingLanguageDownload) }
+                        Task { await appState.engine.downloadLanguage(pendingLanguageDownload, userInitiated: true) }
                     }
                     pendingLanguageDownload = nil
                 }
@@ -871,7 +891,7 @@ struct AboutView: View {
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(Theme.textPrimary)
                         Spacer(minLength: 6)
-                        Text("\(appState.engine.language.displayName) · \(appState.engine.downloadedLanguages.count)/\(SpeechLanguage.allCases.count)")
+                        Text(LanguagePackPolicy.summary(active: appState.engine.language, downloaded: appState.engine.downloadedLanguages))
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(Theme.accentText)
                             .lineLimit(1)
@@ -888,9 +908,15 @@ struct AboutView: View {
                 if showLanguagePacks {
                     VStack(spacing: 8) {
                         ForEach(SpeechLanguage.allCases) { lang in
-                            let isActive = appState.engine.language == lang
-                            let isDownloaded = appState.engine.downloadedLanguages.contains(lang)
-                            let isBusy = appState.engine.modelState == .preparing || appState.engine.modelState == .loading
+                            let row = LanguagePackPolicy.rowState(
+                                language: lang,
+                                active: appState.engine.language,
+                                downloaded: appState.engine.downloadedLanguages,
+                                isBusy: appState.engine.modelState == .preparing
+                                    || appState.engine.modelState == .loading)
+                            let isActive = row.isActive
+                            let isDownloaded = row.isDownloaded
+                            let isBusy = !row.mutationsEnabled
                             HStack(spacing: 10) {
                                 Text(lang.codeBadge)
                                     .font(.caption2.weight(.bold).monospaced())
@@ -914,7 +940,7 @@ struct AboutView: View {
                                         StatusPill(title: "Active")
                                     } else {
                                         Button("Use") {
-                                            Task { await appState.engine.setLanguage(lang) }
+                                            Task { await appState.engine.setLanguage(lang, userInitiated: true) }
                                         }
                                         .font(.caption.weight(.bold))
                                         .foregroundStyle(Theme.accentText)
@@ -924,7 +950,7 @@ struct AboutView: View {
                                         .buttonStyle(PressableButtonStyle())
                                         .disabled(isBusy)
                                     }
-                                    if lang != .english && !isActive {
+                                    if row.showsDelete {
                                         Button(role: .destructive) {
                                             languagePackToDelete = lang
                                         } label: {
@@ -1045,6 +1071,7 @@ struct AboutView: View {
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(Theme.textSecondary)
                     }
+                    .frame(minHeight: Theme.minTouchTarget)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -1153,7 +1180,7 @@ struct AboutView: View {
                 Toggle(isOn: Binding(
                     get: { appState.engine.useCompatibilityComputeUnits },
                     set: { enabled in
-                        Task { await appState.engine.setCompatibilityComputeUnits(enabled) }
+                        Task { await appState.engine.setCompatibilityComputeUnits(enabled, userInitiated: true) }
                     }
                 )) {
                     VStack(alignment: .leading, spacing: 1) {
@@ -1420,7 +1447,7 @@ struct AboutView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Preview \(entry.word)")
-                    Button(role: .destructive) { deletePronunciation(entry) } label: {
+                    Button(role: .destructive) { pronunciationToDelete = entry } label: {
                         Image(systemName: "trash")
                             .font(.caption)
                             .foregroundStyle(Theme.danger)
@@ -1467,6 +1494,8 @@ struct AboutView: View {
                 }
                 .font(.caption.weight(.bold))
                 .foregroundStyle(Theme.accentText)
+                .frame(minHeight: Theme.minTouchTarget)
+                .contentShape(Rectangle())
                 .buttonStyle(.plain)
             }
         }
@@ -1474,9 +1503,19 @@ struct AboutView: View {
 
     private var iCloudExpandedContent: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Toggle("Back up to iCloud", isOn: $iCloudSyncEnabled)
+            // Effective binding (dead-as-shipped honesty): a stored
+            // "on" from an entitled install must never display as On
+            // when this install has no iCloud container. The stored
+            // preference is preserved for a future entitled install;
+            // only the displayed/effective state is forced off.
+            Toggle("Back up to iCloud", isOn: Binding(
+                get: { iCloudChecked && iCloudContainerURL != nil && iCloudSyncEnabled },
+                set: { iCloudSyncEnabled = $0 }
+            ))
                 .font(.caption.weight(.medium))
                 .disabled(!iCloudChecked || iCloudContainerURL == nil)
+                .accessibilityHint(iCloudContainerURL == nil && iCloudChecked
+                                   ? "Unavailable on this install" : "")
                 .tint(Theme.accentColor)
                 .onChange(of: iCloudSyncEnabled) { _, enabled in
                     if enabled {
@@ -1489,7 +1528,9 @@ struct AboutView: View {
                     .font(.caption2)
                     .foregroundStyle(Theme.textSecondary)
             } else if iCloudContainerURL == nil {
-                Label("iCloud backup isn't available on this install. Your library stays on this iPhone.",
+                Label(iCloudSyncEnabled
+                      ? "iCloud backup isn't available on this install, so backup can't run here even though it was turned on. Your library stays on this iPhone."
+                      : "iCloud backup isn't available on this install. Your library stays on this iPhone.",
                       systemImage: "icloud.slash")
                     .font(.caption2)
                     .foregroundStyle(Theme.textSecondary)
@@ -1506,6 +1547,7 @@ struct AboutView: View {
                             }
                         }
                         .buttonStyle(.bordered)
+                        .frame(minHeight: Theme.minTouchTarget)
                         .disabled(iCloudSyncing || !iCloudSyncEnabled)
                         Button {
                             showICloudRestoreConfirm = true
@@ -1513,6 +1555,7 @@ struct AboutView: View {
                             Label("Restore missing", systemImage: "icloud.and.arrow.down")
                         }
                         .buttonStyle(.bordered)
+                        .frame(minHeight: Theme.minTouchTarget)
                         .disabled(iCloudSyncing)
                         Spacer()
                     }
@@ -1544,6 +1587,8 @@ struct AboutView: View {
                 Label("Export diagnostics", systemImage: "square.and.arrow.up")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(Theme.accentText)
+                    .frame(minHeight: Theme.minTouchTarget)
+                    .contentShape(Rectangle())
             }
         }
     }
@@ -1643,6 +1688,18 @@ struct AboutView: View {
     }
 
     private func preview(_ entry: PronunciationEntry) {
+        // Tap again stops, like every other preview surface.
+        if previewingID == entry.id
+            || appState.player.playingKey == "pronunciation-preview-\(entry.id.uuidString)" {
+            previewGeneration += 1
+            previewTask?.cancel()
+            previewTask = nil
+            previewingID = nil
+            if appState.player.playingKey == "pronunciation-preview-\(entry.id.uuidString)" {
+                appState.player.stop(persistPosition: false)
+            }
+            return
+        }
         previewGeneration += 1
         let generation = previewGeneration
         previewTask?.cancel()
@@ -1720,7 +1777,8 @@ struct AboutView: View {
                 appState.engine.cancelPrepare()
             }
             .font(.caption.weight(.semibold))
-            .frame(minHeight: Theme.minTouchTarget)
+            .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
+            .contentShape(Rectangle())
         case .failed:
             Button("Retry") {
                 Task { await appState.engine.prepare() }

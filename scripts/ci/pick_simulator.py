@@ -13,7 +13,6 @@ import sys
 
 
 def runtime_tuple(runtime):
-    nums = re.findall(r"\d+", runtime.rsplit(".", 1)[-1].replace("-", "."))
     # Runtime ids look like com.apple.CoreSimulator.SimRuntime.iOS-26-5
     tail = runtime.split("iOS")[-1]
     nums = [int(n) for n in re.findall(r"\d+", tail)]
@@ -36,6 +35,8 @@ def main():
             is_pro_max = "Pro Max" in name
             is_pro = "Pro" in name
             preference = is_pro_max if prefer == "pro-max" else (is_pro and not is_pro_max)
+            if not device.get("udid"):
+                continue
             candidates.append((runtime_tuple(runtime), preference, is_pro, name, device["udid"]))
     if not candidates:
         print("no available iPhone simulator", file=sys.stderr)

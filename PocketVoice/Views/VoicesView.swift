@@ -140,8 +140,11 @@ struct VoicesView: View {
         activePreviewTask = nil
         isPreviewingActive = false
         let active = appState.selectedVoice
-        let key = activePreviewKey(for: active)
-        if appState.player.playingKey == key {
+        // Key embeds language/expressiveness/tuning: if any changed
+        // since the preview started, exact-key stop orphans it.
+        let prefix = "voice-preview-\(VoiceStore.favouriteKey(for: active))"
+        if let playingKey = appState.player.playingKey,
+           playingKey == prefix || playingKey.hasPrefix(prefix + "-") {
             appState.player.stop(persistPosition: false)
         }
     }
@@ -209,7 +212,7 @@ struct VoicesView: View {
         Menu {
             ForEach(SpeechLanguage.allCases) { lang in
                 Button {
-                    Task { await appState.engine.setLanguage(lang, autoPrepare: true) }
+                    Task { await appState.engine.setLanguage(lang, autoPrepare: true, userInitiated: true) }
                 } label: {
                     let cached = appState.engine.isLanguageCached(lang)
                     let label = cached ? lang.displayName : "\(lang.displayName) (Download)"
@@ -404,7 +407,7 @@ struct VoicesView: View {
             activePreviewTask = nil
             isPreviewingActive = false
             if appState.player.playingKey == key {
-                appState.player.stop()
+                appState.player.stop(persistPosition: false)
             }
             return
         }
@@ -521,6 +524,7 @@ private struct VoiceStudioSheet: View {
     @State private var isPreviewingB = false
     @State private var errorMessage: String?
     @State private var showReplaceSample = false
+    @State private var pronunciationToDelete: PronunciationEntry?
     @State private var initialTuning = VoiceStudioTuning()
     @State private var previewTask: Task<Void, Never>?
     @State private var previewGeneration = 0
@@ -589,8 +593,30 @@ private struct VoiceStudioSheet: View {
                     .padding(Theme.screenMargin)
                 }
             }
+            .confirmationDialog(
+                "Remove pronunciation rule?",
+                isPresented: Binding(
+                    get: { pronunciationToDelete != nil },
+                    set: { if !$0 { pronunciationToDelete = nil } }),
+                titleVisibility: .visible
+            ) {
+                Button("Remove", role: .destructive) {
+                    if let entry = pronunciationToDelete {
+                        tuning.pronunciations.removeAll { $0.id == entry.id }
+                        commitTuningVerified()
+                    }
+                    pronunciationToDelete = nil
+                }
+                Button("Cancel", role: .cancel) { pronunciationToDelete = nil }
+            } message: {
+                Text(pronunciationToDelete.map {
+                    "\($0.word) will no longer be spoken as “\($0.spoken)” for this voice."
+                } ?? "")
+            }
             .navigationTitle("Voice Studio")
             .navigationBarTitleDisplayMode(.inline)
+            .scrollDismissesKeyboard(.interactively)
+            .keyboardDoneToolbar()
             .paperSheet()
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -660,6 +686,8 @@ private struct VoiceStudioSheet: View {
                             .font(.caption.weight(.semibold))
                     }
                     .foregroundStyle(appState.isSelected(voice) ? Theme.success(for: colorScheme) : Theme.accentText)
+                    .frame(minHeight: Theme.minTouchTarget)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
@@ -855,8 +883,7 @@ private struct VoiceStudioSheet: View {
                                 .lineLimit(1)
                             Spacer()
                             Button(role: .destructive) {
-                                tuning.pronunciations.removeAll { $0.id == entry.id }
-                                commitTuningVerified()
+                                pronunciationToDelete = entry
                             } label: {
                                 Image(systemName: "trash")
                                     .font(.caption)
@@ -945,7 +972,10 @@ private struct VoiceStudioSheet: View {
         errorMessage = nil
         previewGeneration += 1
         let generation = previewGeneration
-        if isA { isPreviewingA = true } else { isPreviewingB = true }
+        // A superseded preview's defer must not leave its spinner
+        // stuck: starting one slot clears the other's flag.
+        isPreviewingA = isA
+        isPreviewingB = !isA
         defer {
             if generation == previewGeneration {
                 if isA { isPreviewingA = false } else { isPreviewingB = false }

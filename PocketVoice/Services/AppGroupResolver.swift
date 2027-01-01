@@ -11,8 +11,8 @@ import Foundation
 /// `UserDefaults(suiteName:)` alone succeeds even for unprovisioned groups,
 /// which would silently write into a container no other process can read.
 ///
-/// This file is compiled into the app and the widget extension; an identical
-/// copy lives in the share extension target.
+/// Identical copies of this file are compiled into the app, widget and
+/// share extension targets; keep them byte-identical (check_config gate).
 enum AppGroupResolver {
     static let literalGroupID = "group.com.vignesh.pocketvoice"
     static let altStoreInfoPlistKey = "ALTAppGroups"

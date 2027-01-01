@@ -1,3 +1,5 @@
+import AVFoundation
+import AVKit
 import Observation
 import SwiftUI
 import UIKit
@@ -45,6 +47,63 @@ enum ListeningMode: String, CaseIterable, Identifiable {
         case .flow: return 1.25
         case .sleep: return 0.9
         }
+    }
+    /// Sleep mode arms a 15-minute fade-out timer; other modes arm none.
+    var sleepTimerMinutes: Int? { self == .sleep ? 15 : nil }
+    /// Focus keeps chrome visible; Flow/Sleep fade it while playing.
+    var fadesChromeWhilePlaying: Bool { self != .focus }
+    /// Focus highlights word-by-word (karaoke); Flow/Sleep by sentence.
+    var usesWordHighlight: Bool { self == .focus }
+
+    /// Speed-coach suggestion: dense, long sentences suggest slower;
+    /// light text suggests brisker. Always a suggestion, never forced,
+    /// and always clamped to the reader's 0.75x-2x rate range in
+    /// 0.05 steps. Non-finite / empty input falls back to the mode rate.
+    func coachedRate(averageSentenceCharacters: Double?) -> Float {
+        guard let average = averageSentenceCharacters,
+              average.isFinite, average > 0 else { return suggestedRate }
+        var rate = suggestedRate
+        if average > 180 { rate -= 0.15 }
+        else if average > 130 { rate -= 0.05 }
+        else if average < 70 { rate += 0.1 }
+        return min(2.0, max(0.75, (rate * 20).rounded() / 20))
+    }
+}
+
+/// Pure transition plan for applying a listening mode: what the
+/// reader must change when moving `previous -> next`. Leaving Sleep
+/// cancels its timer (a stale fade-out must not pause Flow/Focus);
+/// entering Sleep (re)arms it; re-applying the same mode is
+/// idempotent apart from the Sleep re-arm, which the reader relies
+/// on when a pending mode applies to an existing session.
+struct ListeningModeTransition: Equatable {
+    var mode: ListeningMode
+    var cancelsSleepTimer: Bool
+    var sleepTimerMinutes: Int?
+    var usesWordHighlight: Bool
+    var dimsPlayedSentences: Bool
+    var showsChromeImmediately: Bool
+    var fadesChromeWhilePlaying: Bool
+    var followsPlayback: Bool
+
+    static func plan(
+        from previous: ListeningMode, to next: ListeningMode
+    ) -> ListeningModeTransition {
+        ListeningModeTransition(
+            mode: next,
+            cancelsSleepTimer: previous == .sleep && next != .sleep,
+            sleepTimerMinutes: next.sleepTimerMinutes,
+            usesWordHighlight: next.usesWordHighlight,
+            dimsPlayedSentences: true,
+            showsChromeImmediately: next == .focus,
+            fadesChromeWhilePlaying: next.fadesChromeWhilePlaying,
+            followsPlayback: true)
+    }
+
+    /// Persisted raw values from older/corrupt defaults resolve to
+    /// Focus, never to a mode the user did not choose.
+    static func resolvedMode(rawValue: String?) -> ListeningMode {
+        rawValue.flatMap(ListeningMode.init(rawValue:)) ?? .focus
     }
 }
 
@@ -321,50 +380,6 @@ enum AccessibilityAnnouncer {
 
 /// Every page: eyebrow + serif title left, one round action right.
 /// Body scrolls below; shell owns the fixed mini-player + tab bar.
-struct PageHeader: View {
-    var eyebrow: String
-    var title: String
-    var actionIcon: String? = nil
-    var actionLabel: String? = nil
-    var action: (() -> Void)? = nil
-    var showAppearanceToggle = false
-    /// Serif title scales with Dynamic Type instead of fixed 34pt.
-    @ScaledMetric(relativeTo: .largeTitle) private var titleSize: CGFloat = 34
-
-    var body: some View {
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(eyebrow.uppercased())
-                    .font(.caption2.weight(.bold)).tracking(1.2)
-                    .foregroundStyle(Theme.accentText)
-                    .lineLimit(1).truncationMode(.tail)
-                Text(title)
-                    .font(.system(size: titleSize, weight: .semibold, design: .serif))
-                    .foregroundStyle(Theme.textPrimary)
-                    .lineLimit(2).minimumScaleFactor(0.7)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityAddTraits(.isHeader)
-            }
-            Spacer(minLength: 0)
-            if showAppearanceToggle {
-                AppearanceToggleButton()
-            } else if let actionIcon, let action {
-                Button(action: action) {
-                    Image(systemName: actionIcon)
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(Theme.textPrimary)
-                        .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
-                        .background(Theme.surfaceColor, in: Circle())
-                        .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
-                        .contentShape(Circle())
-                }
-                .buttonStyle(PressableButtonStyle())
-                .accessibilityLabel(actionLabel ?? title)
-            }
-        }
-        .accessibilityElement(children: .contain)
-    }
-}
 
 // MARK: - Background & cards
 
@@ -666,34 +681,6 @@ struct StatusPill: View {
 }
 
 /// 44pt action chip. Active = amber (interactive state only).
-struct QuickActionChip: View {
-    var title: String
-    var systemImage: String? = nil
-    var isActive = false
-    var action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 6) {
-                if let systemImage {
-                    Image(systemName: systemImage).font(.subheadline.weight(.semibold))
-                }
-                Text(title).font(.subheadline.weight(.semibold)).lineLimit(1)
-            }
-            .foregroundStyle(isActive ? Theme.accentText : Theme.textPrimary)
-            .padding(.horizontal, 14)
-            .frame(minHeight: Theme.minTouchTarget)
-            .background(isActive ? Theme.accentColor.opacity(0.14) : Theme.elevatedColor,
-                        in: Capsule())
-            .overlay(Capsule().strokeBorder(
-                isActive ? Theme.accentColor.opacity(0.45) : Theme.hairline, lineWidth: 0.75))
-            .contentShape(Capsule())
-        }
-        .buttonStyle(PressableButtonStyle())
-        .accessibilityLabel(title)
-        .accessibilityAddTraits(isActive ? [.isSelected] : [])
-    }
-}
 
 /// Numbered Paper Reader stepper: amber current circle, quiet upcoming
 /// circles, labels under each step (Clone studio mockup).
@@ -997,34 +984,6 @@ struct PaperProgressBar: View {
 }
 
 /// Serif section title with an amber "See all ›" trailing action.
-struct SectionHeaderRow: View {
-    var title: String
-    var actionTitle: String? = "See all"
-    var action: (() -> Void)? = nil
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text(title)
-                .font(.system(.title3, design: .serif).weight(.semibold))
-                .foregroundStyle(Theme.textPrimary)
-                .lineLimit(2).minimumScaleFactor(0.8)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityAddTraits(.isHeader)
-            Spacer(minLength: 0)
-            if let actionTitle, let action {
-                Button(action: action) {
-                    Text("\(actionTitle) ›")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Theme.accentText)
-                        .frame(minHeight: Theme.minTouchTarget)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("\(actionTitle), \(title)")
-            }
-        }
-    }
-}
 
 // MARK: - Rounded sentence / word highlighting
 
@@ -1954,59 +1913,8 @@ struct PaperChromeButton: View {
 }
 
 /// Subtle LIVE / SAVED pill under the reader title.
-struct LiveStatusPill: View {
-    var title: String
-    var isLive: Bool
-
-    var body: some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(isLive ? Theme.accentColor : Theme.successColor)
-                .frame(width: 6, height: 6)
-            Text(title)
-                .font(.caption2.weight(.bold))
-                .tracking(0.8)
-                .foregroundStyle(isLive ? Theme.accentText : Theme.successColor)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background(Theme.surfaceColor, in: Capsule())
-        .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
-        .accessibilityLabel(title)
-    }
-}
 
 /// Home Quick Add tile: white paper capsule, icon over label.
-struct QuickAddTile: View {
-    var title: String
-    var systemImage: String
-    var action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            VStack(spacing: 6) {
-                Image(systemName: systemImage)
-                    .font(.headline.weight(.medium))
-                    .foregroundStyle(Theme.textPrimary)
-                Text(title)
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(Theme.textPrimary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.horizontal, 2)
-            .padding(.vertical, 13)
-            .background(Theme.surfaceColor, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(Theme.hairline, lineWidth: 0.75))
-            .shadow(color: Color.black.opacity(0.04), radius: 8, x: 0, y: 3)
-            .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-        }
-        .buttonStyle(PressableButtonStyle())
-        .accessibilityLabel(title)
-    }
-}
 
 /// Paper section used instead of system Form grouped boxes.
 struct PaperSheetSection<Content: View>: View {
@@ -2053,7 +1961,10 @@ struct OnboardingAppearanceButtons: View {
                     .font(.subheadline.weight(.semibold))
                 Text(mode.title)
                     .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
+            .fixedSize(horizontal: true, vertical: false)
             .foregroundStyle(selected ? Theme.accentText : Theme.textPrimary)
             .padding(.horizontal, 12)
             .frame(minHeight: Theme.minTouchTarget)
@@ -2064,5 +1975,114 @@ struct OnboardingAppearanceButtons: View {
         .buttonStyle(.plain)
         .accessibilityLabel("\(mode.title) appearance")
         .accessibilityAddTraits(selected ? [.isSelected] : [])
+    }
+}
+
+// MARK: - AirPlay (live home; former dead player removed, V1)
+
+/// System AirPlay route picker that tracks the active Studio Palette live.
+struct AirPlayButton: UIViewRepresentable {
+    var accentColor: UIColor
+
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let view = AVRoutePickerView()
+        view.tintColor = accentColor
+        view.activeTintColor = accentColor
+        view.prioritizesVideoDevices = false
+        return view
+    }
+
+    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {
+        uiView.tintColor = accentColor
+        uiView.activeTintColor = accentColor
+        // Audio-only app: never offer video routes, even if the
+        // representable is reused after a trait/environment change.
+        uiView.prioritizesVideoDevices = false
+    }
+}
+
+/// Pure classification of an audio output port. "External" (any
+/// non-built-in output) is not the same as "AirPlay": wired
+/// headphones or Bluetooth must not light the AirPlay control or be
+/// announced as an AirPlay connection.
+enum AudioRouteClassification: Equatable {
+    case builtIn
+    case airPlay
+    case external
+
+    static func classify(portType: AVAudioSession.Port) -> AudioRouteClassification {
+        switch portType {
+        case .builtInSpeaker, .builtInReceiver:
+            return .builtIn
+        case .airPlay:
+            return .airPlay
+        default:
+            return .external
+        }
+    }
+
+    /// The route the UI should describe: AirPlay wins over other
+    /// external outputs when both are present, then any external
+    /// output, then built-in. Empty routes classify as built-in.
+    static func dominant(
+        _ classifications: [AudioRouteClassification]
+    ) -> AudioRouteClassification {
+        if classifications.contains(.airPlay) { return .airPlay }
+        if classifications.contains(.external) { return .external }
+        return .builtIn
+    }
+
+    var isExternal: Bool { self != .builtIn }
+    var isAirPlay: Bool { self == .airPlay }
+
+    /// Accessibility label for the route-picker control.
+    var airPlayAccessibilityLabel: String {
+        self == .airPlay ? "AirPlay, connected" : "AirPlay"
+    }
+}
+
+/// Tracks whether audio is currently routed to an external output (AirPlay,
+/// Bluetooth, headphones, CarPlay, USB, etc.) so AirPlay controls can tint active.
+@Observable
+@MainActor
+final class AudioRouteMonitor {
+    private(set) var isExternalOutputActive = false
+    private(set) var isAirPlayActive = false
+    private(set) var routeClassification: AudioRouteClassification = .builtIn
+    private(set) var routeName: String?
+    @ObservationIgnored private var observer: NSObjectProtocol?
+
+    init() {
+        refresh()
+        observer = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.refresh()
+            }
+        }
+    }
+
+    deinit {
+        if let observer {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    func refresh() {
+        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+        let classified = outputs.map {
+            (output: $0, kind: AudioRouteClassification.classify(portType: $0.portType))
+        }
+        routeClassification = AudioRouteClassification.dominant(
+            classified.map(\.kind))
+        isExternalOutputActive = routeClassification.isExternal
+        isAirPlayActive = routeClassification.isAirPlay
+        // Name the output the classification describes, preferring
+        // the AirPlay device over e.g. simultaneously routed USB.
+        routeName = classified.first(where: { $0.kind == routeClassification })
+            .flatMap { $0.kind == .builtIn ? nil : $0.output.portName }
     }
 }

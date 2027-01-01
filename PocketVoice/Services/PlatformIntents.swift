@@ -19,13 +19,15 @@ struct SpeakTextIntent: AppIntent {
     var sourceURL: URL?
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        PlatformIntentInbox.store(
+        let stored = PlatformIntentInbox.store(
             text: text,
             url: nil,
             title: pageTitle,
             sourceURL: sourceURL?.absoluteString
         )
-        return .result(dialog: "Opening Pocket Reader to read that.")
+        return .result(dialog: stored
+            ? "Opening Pocket Reader to read that."
+            : "There was no text to read.")
     }
 }
 
@@ -38,39 +40,77 @@ struct ReadURLIntent: AppIntent {
     var url: URL
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        PlatformIntentInbox.store(text: nil, url: url.absoluteString, title: nil, sourceURL: nil)
-        return .result(dialog: "Opening Pocket Reader to read that page.")
+        let stored = PlatformIntentInbox.store(
+            text: nil, url: url.absoluteString, title: nil, sourceURL: nil)
+        return .result(dialog: stored
+            ? "Opening Pocket Reader to read that page."
+            : "That link can't be read in Pocket Reader.")
+    }
+}
+
+/// Sanitised Shortcuts payload: exactly one of speakable text or an
+/// extractable http(s) URL, or nil when the intent carried nothing
+/// usable (blank text, non-http URL). Text wins over URL, matching
+/// the legacy single-slot consumer.
+struct PlatformIntentPayload: Equatable {
+    var text: String?
+    var url: String?
+    var title: String?
+    var sourceURL: String?
+
+    init?(text: String?, url: String?, title: String?, sourceURL: String?) {
+        let cleanText = text.flatMap { raw -> String? in
+            let capped = String(
+                raw.prefix(ClipboardSharePayload.maxBodyCharacters))
+            return capped.trimmingCharacters(in: .whitespacesAndNewlines)
+                .isEmpty ? nil : capped
+        }
+        let cleanURL = ClipboardSharePayload.sanitizedStoredURLString(url)
+        guard cleanText != nil || cleanURL != nil else { return nil }
+        self.text = cleanText
+        self.url = cleanText == nil ? cleanURL : nil
+        // Titles are single-line display strings: collapse newlines
+        // (header-injection into any line-based consumer) and cap.
+        self.title = title.flatMap { raw -> String? in
+            let collapsed = raw
+                .components(separatedBy: .whitespacesAndNewlines)
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+            return collapsed.isEmpty
+                ? nil : String(collapsed.prefix(500))
+        }
+        self.sourceURL = ClipboardSharePayload
+            .sanitizedStoredURLString(sourceURL)
     }
 }
 
 enum PlatformIntentInbox {
-    static func store(text: String?, url: String?, title: String? = nil, sourceURL: String? = nil) {
+    /// Stores a Shortcuts request. Returns false (and writes
+    /// nothing, leaving any earlier pending request untouched) when
+    /// the payload is unusable — previously blank text overwrote the
+    /// legacy slot with "" and deleted a pending URL request.
+    @discardableResult
+    static func store(
+        text: String?, url: String?, title: String? = nil,
+        sourceURL: String? = nil, defaults: UserDefaults? = nil
+    ) -> Bool {
+        guard let payload = PlatformIntentPayload(
+            text: text, url: url, title: title, sourceURL: sourceURL)
+        else { return false }
         // App Group when provisioned; standard defaults as a same-app fallback.
-        let defaults: UserDefaults
-        if let group = AppGroupResolver.defaults {
-            defaults = group
-        } else {
-            defaults = .standard
-        }
-        let cleanText = text.map {
-            String($0.prefix(ClipboardSharePayload.maxBodyCharacters))
-        }
-        let cleanTitle = title.map { String($0.prefix(500)) }
-        let cleanSource = ClipboardSharePayload
-            .sanitizedStoredURLString(sourceURL)
-        let cleanURL = ClipboardSharePayload.sanitizedStoredURLString(url)
+        let defaults = defaults ?? AppGroupResolver.defaults ?? .standard
         // Queue by ID with TTL; legacy keys kept for current consumer.
         SharedInboxQueue.append(
             SharedInboxRecord(
-                text: cleanText, url: cleanText == nil ? cleanURL : nil,
-                title: cleanTitle, sourceURL: cleanSource),
+                text: payload.text, url: payload.url,
+                title: payload.title, sourceURL: payload.sourceURL),
             to: defaults)
-        if let cleanText {
+        if let cleanText = payload.text {
             defaults.set(cleanText, forKey: "pendingShareSpeakText")
-            defaults.set(cleanTitle, forKey: "pendingShareSpeakTitle")
-            defaults.set(cleanSource, forKey: "pendingShareSpeakSourceURL")
+            defaults.set(payload.title, forKey: "pendingShareSpeakTitle")
+            defaults.set(payload.sourceURL, forKey: "pendingShareSpeakSourceURL")
             defaults.removeObject(forKey: "pendingShareExtractURL")
-        } else if let cleanURL {
+        } else if let cleanURL = payload.url {
             defaults.set(cleanURL, forKey: "pendingShareExtractURL")
             defaults.removeObject(forKey: "pendingShareSpeakText")
             defaults.removeObject(forKey: "pendingShareSpeakTitle")
@@ -79,6 +119,7 @@ enum PlatformIntentInbox {
         DispatchQueue.main.async {
             NotificationCenter.default.post(name: .pocketVoiceSharedInboxDidUpdate, object: nil)
         }
+        return true
     }
 
     static let continueListeningKey = "pendingContinueListening"

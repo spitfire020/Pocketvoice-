@@ -145,6 +145,7 @@ workflows:
     environment:
       xcode: "26.4"
     scripts:
+      - *config-checks
       - name: Synthesize 22 preset voice previews to AAC M4A
         script: |
           set -euo pipefail

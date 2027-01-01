@@ -83,6 +83,14 @@ final class AudioOwnership {
 
     /// Returns `true` and consumes the interrupted token iff `owner` owned active
     /// playback when the interruption began (and no other owner claimed playback since).
+    /// Explicit pause during an interruption cancels the resume
+    /// right for that owner (F19).
+    func cancelInterruptionResume(for owner: Owner) {
+        if interruptedOwner == owner {
+            interruptedOwner = .none
+        }
+    }
+
     func consumeResumePermission(for owner: Owner, shouldResume: Bool) -> Bool {
         guard interruptedOwner == owner else { return false }
         interruptedOwner = .none
@@ -125,13 +133,17 @@ final class AudioPlayer: NSObject {
     }
     var playbackRate: Float = 1.0 { // 0.5x-4x, pitch-corrected
         didSet {
-            let clamped = min(max(0.5, playbackRate), 4.0)
+            // Non-finite rates must clamp, not recurse: NaN != NaN
+            // made the clamp assignment re-enter didSet forever.
+            let clamped = playbackRate.isFinite
+                ? min(max(0.5, playbackRate), 4.0) : 1.0
             if clamped != playbackRate {
                 playbackRate = clamped
                 return
             }
             guard !suppressRateRestart else { return }
-            let previousRate = min(max(0.5, oldValue), 4.0)
+            let previousRate = oldValue.isFinite
+                ? min(max(0.5, oldValue), 4.0) : 1.0
             flushListeningClock(keepRunning: isPlaying, rate: previousRate)
             // AVAudioPlayer caps at 2x; above that an AVAudioEngine +
             // AVAudioUnitTimePitch path keeps pitch corrected up to 4x.
@@ -258,6 +270,11 @@ final class AudioPlayer: NSObject {
     /// restart is a restore, not a new clip play, so it must not
     /// fire `onWillStartPlayback` (which stops reader/stream).
     @ObservationIgnored private var isRestoringPreviewSnapshot = false
+    /// True when the last preview-end restored paused (route loss /
+    /// sleep expiry / sleep deadline passed during preview, F15);
+    /// the host reads this in `onPreviewDidEnd` and restores the
+    /// reader/stream paused too instead of resuming past it.
+    private(set) var lastPreviewRestoreWasPaused = false
     /// True from the first preview of a run until it ends or is
     /// superseded, including while a replacement preview is being
     /// synthesised between two preview plays.
@@ -328,9 +345,20 @@ final class AudioPlayer: NSObject {
     /// were, then hands reader/stream restore to the host. When
     /// nothing was interrupted this is a plain stop that clears
     /// Now Playing. Idempotent.
-    func endPreview() {
+    func endPreview(restoringPaused: Bool = false) {
         guard isPreviewActive else { return }
-        let snapshot = previewSnapshot
+        var snapshot = previewSnapshot
+        // Sleep deadline passed while the preview played: the
+        // restored clip must not play past it (F15).
+        let sleepDeadlinePassed = snapshot?.sleepEndsAt.map { $0 <= Date() } ?? false
+        let restorePaused = restoringPaused || sleepDeadlinePassed
+        lastPreviewRestoreWasPaused = restorePaused
+        if restorePaused {
+            snapshot?.wasPlaying = false
+            if sleepDeadlinePassed {
+                snapshot?.sleepEndsAt = nil
+            }
+        }
         isPreviewActive = false
         previewSnapshot = nil
         flushListeningClock(keepRunning: false)
@@ -361,6 +389,11 @@ final class AudioPlayer: NSObject {
                     setSleepTimer(minutes: max(1, Int((remaining / 60).rounded(.up))))
                     sleepTimerEndsAt = ends
                 }
+            } else {
+                // A sleep timer set *during* the preview belongs to
+                // the preview; it must not carry over and pause the
+                // restored clip.
+                setSleepTimer(minutes: nil)
             }
             // After setSleepTimer, which clears this flag.
             sleepAtEndOfClip = snapshot.sleepAtEndOfClip
@@ -442,6 +475,7 @@ final class AudioPlayer: NSObject {
     @ObservationIgnored private var currentItem: QueueItem?
     @ObservationIgnored private var progressTimer: Timer?
     @ObservationIgnored private var sleepTimer: Timer?
+    @ObservationIgnored private var sleepLastTickAt: Date?
     @ObservationIgnored private var lastReportedSecond = -1
     @ObservationIgnored private var wasPlayingBeforeInterruption = false
     @ObservationIgnored private var sessionObservers: [NSObjectProtocol] = []
@@ -548,17 +582,20 @@ final class AudioPlayer: NSObject {
     /// - Returns: whether playback started, and how many items were skipped.
     @discardableResult
     func playQueue(_ items: [QueueItem]) -> (started: Bool, skipped: Int) {
-        discardPreviewRestore()
         let valid = items.filter { Self.isPlayableFile($0.url) }
         var skipped = items.count - valid.count
         guard let first = valid.first else {
             clearQueue()
-            stop()
+            // Supersede (not discard-then-stop): stop must release
+            // preview ownership or Now Playing/session stay claimed
+            // by a dead preview.
+            stop(supersedingPreview: true)
             if !items.isEmpty {
                 errorMessage = "None of these clips could be played — the audio files are missing or unreadable."
             }
             return (false, skipped)
         }
+        discardPreviewRestore()
         queue = Array(valid.dropFirst())
         pendingText = first.text
         pendingParagraphTimings = first.paragraphTimings
@@ -611,7 +648,8 @@ final class AudioPlayer: NSObject {
         paragraphTimings: [ParagraphTiming]? = nil
     ) {
         let resolvedKey = key ?? url.absoluteString
-        if playingKey == resolvedKey, currentItem?.url == url, player != nil || engine != nil {
+        if playingKey == resolvedKey, currentItem?.url == url,
+           (player != nil || engine != nil) {
             if isPlaying { pause() } else { resume() }
         } else {
             play(
@@ -829,7 +867,13 @@ final class AudioPlayer: NSObject {
             // owner instead of clearing its Now Playing.
             endPreview()
         } else {
-            _ = AudioOwnership.shared.release(.audioPlayer, deactivateSession: true, clearNowPlaying: true)
+            // A superseding non-preview play that fails after
+            // discardPreviewRestore() still holds .preview
+            // ownership; release whichever owner is actually held
+            // (owner-guarded, so only one can succeed).
+            if !AudioOwnership.shared.release(.audioPlayer, deactivateSession: true, clearNowPlaying: true) {
+                _ = AudioOwnership.shared.release(.preview, deactivateSession: true, clearNowPlaying: true)
+            }
         }
     }
 
@@ -920,6 +964,17 @@ final class AudioPlayer: NSObject {
     }
 
     func pause() {
+        pause(clearingInterruptionResume: true)
+    }
+
+    /// Explicit pause clears interruption-resume (F19, mirroring
+    /// LiveReaderPlayer); only the interruption's own pause keeps it.
+    private func pause(clearingInterruptionResume: Bool) {
+        if clearingInterruptionResume {
+            wasPlayingBeforeInterruption = false
+            AudioOwnership.shared.cancelInterruptionResume(
+                for: isPreviewActive ? .preview : .audioPlayer)
+        }
         flushListeningClock(keepRunning: false)
         pausedAt = Date()
         if engine != nil {
@@ -1096,9 +1151,12 @@ final class AudioPlayer: NSObject {
     }
 
     func jumpToQueueItem(_ item: QueueItem) {
+        // Validate first: discarding the preview snapshot for a
+        // stale queue item orphaned the still-playing preview
+        // (finish no longer restored the interrupted owner).
+        guard let index = queue.firstIndex(where: { $0.id == item.id }) else { return }
         // Jumping to a queued clip is a deliberate non-preview play.
         discardPreviewRestore()
-        guard let index = queue.firstIndex(where: { $0.id == item.id }) else { return }
         let target = queue.remove(at: index)
         pendingText = target.text
         pendingParagraphTimings = target.paragraphTimings
@@ -1136,31 +1194,63 @@ final class AudioPlayer: NSObject {
         sleepTimer?.invalidate()
         sleepTimer = nil
         sleepTimerEndsAt = nil
+        sleepLastTickAt = nil
         sleepAtEndOfClip = false
         player?.volume = 1
         engine?.mainMixerNode.outputVolume = 1
-        guard let minutes else { return }
-        let ends = Date().addingTimeInterval(TimeInterval(minutes * 60))
+        guard let minutes, minutes > 0 else { return }
+        let ends = Date().addingTimeInterval(TimeInterval(minutes) * 60)
         sleepTimerEndsAt = ends
+        sleepLastTickAt = Date()
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, let ends = self.sleepTimerEndsAt else { return }
-                self.updateSleepFade()
-                guard Date() >= ends else { return }
-                // Sleep timer must not expire while paused.
-                guard self.isPlaying else {
-                    self.sleepTimerEndsAt = Date().addingTimeInterval(1)
-                    return
+                guard let self, var ends = self.sleepTimerEndsAt else { return }
+                let now = Date()
+                // Sleep time is banked while paused (matrix): shift
+                // the deadline by the paused interval instead of
+                // collapsing the remainder to ~1 s, which expired
+                // almost immediately on resume after a long pause
+                // (and faded volume to near-zero meanwhile).
+                if !self.isPlaying, let lastTick = self.sleepLastTickAt {
+                    ends = ends.addingTimeInterval(max(0, now.timeIntervalSince(lastTick)))
+                    self.sleepTimerEndsAt = ends
                 }
-                // Expiry during a preview pauses the preview and
-                // consumes the timer; restore must not resurrect it.
-                self.previewSnapshot?.sleepEndsAt = nil
-                self.pause()
-                self.setSleepTimer(minutes: nil)
+                self.sleepLastTickAt = now
+                self.updateSleepFade()
+                guard now >= ends, self.isPlaying else { return }
+                self.handleSleepTimerExpiry()
             }
         }
         RunLoop.main.add(timer, forMode: .common)
         sleepTimer = timer
+    }
+
+    /// Sleep expiry. During a preview it ends the preview through
+    /// the normal restore path, paused (F15): pausing the preview
+    /// alone stranded the snapshot, and a later preview-end
+    /// resumed the interrupted clip past the sleep deadline.
+    func handleSleepTimerExpiry() {
+        if isPreviewActive {
+            previewSnapshot?.sleepEndsAt = nil
+            setSleepTimer(minutes: nil)
+            endPreview(restoringPaused: true)
+            return
+        }
+        pause()
+        setSleepTimer(minutes: nil)
+    }
+
+    /// Route loss (headphones unplugged). During a preview, end
+    /// it through the restore path paused (F15) instead of
+    /// pausing the preview and stranding the snapshot.
+    func handleRouteLoss() {
+        if isPreviewActive {
+            endPreview(restoringPaused: true)
+            return
+        }
+        if isPlaying {
+            pause()
+        }
     }
 
     func setSleepAtEndOfClip(_ enabled: Bool) {
@@ -1269,6 +1359,43 @@ final class AudioPlayer: NSObject {
 
     // MARK: - Audio session notifications
 
+    func handleAudioInterruptionBegan() {
+        let wasPlaying = isPlaying
+        if isPlaying {
+            pause(clearingInterruptionResume: false)
+        }
+        AudioOwnership.shared.beginInterruption(
+            for: isPreviewActive ? .preview : .audioPlayer,
+            wasPlaying: wasPlaying)
+        if !wasPlayingBeforeInterruption {
+            wasPlayingBeforeInterruption = wasPlaying
+        }
+    }
+
+    func handleAudioInterruptionEnded(shouldResume: Bool) {
+        let allowed = AudioOwnership.shared.consumeResumePermission(
+            for: isPreviewActive ? .preview : .audioPlayer,
+            shouldResume: shouldResume)
+        if allowed && wasPlayingBeforeInterruption {
+            resume()
+        }
+        wasPlayingBeforeInterruption = false
+    }
+
+    var wasPlayingBeforeInterruptionForTesting: Bool {
+        wasPlayingBeforeInterruption
+    }
+
+    /// Test seam: mark a preview active with a paused-clip snapshot
+    /// shape for route-loss/sleep restore tests.
+    func simulatePreviewActiveForTesting() {
+        isPreviewActive = true
+        previewSnapshot = PreviewSnapshot(
+            item: nil, queue: [], position: 0, wasPlaying: true,
+            rate: playbackRate, sleepEndsAt: sleepTimerEndsAt,
+            sleepAtEndOfClip: false)
+    }
+
     private func observeAudioSession() {
         let center = NotificationCenter.default
         let interruption = center.addObserver(
@@ -1284,26 +1411,11 @@ final class AudioPlayer: NSObject {
                       let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
                 switch type {
                 case .began:
-                    let wasPlaying = self.isPlaying
-                    AudioOwnership.shared.beginInterruption(
-                        for: self.isPreviewActive ? .preview : .audioPlayer,
-                        wasPlaying: wasPlaying)
-                    if !self.wasPlayingBeforeInterruption {
-                        self.wasPlayingBeforeInterruption = wasPlaying
-                    }
-                    if self.isPlaying {
-                        self.pause()
-                    }
+                    self.handleAudioInterruptionBegan()
                 case .ended:
                     let options = AVAudioSession.InterruptionOptions(rawValue: rawOptions)
-                    let allowed = AudioOwnership.shared.consumeResumePermission(
-                        for: self.isPreviewActive ? .preview : .audioPlayer,
-                        shouldResume: options.contains(.shouldResume)
-                    )
-                    if allowed && self.wasPlayingBeforeInterruption {
-                        self.resume()
-                    }
-                    self.wasPlayingBeforeInterruption = false
+                    self.handleAudioInterruptionEnded(
+                        shouldResume: options.contains(.shouldResume))
                 @unknown default:
                     break
                 }
@@ -1318,8 +1430,8 @@ final class AudioPlayer: NSObject {
             Task { @MainActor in
                 guard let self, let rawReason,
                       let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason) else { return }
-                if reason == .oldDeviceUnavailable && self.isPlaying {
-                    self.pause()
+                if reason == .oldDeviceUnavailable {
+                    self.handleRouteLoss()
                 }
             }
         }
@@ -1432,7 +1544,9 @@ final class AudioPlayer: NSObject {
         case .play:
             if player != nil || engine != nil { resume() }
         case .pause:
-            if isPlaying { pause() }
+            // Explicit even when already paused by an interruption:
+            // clears interruption-resume (F19).
+            pause()
         case .togglePlayPause:
             if isPlaying { pause() } else if player != nil || engine != nil { resume() }
         case .nextTrack, .previousTrack:
@@ -1473,7 +1587,10 @@ final class AudioPlayer: NSObject {
                 if self.readerRemoteHandler?(.pause) == true {
                     return
                 }
-                if self.isPlaying {
+                if self.player != nil || self.engine != nil || self.wasPlayingBeforeInterruption {
+                    // Explicit pause during an interruption wins
+                    // over auto-resume even though nothing is
+                    // audible right now (F19).
                     self.pause()
                 } else {
                     _ = self.onRemotePauseFallback?()

@@ -719,7 +719,9 @@ final class ScreenshotSeedTests: XCTestCase {
     func testBottomChromeInsetReservesMiniPlayerAndTabBar() {
         XCTAssertEqual(BottomChromeLayout.contentInset(hasActiveAudio: true, keyboardVisible: false), 156)
         XCTAssertEqual(BottomChromeLayout.contentInset(hasActiveAudio: false, keyboardVisible: false), 86)
-        XCTAssertEqual(BottomChromeLayout.contentInset(hasActiveAudio: true, keyboardVisible: true), 0)
+        // Keyboard hides tab/FAB only; mini-player transport stays (V3).
+        XCTAssertEqual(BottomChromeLayout.contentInset(hasActiveAudio: true, keyboardVisible: true), 70)
+        XCTAssertEqual(BottomChromeLayout.contentInset(hasActiveAudio: false, keyboardVisible: true), 0)
         XCTAssertGreaterThan(
             BottomChromeLayout.contentInset(hasActiveAudio: true, keyboardVisible: false),
             BottomChromeLayout.contentInset(hasActiveAudio: false, keyboardVisible: false))

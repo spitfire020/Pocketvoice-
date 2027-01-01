@@ -10,6 +10,12 @@ struct GenerationChunkRecord: Codable, Equatable, Sendable {
     var peak: Float
     var voiceKey: String
     var filename: String
+    /// SHA-256 of the chunk file bytes. Size alone cannot tell a
+    /// same-length replacement (crash between chunk replace and
+    /// manifest commit, same-size corruption) from the recorded
+    /// audio, so resume could stitch wrong-voice samples under
+    /// the old record. Nil only in pre-hash manifests.
+    var contentHash: String? = nil
 }
 
 struct GenerationCheckpointManifest: Codable, Equatable, Sendable {
@@ -46,6 +52,8 @@ struct LiveReaderSentenceRecord: Codable, Equatable, Sendable {
     var duration: Double
     var voiceKey: String
     var filename: String
+    /// SHA-256 of the WAV bytes; see GenerationChunkRecord.
+    var contentHash: String? = nil
 }
 
 struct LiveReaderManifest: Codable, Equatable, Sendable {
@@ -69,6 +77,16 @@ enum GenerationStorage {
     static func textHash(_ text: String) -> String {
         let digest = SHA256.hash(data: Data(text.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func contentHash(of data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func contentHash(ofFloats samples: [Float]) -> String {
+        samples.withUnsafeBufferPointer { buffer in
+            contentHash(of: Data(buffer: buffer))
+        }
     }
 
     static func voiceKey(for voice: VoiceProfile) -> String {
@@ -164,7 +182,13 @@ enum GenerationStorage {
         guard FileManager.default.fileExists(atPath: url.path) else { return true }
         if let data = try? Data(contentsOf: url),
            let header = try? JSONDecoder().decode(ManifestHeader.self, from: data) {
-            return header.version == 1 && header.identity == identity
+            // Missing version = pre-versioning legacy manifest for
+            // this identity: replaceable (quarantine path below is
+            // for undecodable headers). Only a *newer* version or a
+            // foreign identity is preserved; treating nil as future
+            // blocked generation for that identity forever.
+            return (header.version == nil || header.version == 1)
+                && header.identity == identity
         }
         // Quarantine beside the cache directory (not inside it):
         // prepare() deletes the directory right after this returns.
@@ -307,7 +331,8 @@ final class GenerationCheckpointStore: @unchecked Sendable {
                   seenIndices.insert(record.index).inserted,
                   let file = LibraryStore.containedFileURL(filename: record.filename, under: dir),
                   let size = fileSize(at: file),
-                  size == expectedBytes
+                  size == expectedBytes,
+                  Self.contentHashMatches(record.contentHash, at: file)
             else { return false }
             return true
         }
@@ -459,7 +484,8 @@ final class GenerationCheckpointStore: @unchecked Sendable {
             sampleCount: samples.count,
             peak: peak,
             voiceKey: voiceKey,
-            filename: filename
+            filename: filename,
+            contentHash: GenerationStorage.contentHash(ofFloats: samples)
         )
         manifest.chunks.removeAll { $0.index == index }
         manifest.chunks.append(record)
@@ -555,6 +581,14 @@ final class GenerationCheckpointStore: @unchecked Sendable {
 
     private func fileSize(at url: URL) -> Int64? {
         (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize.map(Int64.init)
+    }
+
+    /// Nil hash = pre-hash legacy record, accepted on size alone
+    /// (documented exception); a present hash must match exactly.
+    static func contentHashMatches(_ expected: String?, at url: URL) -> Bool {
+        guard let expected else { return true }
+        guard let data = try? Data(contentsOf: url) else { return false }
+        return GenerationStorage.contentHash(of: data) == expected
     }
 }
 
@@ -653,7 +687,8 @@ final class LiveReaderDiskStore: @unchecked Sendable {
                   let file = LibraryStore.containedFileURL(filename: record.filename, under: dir),
                   fileManager.fileExists(atPath: file.path),
                   let size = fileSize(at: file),
-                  size >= 44 + pcmBytes
+                  size >= 44 + pcmBytes,
+                  GenerationCheckpointStore.contentHashMatches(record.contentHash, at: file)
             else { return false }
             return true
         }
@@ -764,7 +799,8 @@ final class LiveReaderDiskStore: @unchecked Sendable {
             sampleCount: sampleCount,
             duration: duration,
             voiceKey: voiceKey,
-            filename: filename
+            filename: filename,
+            contentHash: GenerationStorage.contentHash(of: wavData)
         )
         manifest.sentences.removeAll { $0.index == index }
         manifest.sentences.append(record)
@@ -838,8 +874,17 @@ final class LiveReaderDiskStore: @unchecked Sendable {
     ) {
         Self.manifestLock.lock()
         defer { Self.manifestLock.unlock() }
-        prune(root: root, validClipIDs: validClipIDs, minimumAgeSeconds: minimumAgeSeconds)
-        prune(root: GenerationStorage.checkpointsRoot, validClipIDs: validClipIDs, minimumAgeSeconds: minimumAgeSeconds)
+        // Protected paths (active/resume/in-flight caches) survive
+        // orphan pruning too, not only budget eviction. A custom
+        // root (tests/alternate store) must not prune the real
+        // checkpoints root as a side effect.
+        let roots = root == GenerationStorage.liveReaderRoot
+            ? [root, GenerationStorage.checkpointsRoot] : [root]
+        for cacheRoot in roots {
+            prune(root: cacheRoot, validClipIDs: validClipIDs,
+                  minimumAgeSeconds: minimumAgeSeconds,
+                  excluding: protectedPaths)
+        }
         pruneAdHocCaches(excluding: protectedPaths)
         enforceCacheBudget(excluding: protectedPaths)
     }
@@ -860,7 +905,9 @@ final class LiveReaderDiskStore: @unchecked Sendable {
     func cacheIndex(roots: [URL]? = nil) -> [CacheEntry] {
         Self.manifestLock.lock()
         defer { Self.manifestLock.unlock() }
-        return cacheIndexLocked(roots: roots ?? [root, GenerationStorage.checkpointsRoot])
+        let scopedRoots = root == GenerationStorage.liveReaderRoot
+            ? [root, GenerationStorage.checkpointsRoot] : [root]
+        return cacheIndexLocked(roots: roots ?? scopedRoots)
     }
 
     private func cacheIndexLocked(roots: [URL]) -> [CacheEntry] {
@@ -904,7 +951,9 @@ final class LiveReaderDiskStore: @unchecked Sendable {
     ) -> Int64 {
         Self.manifestLock.lock()
         defer { Self.manifestLock.unlock() }
-        let entries = cacheIndexLocked(roots: roots ?? [root, GenerationStorage.checkpointsRoot])
+        let scopedRoots = root == GenerationStorage.liveReaderRoot
+            ? [root, GenerationStorage.checkpointsRoot] : [root]
+        let entries = cacheIndexLocked(roots: roots ?? scopedRoots)
         var total = entries.reduce(Int64(0)) { $0 + $1.bytes }
         guard maxTotalBytes >= 0, total > maxTotalBytes else { return total }
         for entry in entries where total > maxTotalBytes {
@@ -930,11 +979,19 @@ final class LiveReaderDiskStore: @unchecked Sendable {
     ) {
         Self.manifestLock.lock()
         defer { Self.manifestLock.unlock() }
-        pruneAdHoc(root: root, maxAgeDays: maxAgeDays, maxTotalBytes: maxTotalBytes, excluding: protectedPaths)
-        pruneAdHoc(root: GenerationStorage.checkpointsRoot, maxAgeDays: maxAgeDays, maxTotalBytes: maxTotalBytes, excluding: protectedPaths)
+        let roots = root == GenerationStorage.liveReaderRoot
+            ? [root, GenerationStorage.checkpointsRoot] : [root]
+        for cacheRoot in roots {
+            pruneAdHoc(root: cacheRoot, maxAgeDays: maxAgeDays,
+                       maxTotalBytes: maxTotalBytes, excluding: protectedPaths)
+        }
     }
 
-    private func prune(root: URL, validClipIDs: Set<UUID>, minimumAgeSeconds: TimeInterval = 0) {
+    private func prune(
+        root: URL, validClipIDs: Set<UUID>,
+        minimumAgeSeconds: TimeInterval = 0,
+        excluding protectedPaths: [String] = []
+    ) {
         guard let items = try? fileManager.contentsOfDirectory(
             at: root, includingPropertiesForKeys: [.contentModificationDateKey]
         ) else { return }
@@ -943,6 +1000,10 @@ final class LiveReaderDiskStore: @unchecked Sendable {
         for item in items {
             let name = item.lastPathComponent
             if name.hasPrefix("text-") || name.hasPrefix("speak-") { continue }
+            let path = item.standardizedFileURL.path
+            if protectedPaths.contains(where: {
+                $0 == path || $0.hasPrefix(path + "/") || path.hasPrefix($0 + "/")
+            }) { continue }
             // A background prune snapshot must not delete caches for
             // clips created after the snapshot was taken.
             if minimumAgeSeconds > 0 {
@@ -995,7 +1056,9 @@ final class LiveReaderDiskStore: @unchecked Sendable {
         if total > maxTotalBytes {
             for entry in entries.sorted(by: { $0.modified < $1.modified }) where total > maxTotalBytes {
                 try? fileManager.removeItem(at: entry.url)
-                total -= entry.size
+                if !fileManager.fileExists(atPath: entry.url.path) {
+                    total -= entry.size
+                }
             }
         }
     }

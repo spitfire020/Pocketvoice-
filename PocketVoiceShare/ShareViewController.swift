@@ -46,6 +46,7 @@ final class ShareViewController: UIViewController {
             PaperPalette.canvas(dark: traits.userInterfaceStyle == .dark).uiColor
         }
         setupUI()
+        enableDoneButtonWatchdog()
         inputTask = Task { [weak self] in
             await self?.handleInputItems()
         }
@@ -134,7 +135,11 @@ final class ShareViewController: UIViewController {
         copyButton.isHidden = true
         copyButton.addTarget(self, action: #selector(copyFallback), for: .touchUpInside)
 
-        doneButton.setTitle("Open in Pocket Reader", for: .normal)
+        // Disabled until the share is stored (V9): an early tap
+        // used to complete the request and discard the share.
+        doneButton.setTitle("Preparing…", for: .normal)
+        doneButton.isEnabled = false
+        doneButton.alpha = 0.5
         doneButton.titleLabel?.font = .preferredFont(forTextStyle: .headline)
         doneButton.titleLabel?.adjustsFontForContentSizeCategory = true
         doneButton.setTitleColor(UIColor { traits in
@@ -331,6 +336,27 @@ final class ShareViewController: UIViewController {
         }
 
         statusLabel.text = "Nothing readable was shared."
+        enableDoneButton()
+    }
+
+    /// V9 must not trap the user: if extraction hangs past the
+    /// deadline (detached HTML parse has no timeout), Done enables
+    /// anyway so the share sheet can always be dismissed.
+    private func enableDoneButtonWatchdog() {
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 12_000_000_000)
+            guard let self, !self.didFinish else { return }
+            self.enableDoneButton()
+        }
+    }
+
+    private func enableDoneButton() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.doneButton.setTitle("Done", for: .normal)
+            self.doneButton.isEnabled = true
+            self.doneButton.alpha = 1
+        }
     }
 
     private func loadPreprocessedPage(from providers: [NSItemProvider]) async -> (text: String, title: String?, url: String?)? {
@@ -806,6 +832,12 @@ final class ShareViewController: UIViewController {
             copyButton.setTitle(storedInAppGroup ? "Copy text" : "Copy to clipboard", for: .normal)
         }
         copyButton.isHidden = fallbackCopyValue == nil
+        if !storedInAppGroup, fallbackCopyValue == nil {
+            // Sanitiser rejected the payload and no App Group exists:
+            // nothing was stored or copied; do not claim success.
+            statusLabel.text = "Could not save that share. Try sharing it again."
+        }
+        enableDoneButton()
         return storedInAppGroup
     }
 

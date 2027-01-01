@@ -1057,7 +1057,9 @@ final class MatrixFix2QueueTests: XCTestCase {
             thermalState: ProcessInfo.ThermalState = .nominal,
             lowPowerMode: Bool = false,
             isForegroundBusy: Bool = false,
-            nextBackoffDate: Date? = nil
+            nextBackoffDate: Date? = nil,
+            missingLanguagePackName: String? = nil,
+            individuallyPausedCount: Int = 0
         ) -> String {
             GenerationQueuePolicy.waitingReason(
                 isPaused: isPaused, pauseReason: pauseReason,
@@ -1067,7 +1069,9 @@ final class MatrixFix2QueueTests: XCTestCase {
                 lowPowerMode: lowPowerMode,
                 isForegroundBusy: isForegroundBusy,
                 nextBackoffDate: nextBackoffDate,
-                now: Date(timeIntervalSince1970: 1_000))
+                now: Date(timeIntervalSince1970: 1_000),
+                missingLanguagePackName: missingLanguagePackName,
+                individuallyPausedCount: individuallyPausedCount)
         }
 
         XCTAssertEqual(
@@ -1107,6 +1111,38 @@ final class MatrixFix2QueueTests: XCTestCase {
         XCTAssertEqual(reason(pendingCount: 0, hasRunningJob: true),
                        "Generating now…")
         XCTAssertEqual(reason(pendingCount: 0), "")
+        // M4: job-language pack + individually-paused are named,
+        // not hidden behind current-language/idle wording.
+        XCTAssertTrue(reason(missingLanguagePackName: "French")
+            .contains("download the French pack in Settings"))
+        XCTAssertTrue(reason(pendingCount: 0, individuallyPausedCount: 2)
+            .contains("2 downloads are paused individually"))
+        XCTAssertTrue(reason(pendingCount: 0, individuallyPausedCount: 1)
+            .contains("1 download is paused individually"))
+    }
+
+    /// M1: a reasonless first pause must not hide a later
+    /// actionable reason; first actionable reason still wins.
+    func testPauseAllReasonlessFirstPauseUpgradesToActionableReason() throws {
+        let dir = try makeTempDir("MatrixPauseReasonUpgrade")
+        let queue = makeQueue(in: dir)
+        XCTAssertTrue(queue.enqueue(
+            clipID: UUID(), chapterIndex: nil, title: "A",
+            voice: PresetVoices.defaultVoice))
+        queue.pauseAll()
+        XCTAssertNil(queue.pauseReason)
+        queue.pauseAll(reason: "Download the French pack in Settings first, then Resume.")
+        XCTAssertEqual(queue.pauseReason,
+                       "Download the French pack in Settings first, then Resume.")
+        XCTAssertEqual(queue.jobs.first?.lastError, queue.pauseReason,
+                       "already-paused job picks up the upgraded reason")
+        queue.pauseAll(reason: "Speech model keeps failing on-device.")
+        XCTAssertEqual(queue.pauseReason,
+                       "Download the French pack in Settings first, then Resume.",
+                       "first actionable reason wins")
+        queue.pauseAll()
+        XCTAssertEqual(queue.pauseReason,
+                       "Download the French pack in Settings first, then Resume.")
     }
 
     /// Concurrent acquire/release are serialised FIFO: no stranded
@@ -1158,5 +1194,85 @@ final class MatrixFix2QueueTests: XCTestCase {
                        engine.backgroundCPUModeIsHeld(by: "offline-queue"))
         await engine.releaseBackgroundCPUMode(owner: "offline-queue")
         XCTAssertFalse(engine.isBackgroundCPUMode)
+    }
+}
+
+/// PR #116 matrix fixes (F6, F12, F13, F16): queue behaviour.
+/// OfflineGenerationQueue is @MainActor; without this the class
+/// fails to compile (main-actor-isolated init/methods called from
+/// a synchronous nonisolated context).
+@MainActor
+final class Matrix116QueueTests: XCTestCase {
+    private func makeTempDir(_ prefix: String) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        return dir
+    }
+
+    private func makeQueue(in dir: URL) -> OfflineGenerationQueue {
+        OfflineGenerationQueue(
+            queueURL: dir.appendingPathComponent("generation-queue.json"))
+    }
+
+    /// F13: resumeAll releases global pauses only; an individually
+    /// paused job stays paused until explicitly resumed.
+    func testResumeAllLeavesIndividuallyPausedJob() throws {
+        let queue = makeQueue(in: try makeTempDir("Matrix116Resume"))
+        let clipA = UUID(), clipB = UUID()
+        XCTAssertTrue(queue.enqueue(clipID: clipA, chapterIndex: nil, title: "A",
+                                    voice: PresetVoices.defaultVoice))
+        XCTAssertTrue(queue.enqueue(clipID: clipB, chapterIndex: nil, title: "B",
+                                    voice: PresetVoices.defaultVoice))
+        let idA = try XCTUnwrap(queue.jobs.first { $0.clipID == clipA }?.id)
+        let idB = try XCTUnwrap(queue.jobs.first { $0.clipID == clipB }?.id)
+        queue.markPaused(idA)
+        queue.pauseAll()
+        queue.resumeAll()
+        XCTAssertEqual(queue.jobs.first { $0.id == idA }?.status, .paused,
+                       "individual pause survives resumeAll")
+        XCTAssertEqual(queue.jobs.first { $0.id == idB }?.status, .pending,
+                       "global pause released by resumeAll")
+        XCTAssertTrue(queue.resumeJob(id: idA))
+        XCTAssertEqual(queue.jobs.first { $0.id == idA }?.status, .pending)
+    }
+
+    /// F6: missing-language head can be skipped for a runnable job.
+    func testNextPendingJobSkipsExcludedHead() throws {
+        let queue = makeQueue(in: try makeTempDir("Matrix116Skip"))
+        let clipA = UUID(), clipB = UUID()
+        XCTAssertTrue(queue.enqueue(clipID: clipA, chapterIndex: nil, title: "FR",
+                                    voice: PresetVoices.defaultVoice, languageRaw: "fr"))
+        XCTAssertTrue(queue.enqueue(clipID: clipB, chapterIndex: nil, title: "EN",
+                                    voice: PresetVoices.defaultVoice, languageRaw: "en"))
+        let head = try XCTUnwrap(queue.nextPendingJob())
+        XCTAssertEqual(head.clipID, clipA)
+        let skipped = queue.nextPendingJob(excludingIDs: [head.id], respectBackoff: true)
+        XCTAssertEqual(skipped?.clipID, clipB,
+                       "cached-language job runs behind missing-pack head")
+    }
+
+    /// F12/F16: re-enqueue of a running job with a changed snapshot
+    /// appends a follow-up; running jobs count as schedulable.
+    func testRunningReenqueueChangedVoiceAppendsFollowUp() throws {
+        let queue = makeQueue(in: try makeTempDir("Matrix116FollowUp"))
+        let clip = UUID()
+        XCTAssertTrue(queue.enqueue(clipID: clip, chapterIndex: 0, title: "Ch",
+                                    voice: PresetVoices.all[0]))
+        let runningID = try XCTUnwrap(queue.jobs.first?.id)
+        XCTAssertTrue(queue.markRunning(runningID))
+        XCTAssertEqual(queue.schedulableCount, 1, "running counts for BG scheduling")
+        XCTAssertTrue(queue.hasSchedulableJobWithCachedLanguage(
+            { _ in true }, fallbackLanguage: .english))
+        XCTAssertTrue(queue.enqueue(clipID: clip, chapterIndex: 0, title: "Ch",
+                                    voice: PresetVoices.all[2]),
+                      "changed snapshot while running queues a follow-up")
+        XCTAssertEqual(queue.jobs.count, 2)
+        XCTAssertEqual(queue.jobs.filter { $0.status == .running }.count, 1)
+        XCTAssertEqual(queue.jobs.filter { $0.status == .pending }.count, 1)
+        XCTAssertFalse(queue.enqueue(clipID: clip, chapterIndex: 0, title: "Ch",
+                                     voice: PresetVoices.all[2]),
+                       "identical follow-up snapshot dedupes")
     }
 }

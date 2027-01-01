@@ -34,25 +34,29 @@ final class NowPlayingActivity {
         let safeElapsed = elapsed.isFinite ? min(max(0, elapsed), safeDuration) : 0
         let progress = safeDuration > 0 ? safeElapsed / safeDuration : 0
 
-        let cappedTitle = title.map { String($0.prefix(200)) }
-        let cappedSubtitle = subtitle.map { String($0.prefix(200)) }
-        let cappedChapter = chapterTitle.map { String($0.prefix(200)) }
-        let cappedUpNext = Array(upNextTitles.prefix(3)).map {
-            String($0.prefix(200))
-        }
+        // Blank titles/subtitles become nil (widget placeholder, no
+        // blank Live Activity); Up Next is capped and de-duplicated.
+        let cappedTitle = WidgetSnapshotLogic.cappedText(title)
+        let cappedSubtitle = WidgetSnapshotLogic.cappedText(subtitle)
+        let cappedChapter = WidgetSnapshotLogic.cappedText(chapterTitle)
+        let cappedUpNext = WidgetSnapshotLogic.cappedUpNext(upNextTitles)
         // Widget snapshot via App Group (no-op if group not provisioned).
         if let defaults = AppGroupResolver.defaults {
             defaults.set(progress, forKey: "widgetNowPlayingProgress")
             // Timestamp on every update: the widget's stale-playing
             // guard is inert without it.
             defaults.set(Date(), forKey: "widgetNowPlayingUpdatedAt")
-            let progressBucket = Int((progress * 20).rounded())
-            if cappedTitle != lastWidgetTitle
-                || cappedSubtitle != lastWidgetSubtitle
-                || cappedChapter != lastWidgetChapter
-                || cappedUpNext != lastWidgetUpNext
-                || isPlaying != lastWidgetIsPlaying
-                || progressBucket != lastWidgetProgressBucket {
+            let progressBucket = WidgetSnapshotLogic.progressBucket(progress)
+            if WidgetSnapshotLogic.shouldReload(
+                title: cappedTitle, subtitle: cappedSubtitle,
+                chapter: cappedChapter, upNext: cappedUpNext,
+                isPlaying: isPlaying, progress: progress,
+                lastTitle: lastWidgetTitle,
+                lastSubtitle: lastWidgetSubtitle,
+                lastChapter: lastWidgetChapter,
+                lastUpNext: lastWidgetUpNext,
+                lastIsPlaying: lastWidgetIsPlaying,
+                lastProgressBucket: lastWidgetProgressBucket) {
                 lastWidgetTitle = cappedTitle
                 lastWidgetSubtitle = cappedSubtitle
                 lastWidgetChapter = cappedChapter
@@ -64,31 +68,34 @@ final class NowPlayingActivity {
                 defaults.set(cappedChapter, forKey: "widgetNowPlayingChapter")
                 defaults.set(cappedUpNext, forKey: "widgetUpNextTitles")
                 defaults.set(isPlaying, forKey: "widgetNowPlayingIsPlaying")
-                WidgetCenter.shared.reloadTimelines(ofKind: "PocketVoiceNowPlaying")
+                WidgetCenter.shared.reloadTimelines(ofKind: WidgetSnapshotLogic.kind)
             }
         }
         guard ActivityAuthorizationInfo().areActivitiesEnabled,
-              let title = cappedTitle, let clipKey else {
-            if title == nil { end() }
+              let state = LiveActivityLogic.contentState(
+                title: cappedTitle, isPlaying: isPlaying,
+                elapsed: safeElapsed, duration: safeDuration,
+                clipKey: clipKey, subtitle: cappedSubtitle,
+                chapterTitle: cappedChapter) else {
+            if cappedTitle == nil {
+                end()
+            } else {
+                // Live Activities disabled (or no clip identity):
+                // end any existing activity so it cannot show
+                // stale playback, but keep the widget snapshot
+                // updated above.
+                endLiveActivityOnly()
+            }
             return
         }
         generation += 1
         let currentGeneration = generation
-        let state = NowPlayingAttributes.ContentState(
-            title: title,
-            isPlaying: isPlaying,
-            elapsed: safeElapsed,
-            duration: safeDuration,
-            clipKey: clipKey,
-            subtitle: cappedSubtitle,
-            chapterTitle: cappedChapter
-        )
         // Always set a stale date (paused: 15 min, main's stricter
         // bound) so a killed app's activity expires instead of
         // showing stale playback forever.
-        let staleDate = (isPlaying && safeDuration > safeElapsed)
-            ? Date().addingTimeInterval(safeDuration - safeElapsed)
-            : Date().addingTimeInterval(15 * 60)
+        let staleDate = LiveActivityLogic.staleDate(
+            isPlaying: isPlaying, elapsed: safeElapsed,
+            duration: safeDuration)
         let content = ActivityContent(state: state, staleDate: staleDate)
 
         let previousTask = activityTask
@@ -97,7 +104,7 @@ final class NowPlayingActivity {
             guard let self, self.generation == currentGeneration else { return }
             let existing = Activity<NowPlayingAttributes>.activities
             let match = existing.first {
-                $0.content.state.clipKey == clipKey
+                $0.content.state.clipKey == state.clipKey
             } ?? existing.first
             if let match {
                 for other in existing where other.id != match.id {
@@ -112,7 +119,7 @@ final class NowPlayingActivity {
             } else {
                 guard self.generation == currentGeneration else { return }
                 self.activity = try? Activity.request(
-                    attributes: NowPlayingAttributes(clipKey: "player"),
+                    attributes: NowPlayingAttributes(clipKey: state.clipKey),
                     content: content
                 )
             }
@@ -139,7 +146,19 @@ final class NowPlayingActivity {
             defaults.removeObject(forKey: "widgetUpNextTitles")
             defaults.set(0.0, forKey: "widgetNowPlayingProgress")
             defaults.set(false, forKey: "widgetNowPlayingIsPlaying")
-            WidgetCenter.shared.reloadTimelines(ofKind: "PocketVoiceNowPlaying")
+            WidgetCenter.shared.reloadTimelines(ofKind: WidgetSnapshotLogic.kind)
+        }
+        endLiveActivityOnly(generation: currentGeneration)
+    }
+
+    private func endLiveActivityOnly(generation existingGeneration: Int? = nil) {
+        let currentGeneration: Int
+        if let existingGeneration {
+            currentGeneration = existingGeneration
+        } else {
+            generation += 1
+            currentGeneration = generation
+            activity = nil
         }
         let previousTask = activityTask
         activityTask = Task { [weak self] in

@@ -143,13 +143,15 @@ final class BackgroundGeneration {
     func finish(success: Bool, key: String = "default") {
         let resolvedTitle = tasks[key]?.title ?? lastTitle
         endBackgroundTask(forKey: key)
-        postCompletionNotificationIfBackgrounded(title: resolvedTitle, success: success)
+        postCompletionNotificationIfBackgrounded(
+            title: resolvedTitle, success: success, key: key)
     }
 
     /// Posts a completion notification without acquiring a dummy background task.
     func finish(title: String, success: Bool) {
         lastTitle = title
-        postCompletionNotificationIfBackgrounded(title: title, success: success)
+        postCompletionNotificationIfBackgrounded(
+            title: title, success: success, key: "default")
     }
 
     /// Explicit ask (onboarding): only prompts when undetermined.
@@ -174,13 +176,21 @@ final class BackgroundGeneration {
         return await notificationPermissionState()
     }
 
-    private func postCompletionNotificationIfBackgrounded(title: String, success: Bool) {
-        guard success, UIApplication.shared.applicationState != .active else { return }
+    private func postCompletionNotificationIfBackgrounded(
+        title: String, success: Bool, key: String
+    ) {
+        guard let plan = CompletionNotificationPolicy.plan(
+            title: title, success: success, key: key,
+            isAppActive: UIApplication.shared.applicationState == .active)
+        else { return }
         let content = UNMutableNotificationContent()
-        content.title = "Pocket Reader"
-        content.body = "\"\(title)\" is ready to play."
+        content.title = plan.title
+        content.body = plan.body
         content.sound = .default
-        let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+        // Stable identifier: re-finishing the same job replaces its
+        // earlier notification instead of stacking duplicates.
+        let request = UNNotificationRequest(
+            identifier: plan.identifier, content: content, trigger: nil)
         UNUserNotificationCenter.current().add(request)
     }
 
@@ -326,6 +336,12 @@ struct GenerationQueueJob: Codable, Identifiable, Equatable, Sendable {
     /// queues persisted before snapshotting.
     var expressivenessRaw: String? = nil
     var status: Status
+    /// Why a paused job is paused: "global" (pauseAll / enqueue
+    /// while globally paused), "individual" (per-job pause), or
+    /// "unknownStatus" (future status decoded as paused). Resume-all
+    /// only revives global pauses (F13); unknown-status jobs stay
+    /// paused until an explicit per-job resume.
+    var pauseOriginRaw: String? = nil
     var attempts: Int = 0
     var lastError: String? = nil
     var nextAttemptAt: Date? = nil
@@ -343,6 +359,7 @@ struct GenerationQueueJob: Codable, Identifiable, Equatable, Sendable {
         languageRaw: String?,
         expressivenessRaw: String? = nil,
         status: Status,
+        pauseOriginRaw: String? = nil,
         attempts: Int = 0,
         lastError: String? = nil,
         nextAttemptAt: Date? = nil,
@@ -359,6 +376,7 @@ struct GenerationQueueJob: Codable, Identifiable, Equatable, Sendable {
         self.languageRaw = languageRaw
         self.expressivenessRaw = expressivenessRaw
         self.status = status
+        self.pauseOriginRaw = pauseOriginRaw
         self.attempts = attempts
         self.lastError = lastError
         self.nextAttemptAt = nextAttemptAt
@@ -379,6 +397,13 @@ struct GenerationQueueJob: Codable, Identifiable, Equatable, Sendable {
         languageRaw = try container.decodeIfPresent(String.self, forKey: .languageRaw)
         expressivenessRaw = try container.decodeIfPresent(String.self, forKey: .expressivenessRaw)
         status = try container.decode(Status.self, forKey: .status)
+        pauseOriginRaw = try container.decodeIfPresent(String.self, forKey: .pauseOriginRaw)
+        // Unknown future status decoded as .paused: tag it so
+        // resume-all/retry never makes it executable (F13).
+        let rawStatus = try? container.decode(String.self, forKey: .status)
+        if let rawStatus, Status(rawValue: rawStatus) == nil {
+            pauseOriginRaw = "unknownStatus"
+        }
         attempts = min(100, max(0, try container.decodeIfPresent(Int.self, forKey: .attempts) ?? 0))
         lastError = try container.decodeIfPresent(String.self, forKey: .lastError)
         nextAttemptAt = try container.decodeIfPresent(Date.self, forKey: .nextAttemptAt)
@@ -702,7 +727,9 @@ enum GenerationQueuePolicy {
         lowPowerMode: Bool,
         isForegroundBusy: Bool,
         nextBackoffDate: Date?,
-        now: Date = Date()
+        now: Date = Date(),
+        missingLanguagePackName: String? = nil,
+        individuallyPausedCount: Int = 0
     ) -> String {
         if isPaused {
             if let pauseReason, !pauseReason.isEmpty {
@@ -711,7 +738,21 @@ enum GenerationQueuePolicy {
             return "Waiting — queue paused. Tap Resume to continue."
         }
         if pendingCount <= 0 {
-            return hasRunningJob ? "Generating now…" : ""
+            if hasRunningJob { return "Generating now…" }
+            // M4: individually-paused jobs are not a global pause
+            // and must not read as an empty/idle queue.
+            if individuallyPausedCount > 0 {
+                return individuallyPausedCount == 1
+                    ? "Waiting — 1 download is paused individually and won't run until it is resumed."
+                    : "Waiting — \(individuallyPausedCount) downloads are paused individually and won't run until they are resumed."
+            }
+            return ""
+        }
+        // M4: the blocking pack is the pending job's language, not
+        // the currently selected one. Caller passes this only when
+        // no pending job can run in a cached language.
+        if let missingLanguagePackName, !missingLanguagePackName.isEmpty {
+            return "Waiting — download the \(missingLanguagePackName) pack in Settings first, then Resume."
         }
         if case .failed(let message) = modelState, !message.isEmpty {
             return "Waiting — voice model problem: \(message)"
@@ -841,27 +882,22 @@ final class OfflineGenerationQueue {
             voice: voice,
             languageRaw: languageRaw
         )
-        if added {
-            // Cross-action precedence (Task D / PR #106): a global
-            // pause (user / circuit breaker / background) outranks
-            // enqueue. Enqueue never clears isPaused/pauseReason; the
-            // new job waits as .paused (see upsertJob) until an
-            // explicit resumeAll()/retryFailed(). If persistence
-            // fails, roll back so the caller never reports a queued
-            // job that would vanish on relaunch.
-            if !save() {
-                jobs = previousJobs
-                isPaused = previousPaused
-                pauseReason = previousPauseReason
-                return false
-            }
-        } else if jobs != previousJobs && lastSaveError != nil {
-            // Identical re-enqueue whose title/voice-name refresh
-            // inside upsertJob failed to persist: roll the refresh
-            // back too, so memory never diverges from disk.
+        // Cross-action precedence (Task D / PR #106): a global
+        // pause (user / circuit breaker / background) outranks
+        // enqueue. Enqueue never clears isPaused/pauseReason; the
+        // new job waits as .paused (see upsertJob) until an
+        // explicit resumeAll()/retryFailed(). Persist any change
+        // (new job or title/voice-name refresh) here, once: an
+        // inner save inside upsertJob persisted partial batches
+        // that a later rollback could not undo on disk. If
+        // persistence fails, roll back so the caller never reports
+        // a queued job that would vanish on relaunch.
+        if jobs != previousJobs, !save() {
             jobs = previousJobs
             isPaused = previousPaused
             pauseReason = previousPauseReason
+            _ = save()
+            return false
         }
         return added
     }
@@ -896,22 +932,15 @@ final class OfflineGenerationQueue {
                 added += 1
             }
         }
-        if added > 0 {
-            // Same precedence as enqueue: pause (and its reason)
-            // outranks enqueue; persistence failure rolls the whole
-            // batch back and reports zero added.
-            if !save() {
-                jobs = previousJobs
-                isPaused = previousPaused
-                pauseReason = previousPauseReason
-                return 0
-            }
-        } else if jobs != previousJobs && lastSaveError != nil {
-            // Only title/voice-name refreshes happened and one failed
-            // to persist: roll them back (see enqueue).
+        // Same precedence as enqueue: pause (and its reason)
+        // outranks enqueue; persistence failure rolls the whole
+        // batch back (memory and disk) and reports zero added.
+        if jobs != previousJobs, !save() {
             jobs = previousJobs
             isPaused = previousPaused
             pauseReason = previousPauseReason
+            _ = save()
+            return 0
         }
         return added
     }
@@ -971,6 +1000,19 @@ final class OfflineGenerationQueue {
         }
     }
 
+    func nextPendingJob(
+        excludingIDs: Set<UUID>, now: Date = Date(), respectBackoff: Bool = false
+    ) -> GenerationQueueJob? {
+        guard !isPaused else { return nil }
+        return jobs.first { job in
+            guard job.status == .pending, !excludingIDs.contains(job.id) else { return false }
+            if respectBackoff, let next = job.nextAttemptAt, next > now {
+                return false
+            }
+            return true
+        }
+    }
+
     func nextBackoffDate(now: Date = Date()) -> Date? {
         guard !isPaused else { return nil }
         return jobs
@@ -981,6 +1023,24 @@ final class OfflineGenerationQueue {
                 return next
             }
             .min()
+    }
+
+    /// Pending OR running: a running job yielded by backgrounding
+    /// becomes pending moments later, so BG scheduling must count
+    /// it or the request is cancelled in the race (F16).
+    func hasSchedulableJobWithCachedLanguage(
+        _ isCached: (SpeechLanguage) -> Bool,
+        fallbackLanguage: SpeechLanguage
+    ) -> Bool {
+        jobs.contains { job in
+            guard job.status == .pending || job.status == .running else { return false }
+            let resolved = job.languageRaw.flatMap(SpeechLanguage.init(rawValue:)) ?? fallbackLanguage
+            return isCached(resolved)
+        }
+    }
+
+    var schedulableCount: Int {
+        jobs.filter { $0.status == .pending || $0.status == .running }.count
     }
 
     func hasPendingJobWithCachedLanguage(
@@ -1018,6 +1078,7 @@ final class OfflineGenerationQueue {
                   (jobs[idx].nextAttemptAt ?? .distantPast) <= now
             else { return }
             jobs[idx].status = .running
+            jobs[idx].pauseOriginRaw = nil
             jobs[idx].attempts = min(jobs[idx].attempts + 1, GenerationQueuePolicy.maxAttempts + 1)
             jobs[idx].lastError = nil
             jobs[idx].nextAttemptAt = nil
@@ -1056,6 +1117,7 @@ final class OfflineGenerationQueue {
             let wasRunning = jobs[idx].status == .running
             guard wasRunning || jobs[idx].status == .pending else { return }
             jobs[idx].status = .paused
+            jobs[idx].pauseOriginRaw = "individual"
             if wasRunning && preserveAttempt && jobs[idx].attempts > 0 {
                 jobs[idx].attempts -= 1
             }
@@ -1075,6 +1137,7 @@ final class OfflineGenerationQueue {
                 jobs[idx].attempts -= 1
             }
             jobs[idx].status = isPaused ? .paused : .pending
+            jobs[idx].pauseOriginRaw = isPaused ? "global" : nil
             jobs[idx].nextAttemptAt = nil
             jobs[idx].updatedAt = Date()
         }
@@ -1131,20 +1194,27 @@ final class OfflineGenerationQueue {
 
     func pauseAll(reason: String? = nil) {
         performMutation {
-            // First pause wins: a later pause (user tap, a stale
-            // drain's error handler, backgrounding) must not
-            // overwrite the recorded reason — the breaker/language
-            // reason is what tells the user what to fix before
-            // Resume can succeed. Resume/retry clears it.
-            let effectiveReason = (isPaused ? pauseReason : nil) ?? reason
+            // First actionable reason wins (M1): a later pause
+            // (user tap, a stale drain's error handler,
+            // backgrounding) must not overwrite a recorded
+            // breaker/language reason — that is what tells the
+            // user what to fix before Resume can succeed. But a
+            // reasonless first pause (plain user tap) must not
+            // hide a later actionable reason, so a non-empty
+            // reason upgrades an empty one. Resume/retry clears it.
+            let existingReason = isPaused ? pauseReason : nil
+            let effectiveReason = (existingReason?.isEmpty == false)
+                ? existingReason : (reason ?? existingReason)
             isPaused = true
             pauseReason = effectiveReason
             let now = Date()
-            for idx in jobs.indices where jobs[idx].status == .pending || jobs[idx].status == .running {
+            for idx in jobs.indices where jobs[idx].status == .pending || jobs[idx].status == .running
+                || (jobs[idx].status == .paused && jobs[idx].pauseOriginRaw == "global") {
                 if jobs[idx].status == .running && jobs[idx].attempts > 0 {
                     jobs[idx].attempts -= 1
                 }
                 jobs[idx].status = .paused
+                jobs[idx].pauseOriginRaw = "global"
                 if let effectiveReason { jobs[idx].lastError = effectiveReason }
                 jobs[idx].nextAttemptAt = nil
                 jobs[idx].updatedAt = now
@@ -1152,18 +1222,47 @@ final class OfflineGenerationQueue {
         }
     }
 
+    /// Only globally-paused jobs resume (F13): individually paused
+    /// (text-edit) and unknown-future-status jobs stay paused.
+    /// Legacy jobs with no origin resume only when the queue was
+    /// globally paused, which is how they got paused.
+    private func isGloballyPausedJob(_ job: GenerationQueueJob) -> Bool {
+        job.status == .paused
+            && (job.pauseOriginRaw == "global"
+                || (job.pauseOriginRaw == nil && isPaused))
+    }
+
     func resumeAll() {
         performMutation {
-            isPaused = false
-            pauseReason = nil
             let now = Date()
-            for idx in jobs.indices where jobs[idx].status == .paused {
+            for idx in jobs.indices where isGloballyPausedJob(jobs[idx]) {
                 jobs[idx].status = .pending
+                jobs[idx].pauseOriginRaw = nil
                 jobs[idx].lastError = nil
                 jobs[idx].nextAttemptAt = nil
                 jobs[idx].updatedAt = now
             }
+            isPaused = false
+            pauseReason = nil
         }
+    }
+
+    /// Explicit per-job resume: the only way an individually
+    /// paused or unknown-status job becomes executable (F13).
+    @discardableResult
+    func resumeJob(id: UUID) -> Bool {
+        var resumed = false
+        let ok = performMutation {
+            guard let idx = jobs.firstIndex(where: { $0.id == id }),
+                  jobs[idx].status == .paused else { return }
+            jobs[idx].status = isPaused ? .paused : .pending
+            jobs[idx].pauseOriginRaw = isPaused ? "global" : nil
+            jobs[idx].lastError = nil
+            jobs[idx].nextAttemptAt = nil
+            jobs[idx].updatedAt = Date()
+            resumed = true
+        }
+        return resumed && ok
     }
 
     func clearFailed() {
@@ -1189,8 +1288,9 @@ final class OfflineGenerationQueue {
                 // .paused jobs behind would strand them, since drain
                 // only takes .pending and the UI would show Pause,
                 // not Resume. Paused jobs resume alongside.
-                for idx in jobs.indices where jobs[idx].status == .paused {
+                for idx in jobs.indices where isGloballyPausedJob(jobs[idx]) {
                     jobs[idx].status = .pending
+                    jobs[idx].pauseOriginRaw = nil
                     jobs[idx].lastError = nil
                     jobs[idx].nextAttemptAt = nil
                     jobs[idx].updatedAt = now
@@ -1304,12 +1404,84 @@ final class OfflineGenerationQueue {
         languageRaw: String?
     ) -> Bool {
         let now = Date()
-        if let idx = jobs.firstIndex(where: { $0.clipID == clipID && $0.chapterIndex == chapterIndex }) {
+        // Same (clip, chapter) can exist in several statuses (a
+        // running job + its F12 follow-up, completed history + a
+        // pending follow-up). First-match picked the completed
+        // record and resurrected it as a second pending job beside
+        // the follow-up, double-generating the chapter. Prefer the
+        // live record: running > pending > paused > failed >
+        // completed.
+        let pairIndices = jobs.indices.filter {
+            self.jobs[$0].clipID == clipID && self.jobs[$0].chapterIndex == chapterIndex
+        }
+        let priority: [GenerationQueueJob.Status] = [.running, .pending, .paused, .failed, .completed]
+        let preferredIdx = priority.lazy.compactMap { status in
+            pairIndices.first(where: { self.jobs[$0].status == status })
+        }.first
+        if let idx = preferredIdx {
             switch jobs[idx].status {
             case .running:
-                // In-flight generation keeps its snapshot; the drain's
-                // identity guards decide what gets saved.
-                return false
+                // In-flight generation keeps its snapshot, but a
+                // re-enqueue with a different voice/language must
+                // not be silently ignored (F12): queue a follow-up
+                // job with the new snapshot behind the running one.
+                // Identical snapshot is a dedupe no-op.
+                let expressiveness = UserDefaults.standard.string(forKey: "voiceExpressiveness")
+                let voiceID = voice.isCloned ? voice.id : nil
+                let generationChanged = jobs[idx].voicePresetID != voice.presetID
+                    || jobs[idx].voiceID != voiceID
+                    || jobs[idx].languageRaw != languageRaw
+                    || jobs[idx].expressivenessRaw != expressiveness
+                guard generationChanged else { return false }
+                // An existing follow-up for this clip/chapter takes
+                // the newest snapshot instead of stacking duplicates.
+                if let followIdx = jobs.indices.first(where: {
+                    $0 != idx && self.jobs[$0].clipID == clipID
+                        && self.jobs[$0].chapterIndex == chapterIndex
+                        && (self.jobs[$0].status == .pending || jobs[$0].status == .paused)
+                }) {
+                    // Identical follow-up snapshot dedupes, matching
+                    // the pending-job semantics: compare against the
+                    // follow-up, not the running job.
+                    let followUpChanged = jobs[followIdx].voicePresetID != voice.presetID
+                        || jobs[followIdx].voiceID != voiceID
+                        || jobs[followIdx].languageRaw != languageRaw
+                        || jobs[followIdx].expressivenessRaw != expressiveness
+                    guard followUpChanged else {
+                        if jobs[followIdx].title != title || jobs[followIdx].voiceName != voice.name {
+                            jobs[followIdx].title = title
+                            jobs[followIdx].voiceName = voice.name
+                            jobs[followIdx].updatedAt = now
+                            save()
+                        }
+                        return false
+                    }
+                    jobs[followIdx].title = title
+                    jobs[followIdx].voicePresetID = voice.presetID
+                    jobs[followIdx].voiceID = voiceID
+                    jobs[followIdx].voiceName = voice.name
+                    jobs[followIdx].languageRaw = languageRaw
+                    jobs[followIdx].expressivenessRaw = expressiveness
+                    jobs[followIdx].updatedAt = now
+                    return true
+                }
+                jobs.append(GenerationQueueJob(
+                    id: UUID(),
+                    clipID: clipID,
+                    chapterIndex: chapterIndex,
+                    title: title,
+                    voicePresetID: voice.presetID,
+                    voiceID: voiceID,
+                    voiceName: voice.name,
+                    languageRaw: languageRaw,
+                    expressivenessRaw: expressiveness,
+                    status: isPaused ? .paused : .pending,
+                    pauseOriginRaw: isPaused ? "global" : nil,
+                    attempts: 0,
+                    createdAt: now,
+                    updatedAt: now
+                ))
+                return true
             case .pending:
                 // Not started yet: a re-enqueue with a different
                 // voice/language/settings snapshot must update the
@@ -1329,7 +1501,7 @@ final class OfflineGenerationQueue {
                         jobs[idx].title = title
                         jobs[idx].voiceName = voice.name
                         jobs[idx].updatedAt = now
-                        save()
+                        // Caller persists once (batch atomicity).
                     }
                     return false
                 }
@@ -1340,6 +1512,11 @@ final class OfflineGenerationQueue {
                 jobs[idx].languageRaw = languageRaw
                 jobs[idx].expressivenessRaw = expressiveness
                 jobs[idx].status = isPaused ? .paused : .pending
+                jobs[idx].pauseOriginRaw = isPaused ? "global" : nil
+                // New snapshot = new generation: attempts reset so
+                // a job at the cap does not die on its next failure
+                // for the old voice's failures (M2).
+                jobs[idx].attempts = 0
                 jobs[idx].lastError = nil
                 jobs[idx].nextAttemptAt = nil
                 jobs[idx].updatedAt = now
@@ -1352,6 +1529,7 @@ final class OfflineGenerationQueue {
                 jobs[idx].languageRaw = languageRaw
                 jobs[idx].expressivenessRaw = UserDefaults.standard.string(forKey: "voiceExpressiveness")
                 jobs[idx].status = isPaused ? .paused : .pending
+                jobs[idx].pauseOriginRaw = isPaused ? "global" : nil
                 jobs[idx].attempts = 0
                 jobs[idx].lastError = nil
                 jobs[idx].nextAttemptAt = nil
@@ -1370,6 +1548,7 @@ final class OfflineGenerationQueue {
             languageRaw: languageRaw,
             expressivenessRaw: UserDefaults.standard.string(forKey: "voiceExpressiveness"),
             status: isPaused ? .paused : .pending,
+            pauseOriginRaw: isPaused ? "global" : nil,
             attempts: 0,
             lastError: nil,
             nextAttemptAt: nil,
@@ -1462,14 +1641,24 @@ final class OfflineGenerationQueue {
         var seenPairs: Set<String> = []
         jobs = jobs.filter { job in
             guard seenIDs.insert(job.id).inserted else { return false }
-            let pair = "\(job.clipID.uuidString)|\(job.chapterIndex.map(String.init) ?? "-")"
+            // Same (clip, chapter) in different statuses is a
+            // running job plus its re-enqueue follow-up (F12), not
+            // a duplicate; dedupe within one status only.
+            let pair = "\(job.clipID.uuidString)|\(job.chapterIndex.map(String.init) ?? "-")|\(job.status.rawValue)"
             return seenPairs.insert(pair).inserted
         }
         pruneRetainedCompleted()
         pauseReason = loadedState?.pauseReason
+        // Individually/unknown-status paused jobs do not imply a
+        // global pause (F13).
+        let hasGloballyPausedJob = jobs.contains {
+            $0.status == .paused
+                && $0.pauseOriginRaw != "individual"
+                && $0.pauseOriginRaw != "unknownStatus"
+        }
         var effectivePaused = loadedState?.isPaused ?? (
             !jobs.contains(where: { $0.status == .pending || $0.status == .running })
-                && jobs.contains(where: { $0.status == .paused })
+                && hasGloballyPausedJob
         )
         // Torn two-file commit (force-close between the state and jobs
         // writes): state says unpaused but every live job is .paused.
@@ -1477,7 +1666,7 @@ final class OfflineGenerationQueue {
         // keeps the jobs resumable from the UI instead of stranding
         // them under an unpaused queue that never picks them up.
         if !effectivePaused,
-           jobs.contains(where: { $0.status == .paused }),
+           hasGloballyPausedJob,
            !jobs.contains(where: { $0.status == .pending || $0.status == .running }) {
             effectivePaused = true
         }
@@ -1492,6 +1681,7 @@ final class OfflineGenerationQueue {
         let now = Date()
         for idx in jobs.indices where jobs[idx].status == .running {
             jobs[idx].status = effectivePaused ? .paused : .pending
+            jobs[idx].pauseOriginRaw = effectivePaused ? "global" : nil
             if jobs[idx].attempts > 0 {
                 jobs[idx].attempts -= 1
             }
@@ -1505,6 +1695,7 @@ final class OfflineGenerationQueue {
         if effectivePaused {
             for idx in jobs.indices where jobs[idx].status == .pending {
                 jobs[idx].status = .paused
+                jobs[idx].pauseOriginRaw = "global"
                 jobs[idx].updatedAt = now
                 recovered = true
             }
@@ -1567,6 +1758,75 @@ final class OfflineGenerationQueue {
             lastSaveError = "Could not save offline queue: \(error.localizedDescription)"
             lastRecoveryNotice = lastSaveError
             return false
+        }
+    }
+}
+
+// MARK: - Completion notification policy (pure)
+
+/// Decides whether/what a generation-completion notification says.
+/// Delivery and permission prompting are system/device behaviour;
+/// the gate (success + backgrounded only), body sanitisation and
+/// de-duplication identifier are pure and unit tested.
+enum CompletionNotificationPolicy {
+    static let maxTitleCharacters = 120
+
+    struct Plan: Equatable {
+        var identifier: String
+        var title: String
+        var body: String
+    }
+
+    static func plan(
+        title: String, success: Bool, key: String, isAppActive: Bool
+    ) -> Plan? {
+        // Failures never notify (the in-app error surface owns them),
+        // and a foreground finish needs no banner.
+        guard success, !isAppActive else { return nil }
+        let cleanTitle = title
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        let displayTitle = cleanTitle.isEmpty
+            ? "Speech"
+            : String(cleanTitle.prefix(maxTitleCharacters))
+        return Plan(
+            identifier: identifier(key: key, title: displayTitle),
+            title: "Pocket Reader",
+            body: "\u{201C}\(displayTitle)\u{201D} is ready to play.")
+    }
+
+    /// Deterministic per job key + title, so a repeated finish for
+    /// the same job replaces rather than duplicates. FNV-1a keeps
+    /// the identifier bounded for arbitrary titles.
+    static func identifier(key: String, title: String) -> String {
+        var hash: UInt64 = 14695981039346656037
+        for byte in "\(key)\u{1}\(title)".utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1099511628211
+        }
+        let cleanKey = key
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+            .joined(separator: "-")
+        return "pocketvoice-generation-\(cleanKey.isEmpty ? "default" : cleanKey)-\(String(hash, radix: 16))"
+    }
+
+    /// Whether Settings/onboarding should offer the system prompt,
+    /// the iOS Settings route, or neither (already enabled).
+    enum PermissionAction: Equatable {
+        case prompt
+        case openSettings
+        case none
+    }
+
+    static func permissionAction(
+        for state: NotificationPermissionState
+    ) -> PermissionAction {
+        switch state {
+        case .notDetermined: return .prompt
+        case .denied: return .openSettings
+        case .enabled: return .none
         }
     }
 }

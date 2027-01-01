@@ -683,7 +683,7 @@ struct SpeakView: View {
 
     private var continueClip: LibraryClip? {
         let downloaded = appState.libraryStore.clips
-            .filter { appState.libraryStore.isClipAudioDownloaded($0) }
+            .filter { appState.libraryStore.hasDownloadedClipAudioForExistence($0) }
             .sorted { $0.createdAt > $1.createdAt }
         let resumable = downloaded.first { clip in
             guard clip.lastPosition > 5 else { return false }

@@ -1446,6 +1446,156 @@ final class MatrixExcCSavedAudioAndDeleteTests: XCTestCase {
                      "collection narrator change invalidates saved audio")
     }
 
+    // F11: dialogue chapter audio must not validate for a
+    // caller that did not assert dialogue/second voice, while
+    // Bool-only existence (counts/missing) still counts it.
+    func testDialogueChapterStrictPlaybackVsExistence() throws {
+        let dir = try makeTempDir("F11DialogueChapter")
+        let (store, clip) = try makeBook(in: dir)
+        let text = try store.chapterText(clipID: clip.id, chapterIndex: 0)
+        _ = try store.saveChapterAudio(
+            wavFileURL: try dummyAudio(in: dir), clipID: clip.id,
+            chapterIndex: 0, voice: alba, expectedText: text,
+            secondVoice: anna, dialogue: true, languageRaw: "en")
+
+        XCTAssertNil(store.savedChapterAudioURL(
+            clipID: clip.id, chapterIndex: 0, expectedVoice: alba),
+            "unasserted dialogue must not serve as single-voice")
+        XCTAssertNil(store.savedChapterAudioURL(
+            clipID: clip.id, chapterIndex: 0, expectedVoice: alba,
+            expectedDialogue: false))
+        XCTAssertNil(store.savedChapterAudioURL(
+            clipID: clip.id, chapterIndex: 0, expectedVoice: alba,
+            expectedDialogue: true),
+            "dialogue without asserted second voice must not serve")
+        XCTAssertNil(store.savedChapterAudioURL(
+            clipID: clip.id, chapterIndex: 0, expectedVoice: alba,
+            expectedSecondVoice: alba, expectedDialogue: true),
+            "wrong second voice must not serve")
+        XCTAssertNotNil(store.savedChapterAudioURL(
+            clipID: clip.id, chapterIndex: 0, expectedVoice: alba,
+            expectedSecondVoice: anna, expectedDialogue: true,
+            expectedLanguageRaw: "en"))
+        XCTAssertTrue(store.hasDownloadedChapterAudioForExistence(
+            clipID: clip.id, chapterIndex: 0, expectedVoice: alba),
+            "existence counts legit dialogue downloads")
+        XCTAssertEqual(store.missingOfflineChapters(
+            for: clip, skipFrontMatter: false, expectedVoice: alba).count, 1,
+            "dialogue chapter is not missing (no single-voice overwrite)")
+        XCTAssertEqual(store.downloadedChapterAudio(for: clip).count, 1,
+                       "export existence includes dialogue chapters")
+    }
+
+    // F11 clip path + language: wrong-language and dialogue
+    // clip audio fail strict validation; existence counts the
+    // dialogue clip; nil-language legacy records cannot prove
+    // a non-default language.
+    func testDialogueAndLanguageClipStrictVsExistence() async throws {
+        let dir = try makeTempDir("F11DialogueClip")
+        let store = LibraryStore(libraryRoot: dir)
+        let added = try XCTUnwrap(store.addOrFindText(
+            text: "Dialogue clip text.", voice: alba)?.clip)
+        _ = try await store.attachAudioAsync(
+            to: added.id, wavFileURL: try dummyAudio(in: dir),
+            voice: alba, expectedText: added.text,
+            secondVoice: anna, dialogue: true, languageRaw: "en")
+        let stored = try XCTUnwrap(store.clip(withID: added.id))
+        XCTAssertNil(store.validatedClipAudioURL(for: stored))
+        XCTAssertFalse(store.isClipAudioDownloaded(stored))
+        XCTAssertTrue(store.hasDownloadedClipAudioForExistence(stored))
+        XCTAssertNotNil(store.validatedClipAudioURL(
+            for: stored, expectedVoice: alba, expectedSecondVoice: anna,
+            expectedDialogue: true, expectedLanguageRaw: "en"))
+        XCTAssertNil(store.validatedClipAudioURL(
+            for: stored, expectedVoice: alba, expectedSecondVoice: anna,
+            expectedDialogue: true, expectedLanguageRaw: "fr"),
+            "wrong language must not serve")
+
+        // Strip language from the sidecar (pre-fix stamp shape):
+        // default expectation still validates, explicit French
+        // cannot be proven from a nil-language record.
+        let sidecar = AppDirectories.clipAudioFingerprintURL(
+            clipID: added.id, under: dir)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        var record = try decoder.decode(
+            SavedAudioFingerprint.self, from: Data(contentsOf: sidecar))
+        record.languageRaw = nil
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(record).write(to: sidecar)
+        XCTAssertNotNil(store.validatedClipAudioURL(
+            for: stored, expectedVoice: alba, expectedSecondVoice: anna,
+            expectedDialogue: true))
+        XCTAssertNil(store.validatedClipAudioURL(
+            for: stored, expectedVoice: alba, expectedSecondVoice: anna,
+            expectedDialogue: true, expectedLanguageRaw: "fr"))
+    }
+
+    // F11: an existence query over legacy audio must not stamp
+    // an adoption record certifying unverified dialogue/language.
+    func testExistenceQueryDoesNotStampLegacyAdoption() throws {
+        let dir = try makeTempDir("F11LegacyExistence")
+        let (store, clip) = try makeBook(in: dir)
+        let audioURL = AppDirectories.chapterAudioURL(
+            clipID: clip.id, index: 0, ext: "m4a", under: dir)
+        try FileManager.default.createDirectory(
+            at: audioURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true)
+        try Data(repeating: 0x11, count: 1_024).write(to: audioURL)
+        let sidecar = AppDirectories.chapterAudioFingerprintURL(
+            clipID: clip.id, index: 0, under: dir)
+        XCTAssertTrue(store.hasDownloadedChapterAudioForExistence(
+            clipID: clip.id, chapterIndex: 0))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sidecar.path),
+                       "existence must not certify legacy audio")
+        XCTAssertNotNil(store.savedChapterAudioURL(
+            clipID: clip.id, chapterIndex: 0))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sidecar.path),
+                      "strict path adopts and stamps")
+    }
+
+    // F8: scoped settings tag changes only for settings that
+    // affect this render (its voices, words in its text).
+    func testScopedGenerationSettingsTagRelevance() throws {
+        let dir = try makeTempDir("F8ScopedTag")
+        let pronURL = dir.appendingPathComponent("pronunciations.json")
+        let tuningsURL = dir.appendingPathComponent("voice_tunings.json")
+        func writePron(_ entries: [PronunciationEntry]) throws {
+            try JSONEncoder().encode(entries).write(to: pronURL)
+        }
+        func writeTunings(_ tunings: [String: VoiceStudioTuning]) throws {
+            try JSONEncoder().encode(tunings).write(to: tuningsURL)
+        }
+        func tag() -> String {
+            TTSEngine.generationSettingsTag(
+                voiceKeys: ["alba"], text: "The Kirloskar pump runs.",
+                pronunciationsURL: pronURL, tuningsURL: tuningsURL)
+        }
+        try writePron([PronunciationEntry(word: "Kirloskar", spoken: "keer-los-kar")])
+        try writeTunings(["anna": VoiceStudioTuning(pace: 1.0)])
+        let base = tag()
+        XCTAssertTrue(base.hasPrefix(TTSEngine.scopedSettingsTagPrefix))
+
+        // Unrelated dictionary word + other voice's tuning: no change.
+        try writePron([
+            PronunciationEntry(word: "Kirloskar", spoken: "keer-los-kar"),
+            PronunciationEntry(word: "Zebra", spoken: "zee-bra"),
+        ])
+        try writeTunings(["anna": VoiceStudioTuning(pace: 1.4)])
+        XCTAssertEqual(tag(), base,
+                       "unrelated edits must not invalidate this render")
+
+        // Relevant pronunciation change: tag changes.
+        try writePron([PronunciationEntry(word: "Kirloskar", spoken: "kur-los-kar")])
+        XCTAssertNotEqual(tag(), base)
+
+        // This voice's tuning change: tag changes.
+        try writePron([PronunciationEntry(word: "Kirloskar", spoken: "keer-los-kar")])
+        try writeTunings(["alba": VoiceStudioTuning(pace: 1.2)])
+        XCTAssertNotEqual(tag(), base)
+    }
+
     // Phased clip delete: metadata commits first, files remain
     // until finish (files last), tombstone clears after verify.
     func testPhasedDeleteFilesLast() throws {

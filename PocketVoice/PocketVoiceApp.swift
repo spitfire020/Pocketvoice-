@@ -365,12 +365,58 @@ enum AppTab: Hashable {
     case about   // utility route from Home gear button / iPad sidebar
 }
 
+/// F14 deferred-reader state machine, pure so the ordering rules
+/// are unit-testable without audio objects. Armed when a preview
+/// restore resumes the live stream audibly while the reader keeps
+/// buffering intent behind it. Consumed exactly once: a natural
+/// stream end resumes the reader; an explicit stream stop/pause,
+/// a superseding playback or a system stop parks it (explicit
+/// action wins); a stream ending under a new preview stays
+/// pending and that preview's restore re-decides.
+struct DeferredReaderResumePolicy: Equatable {
+    enum Decision: Equatable {
+        case resumeReader
+        case parkReader
+        case keepPending
+        case none
+    }
+
+    private(set) var isPending = false
+
+    mutating func arm() { isPending = true }
+    mutating func clear() { isPending = false }
+
+    mutating func streamEnded(
+        reason: LiveStreamPlayer.EndReason,
+        previewActive: Bool,
+        hasReaderSession: Bool,
+        readerWantsPlayback: Bool
+    ) -> Decision {
+        guard isPending else { return .none }
+        // Never resume over a preview; its end restores (or
+        // paused-restores/discards) both intents and re-arms or
+        // clears this policy there.
+        if previewActive { return .keepPending }
+        isPending = false
+        // Reader deleted/stopped or explicitly paused meanwhile:
+        // nothing to resume, and nothing to park.
+        guard hasReaderSession, readerWantsPlayback else { return .none }
+        return reason == .natural ? .resumeReader : .parkReader
+    }
+
+    mutating func explicitStreamPause() -> Decision {
+        guard isPending else { return .none }
+        isPending = false
+        return .parkReader
+    }
+}
+
 /// Shared app state: the TTS engine, voice/library stores, player, and the
 /// currently selected voice. Everything runs on-device; there is no backend.
 @Observable
 @MainActor
 final class AppState {
-    /// Weak reference for system extensions / CarPlay scenes.
+    /// Weak reference for system extensions.
     static weak var shared: AppState?
 
     let engine = TTSEngine()
@@ -400,6 +446,10 @@ final class AppState {
     /// drives the staged self-heal circuit breaker. Reset on any success.
     @ObservationIgnored private var consecutiveModelFailures = 0
     @ObservationIgnored private var queuePausedForBackground = false
+    /// User switched language/precision/compat (F7): queue restart
+    /// must not immediately switch the engine back. Cleared on
+    /// explicit resume/retry/enqueue or next foreground.
+    @ObservationIgnored private var queueDeferredForUserSettingsSwitch = false
     /// Language to restore after a queue drain switched the engine for
     /// a foreign-language job but foreground synthesis was busy at
     /// drain end. Without this the engine stayed on the queue job's
@@ -425,7 +475,6 @@ final class AppState {
             }
         }
     }
-    var presentPlayer = false
     var presentSettings = false
     @ObservationIgnored private var deferredSettingsTask: Task<Void, Never>?
 
@@ -484,6 +533,9 @@ final class AppState {
     @ObservationIgnored private var previewInterruptedReaderWasPlaying = false
     @ObservationIgnored private var previewInterruptedStreamWasPlaying = false
     @ObservationIgnored private var previewRestorePending = false
+    /// Reader intent deferred behind a preview-restored live
+    /// stream (F14); see `DeferredReaderResumePolicy`.
+    @ObservationIgnored private var deferredReaderResume = DeferredReaderResumePolicy()
     var presentLiveReader = false
     var liveReaderText = ""
     var liveReaderTitle = ""
@@ -531,6 +583,7 @@ final class AppState {
 
     func openLibraryBook(_ clip: LibraryClip, chapter: Int? = nil, sentence: Int? = nil, autoplay: Bool = true) {
         suppressedPromoteClipIDs.remove(clip.id)
+        liveReader.resetAllGeneratedAnnouncement()
         pendingOpenTask?.cancel()
         pendingOpenTask = nil
         // Stale snapshot (deleted/edited since the caller captured
@@ -1110,14 +1163,20 @@ final class AppState {
     /// cache into saved offline audio for library items that are not
     /// already downloaded.
     func promoteLiveReaderAudioIfNeeded() {
-        guard liveReader.allGenerated else { return }
+        // Mixed-voice assembly must never stamp as current voice
+        // (F2); announcement re-arms on settings change (F3).
+        guard liveReader.allGeneratedWithCurrentSettings else { return }
         guard let clipID = liveReaderClipID,
               let clip = libraryStore.clip(withID: clipID) else { return }
         // Repeated onAllGenerated must not spawn duplicate promotes.
         guard !promoteInFlightClipIDs.contains(clipID) else { return }
         // A download deleted during this session stays deleted:
         // automatic promote must not recreate it.
-        guard !suppressedPromoteClipIDs.contains(clipID) else { return }
+        guard !suppressedPromoteClipIDs.contains(clipID) else {
+            // Suppression lifted later (reopen/enqueue) re-arms via
+            // resetAllGeneratedAnnouncement there (F3).
+            return
+        }
         processPendingDeletions()
         guard !libraryStore.isDeletionPending(clipID: clipID, kind: .clip),
               !libraryStore.isDeletionPending(clipID: clipID, kind: .download)
@@ -1235,9 +1294,10 @@ final class AppState {
     }
 
     /// Opens a Library clip in LiveReaderView. Shared by Library taps,
-    /// Home taps, Play all, CarPlay, and ImportCoordinator.
+    /// Home taps, Play all, and ImportCoordinator.
     func openLibraryClip(_ clip: LibraryClip, sentence: Int? = nil, autoplay: Bool = true) {
         suppressedPromoteClipIDs.remove(clip.id)
+        liveReader.resetAllGeneratedAnnouncement()
         guard !libraryStore.convertingIDs.contains(clip.id) else { return }
         guard let clip = libraryStore.clip(withID: clip.id) else {
             importCoordinator.errorMessage = "That item is no longer in your library."
@@ -1422,20 +1482,21 @@ final class AppState {
     func advanceReaderQueueIfNeeded(finishedClipID: UUID? = nil) -> Bool {
         while let nextID = readerQueue.first {
             readerQueue.removeFirst()
-            guard let clip = libraryStore.clip(withID: nextID) else { continue }
+            // openLibraryClip silently no-ops for a converting
+            // clip; skipping it here keeps advancing instead of
+            // reporting success while nothing opened.
+            guard let clip = libraryStore.clip(withID: nextID),
+                  !libraryStore.convertingIDs.contains(nextID) else { continue }
             openLibraryClip(clip)
             return true
         }
-        guard UserDefaults.standard.bool(forKey: Self.autoAdvanceDefaultsKey) else {
-            return false
-        }
-        let candidates = libraryStore.clips.filter { clip in
-            !clip.isCompleted && clip.id != finishedClipID && !libraryStore.convertingIDs.contains(clip.id)
-        }
-        let finishedCollection = finishedClipID.flatMap { libraryStore.clip(withID: $0)?.collectionID }
-        let next = (finishedCollection.flatMap { cid in candidates.first(where: { $0.collectionID == cid }) })
-            ?? candidates.first
-        guard let next else { return false }
+        guard let next = AutoAdvancePolicy.nextClip(
+            clips: libraryStore.clips,
+            finishedClipID: finishedClipID,
+            convertingIDs: libraryStore.convertingIDs,
+            enabled: UserDefaults.standard.bool(
+                forKey: Self.autoAdvanceDefaultsKey))
+        else { return false }
         openLibraryClip(next)
         return true
     }
@@ -1492,7 +1553,6 @@ final class AppState {
 
     /// User-facing Now Playing always lands in the live reader.
     func openNowPlayingInReader() {
-        presentPlayer = false
         if hasLiveReaderSession {
             presentLiveReader = true
             return
@@ -1502,6 +1562,10 @@ final class AppState {
             return
         }
         if liveStream.isActive {
+            // The live stream's player/transcript lives in the
+            // Write studio that started it; there is no separate
+            // live-reader session to reopen (V10). The mini-player
+            // hint says "Opens Write studio" for this source.
             importCoordinator.request(.write)
         }
     }
@@ -1510,18 +1574,11 @@ final class AppState {
 
     private static let listeningDaysKey = "listeningDays"
     private static let listeningSecondsKey = "listeningSecondsByDay"
-    private static let dayFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        // Pin locale/calendar: streak keys must not shift under
-        // non-Gregorian device calendars.
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter
-    }()
 
     static func dayKey(for date: Date = Date()) -> String {
-        dayFormatter.string(from: date)
+        // Pin locale/calendar in the pure logic: streak keys must
+        // not shift under non-Gregorian device calendars.
+        ListeningStreakLogic.dayKey(for: date)
     }
 
     private(set) var listeningDays: Set<String> = []
@@ -1531,24 +1588,17 @@ final class AppState {
         let day = Self.dayKey(for: date)
         guard !listeningDays.contains(day) else { return }
         listeningDays.insert(day)
-        let sorted = Array(listeningDays.sorted().suffix(400))
-        listeningDays = Set(sorted)
-        UserDefaults.standard.set(sorted, forKey: Self.listeningDaysKey)
+        // Sanitise on write: corrupt/future keys from a restored
+        // backup must not evict real days at the storage cap.
+        listeningDays = ListeningStreakLogic.sanitizedDays(
+            listeningDays, todayKey: Self.dayKey())
+        UserDefaults.standard.set(
+            listeningDays.sorted(), forKey: Self.listeningDaysKey)
     }
 
     /// Consecutive days listened ending today (or yesterday if not yet listened today).
     var currentStreakDays: Int {
-        var count = 0
-        var date = Date()
-        if !listeningDays.contains(Self.dayKey(for: date)) {
-            date = Calendar.current.date(byAdding: .day, value: -1, to: date) ?? date
-        }
-        while listeningDays.contains(Self.dayKey(for: date)) {
-            count += 1
-            guard let previous = Calendar.current.date(byAdding: .day, value: -1, to: date) else { break }
-            date = previous
-        }
-        return count
+        ListeningStreakLogic.currentStreak(days: listeningDays, now: Date())
     }
 
     /// Real listened minutes across all recorded days (clip + live reader + background).
@@ -1561,15 +1611,12 @@ final class AppState {
     }
 
     func recordListeningSeconds(_ seconds: Double, on date: Date = Date()) {
-        guard seconds.isFinite, seconds > 0 else { return }
-        let clamped = min(seconds, 14_400)
+        guard let clamped = ListeningStreakLogic.creditedSeconds(seconds)
+        else { return }
         let key = Self.dayKey(for: date)
         listeningSecondsByDay[key, default: 0] += clamped
-        if listeningSecondsByDay.count > 400 {
-            for oldKey in listeningSecondsByDay.keys.sorted().prefix(listeningSecondsByDay.count - 400) {
-                listeningSecondsByDay.removeValue(forKey: oldKey)
-            }
-        }
+        listeningSecondsByDay = ListeningStreakLogic.sanitizedSecondsByDay(
+            listeningSecondsByDay, todayKey: Self.dayKey())
         UserDefaults.standard.set(listeningSecondsByDay, forKey: Self.listeningSecondsKey)
         recordListeningDay(for: date)
     }
@@ -1585,7 +1632,7 @@ final class AppState {
     @ObservationIgnored var activeSpeakURL: URL?
     @ObservationIgnored var activeCloneURL: URL?
     @ObservationIgnored var activeRecordingURL: URL?
-    /// Lets PlayerView trigger saving the currently generated Speak preview and receive the new LibraryClip.
+    /// Lets the reader/Speak flow trigger saving the currently generated Speak preview and receive the new LibraryClip.
     @ObservationIgnored var onSaveActiveSpeak: (@MainActor () async -> LibraryClip?)?
     @ObservationIgnored private var togglePlaybackObserver: NSObjectProtocol?
     @ObservationIgnored private var skipBackwardObserver: NSObjectProtocol?
@@ -1632,6 +1679,24 @@ final class AppState {
             case .failed(let message): return .failed(message)
             }
         }()
+        // M4: name the job language that actually blocks the queue
+        // (only when no pending job is runnable in a cached
+        // language), and count individually-paused jobs separately
+        // from the global pause. Jobs carry no precision snapshot,
+        // so the current precision's cache state is the right one.
+        let pendingJobs = offlineQueue.jobs.filter { $0.status == .pending }
+        func jobLanguage(_ job: GenerationQueueJob) -> SpeechLanguage {
+            job.languageRaw.flatMap(SpeechLanguage.init(rawValue:)) ?? engine.language
+        }
+        let hasRunnablePending = pendingJobs.contains {
+            jobLanguage($0) == engine.language || engine.isLanguageCached(jobLanguage($0))
+        }
+        let missingPackName = hasRunnablePending ? nil : pendingJobs
+            .first { !engine.isLanguageCached(jobLanguage($0)) }
+            .map { jobLanguage($0).displayName }
+        let individuallyPausedCount = offlineQueue.jobs.filter {
+            $0.status == .paused && $0.pauseOriginRaw != "global"
+        }.count
         return GenerationQueuePolicy.waitingReason(
             isPaused: offlineQueue.isPaused,
             pauseReason: offlineQueue.pauseReason,
@@ -1639,19 +1704,30 @@ final class AppState {
             hasRunningJob: offlineQueue.runningJob != nil,
             modelState: modelState,
             modelPhaseText: engine.downloadPhaseText,
-            isModelCached: engine.isCachedOnDisk,
+            isModelCached: offlineQueue.jobs.first(where: { $0.status == .pending })
+                .map { job in
+                    engine.isLanguageCached(
+                        job.languageRaw.flatMap(SpeechLanguage.init(rawValue:))
+                            ?? engine.language)
+                } ?? engine.isCachedOnDisk,
             thermalState: ProcessInfo.processInfo.thermalState,
             lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
             isForegroundBusy: isForegroundSynthesisBusy,
-            nextBackoffDate: offlineQueue.nextBackoffDate())
+            nextBackoffDate: offlineQueue.nextBackoffDate(),
+            missingLanguagePackName: missingPackName,
+            individuallyPausedCount: individuallyPausedCount)
     }
 
     init() {
         selectedVoiceKey = UserDefaults.standard.string(forKey: Self.selectedVoiceDefaultsKey)
             ?? PresetVoices.defaultVoice.presetID
             ?? "alba"
-        listeningDays = Set(UserDefaults.standard.stringArray(forKey: Self.listeningDaysKey) ?? [])
-        listeningSecondsByDay = UserDefaults.standard.dictionary(forKey: Self.listeningSecondsKey) as? [String: Double] ?? [:]
+        listeningDays = ListeningStreakLogic.sanitizedDays(
+            Set(UserDefaults.standard.stringArray(forKey: Self.listeningDaysKey) ?? []),
+            todayKey: Self.dayKey())
+        listeningSecondsByDay = ListeningStreakLogic.sanitizedSecondsByDay(
+            UserDefaults.standard.dictionary(forKey: Self.listeningSecondsKey) as? [String: Double] ?? [:],
+            todayKey: Self.dayKey())
 
         // A deleted clone's key must not dangle: pronunciation/tuning
         // would key off a dead UUID while UI falls back to Alba.
@@ -1686,6 +1762,14 @@ final class AppState {
             let perVoice = self.voiceStore.applyVoicePronunciations(to: raw, voiceKey: key)
             return self.pronunciationStore.apply(to: perVoice)
         }
+        engine.onUserInitiatedSettingsSwitch = { [weak self] in
+            guard let self else { return }
+            self.queueDeferredForUserSettingsSwitch = true
+            self.queueTask?.cancel()
+        }
+        liveReader.onPlaybackIntentEnded = { [weak self] in
+            self?.resumeDeferredOfflineQueueIfIdle()
+        }
         engine.onForegroundIdle = { [weak self] in
             guard let self else { return }
             if let restore = self.pendingLanguageRestore,
@@ -1719,9 +1803,39 @@ final class AppState {
         player.onListeningSeconds = { [weak self] seconds in
             self?.recordListeningSeconds(seconds)
         }
+        // F14: a preview-restored stream ending naturally hands
+        // playback to the reader deferred behind it; explicit
+        // stream stop/pause parks that reader instead.
+        liveStream.onPlaybackEnded = { [weak self] reason in
+            guard let self else { return }
+            switch self.deferredReaderResume.streamEnded(
+                reason: reason,
+                previewActive: self.player.isPreviewActive,
+                hasReaderSession: self.hasLiveReaderSession,
+                readerWantsPlayback: self.liveReader.isPlaybackRequested
+            ) {
+            case .resumeReader:
+                self.liveReader.resumeDeferredAfterStreamEnd()
+            case .parkReader:
+                self.liveReader.parkDeferredIntentAfterStreamEnd()
+            case .keepPending, .none:
+                break
+            }
+        }
+        liveStream.onExplicitlyPaused = { [weak self] in
+            guard let self else { return }
+            if self.deferredReaderResume.explicitStreamPause() == .parkReader {
+                self.liveReader.parkDeferredIntentAfterStreamEnd()
+            }
+        }
         player.onWillStartPlayback = { [weak self] in
             guard let self else { return }
             self.liveStream.stop(deactivateSession: false)
+            if !self.isReaderVoicePreviewActive {
+                // Clip takeover supersedes any deferred reader
+                // intent (the reader session stops just below).
+                self.deferredReaderResume.clear()
+            }
             // Single audio owner: a clip starting ends the reader
             // session (which also clears readerRemoteHandler via
             // onStop) instead of playing over it while the mini-player
@@ -1747,7 +1861,7 @@ final class AppState {
             self.previewInterruptedStreamWasPlaying =
                 self.liveStream.isActive && !self.liveStream.isPaused
             if self.previewInterruptedStreamWasPlaying {
-                self.liveStream.pause()
+                self.liveStream.pause(reason: .preview)
             }
         }
         player.onPreviewDidEnd = { [weak self] restoredClip in
@@ -1757,11 +1871,51 @@ final class AppState {
             let streamWasPlaying = self.previewInterruptedStreamWasPlaying
             self.previewInterruptedReaderWasPlaying = false
             self.previewInterruptedStreamWasPlaying = false
+            // Route-loss/sleep restore is paused for every owner
+            // (F15): republish Now Playing, resume nothing.
+            if self.player.lastPreviewRestoreWasPaused {
+                // Paused restore (F15) resumes nothing later either:
+                // a deferred reader must not auto-resume when the
+                // paused stream eventually ends.
+                self.deferredReaderResume.clear()
+                if !restoredClip {
+                    if self.hasLiveReaderSession {
+                        self.liveReader.refreshNowPlayingForRestore()
+                    } else if self.liveStream.isActive {
+                        self.liveStream.refreshNowPlayingForRestore()
+                    }
+                }
+                return
+            }
             if streamWasPlaying, self.liveStream.isActive {
+                // Stream first (it was audible), reader intent
+                // deferred behind it (F14).
                 self.liveStream.resume()
+                if readerWasPlaying, self.hasLiveReaderSession {
+                    self.liveReader.restoreBufferingIntentAfterPreview()
+                    if !self.liveStream.isPaused {
+                        // Armed exactly once; consumed by the
+                        // stream-end callback (natural end resumes
+                        // the reader, explicit stop/pause parks it).
+                        self.deferredReaderResume.arm()
+                    } else {
+                        // Stream could not resume (session/engine
+                        // failure): do not defer behind a paused
+                        // stream that may never end naturally.
+                        // Stop it so single ownership passes to the
+                        // reader, which resumes now.
+                        self.deferredReaderResume.clear()
+                        self.liveStream.stop(deactivateSession: false)
+                        self.liveReader.resumeDeferredAfterStreamEnd()
+                    }
+                }
                 return
             }
             if readerWasPlaying, self.hasLiveReaderSession {
+                // Includes stream having ended during the preview:
+                // reader is the only intent left, resume it now and
+                // drop any deferred state from before the preview.
+                self.deferredReaderResume.clear()
                 self.liveReader.resume()
                 return
             }
@@ -1782,6 +1936,9 @@ final class AppState {
             self.previewRestorePending = false
             self.previewInterruptedReaderWasPlaying = false
             self.previewInterruptedStreamWasPlaying = false
+            // Preview superseded/cancelled: deferred reader intent
+            // from before it must not resurrect (F14).
+            self.deferredReaderResume.clear()
         }
         player.onRemotePlayFallback = { [weak self] in
             guard let self, self.liveStream.isActive, self.liveStream.isPaused else { return false }
@@ -2289,8 +2446,7 @@ final class AppState {
         if let currentClip, currentClip.isBook {
             let wasPlaying = player.isPlaying
             player.pause()
-            presentPlayer = false
-            openLibraryBook(currentClip, autoplay: wasPlaying)
+                openLibraryBook(currentClip, autoplay: wasPlaying)
             return
         }
         let rawText: String
@@ -2314,7 +2470,6 @@ final class AppState {
             paragraphTimings: currentClip?.paragraphTimings
         )
         player.pause()
-        presentPlayer = false
 
         let second = PresetVoices.all.first { $0.presetID != selectedVoice.presetID }
             ?? PresetVoices.defaultVoice
@@ -2507,6 +2662,7 @@ final class AppState {
         }
         switch tombstone.kind {
         case .clip:
+            deferredReaderResume.clear()
             if liveReaderClipID == clipID {
                 liveReader.stop()
                 presentLiveReader = false
@@ -2534,6 +2690,7 @@ final class AppState {
             }
         case .download:
             if liveReaderClipID == clipID && liveReader.isOfflinePlayback {
+                deferredReaderResume.clear()
                 liveReader.stop()
                 presentLiveReader = false
             }
@@ -2630,6 +2787,7 @@ final class AppState {
             return (0, "Deletion cleanup is still finishing for this item. Try again in a moment.")
         }
         suppressedPromoteClipIDs.remove(clip.id)
+        liveReader.resetAllGeneratedAnnouncement()
         let resolved = resolveVoice(for: clip)
         let skipFM = includeFrontMatter.map { !$0 } ?? OfflineGenerationQueue.isSkipFrontMatterEnabled()
         // Missing is judged for the voice the jobs will use:
@@ -2728,6 +2886,7 @@ final class AppState {
             return (0, "Deletion cleanup is still finishing for this item. Try again in a moment.")
         }
         suppressedPromoteClipIDs.remove(clip.id)
+        liveReader.resetAllGeneratedAnnouncement()
         let resolved = resolveVoice(for: clip)
         // Downloaded only counts when the saved file's fingerprint
         // matches this text and the voice jobs would use.
@@ -2774,6 +2933,7 @@ final class AppState {
             return (false, "Deletion cleanup is still finishing for this item. Try again in a moment.")
         }
         suppressedPromoteClipIDs.remove(clip.id)
+        liveReader.resetAllGeneratedAnnouncement()
         let resolved = resolveVoice(for: clip)
         guard libraryStore.savedChapterAudioURL(
             clipID: clip.id, chapterIndex: chapter.index,
@@ -2815,6 +2975,7 @@ final class AppState {
             guard hadActiveOrBackoff || offlineQueue.nextPendingJob() != nil else { return }
             queuePausedForBackground = true
             queueTask?.cancel()
+            scheduleBackgroundGenerationIfNeeded()
             return
         }
         queueDeferredForForeground = false
@@ -2827,6 +2988,7 @@ final class AppState {
 
     func resumeOfflineQueue() {
         queuePausedForBackground = false
+        queueDeferredForUserSettingsSwitch = false
         consecutiveModelFailures = 0
         offlineQueue.resumeAll()
         scheduleBackgroundGenerationIfNeeded()
@@ -2835,11 +2997,16 @@ final class AppState {
 
     func resumeOfflineQueueIfBackgroundPaused() {
         queuePausedForBackground = false
+        // Next foreground after a user settings switch: queue may
+        // run again (and restores the user's language after, F7).
+        queueDeferredForUserSettingsSwitch = false
         guard !offlineQueue.isPaused, offlineQueue.nextPendingJob() != nil else { return }
         startOfflineQueueIfNeeded()
     }
 
     func retryFailedOfflineJobs() {
+        queuePausedForBackground = false
+        queueDeferredForUserSettingsSwitch = false
         let retried = offlineQueue.retryFailed()
         if retried > 0 {
             consecutiveModelFailures = 0
@@ -2866,6 +3033,7 @@ final class AppState {
         // a resurrected job for a deleted clip/download must be
         // pruned, never generated.
         processPendingDeletions()
+        guard !queueDeferredForUserSettingsSwitch else { return }
         guard !offlineQueue.isPaused, offlineQueue.nextPendingJob() != nil else { return }
         // Foreground drain only while active. Inactive/background
         // starts submit GPU-eligible work the system denies and can
@@ -2915,6 +3083,8 @@ final class AppState {
             // background pause, foreground busy, backoff-only).
             if !self.offlineQueue.isPaused,
                !self.queuePausedForBackground,
+               !self.queueDeferredForUserSettingsSwitch,
+               !self.queueDeferredForForeground,
                !self.isProcessingOfflineQueue,
                !self.isForegroundSynthesisBusy,
                self.offlineQueue.nextPendingJob(respectBackoff: true) != nil {
@@ -2935,12 +3105,16 @@ final class AppState {
     }
 
     func scheduleBackgroundGenerationIfNeeded() {
-        let hasCachedJob = offlineQueue.hasPendingJobWithCachedLanguage(
+        // Running job counts (F16): backgrounding cancels the drain
+        // and the job yields to pending moments later; scheduling
+        // on pendingCount alone cancelled the BG request in that
+        // race and nothing rescheduled it.
+        let hasCachedJob = offlineQueue.hasSchedulableJobWithCachedLanguage(
             { engine.isLanguageCached($0) },
             fallbackLanguage: engine.language
         )
         let shouldSchedule = GenerationQueuePolicy.shouldScheduleBackgroundTask(
-            pendingCount: offlineQueue.pendingCount,
+            pendingCount: offlineQueue.schedulableCount,
             isModelCached: hasCachedJob
         )
         let scheduler = BGTaskScheduler.shared
@@ -2979,6 +3153,13 @@ final class AppState {
             guard hasCachedJob,
                   self.offlineQueue.nextPendingJob() != nil else {
                 completionGate.complete(success: true)
+                return
+            }
+            // F7: a BG drain must not switch the engine back
+            // after the user just switched language/precision.
+            guard !self.queueDeferredForUserSettingsSwitch else {
+                self.scheduleBackgroundGenerationIfNeeded()
+                completionGate.complete(success: false)
                 return
             }
             // A foreground drain (or reader refill swap) already owns
@@ -3165,6 +3346,9 @@ final class AppState {
         // Past the cap the job backs off and retries automatically
         // rather than pausing for a manual resume.
         var textEditYields: [UUID: Int] = [:]
+        // Jobs skipped this drain because their language pack is
+        // missing while a later cached-language job can run (F6).
+        var missingLanguageSkippedJobIDs: Set<UUID> = []
         func yieldForTextEdit(_ job: GenerationQueueJob, checkpointID: String) {
             let yields = (textEditYields[job.id] ?? 0) + 1
             textEditYields[job.id] = yields
@@ -3195,7 +3379,8 @@ final class AppState {
         }
         defer { cleanupPreviousJob() }
 
-        while !Task.isCancelled, let job = offlineQueue.nextPendingJob(respectBackoff: true) {
+        while !Task.isCancelled, let job = offlineQueue.nextPendingJob(
+            excludingIDs: missingLanguageSkippedJobIDs, respectBackoff: true) {
             cleanupPreviousJob()
             if engine.isBackgroundCPUMode,
                UIApplication.shared.applicationState != .active,
@@ -3253,14 +3438,43 @@ final class AppState {
                let targetLang = SpeechLanguage(rawValue: rawLang),
                targetLang != engine.language {
                 guard engine.isLanguageCached(targetLang) else {
-                    // A missing language pack is a queue-level
-                    // blocker, not a per-job failure: failing every
-                    // queued chapter terminally for one missing pack
-                    // destroys the queue. Pause with the reason;
-                    // Resume after downloading the pack continues
-                    // exactly where it stopped, attempts untouched.
+                    // Missing pack: skip to a later job whose
+                    // language is cached instead of head-of-line
+                    // blocking the whole queue (F6). Pause only
+                    // when nothing runnable remains; attempts
+                    // untouched either way.
+                    let hasRunnableJob = offlineQueue.jobs.contains { candidate in
+                        guard candidate.status == .pending,
+                              candidate.id != job.id,
+                              !missingLanguageSkippedJobIDs.contains(candidate.id)
+                        else { return false }
+                        let candidateLang = (candidate.languageRaw
+                            ?? libraryStore.clip(withID: candidate.clipID)?.preferredLanguageRaw)
+                            .flatMap(SpeechLanguage.init(rawValue:)) ?? engine.language
+                        return candidateLang == engine.language
+                            || engine.isLanguageCached(candidateLang)
+                    }
+                    if hasRunnableJob {
+                        missingLanguageSkippedJobIDs.insert(job.id)
+                        continue
+                    }
                     offlineQueue.pauseAll(
                         reason: "Download the \(targetLang.displayName) pack in Settings first, then Resume.")
+                    interrupted = true
+                    break
+                }
+                // Banked-playing reader pin (F5): switching engine
+                // language under a reader playing/buffering saved
+                // sentences invalidates its unplayed sentences
+                // into the queue language. Defer the switch until
+                // reader play intent ends.
+                if hasLiveReaderSession,
+                   liveReader.isPlaybackRequested || liveReader.isPlaying {
+                    queueDeferredForForeground = true
+                    interrupted = true
+                    break
+                }
+                if queueDeferredForUserSettingsSwitch {
                     interrupted = true
                     break
                 }
@@ -3516,7 +3730,10 @@ final class AppState {
 
         if let switched = queueSwitchedLanguageTo,
            engine.language == switched,
-           engine.language != priorLanguage {
+           engine.language != priorLanguage,
+           // User switched settings mid-drain (F7): their choice
+           // wins; restoring the pre-drain language would undo it.
+           !queueDeferredForUserSettingsSwitch {
             if isForegroundSynthesisBusy {
                 // Restore on foreground idle (engine.onForegroundIdle)
                 // instead of leaving the engine on the queue job's
