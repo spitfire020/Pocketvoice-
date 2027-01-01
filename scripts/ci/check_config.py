@@ -414,6 +414,13 @@ check("@MainActor\nfinal class Matrix116QueueTests" in area2_tests,
       "Matrix116QueueTests is @MainActor (OfflineGenerationQueue is "
       "main-actor-isolated; nonisolated tests fail to compile)")
 
+area1_tests = read("PocketVoiceTests/Area1LineByLineFixTests.swift")
+check("@MainActor\nfinal class Area1LineByLineFixTests" in area1_tests,
+      "Area1LineByLineFixTests is @MainActor (LibraryStore statics are "
+      "main-actor-isolated; nonisolated tests fail to compile)")
+check("pairIndices.first(where: { self.jobs[$0].status" in queue_src,
+      "queue pair lookup uses explicit self.jobs in closure")
+
 
 # Snappy-performance gates (2027-01-01, docs/PERFORMANCE.md).
 # Three provable classes only; anything needing judgement stays in
