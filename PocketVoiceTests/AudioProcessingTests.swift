@@ -337,6 +337,40 @@ final class AudioProcessingTests: XCTestCase {
         XCTAssertEqual(WAVStitcher.duration(ofFileAt: slicedURL) ?? 0, 5.0, accuracy: 0.05)
     }
 
+    /// Chapter title extraction. AVFoundation chapter groups do NOT
+    /// necessarily carry .commonIdentifierTitle items: WWDC 2014
+    /// (session 505) states chapterMetadataGroups contain items with
+    /// identifier QuickTimeUserDataChapter. Filtering only on
+    /// .commonIdentifierTitle returned [] on CI for both tx3g and
+    /// QuickTime-text chapter tracks while groups/locale/count were
+    /// correct. Accept the chapter identifier, the common identifier,
+    /// or the common key, and dump every item on failure.
+    private func chapterTitles(
+        from groups: [AVTimedMetadataGroup]
+    ) async -> (titles: [String], diagnostics: String) {
+        var titles: [String] = []
+        var diagnostics: [String] = []
+        for group in groups {
+            var groupTitle: String?
+            for item in group.items {
+                let value = try? await item.load(.stringValue)
+                diagnostics.append(
+                    "identifier=\(item.identifier?.rawValue ?? "nil") "
+                    + "commonKey=\(item.commonKey?.rawValue ?? "nil") "
+                    + "value=\(value ?? "nil")")
+                let isChapterTitle =
+                    item.identifier == .quickTimeUserDataChapter
+                    || item.identifier == .commonIdentifierTitle
+                    || item.commonKey == .commonKeyTitle
+                if isChapterTitle, let value, groupTitle == nil {
+                    groupTitle = value
+                }
+            }
+            if let groupTitle { titles.append(groupTitle) }
+        }
+        return (titles, diagnostics.joined(separator: "; "))
+    }
+
     func testExportM4BCombinesChaptersAndMetadata() async throws {
         try skipIfHeadlessCodecEnvironment()
         let rate = 24_000
@@ -411,15 +445,9 @@ final class AudioProcessingTests: XCTestCase {
                       "Chapter locale should be English, got \(locale.identifier)")
         let groups = try await asset.loadChapterMetadataGroups(bestMatchingPreferredLanguages: [locale.identifier])
         XCTAssertEqual(groups.count, 2)
-        var chapterTitles: [String] = []
-        for group in groups {
-            for item in group.items where item.identifier == .commonIdentifierTitle {
-                if let title = try? await item.load(.stringValue) {
-                    chapterTitles.append(title)
-                }
-            }
-        }
-        XCTAssertEqual(chapterTitles, ["Chapter One", "Chapter Two \u{2014} Caf\u{00E9}"])
+        let (chapterTitles, diagnostics) = await chapterTitles(from: groups)
+        XCTAssertEqual(chapterTitles, ["Chapter One", "Chapter Two \u{2014} Caf\u{00E9}"],
+                       "Chapter items: \(diagnostics)")
     }
 
     /// Regression (CI run 287): destination parent chain does not exist
@@ -465,15 +493,9 @@ final class AudioProcessingTests: XCTestCase {
                       "Chapter locale should be English, got \(locale.identifier)")
         let groups = try await asset.loadChapterMetadataGroups(bestMatchingPreferredLanguages: [locale.identifier])
         XCTAssertEqual(groups.count, 1)
-        var chapterTitles: [String] = []
-        for group in groups {
-            for item in group.items where item.identifier == .commonIdentifierTitle {
-                if let title = try? await item.load(.stringValue) {
-                    chapterTitles.append(title)
-                }
-            }
-        }
-        XCTAssertEqual(chapterTitles, ["Only Chapter"])
+        let (chapterTitles, diagnostics) = await chapterTitles(from: groups)
+        XCTAssertEqual(chapterTitles, ["Only Chapter"],
+                       "Chapter items: \(diagnostics)")
     }
 
     // MARK: - Clone capture / conditioning regressions (garbled raw preview, 2026-12-30)
