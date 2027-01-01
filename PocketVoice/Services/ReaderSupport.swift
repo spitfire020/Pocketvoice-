@@ -4,15 +4,19 @@ import Observation
 import SwiftUI
 
 enum ReaderFontRegistrar {
+    private static var didRegister = false
     static func registerBundledFonts() {
         let candidates = [
             Bundle.main.url(forResource: "OpenDyslexic-Regular", withExtension: "otf"),
             Bundle.main.url(forResource: "OpenDyslexic-Regular", withExtension: "otf", subdirectory: "Fonts"),
             Bundle.main.url(forResource: "OpenDyslexic-Regular", withExtension: "otf", subdirectory: "Resources/Fonts")
         ].compactMap { $0 }
-        for url in candidates {
-            CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
-        }
+        // Register once, from the first location that exists:
+        // registering the same font from every candidate (and on
+        // every call) only logs duplicate-registration errors.
+        guard !didRegister, let url = candidates.first else { return }
+        didRegister = true
+        CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
     }
 }
 
@@ -131,14 +135,17 @@ extension ReaderAppearance: Codable {
     }
 
     func encode(to encoder: Encoder) throws {
+        // Encode clamped values: a non-finite size would throw
+        // and lose the whole appearance record.
+        let value = clamped
         var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(fontSize, forKey: .fontSize)
-        try container.encode(lineSpacingFactor, forKey: .lineSpacingFactor)
-        try container.encode(fontDesign, forKey: .fontDesign)
-        try container.encode(theme, forKey: .theme)
-        try container.encode(highlightMode, forKey: .highlightMode)
-        try container.encode(dimPlayedSentences, forKey: .dimPlayedSentences)
-        try container.encode(sideMargin, forKey: .sideMargin)
+        try container.encode(value.fontSize, forKey: .fontSize)
+        try container.encode(value.lineSpacingFactor, forKey: .lineSpacingFactor)
+        try container.encode(value.fontDesign, forKey: .fontDesign)
+        try container.encode(value.theme, forKey: .theme)
+        try container.encode(value.highlightMode, forKey: .highlightMode)
+        try container.encode(value.dimPlayedSentences, forKey: .dimPlayedSentences)
+        try container.encode(value.sideMargin, forKey: .sideMargin)
     }
 }
 
@@ -255,7 +262,7 @@ enum ReaderSearch {
         for chapter in chapters {
             if out.count >= maxMatches { break }
             let local = matches(query: query, sentences: chapter.sentences)
-            for match in local {
+            for match in local.prefix(max(0, maxMatches - out.count)) {
                 out.append(ReaderSearchMatch(
                     id: out.count,
                     sentenceIndex: match.sentenceIndex,
@@ -856,6 +863,7 @@ final class ReaderHighlightStore {
         note: String,
         chapterIndex: Int? = nil
     ) -> ReaderHighlight {
+        let note = String(note.prefix(2_000))
         let previous = highlightsByDocument
         var list = highlightsByDocument[documentID] ?? []
         if let idx = list.firstIndex(where: {
@@ -999,6 +1007,7 @@ enum ReaderSleepFade {
     static func volume(endsAt: Date?, now: Date = Date()) -> Float {
         guard let endsAt else { return 1 }
         let remaining = endsAt.timeIntervalSince(now)
+        guard remaining.isFinite else { return 1 }
         if remaining >= fadeDuration { return 1 }
         if remaining <= 0 { return 0 }
         return Float(remaining / fadeDuration)
@@ -1012,6 +1021,7 @@ enum ReaderSleepFade {
     ) -> Float {
         guard enabled, let endsAt else { return 1 }
         let remaining = endsAt.timeIntervalSince(now)
+        guard remaining.isFinite else { return 1 }
         if remaining >= speedRampDuration { return 1 }
         if remaining <= 0 { return minSpeedMultiplier }
         let fraction = Float(remaining / speedRampDuration)
@@ -1090,9 +1100,12 @@ struct ReaderProsodySettings: Codable, Equatable, Sendable {
         paragraphGapSeconds: Double = 0.32,
         chapterGapSeconds: Double = 1.00
     ) {
-        self.sentenceGapSeconds = min(0.8, max(0.0, sentenceGapSeconds))
-        self.paragraphGapSeconds = min(1.5, max(0.15, paragraphGapSeconds))
-        self.chapterGapSeconds = min(2.5, max(0.5, chapterGapSeconds))
+        self.sentenceGapSeconds = sentenceGapSeconds.isFinite
+            ? min(0.8, max(0.0, sentenceGapSeconds)) : 0.15
+        self.paragraphGapSeconds = paragraphGapSeconds.isFinite
+            ? min(1.5, max(0.15, paragraphGapSeconds)) : 0.32
+        self.chapterGapSeconds = chapterGapSeconds.isFinite
+            ? min(2.5, max(0.5, chapterGapSeconds)) : 1.00
     }
 
     var preset: ReaderProsodyPreset {
@@ -1203,7 +1216,8 @@ enum LibraryVoiceResolver {
         fallback: Float = 1.0
     ) -> Float {
         let raw = clip.preferredRate ?? collection?.preferredRate ?? fallback
-        return raw.isFinite ? min(4.0, max(0.5, raw)) : fallback
+        if raw.isFinite { return min(4.0, max(0.5, raw)) }
+        return fallback.isFinite ? min(4.0, max(0.5, fallback)) : 1.0
     }
 }
 
@@ -1627,9 +1641,15 @@ final class ReaderResumeStore {
             var updated = envelope.perBook[clipID.uuidString]
                 ?? ReaderResumeState(clipID: clipID)
             updated.updatedAt = Date()
-            if let voiceKey { updated.voiceKey = voiceKey }
+            if let voiceKey {
+                let key = Self.normalizedKey(voiceKey)
+                updated.voiceKey = key.isEmpty ? nil : key
+            }
             if let speed, speed.isFinite { updated.speed = min(4, max(0.25, speed)) }
-            if let languageRaw { updated.languageRaw = languageRaw }
+            if let languageRaw {
+                let raw = Self.normalizedKey(languageRaw)
+                updated.languageRaw = raw.isEmpty ? nil : raw
+            }
             envelope.perBook[clipID.uuidString] = updated
             if envelope.lastSession?.clipID == clipID {
                 envelope.lastSession = updated
@@ -1641,7 +1661,9 @@ final class ReaderResumeStore {
     /// (UserDefaults alone may not have flushed).
     @discardableResult
     func recordGlobalVoice(key: String) -> Bool {
-        mutate { $0.globalLastVoiceKey = key }
+        let key = Self.normalizedKey(key)
+        guard !key.isEmpty else { return false }
+        return mutate { $0.globalLastVoiceKey = key }
     }
 
     @discardableResult
@@ -1738,6 +1760,26 @@ final class ReaderResumeStore {
 
     private static func sanitized(_ envelope: ReaderResumeEnvelope) -> ReaderResumeEnvelope {
         var result = envelope
+        if var global = result.globalSettings {
+            global.voiceKey = global.voiceKey.map(normalizedKey)
+            if global.voiceKey?.isEmpty == true { global.voiceKey = nil }
+            global.secondVoiceKey = global.secondVoiceKey.map(normalizedKey)
+            if global.secondVoiceKey?.isEmpty == true { global.secondVoiceKey = nil }
+            global.speed = global.speed.flatMap {
+                $0.isFinite ? min(4, max(0.25, $0)) : nil
+            }
+            global.pitchSemitones = global.pitchSemitones.flatMap {
+                $0.isFinite ? min(12, max(-12, $0)) : nil
+            }
+            global.playbackRate = global.playbackRate.flatMap {
+                $0.isFinite ? min(4, max(0.25, $0)) : nil
+            }
+            result.globalSettings = global
+        }
+        if let key = result.globalLastVoiceKey {
+            let normalized = normalizedKey(key)
+            result.globalLastVoiceKey = normalized.isEmpty ? nil : normalized
+        }
         // Drop entries whose key is not the state's own clip identity.
         result.perBook = result.perBook.filter { key, state in
             state.clipID?.uuidString == key

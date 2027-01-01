@@ -704,7 +704,8 @@ struct LibraryClip: Identifiable, Codable, Equatable, Sendable {
         hasCustomVoice: Bool = false,
         preferredLanguageRaw: String? = nil,
         hasExternalText: Bool = false,
-        externalTextFingerprint: String? = nil
+        externalTextFingerprint: String? = nil,
+        textEditedAt: Date? = nil
     ) {
         self.id = id
         self.text = text
@@ -733,6 +734,7 @@ struct LibraryClip: Identifiable, Codable, Equatable, Sendable {
         self.preferredLanguageRaw = preferredLanguageRaw
         self.hasExternalText = hasExternalText
         self.externalTextFingerprint = externalTextFingerprint
+        self.textEditedAt = textEditedAt
     }
 
     init(from decoder: Decoder) throws {
@@ -769,11 +771,22 @@ struct LibraryClip: Identifiable, Codable, Equatable, Sendable {
         preferredLanguageRaw = try container.decodeIfPresent(String.self, forKey: .preferredLanguageRaw)
         hasExternalText = try container.decodeIfPresent(Bool.self, forKey: .hasExternalText) ?? false
         externalTextFingerprint = try container.decodeIfPresent(String.self, forKey: .externalTextFingerprint)
+        // F9: without decoding this, every relaunch reset the
+        // legacy-adoption proof to nil (= allowed), so pre-
+        // fingerprint audio for pre-edit text could be adopted
+        // as current-text audio after a text edit + relaunch.
+        textEditedAt = try container.decodeIfPresent(Date.self, forKey: .textEditedAt)
     }
 
     var displayTitle: String {
-        if let title, !title.isEmpty { return title }
-        if let sourceTitle, !sourceTitle.isEmpty { return sourceTitle }
+        if let title {
+            let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        if let sourceTitle {
+            let trimmed = sourceTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
         // Preview from a bounded prefix only: splitting a whole book's
         // hydrated text per render is wasted work for 60 characters.
         let head = text.prefix(240)

@@ -892,10 +892,15 @@ struct VoicePickerGrid: View {
             } else {
                 // Replacing B orphans the old B voice; stop its
                 // preview if that is what is playing/synthesising.
+                // A also shifts (old B becomes A): stop A's preview
+                // too, or it plays under the wrong slot label.
                 stopPreviewIfPreviewing(compareB)
-                compareA = compareB
+                stopPreviewIfPreviewing(compareA)
+                let shifted = compareB
+                compareA = shifted
                 compareB = voice
-                AccessibilityAnnouncer.announce("Voice B: \(voice.name).")
+                AccessibilityAnnouncer.announce(
+                    "Voice A: \(shifted?.name ?? ""). Voice B: \(voice.name).")
             }
             return
         }

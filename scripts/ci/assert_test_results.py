@@ -3,19 +3,20 @@
 bundle used to pass). Usage: assert_test_results.py <path.xcresult>
 
 Uses `xcrun xcresulttool get test-results summary` (Xcode 16+).
-Fails if the summary cannot be read, if fewer than MIN_TESTS ran, or
-if any test failed. Skipped count is reported (codec quarantine)."""
+Fails if the summary cannot be read, if fewer than MIN_TESTS ran, if more than MAX_SKIPPED were skipped
+(codec quarantine is 4), or if any test failed."""
 import json
 import subprocess
 import sys
 
-MIN_TESTS = 200
+MIN_TESTS = 500
+MAX_SKIPPED = 25  # codec quarantine is 4; a mass-skip must not pass
 
 
 def find_key(obj, names):
     if isinstance(obj, dict):
         for name in names:
-            if isinstance(obj.get(name), (int, float)):
+            if isinstance(obj.get(name), (int, float)) and not isinstance(obj.get(name), bool):
                 return obj[name]
         for value in obj.values():
             found = find_key(value, names)
@@ -52,6 +53,13 @@ def main():
         return 1
     if failed:
         print(f"FAIL: {failed} test(s) failed", file=sys.stderr)
+        return 1
+    if skipped > MAX_SKIPPED:
+        print(f"FAIL: {skipped} tests skipped (maximum {MAX_SKIPPED}); "
+              "quarantine grew silently?", file=sys.stderr)
+        return 1
+    if passed is not None and passed < MIN_TESTS - MAX_SKIPPED:
+        print(f"FAIL: only {passed} tests passed", file=sys.stderr)
         return 1
     print("Test-count assertion passed")
     return 0

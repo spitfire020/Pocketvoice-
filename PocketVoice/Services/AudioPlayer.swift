@@ -133,13 +133,17 @@ final class AudioPlayer: NSObject {
     }
     var playbackRate: Float = 1.0 { // 0.5x-4x, pitch-corrected
         didSet {
-            let clamped = min(max(0.5, playbackRate), 4.0)
+            // Non-finite rates must clamp, not recurse: NaN != NaN
+            // made the clamp assignment re-enter didSet forever.
+            let clamped = playbackRate.isFinite
+                ? min(max(0.5, playbackRate), 4.0) : 1.0
             if clamped != playbackRate {
                 playbackRate = clamped
                 return
             }
             guard !suppressRateRestart else { return }
-            let previousRate = min(max(0.5, oldValue), 4.0)
+            let previousRate = oldValue.isFinite
+                ? min(max(0.5, oldValue), 4.0) : 1.0
             flushListeningClock(keepRunning: isPlaying, rate: previousRate)
             // AVAudioPlayer caps at 2x; above that an AVAudioEngine +
             // AVAudioUnitTimePitch path keeps pitch corrected up to 4x.
@@ -385,6 +389,11 @@ final class AudioPlayer: NSObject {
                     setSleepTimer(minutes: max(1, Int((remaining / 60).rounded(.up))))
                     sleepTimerEndsAt = ends
                 }
+            } else {
+                // A sleep timer set *during* the preview belongs to
+                // the preview; it must not carry over and pause the
+                // restored clip.
+                setSleepTimer(minutes: nil)
             }
             // After setSleepTimer, which clears this flag.
             sleepAtEndOfClip = snapshot.sleepAtEndOfClip
@@ -466,6 +475,7 @@ final class AudioPlayer: NSObject {
     @ObservationIgnored private var currentItem: QueueItem?
     @ObservationIgnored private var progressTimer: Timer?
     @ObservationIgnored private var sleepTimer: Timer?
+    @ObservationIgnored private var sleepLastTickAt: Date?
     @ObservationIgnored private var lastReportedSecond = -1
     @ObservationIgnored private var wasPlayingBeforeInterruption = false
     @ObservationIgnored private var sessionObservers: [NSObjectProtocol] = []
@@ -572,17 +582,20 @@ final class AudioPlayer: NSObject {
     /// - Returns: whether playback started, and how many items were skipped.
     @discardableResult
     func playQueue(_ items: [QueueItem]) -> (started: Bool, skipped: Int) {
-        discardPreviewRestore()
         let valid = items.filter { Self.isPlayableFile($0.url) }
         var skipped = items.count - valid.count
         guard let first = valid.first else {
             clearQueue()
-            stop()
+            // Supersede (not discard-then-stop): stop must release
+            // preview ownership or Now Playing/session stay claimed
+            // by a dead preview.
+            stop(supersedingPreview: true)
             if !items.isEmpty {
                 errorMessage = "None of these clips could be played — the audio files are missing or unreadable."
             }
             return (false, skipped)
         }
+        discardPreviewRestore()
         queue = Array(valid.dropFirst())
         pendingText = first.text
         pendingParagraphTimings = first.paragraphTimings
@@ -635,7 +648,8 @@ final class AudioPlayer: NSObject {
         paragraphTimings: [ParagraphTiming]? = nil
     ) {
         let resolvedKey = key ?? url.absoluteString
-        if playingKey == resolvedKey, currentItem?.url == url, player != nil || engine != nil {
+        if playingKey == resolvedKey, currentItem?.url == url,
+           (player != nil || engine != nil) {
             if isPlaying { pause() } else { resume() }
         } else {
             play(
@@ -853,7 +867,13 @@ final class AudioPlayer: NSObject {
             // owner instead of clearing its Now Playing.
             endPreview()
         } else {
-            _ = AudioOwnership.shared.release(.audioPlayer, deactivateSession: true, clearNowPlaying: true)
+            // A superseding non-preview play that fails after
+            // discardPreviewRestore() still holds .preview
+            // ownership; release whichever owner is actually held
+            // (owner-guarded, so only one can succeed).
+            if !AudioOwnership.shared.release(.audioPlayer, deactivateSession: true, clearNowPlaying: true) {
+                _ = AudioOwnership.shared.release(.preview, deactivateSession: true, clearNowPlaying: true)
+            }
         }
     }
 
@@ -1131,9 +1151,12 @@ final class AudioPlayer: NSObject {
     }
 
     func jumpToQueueItem(_ item: QueueItem) {
+        // Validate first: discarding the preview snapshot for a
+        // stale queue item orphaned the still-playing preview
+        // (finish no longer restored the interrupted owner).
+        guard let index = queue.firstIndex(where: { $0.id == item.id }) else { return }
         // Jumping to a queued clip is a deliberate non-preview play.
         discardPreviewRestore()
-        guard let index = queue.firstIndex(where: { $0.id == item.id }) else { return }
         let target = queue.remove(at: index)
         pendingText = target.text
         pendingParagraphTimings = target.paragraphTimings
@@ -1171,22 +1194,30 @@ final class AudioPlayer: NSObject {
         sleepTimer?.invalidate()
         sleepTimer = nil
         sleepTimerEndsAt = nil
+        sleepLastTickAt = nil
         sleepAtEndOfClip = false
         player?.volume = 1
         engine?.mainMixerNode.outputVolume = 1
-        guard let minutes else { return }
-        let ends = Date().addingTimeInterval(TimeInterval(minutes * 60))
+        guard let minutes, minutes > 0 else { return }
+        let ends = Date().addingTimeInterval(TimeInterval(minutes) * 60)
         sleepTimerEndsAt = ends
+        sleepLastTickAt = Date()
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, let ends = self.sleepTimerEndsAt else { return }
-                self.updateSleepFade()
-                guard Date() >= ends else { return }
-                // Sleep timer must not expire while paused.
-                guard self.isPlaying else {
-                    self.sleepTimerEndsAt = Date().addingTimeInterval(1)
-                    return
+                guard let self, var ends = self.sleepTimerEndsAt else { return }
+                let now = Date()
+                // Sleep time is banked while paused (matrix): shift
+                // the deadline by the paused interval instead of
+                // collapsing the remainder to ~1 s, which expired
+                // almost immediately on resume after a long pause
+                // (and faded volume to near-zero meanwhile).
+                if !self.isPlaying, let lastTick = self.sleepLastTickAt {
+                    ends = ends.addingTimeInterval(max(0, now.timeIntervalSince(lastTick)))
+                    self.sleepTimerEndsAt = ends
                 }
+                self.sleepLastTickAt = now
+                self.updateSleepFade()
+                guard now >= ends, self.isPlaying else { return }
                 self.handleSleepTimerExpiry()
             }
         }

@@ -229,6 +229,11 @@ final class TTSEngine {
     /// managers; new gate work waits instead of starting inference on
     /// the old manager while a second manager is created.
     @ObservationIgnored private var isSwitchingModel = false
+    /// >0 only while a switch/delete path itself is preparing the
+    /// replacement manager; external prepare() calls wait out the
+    /// switch instead of creating a second manager/download (or
+    /// resurrecting a pack being deleted) beside it.
+    @ObservationIgnored private var switchPrepareDepth = 0
     @ObservationIgnored private var idleUnloadTask: Task<Void, Never>?
     @ObservationIgnored private var memoryWarningObserver: NSObjectProtocol?
     @ObservationIgnored private var switchGeneration = 0
@@ -361,7 +366,7 @@ final class TTSEngine {
         downloadProgress = nil
         downloadPhaseText = "Preparing download…"
         modelState = .notPrepared
-        await prepare()
+        await prepareForSwitch()
     }
 
     /// Switches model precision (Compact int8 / Full fp16), persisting the
@@ -395,7 +400,7 @@ final class TTSEngine {
         downloadPhaseText = "Preparing download…"
         modelState = .notPrepared
         refreshDownloadedLanguages()
-        await prepare()
+        await prepareForSwitch()
     }
 
     /// Drops the resident manager after a model-level prediction failure and
@@ -425,7 +430,7 @@ final class TTSEngine {
         downloadProgress = nil
         downloadPhaseText = "Preparing download…"
         modelState = .notPrepared
-        await prepare()
+        await prepareForSwitch()
         return modelState == .ready
     }
 
@@ -644,7 +649,7 @@ final class TTSEngine {
         modelState = .notPrepared
         refreshDownloadedLanguages()
         if autoPrepare {
-            await prepare()
+            await prepareForSwitch()
         }
     }
 
@@ -685,10 +690,7 @@ final class TTSEngine {
             modelState = .notPrepared
             isSwitchingModel = true
             defer { isSwitchingModel = false }
-            if let storedPath, Self.isSafeModelPackPath(storedPath) {
-                try? FileManager.default.removeItem(at: URL(fileURLWithPath: storedPath))
-            }
-            UserDefaults.standard.removeObject(forKey: key)
+            removePackFiles(storedPath: storedPath, defaultsKey: key)
             refreshDownloadedLanguages()
             return
         }
@@ -696,18 +698,48 @@ final class TTSEngine {
         // generating in this language right now. Cancel background
         // jobs and drain inference before deleting its files, like
         // the active-pack path, instead of racing the drain (F22).
+        // Hold the switch gate through deletion too: without it a
+        // concurrent prepare()/generation could start after the
+        // drain and re-download/resurrect the pack mid-delete.
         // The drain then pauses on the missing pack with attempts
         // untouched, or skips to a cached-language job (F6).
+        switchGeneration += 1
+        isSwitchingModel = true
+        defer { isSwitchingModel = false }
+        if let prepareTask {
+            prepareTask.cancel()
+            await prepareTask.value
+        }
         cancelAllBackgroundJobs()
         guard await awaitInferenceTail(),
               await awaitPendingStreamCleanup(maxWaitSeconds: 4.0) else {
             return
         }
-        if let storedPath, Self.isSafeModelPackPath(storedPath) {
-            try? FileManager.default.removeItem(at: URL(fileURLWithPath: storedPath))
-        }
-        UserDefaults.standard.removeObject(forKey: key)
+        removePackFiles(storedPath: storedPath, defaultsKey: key)
         refreshDownloadedLanguages()
+    }
+
+    /// Deletes pack files and only then forgets the cache root:
+    /// removing the defaults key after a failed file deletion
+    /// orphaned ~550-767 MB on disk while Settings reported the
+    /// pack deleted. An unsafe/missing path still forgets the key
+    /// (nothing of ours to delete there).
+    private func removePackFiles(storedPath: String?, defaultsKey key: String) {
+        guard let storedPath, Self.isSafeModelPackPath(storedPath) else {
+            UserDefaults.standard.removeObject(forKey: key)
+            return
+        }
+        let url = URL(fileURLWithPath: storedPath)
+        do {
+            try FileManager.default.removeItem(at: url)
+            UserDefaults.standard.removeObject(forKey: key)
+        } catch {
+            if !FileManager.default.fileExists(atPath: url.path) {
+                UserDefaults.standard.removeObject(forKey: key)
+            } else {
+                Self.logError("Could not delete model pack at \(storedPath): \(error.localizedDescription)")
+            }
+        }
     }
 
     /// Canonical containment for pack deletion: the standardized,
@@ -735,9 +767,28 @@ final class TTSEngine {
         return false
     }
 
+    /// Switch/delete paths prepare their replacement manager
+    /// through here so prepare()'s switch-wait does not deadlock
+    /// against the switch that owns it.
+    private func prepareForSwitch() async {
+        switchPrepareDepth += 1
+        defer { switchPrepareDepth -= 1 }
+        await prepare()
+    }
+
     /// Downloads (first launch) and loads the active Pocket TTS language model.
     /// Safe to call repeatedly; concurrent calls await the same in-flight task.
     func prepare() async {
+        // Wait out a model switch/delete that has drained
+        // inference and is swapping managers or deleting a pack,
+        // instead of creating a second manager/download beside it.
+        var switchWaitSeconds = 0.0
+        while isSwitchingModel, switchPrepareDepth == 0, prepareTask == nil {
+            if switchWaitSeconds >= 30 { return }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            if Task.isCancelled { return }
+            switchWaitSeconds += 0.1
+        }
         // Loading a GPU-eligible manager in the background can submit
         // GPU work during initialize; only the CPU-only background
         // manager may prepare there. Foreground resume re-prepares.
@@ -829,8 +880,17 @@ final class TTSEngine {
                 )
                 // Download first so progress can be shown; initialize() then loads from cache.
                 // Retry transient network failures with backoff (2s, 4s).
+                // Background CPU mode with a complete pack skips
+                // ensureModels entirely: it is a network-capable
+                // repair/download path and must never run inside a
+                // BGProcessingTask window.
                 var languageRoot: URL?
-                for attempt in 0..<3 {
+                if bgCPUMode, packComplete,
+                   let rootPath = UserDefaults.standard.string(
+                       forKey: Self.cacheRootKey(for: selectedPrecision, language: selectedLanguage)) {
+                    languageRoot = URL(fileURLWithPath: rootPath)
+                }
+                for attempt in 0..<(languageRoot == nil ? 3 : 0) {
                     try Task.checkCancellation()
                     guard generation == self.switchGeneration else { throw CancellationError() }
                     do {
@@ -1848,6 +1908,8 @@ final class TTSEngine {
            let cached = try? Data(contentsOf: cacheURL), !cached.isEmpty {
             return cached
         }
+        let spokenTagBefore = Self.spokenTextSettingsTag()
+        let voiceKeyBefore = Self.voiceFingerprintKey(for: voice)
         let wav = try await withInferenceGate {
             try await self.synthesizeLocked(
                 preparedText: trimmed,
@@ -1857,9 +1919,32 @@ final class TTSEngine {
         }
         // Disclosure (cloned voices) is already embedded by
         // synthesizeLocked, so the cached copy carries provenance.
-        if !Self.storeInSynthesisCache(
-            wavData: wav, cacheURL: cacheURL, excluding: activeTempURLs) {
-            Self.logError("Could not save generated audio to the durable cache; it will regenerate next time.")
+        // The gate may have waited out a language/precision/
+        // expressiveness switch: synthesizeLocked renders with the
+        // *current* settings, so store under the current-settings
+        // key, never the pre-gate key (wrong-language audio under
+        // the old fingerprint). If pronunciation/tunings or the
+        // voice sample changed mid-gate, the prepared text/voice
+        // no longer matches any key we can compute: skip caching.
+        if Self.spokenTextSettingsTag() == spokenTagBefore,
+           Self.voiceFingerprintKey(for: voice) == voiceKeyBefore {
+            let actualBaseURL = Self.synthesisCacheURL(
+                text: trimmed,
+                voice: voice,
+                precision: precision,
+                expressiveness: expressivenessOverride ?? expressiveness,
+                normalized: normalizeText,
+                language: language,
+                compatibilityComputeUnits: useCompatibilityComputeUnits
+            )
+            let actualCacheURL = Self.synthesisCacheURL(
+                forKeyMaterial: "short-v1|\(actualBaseURL.lastPathComponent)")
+            if !Self.storeInSynthesisCache(
+                wavData: wav, cacheURL: actualCacheURL, excluding: activeTempURLs) {
+                Self.logError("Could not save generated audio to the durable cache; it will regenerate next time.")
+            }
+        } else {
+            Self.logError("Voice/pronunciation settings changed during generation; generated audio was not cached under a stale fingerprint.")
         }
         return wav
     }

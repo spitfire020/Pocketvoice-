@@ -199,7 +199,11 @@ enum WidgetSnapshotLogic {
 
     static let continueURL = URL(string: "pocketvoice://continue")
     static func tabURL(_ tab: String) -> URL? {
-        URL(string: "pocketvoice://tab/\(tab)")
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
+        guard !tab.isEmpty,
+              tab.unicodeScalars.allSatisfy({ allowed.contains($0) })
+        else { return nil }
+        return URL(string: "pocketvoice://tab/\(tab)")
     }
 }
 

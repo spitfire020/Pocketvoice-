@@ -219,15 +219,20 @@ final class ImportCoordinator {
                         forKey: duplicate.id)?()
                 }
             }
-            if let url, text == nil {
-                extractURL(url, shared: false, onTerminal: onTerminal)
-            } else if let text {
+            if text == nil, let cleanURL {
+                extractURL(cleanURL, shared: false, onTerminal: onTerminal)
+            } else if hasText, let cleanText {
+                // Execute the cleaned/capped/sanitised payload the
+                // gate keyed on, never the raw caller values.
+                let cleanTitle = title.map { String($0.prefix(500)) }
+                let cleanSource = ClipboardSharePayload
+                    .sanitizedStoredURLString(sourceURL)
                 Task { @MainActor [weak self] in
                     guard let self else { onTerminal?(); return }
                     let accepted = await accept(
                         ImportedText(
-                            title: title, text: text,
-                            sourceURL: sourceURL.flatMap { URL(string: $0) }
+                            title: cleanTitle, text: cleanText,
+                            sourceURL: cleanSource.flatMap { URL(string: $0) }
                         ),
                         shared: true
                     ) != nil
@@ -546,7 +551,13 @@ final class ImportCoordinator {
             retryAction = nil
             errorMessage = "That shared text has expired — share it again from Safari, or paste the text directly."
             return
-        case .empty, .notSharePayload:
+        case .empty:
+            // Marked payload with no body: falling through would
+            // save the literal marker/header as a clip.
+            retryAction = nil
+            errorMessage = "That shared text was empty — share it again, or paste the text directly."
+            return
+        case .notSharePayload:
             break
         }
 
@@ -902,6 +913,15 @@ final class ImportCoordinator {
             break
         }
 
+        // Validate before touching playback/navigation: an
+        // invalid link must not kill a live stream or yank the
+        // user to Library (import must not hijack, A x H).
+        guard ArticleExtractor.validatedURL(from: trimmed) != nil else {
+            errorMessage = "That doesn't look like a valid web link."
+            retryAction = nil
+            onTerminal?()
+            return
+        }
         cancelExtraction()
         appState?.liveStream.stop()
         errorMessage = nil
@@ -934,6 +954,17 @@ final class ImportCoordinator {
                 let article = try await ArticleExtractor.extract(from: trimmed)
                 try Task.checkCancellation()
                 guard let self, self.activeExtractID == extractID else { return }
+                // Detach before accept(): accept() cancels any
+                // in-flight extraction, which would otherwise
+                // cancel this very task mid-commit (oversized
+                // text -> addBookAsync observed the cancellation
+                // and the import was lost).
+                self.extractTask = nil
+                self.activeExtractID = nil
+                self.isExtracting = false
+                if !self.isImportingDocument {
+                    self.progressMessage = nil
+                }
                 _ = await self.accept(article.importedText, shared: shared, intentToken: intentToken)
             } catch is CancellationError {
                 // Defer releases the share payload so the inbox guard cannot wedge.

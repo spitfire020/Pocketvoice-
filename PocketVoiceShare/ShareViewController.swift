@@ -46,6 +46,7 @@ final class ShareViewController: UIViewController {
             PaperPalette.canvas(dark: traits.userInterfaceStyle == .dark).uiColor
         }
         setupUI()
+        enableDoneButtonWatchdog()
         inputTask = Task { [weak self] in
             await self?.handleInputItems()
         }
@@ -336,6 +337,17 @@ final class ShareViewController: UIViewController {
 
         statusLabel.text = "Nothing readable was shared."
         enableDoneButton()
+    }
+
+    /// V9 must not trap the user: if extraction hangs past the
+    /// deadline (detached HTML parse has no timeout), Done enables
+    /// anyway so the share sheet can always be dismissed.
+    private func enableDoneButtonWatchdog() {
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 12_000_000_000)
+            guard let self, !self.didFinish else { return }
+            self.enableDoneButton()
+        }
     }
 
     private func enableDoneButton() {
@@ -820,6 +832,11 @@ final class ShareViewController: UIViewController {
             copyButton.setTitle(storedInAppGroup ? "Copy text" : "Copy to clipboard", for: .normal)
         }
         copyButton.isHidden = fallbackCopyValue == nil
+        if !storedInAppGroup, fallbackCopyValue == nil {
+            // Sanitiser rejected the payload and no App Group exists:
+            // nothing was stored or copied; do not claim success.
+            statusLabel.text = "Could not save that share. Try sharing it again."
+        }
         enableDoneButton()
         return storedInAppGroup
     }

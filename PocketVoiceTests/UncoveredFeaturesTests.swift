@@ -128,7 +128,7 @@ final class UncoveredFeaturesTests: XCTestCase {
     }
 
     @MainActor
-    func testFavouriteTogglePersistsAcrossStoreInstances() {
+    func testFavouriteTogglePersistsAcrossStoreInstances() throws {
         let defaults = UserDefaults.standard
         let key = "favouriteVoiceKeys"
         let previous = defaults.object(forKey: key)
@@ -143,7 +143,7 @@ final class UncoveredFeaturesTests: XCTestCase {
 
         let store = VoiceStore(voicesDirectory: dir)
         let alba = PresetVoices.defaultVoice
-        let designed = PresetVoices.all.first { $0.isDesigned }!
+        let designed = try XCTUnwrap(PresetVoices.all.first { $0.isDesigned })
         let mine = cloneVoice()
         XCTAssertFalse(store.isFavourite(alba))
         store.toggleFavourite(alba)
@@ -478,10 +478,16 @@ final class UncoveredFeaturesTests: XCTestCase {
     }
 
     @MainActor
-    func testNowPlayingActivityBlankTitleEndsInsteadOfShowingBlank() {
+    func testNowPlayingActivityBlankTitleEndsInsteadOfShowingBlank() throws {
+        // The logic gate itself: blank title / blank clip key can
+        // never build a Live Activity content state.
+        XCTAssertNil(LiveActivityLogic.contentState(
+            title: "   ", isPlaying: true, elapsed: 0, duration: 60,
+            clipKey: "k"))
+        XCTAssertNil(LiveActivityLogic.contentState(
+            title: "Book", isPlaying: true, elapsed: 0, duration: 60,
+            clipKey: nil))
         let activity = NowPlayingActivity()
-        // Blank title / missing clip key must take the end path,
-        // never request an activity with an empty title.
         activity.update(
             title: "   ", isPlaying: true, elapsed: 0, duration: 60,
             clipKey: "k")
@@ -490,6 +496,12 @@ final class UncoveredFeaturesTests: XCTestCase {
             clipKey: nil)
         activity.end()
         activity.end() // idempotent
+        // Widget snapshot must not carry a blank title either
+        // (only observable when the App Group is provisioned).
+        if let defaults = AppGroupResolver.defaults {
+            XCTAssertNil(defaults.string(forKey: "widgetNowPlayingTitle"))
+            XCTAssertFalse(defaults.bool(forKey: "widgetNowPlayingIsPlaying"))
+        }
     }
 
     // MARK: - Widget timeline / snapshot
@@ -853,8 +865,11 @@ final class UncoveredFeaturesTests: XCTestCase {
             }
         }
         let today = AppState.dayKey()
+        // Calendar day, not -86_400s: DST days are 23/25h and a
+        // fixed offset can land on the same local day.
         let yesterday = AppState.dayKey(
-            for: Date().addingTimeInterval(-86_400))
+            for: Calendar.current.date(
+                byAdding: .day, value: -1, to: Date()) ?? Date())
         defaults.set(
             [today, yesterday, "2999-01-01", "garbage"],
             forKey: "listeningDays")

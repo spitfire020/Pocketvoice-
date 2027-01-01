@@ -522,12 +522,12 @@ struct CloneView: View {
                         Text(lastCreatedVoice != nil ? "Done" : "Back")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(Theme.accentText)
-                            .frame(minHeight: Theme.minTouchTarget)
+                            .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .disabled(isCloning || isExtractingImport)
-                    .accessibilityLabel(currentStep == 2 ? "Back to trim sample" : "Back to record or upload")
+                    .accessibilityLabel(lastCreatedVoice != nil ? "Done" : currentStep == 2 ? "Back to trim sample" : "Back to record or upload")
                 }
 
                 Spacer()
@@ -684,6 +684,17 @@ struct CloneView: View {
                         .foregroundStyle(Theme.textSecondary)
                 }
                 Spacer(minLength: 0)
+                Button("Cancel") {
+                    importGeneration += 1
+                    importCancelFlag.cancel()
+                    importTask?.cancel()
+                    importTask = nil
+                    isExtractingImport = false
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Theme.textSecondary)
+                .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
+                .contentShape(Rectangle())
             }
         }
     }
@@ -1889,9 +1900,12 @@ private struct CloneTrimWaveformView: View {
                 .padding(.horizontal, 4)
             }
             .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 12)
                     .onChanged { value in
+                        // Horizontal scrub only: a vertical drag
+                        // starting on the waveform must scroll.
+                        guard abs(value.translation.width) > abs(value.translation.height) else { return }
                         let maxStart = max(0, totalDuration - windowDuration)
                         guard maxStart > 0 else { return }
                         if dragBaseStart == nil { dragBaseStart = windowStart }

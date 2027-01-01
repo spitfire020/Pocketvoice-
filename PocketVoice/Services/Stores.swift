@@ -1812,19 +1812,38 @@ final class LibraryStore {
     /// replacement without hashing a whole book chapter on every
     /// downloaded check (F10).
     static func audioContentHash(at url: URL) -> String? {
-        guard let size = fileSize(at: url), size > 0,
+        // fileSize(at:) is non-optional; `guard let` here did
+        // not compile.
+        let size = fileSize(at: url)
+        guard size > 0,
               let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
         var hasher = SHA256()
         hasher.update(data: Data("\(size):".utf8))
-        if let head = try? handle.read(upToCount: 65_536) {
-            hasher.update(data: head)
-        }
-        if size > 65_536 {
-            try? handle.seek(toOffset: UInt64(size - 65_536))
-            if let tail = try? handle.read(upToCount: 65_536) {
-                hasher.update(data: tail)
+        // read(upToCount:) may return short reads; loop so the
+        // stamp-time and validate-time hashes cover the same
+        // bytes for the same file.
+        func hashSpan(offset: UInt64, count: Int) -> Bool {
+            do {
+                try handle.seek(toOffset: offset)
+                var remaining = count
+                while remaining > 0 {
+                    guard let chunk = try handle.read(
+                        upToCount: min(65_536, remaining)),
+                          !chunk.isEmpty else { return false }
+                    hasher.update(data: chunk)
+                    remaining -= chunk.count
+                }
+                return true
+            } catch {
+                return false
             }
+        }
+        let headCount = Int(min(size, 65_536))
+        guard hashSpan(offset: 0, count: headCount) else { return nil }
+        if size > 65_536 {
+            guard hashSpan(offset: UInt64(size - 65_536),
+                           count: 65_536) else { return nil }
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
@@ -2489,8 +2508,11 @@ final class LibraryStore {
                 chapters[position].needsOCR = false
             }
             clips[idx].chapters = chapters
-            _ = save()
-            if !chapters.contains(where: { $0.needsOCR }) {
+            // Only drop source.pdf once the needsOCR=false
+            // metadata actually committed; removing it after a
+            // failed save left persisted needsOCR chapters with
+            // no source to OCR from.
+            if save(), !chapters.contains(where: { $0.needsOCR }) {
                 try? FileManager.default.removeItem(at: bookSourcePDFURL(for: clipID))
             }
         }
@@ -2659,6 +2681,11 @@ final class LibraryStore {
     ) throws -> URL {
         _ = try guardChapterSaveAllowed(
             clipID: clipID, chapterIndex: chapterIndex, expectedText: expectedText)
+        guard Self.fileSize(at: wavFileURL) > 0 else {
+            throw NSError(
+                domain: "PocketVoice", code: 23,
+                userInfo: [NSLocalizedDescriptionKey: "Chapter audio file was empty."])
+        }
         let dir = AppDirectories.bookAudioDirectory(for: clipID, under: libraryRoot)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let dest = AppDirectories.chapterAudioURL(clipID: clipID, index: chapterIndex, under: libraryRoot)
@@ -2750,6 +2777,12 @@ final class LibraryStore {
             return m4aDest
         } catch {
             try? FileManager.default.removeItem(at: staging)
+            // Cancellation is terminal too: falling back to WAV
+            // after the caller cancelled resurrects audio the
+            // user just cancelled/deleted.
+            if error is CancellationError || Task.isCancelled {
+                throw CancellationError()
+            }
             // Deletion/text-change guards are terminal, not an AAC
             // failure: falling back to WAV would resurrect audio
             // the guard just refused.
@@ -2868,6 +2901,7 @@ final class LibraryStore {
         var converted = 0
         var savedBytes: Int64 = 0
         for item in wavChapters {
+            if Task.isCancelled { break }
             let priorRecord = loadAudioFingerprint(
                 at: AppDirectories.chapterAudioFingerprintURL(
                     clipID: clipID, index: item.chapterIndex, under: libraryRoot)).record
@@ -2985,6 +3019,10 @@ final class LibraryStore {
             }
         }.value
 
+        if Task.isCancelled {
+            try? FileManager.default.removeItem(at: staging)
+            throw CancellationError()
+        }
         guard let idx = clips.firstIndex(where: { $0.id == clipID }),
               clips[idx].text == pinnedText,
               !isDeletionPending(clipID: clipID, kind: .clip),
@@ -3002,9 +3040,10 @@ final class LibraryStore {
         clips[idx].voiceID = voice.isCloned ? voice.id : nil
         clips[idx].voicePresetID = voice.presetID
         clips[idx].hasCustomVoice = true
-        if let paragraphTimings {
-            clips[idx].paragraphTimings = paragraphTimings
-        }
+        // New audio invalidates old timings even when the new
+        // render supplied none (restoreDownloadAsync already
+        // assigns unconditionally).
+        clips[idx].paragraphTimings = paragraphTimings
         fileSizes[clipID] = size
         recomputeDownloadedBytes()
         guard save() else {
@@ -3420,6 +3459,8 @@ final class LibraryStore {
         let fm = FileManager.default
         let finalDir = AppDirectories.bookDirectory(for: clipID, under: libraryRoot)
         do {
+            // Cancelled while staging off-main: do not commit.
+            try Task.checkCancellation()
             // Delete may have landed while chapters staged off-main.
             if isImportTombstoned(keys: identityKeys, intentToken: intentToken) {
                 throw Self.deletedImportError()
@@ -3540,6 +3581,10 @@ final class LibraryStore {
             }
         }.value
 
+        if Task.isCancelled {
+            try? FileManager.default.removeItem(at: staging)
+            throw CancellationError()
+        }
         guard let stillPresent = clips.first(where: { $0.id == current.id }),
               stillPresent.text == pinnedText,
               !isDeletionPending(clipID: clip.id, kind: .clip),
@@ -3883,13 +3928,13 @@ final class LibraryStore {
         let ok = update(clipID) { clip in
             clip.text = trimmed
             clip.textEditedAt = Date()
-            if clip.isDownloaded {
-                clip.isDownloaded = false
-                clip.durationSeconds = nil
-                clip.lastPosition = 0
-                clip.isCompleted = false
-                clip.paragraphTimings = nil
-            }
+            // Stale duration/position/timings describe the old
+            // text even when isDownloaded was already false.
+            clip.isDownloaded = false
+            clip.durationSeconds = nil
+            clip.lastPosition = 0
+            clip.isCompleted = false
+            clip.paragraphTimings = nil
         }
         if ok {
             unreadableExternalTextIDs.remove(clipID)
@@ -4571,6 +4616,13 @@ final class PronunciationStore {
               s.count <= Self.maxSpokenCharacters else { return }
         let previous = entries
         entries.removeAll { $0.word.localizedCaseInsensitiveCompare(w) == .orderedSame }
+        // Enforce the load-time cap on write too, or the 501st
+        // entry silently vanishes on next launch (sanitized()).
+        guard entries.count < Self.maxEntries else {
+            entries = previous
+            errorMessage = "Pronunciation dictionary is full (\(Self.maxEntries) entries)."
+            return
+        }
         entries.append(PronunciationEntry(word: w, spoken: s))
         entries.sort { $0.word.localizedCaseInsensitiveCompare($1.word) == .orderedAscending }
         rebuildRegexCache()

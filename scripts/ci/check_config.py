@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Area 6 prevention gate: config/docs/test-isolation invariants.
 
-Run by GitHub Actions (docs/ci/build-ios.yml, pasted to
-.github/workflows/build-ios.yml) and by Codemagic before any build.
+Run by GitHub Actions (.github/workflows/build-ios.yml) and by
+Codemagic before any build.
 Fails loudly on the exact drift classes the 2026-12-31 Area 6 audit
 found, so they cannot silently return. No third-party deps.
 """
@@ -117,7 +117,7 @@ check("`unit-tests` and `screenshots`" in quality,
 test_sources = sorted((ROOT / "PocketVoiceTests").glob("*.swift"))
 all_tests = "\n".join(p.read_text() for p in test_sources)
 count = len(re.findall(r"func test\w+\s*\(", all_tests))
-check(count >= 287, f"test count >= 287 (found {count})")
+check(count >= 540, f"test count >= 540 (found {count}; 554 at PR #117 head)")
 check("LibraryStore()" not in all_tests, "no test constructs LibraryStore() with the real root")
 check("VoiceStore()" not in all_tests, "no test constructs VoiceStore() with the real directory")
 
@@ -385,6 +385,22 @@ check("First actionable reason wins (M1)" in queue_src
       and "individuallyPausedCount" in queue_src
       and "missingLanguagePackName: missingPackName" in app_state,
       "M1/M4 pause-reason upgrade + job-language waiting reason present")
+
+# Area5 line-by-line (PR #117): duplicated resolver must not drift,
+# widget quick links use the tested URL builder, share Done cannot
+# stay disabled forever, xcresult floor cannot silently shrink.
+check(read("PocketVoice/Services/AppGroupResolver.swift")
+      == read("PocketVoiceShare/AppGroupResolver.swift"),
+      "AppGroupResolver app/share copies are identical")
+check("WidgetSnapshotLogic.tabURL" in widgets
+      and "pocketvoice://tab/" not in widgets,
+      "widget quick links use WidgetSnapshotLogic.tabURL (no hardcoded drift)")
+check("enableDoneButtonWatchdog" in share,
+      "share Preparing state has a watchdog (Done cannot trap the user)")
+check("MIN_TESTS = 500" in read("scripts/ci/assert_test_results.py"),
+      "xcresult assertion floor is 500 (554 tests at PR #117 head)")
+check("UncoveredFeaturesTests.swift in Sources" in pbx,
+      "UncoveredFeaturesTests is in the test target Sources phase")
 
 area2_tests = read("PocketVoiceTests/Area2TTSRegressionTests.swift")
 check("@MainActor\nfinal class Matrix116QueueTests" in area2_tests,

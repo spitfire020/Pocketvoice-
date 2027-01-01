@@ -265,9 +265,9 @@ struct NowPlayingWidgetView: View {
             Spacer(minLength: 0)
 
             HStack(spacing: 8) {
-                quickLink("Home", url: "pocketvoice://tab/home", icon: "house.fill", accent: accent)
-                quickLink("Library", url: "pocketvoice://tab/library", icon: "books.vertical.fill", accent: accent)
-                quickLink("Add", url: "pocketvoice://tab/add", icon: "plus.circle.fill", accent: accent)
+                quickLink("Home", url: WidgetSnapshotLogic.tabURL("home"), icon: "house.fill", accent: accent)
+                quickLink("Library", url: WidgetSnapshotLogic.tabURL("library"), icon: "books.vertical.fill", accent: accent)
+                quickLink("Add", url: WidgetSnapshotLogic.tabURL("add"), icon: "plus.circle.fill", accent: accent)
             }
         }
     }
@@ -284,8 +284,8 @@ struct NowPlayingWidgetView: View {
     }
 
     @ViewBuilder
-    private func quickLink(_ title: String, url: String, icon: String, accent: Color) -> some View {
-        if let dest = URL(string: url) {
+    private func quickLink(_ title: String, url: URL?, icon: String, accent: Color) -> some View {
+        if let dest = url {
             Link(destination: dest) {
                 Label(title, systemImage: icon)
                     .font(.caption2.weight(.semibold))

@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A1B2C3D4E5F60718293A4B01 /* Area1LineByLineFixTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B02 /* Area1LineByLineFixTests.swift */; };
 		2A063FB7DCB7566136CFAB1C /* PhraseBoardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E73F7EFAA21622E629FD050 /* PhraseBoardView.swift */; };
 		D288C92D1786980986A04D4A /* CloneSafety.swift in Sources */ = {isa = PBXBuildFile; fileRef = F3925E58B1305234EE6AE906 /* CloneSafety.swift */; };
 		AA10000130A749A8FD887901 /* BackgroundGeneration.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA10000230A749A8FD887902 /* BackgroundGeneration.swift */; };
@@ -210,6 +211,7 @@
 		CA11000230A749A8FD887A02 /* CoverArt.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoverArt.swift; sourceTree = "<group>"; };
 		CA11000430A749A8FD887A04 /* UIUXOverhaulTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UIUXOverhaulTests.swift; sourceTree = "<group>"; };
 		CA11000830A749A8FD887A08 /* UncoveredFeaturesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UncoveredFeaturesTests.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F60718293A4B02 /* Area1LineByLineFixTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Area1LineByLineFixTests.swift; sourceTree = "<group>"; };
 		CA11000630A749A8FD887A06 /* OpenDyslexic-Regular.otf */ = {isa = PBXFileReference; lastKnownFileType = file; name = "OpenDyslexic-Regular.otf"; path = "Resources/Fonts/OpenDyslexic-Regular.otf"; sourceTree = "<group>"; };
 		CC40000230A749A8FD887A02 /* VoicePreviews */ = {isa = PBXFileReference; lastKnownFileType = folder; path = VoicePreviews; sourceTree = "<group>"; };
 		F1A0000430A749A8FD887904 /* ImportHostModifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImportHostModifier.swift; sourceTree = "<group>"; };
@@ -404,6 +406,7 @@
 				A7C1000830A749A8FD887A08 /* Area2TTSRegressionTests.swift */,
 				CA11000430A749A8FD887A04 /* UIUXOverhaulTests.swift */,
 				CA11000830A749A8FD887A08 /* UncoveredFeaturesTests.swift */,
+				A1B2C3D4E5F60718293A4B02 /* Area1LineByLineFixTests.swift */,
 			);
 			path = PocketVoiceTests;
 			sourceTree = "<group>";
@@ -690,6 +693,7 @@
 				A7C1000730A749A8FD887A07 /* Area2TTSRegressionTests.swift in Sources */,
 				CA11000330A749A8FD887A03 /* UIUXOverhaulTests.swift in Sources */,
 				CA11000730A749A8FD887A07 /* UncoveredFeaturesTests.swift in Sources */,
+				A1B2C3D4E5F60718293A4B01 /* Area1LineByLineFixTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

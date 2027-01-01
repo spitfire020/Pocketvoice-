@@ -597,6 +597,9 @@ final class LiveReaderPlayer {
     deinit {
         positionTimer?.invalidate()
         sleepTimer?.invalidate()
+        offlineTimer?.invalidate()
+        offlinePlayer?.stop()
+        generationTask?.cancel()
         gapTask?.cancel()
         playerNode?.stop()
         audioEngine?.stop()
@@ -763,7 +766,7 @@ final class LiveReaderPlayer {
             sentenceOffsetSeconds: positionInSentence.isFinite
                 ? max(0, positionInSentence) : 0,
             characterOffset: existing?.characterOffset ?? 0,
-            audioPositionSeconds: existing?.audioPositionSeconds ?? 0,
+            audioPositionSeconds: elapsedDuration.isFinite ? max(0, elapsedDuration) : (existing?.audioPositionSeconds ?? 0),
             voiceKey: voiceKey,
             secondVoiceKey: secondVoiceKey,
             speed: settings.controls.speed,
@@ -1293,7 +1296,9 @@ final class LiveReaderPlayer {
         }
         if isOfflinePlayback {
             guard activateOfflineSession() else {
-                isBuffering = true
+                // Activation failure cleared play intent (honest
+                // pause + error); buffering without intent breaks I2.
+                isBuffering = false
                 isPlaying = false
                 updateNowPlaying()
                 return
@@ -1308,7 +1313,7 @@ final class LiveReaderPlayer {
         }
         if scheduledIndex == currentIndex, let playerNode {
             guard activateSession() else {
-                isBuffering = true
+                isBuffering = false
                 isPlaying = false
                 updateNowPlaying()
                 return
@@ -1450,6 +1455,12 @@ final class LiveReaderPlayer {
     func seek(toSentence index: Int, offset: Double, autoplay: Bool) {
         guard sentences.indices.contains(index) else { return }
         playIntentVersion += 1
+        // An explicit paused seek during an interruption is a
+        // pause: the interruption must not auto-resume over it.
+        if !autoplay { wasPlayingBeforeInterruption = false }
+        // The seek target will be replayed, so it is unplayed for
+        // settings-change purposes even if heard earlier (F4).
+        heardSentenceIndices.remove(index)
         // Seeking back into this chapter supersedes the pending
         // advance; the view's gap/OCR completion checks the pending
         // state and will not yank playback into the next chapter.
@@ -1585,12 +1596,15 @@ final class LiveReaderPlayer {
     /// sentence moves forward within it instead of restarting it, and
     /// play state is preserved in both live and offline modes.
     func skip(bySeconds seconds: Double) {
-        guard !sentences.isEmpty, totalDuration > 0 else { return }
+        guard seconds.isFinite else { return }
+        // Empty-text saved audio is still a transport session:
+        // +/-15s and remote skip must work on the file player.
         if isOfflinePlayback, let player = offlinePlayer {
             let target = min(player.duration, max(0, player.currentTime + seconds))
             seekOffline(toTime: target, autoplay: wantsPlayback)
             return
         }
+        guard !sentences.isEmpty, totalDuration > 0 else { return }
         let target = Self.skipTarget(
             elapsed: elapsedDuration, bySeconds: seconds,
             durations: sentences.indices.map { duration(of: $0) })
@@ -1602,7 +1616,7 @@ final class LiveReaderPlayer {
     /// Minutes-based sleep timer with a volume fade. `nil` cancels and
     /// restores full volume immediately.
     func setSleepTimer(minutes: Int?) {
-        guard let minutes, minutes > 0 else {
+        guard let minutes, minutes > 0, minutes <= 24 * 60 else {
             clearSleepTimer(restoreVolume: true)
             return
         }
@@ -1611,7 +1625,7 @@ final class LiveReaderPlayer {
 
     func setSleepTimer(remainingSeconds: TimeInterval) {
         clearSleepTimer(restoreVolume: true)
-        guard remainingSeconds > 0 else { return }
+        guard remainingSeconds.isFinite, remainingSeconds > 0 else { return }
         // Set while paused: bank the remainder; resume() rebuilds
         // the deadline so paused time never counts toward sleep.
         if !wantsPlayback, hasTransportSession {
@@ -1728,6 +1742,11 @@ final class LiveReaderPlayer {
         case .skipBackward(let seconds):
             skip(bySeconds: -seconds)
         case .changePosition(let seconds):
+            if sentences.isEmpty, isOfflinePlayback, offlinePlayer != nil {
+                guard seconds.isFinite else { return false }
+                seekOffline(toTime: seconds, autoplay: wantsPlayback)
+                return true
+            }
             guard totalDuration > 0 else { return false }
             let target = Self.skipTarget(
                 elapsed: 0, bySeconds: seconds,
@@ -1842,8 +1861,22 @@ final class LiveReaderPlayer {
             seek(toSentence: resumeIdx, offset: resumeOffset, autoplay: shouldPlay)
             return true
         }
+        offlineTimer?.invalidate()
+        offlineTimer = nil
+        offlinePlayer?.stop()
+        offlinePlayer = nil
+        waveformAmplitudes = []
+        offlineParagraphTimings = nil
+        offlineSentenceStarts = []
+        sentenceFiles.removeAll()
+        sampleCounts.removeAll()
+        sentenceVersions.removeAll()
+        heardSentenceIndices = []
+        scheduledIndex = nil
         isOfflinePlayback = false
         settings = newSettings
+        wantsGeneration = true
+        isGenerationRequested = true
         states = Dictionary(uniqueKeysWithValues: sentences.map { ($0.id, SentenceState.pending) })
         currentIndex = resumeIdx
         positionInSentence = resumeOffset
@@ -2226,6 +2259,7 @@ final class LiveReaderPlayer {
     /// cancels in-flight synthesis and does not restart it until
     /// play/resume/seek/voice-change asks again. Saved audio stays.
     func cancelGeneration() {
+        wasPlayingBeforeInterruption = false
         wantsGeneration = false
         isGenerationRequested = false
         generationID += 1
@@ -2816,10 +2850,17 @@ final class LiveReaderPlayer {
             if priorityIndex == index { priorityIndex = nil }
             errorMessage = TTSEngine.friendlyMessage(for: error)
             if index == currentIndex {
+                flushListeningClock(keepRunning: false)
+                if let ends = sleepTimerEndsAt, sleepRemainingWhenPaused == nil {
+                    sleepRemainingWhenPaused = max(0, ends.timeIntervalSinceNow)
+                }
+                pausedAt = Date()
                 isBuffering = false
                 isPlaying = false
                 wantsPlayback = false
                 updateNowPlaying()
+                persistResumeState()
+                onPlaybackIntentEnded?()
             }
         }
     }
@@ -2872,16 +2913,20 @@ final class LiveReaderPlayer {
     /// Streams per-sentence cache files into one WAV on disk on a background task
     /// once every sentence is generated (for Save/Share). The caller owns the returned file.
     func assembledWAVFileURLAsync() async -> URL? {
-        guard allGenerated else { return nil }
+        // Never assemble a mixed-voice render as one voice (F2):
+        // every sentence must be ready under current settings.
+        guard allGeneratedWithCurrentSettings else { return nil }
         var entries: [(file: URL, sampleCount: Int)] = []
         entries.reserveCapacity(sentences.count)
         var totalSamples = 0
         for i in sentences.indices {
             guard let file = sentenceFiles[i],
-                  let count = sampleCounts[i],
+                  let count = sampleCounts[i], count > 0,
                   hasCachedAudio(i) else { return nil }
             entries.append((file: file, sampleCount: count))
-            totalSamples += count
+            let (sum, overflow) = totalSamples.addingReportingOverflow(count)
+            guard !overflow else { return nil }
+            totalSamples = sum
         }
         let rate = Int(sampleRate)
         let disclosureVoiceName = clonedVoiceNameUsed
@@ -3273,7 +3318,11 @@ final class LiveReaderPlayer {
         guard !isInSentenceGap else { return }
         ensureAudioEngine()
         guard let format, let playerNode else { return }
-        guard activateSession() else { return }
+        guard activateSession() else {
+            isBuffering = false
+            isPlaying = false
+            return
+        }
         let requested = startingAt ?? pendingStartOffset
         let requestedStart = requested.isFinite ? max(0, requested) : 0
         let rawStartFrame = Int(requestedStart * sampleRate)
@@ -3662,6 +3711,7 @@ final class LiveReaderPlayer {
     /// Assigns `positionInSentence` only when the highlighted
     /// character bucket changes (see updatePositionFromNode).
     private func publishPosition(_ position: Double) {
+        guard position.isFinite else { return }
         let sentenceLength = sentences.indices.contains(currentIndex)
             ? max(1, sentences[currentIndex].text.count) : 1
         let sentenceDuration = duration(of: currentIndex)
@@ -3683,6 +3733,8 @@ final class LiveReaderPlayer {
         sentenceGenerationTokens[index, default: 0] += 1
         errorMessage = nil
         priorityIndex = index
+        wantsGeneration = true
+        isGenerationRequested = true
         kickGeneration()
         if currentIndex == index && wantsPlayback {
             playCurrentIfReady()
@@ -3710,7 +3762,10 @@ final class LiveReaderPlayer {
         lastNowPlayingUpdate = Date()
         // Empty-text offline: durations come from the file player.
         let total = sentences.isEmpty ? (offlinePlayer?.duration ?? 0) : totalDuration
-        let elapsed = sentences.isEmpty ? (offlinePlayer?.currentTime ?? 0) : elapsedDuration
+        let rawElapsed = sentences.isEmpty ? (offlinePlayer?.currentTime ?? 0) : elapsedDuration
+        let elapsed = rawElapsed.isFinite
+            ? min(max(0, rawElapsed), total.isFinite ? max(0, total) : rawElapsed)
+            : 0
         let currentChapterTitle: String?
         if !sessionText.isEmpty, total.isFinite, total > 0 {
             if cachedNowPlayingChapterText != sessionText {
@@ -3790,7 +3845,7 @@ final class LiveReaderPlayer {
     }
 
     private func seekOffline(toTime time: Double, autoplay: Bool) {
-        guard let player = offlinePlayer else { return }
+        guard let player = offlinePlayer, time.isFinite else { return }
         let duration = max(player.duration, 0.1)
         // Land before the exact end (like live skipTarget) so a
         // +15 s skip to the end plays the tail and finishes
@@ -3806,7 +3861,14 @@ final class LiveReaderPlayer {
         isFinished = false
         applyOfflineTime(clamped)
         if autoplay {
-            guard activateOfflineSession() else { return }
+            guard activateOfflineSession() else {
+                player.pause()
+                isPlaying = false
+                offlineTimer?.invalidate()
+                offlineTimer = nil
+                updateNowPlaying()
+                return
+            }
             player.play()
             isPlaying = true
             listeningAnchorDate = Date()
@@ -3852,7 +3914,8 @@ final class LiveReaderPlayer {
             // must not fire the chapter-advance callback. A book
             // chapter parks a pending advance (intent preserved,
             // pause during gap/OCR honoured) instead of finishing.
-            if chapterContext != nil, beginPendingChapterAdvance() {
+            if chapterContext != nil, onChapterFinished != nil,
+               beginPendingChapterAdvance() {
                 persistResumeState()
                 updateNowPlaying()
                 onChapterFinished?()

@@ -1482,7 +1482,11 @@ final class AppState {
     func advanceReaderQueueIfNeeded(finishedClipID: UUID? = nil) -> Bool {
         while let nextID = readerQueue.first {
             readerQueue.removeFirst()
-            guard let clip = libraryStore.clip(withID: nextID) else { continue }
+            // openLibraryClip silently no-ops for a converting
+            // clip; skipping it here keeps advancing instead of
+            // reporting success while nothing opened.
+            guard let clip = libraryStore.clip(withID: nextID),
+                  !libraryStore.convertingIDs.contains(nextID) else { continue }
             openLibraryClip(clip)
             return true
         }
@@ -2658,6 +2662,7 @@ final class AppState {
         }
         switch tombstone.kind {
         case .clip:
+            deferredReaderResume.clear()
             if liveReaderClipID == clipID {
                 liveReader.stop()
                 presentLiveReader = false
@@ -2685,6 +2690,7 @@ final class AppState {
             }
         case .download:
             if liveReaderClipID == clipID && liveReader.isOfflinePlayback {
+                deferredReaderResume.clear()
                 liveReader.stop()
                 presentLiveReader = false
             }
@@ -3147,6 +3153,13 @@ final class AppState {
             guard hasCachedJob,
                   self.offlineQueue.nextPendingJob() != nil else {
                 completionGate.complete(success: true)
+                return
+            }
+            // F7: a BG drain must not switch the engine back
+            // after the user just switched language/precision.
+            guard !self.queueDeferredForUserSettingsSwitch else {
+                self.scheduleBackgroundGenerationIfNeeded()
+                completionGate.complete(success: false)
                 return
             }
             // A foreground drain (or reader refill swap) already owns
@@ -3717,7 +3730,10 @@ final class AppState {
 
         if let switched = queueSwitchedLanguageTo,
            engine.language == switched,
-           engine.language != priorLanguage {
+           engine.language != priorLanguage,
+           // User switched settings mid-drain (F7): their choice
+           // wins; restoring the pre-drain language would undo it.
+           !queueDeferredForUserSettingsSwitch {
             if isForegroundSynthesisBusy {
                 // Restore on foreground idle (engine.onForegroundIdle)
                 // instead of leaving the engine on the queue job's

@@ -35,10 +35,17 @@ enum DesignedVoicePreviews {
     /// preview playback and reference encoding use a real file.
     static func url(forPresetID presetID: String) -> URL? {
         guard let base64 = base64ByPresetID[presetID],
-              let data = Data(base64Encoded: base64) else { return nil }
-        let dir = FileManager.default.urls(
+              let data = Data(base64Encoded: base64),
+              data.count > 1024 else { return nil }
+        // Own subfolder, NOT the shared VoicePreviews cache: Settings
+        // "clear temporary cache" empties that folder, and a designed
+        // voice's preview doubles as its permanent conditioning
+        // reference — it must not be deleted under a playing preview
+        // or an in-flight encode. Regenerated from the embedded
+        // base64 if the system purges caches.
+        var dir = FileManager.default.urls(
             for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("VoicePreviews", isDirectory: true)
+            .appendingPathComponent("DesignedVoicePreviews", isDirectory: true)
         let url = dir.appendingPathComponent("preview_\(presetID).m4a")
         if let existing = try? Data(contentsOf: url), existing == data {
             return url
@@ -46,6 +53,9 @@ enum DesignedVoicePreviews {
         do {
             try FileManager.default.createDirectory(
                 at: dir, withIntermediateDirectories: true)
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try? dir.setResourceValues(values)
             try data.write(to: url, options: .atomic)
             return url
         } catch {

@@ -1071,6 +1071,7 @@ struct AboutView: View {
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(Theme.textSecondary)
                     }
+                    .frame(minHeight: Theme.minTouchTarget)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -1546,6 +1547,7 @@ struct AboutView: View {
                             }
                         }
                         .buttonStyle(.bordered)
+                        .frame(minHeight: Theme.minTouchTarget)
                         .disabled(iCloudSyncing || !iCloudSyncEnabled)
                         Button {
                             showICloudRestoreConfirm = true
@@ -1553,6 +1555,7 @@ struct AboutView: View {
                             Label("Restore missing", systemImage: "icloud.and.arrow.down")
                         }
                         .buttonStyle(.bordered)
+                        .frame(minHeight: Theme.minTouchTarget)
                         .disabled(iCloudSyncing)
                         Spacer()
                     }
@@ -1685,6 +1688,18 @@ struct AboutView: View {
     }
 
     private func preview(_ entry: PronunciationEntry) {
+        // Tap again stops, like every other preview surface.
+        if previewingID == entry.id
+            || appState.player.playingKey == "pronunciation-preview-\(entry.id.uuidString)" {
+            previewGeneration += 1
+            previewTask?.cancel()
+            previewTask = nil
+            previewingID = nil
+            if appState.player.playingKey == "pronunciation-preview-\(entry.id.uuidString)" {
+                appState.player.stop(persistPosition: false)
+            }
+            return
+        }
         previewGeneration += 1
         let generation = previewGeneration
         previewTask?.cancel()
@@ -1762,7 +1777,8 @@ struct AboutView: View {
                 appState.engine.cancelPrepare()
             }
             .font(.caption.weight(.semibold))
-            .frame(minHeight: Theme.minTouchTarget)
+            .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
+            .contentShape(Rectangle())
         case .failed:
             Button("Retry") {
                 Task { await appState.engine.prepare() }

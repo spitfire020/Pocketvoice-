@@ -77,7 +77,15 @@ final class NowPlayingActivity {
                 elapsed: safeElapsed, duration: safeDuration,
                 clipKey: clipKey, subtitle: cappedSubtitle,
                 chapterTitle: cappedChapter) else {
-            if cappedTitle == nil { end() }
+            if cappedTitle == nil {
+                end()
+            } else {
+                // Live Activities disabled (or no clip identity):
+                // end any existing activity so it cannot show
+                // stale playback, but keep the widget snapshot
+                // updated above.
+                endLiveActivityOnly()
+            }
             return
         }
         generation += 1
@@ -111,7 +119,7 @@ final class NowPlayingActivity {
             } else {
                 guard self.generation == currentGeneration else { return }
                 self.activity = try? Activity.request(
-                    attributes: NowPlayingAttributes(clipKey: "player"),
+                    attributes: NowPlayingAttributes(clipKey: state.clipKey),
                     content: content
                 )
             }
@@ -139,6 +147,18 @@ final class NowPlayingActivity {
             defaults.set(0.0, forKey: "widgetNowPlayingProgress")
             defaults.set(false, forKey: "widgetNowPlayingIsPlaying")
             WidgetCenter.shared.reloadTimelines(ofKind: WidgetSnapshotLogic.kind)
+        }
+        endLiveActivityOnly(generation: currentGeneration)
+    }
+
+    private func endLiveActivityOnly(generation existingGeneration: Int? = nil) {
+        let currentGeneration: Int
+        if let existingGeneration {
+            currentGeneration = existingGeneration
+        } else {
+            generation += 1
+            currentGeneration = generation
+            activity = nil
         }
         let previousTask = activityTask
         activityTask = Task { [weak self] in

@@ -306,7 +306,7 @@ struct ContentView: View {
                 // safe-area inset, not an overlay with a clear spacer:
                 // scroll content ends above the mini-player/tab bar
                 // and can never run underneath either. Keyboard hides
-                // chrome and collapses the inset to zero.
+                // tab/FAB only; the mini-player stays above it (V3).
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     bottomChrome
                 }
@@ -373,7 +373,7 @@ struct ContentView: View {
 /// Bottom-chrome heights for phone tabs. Chrome lives in the layout
 /// safe-area inset (Limrun QA 2027-01-01), so these document the
 /// reserved space, kept honest by the unit test: tab bar + padding
-/// ≈ 86pt, mini-player adds ≈ 70pt, keyboard collapses to 0.
+/// ≈ 86pt, mini-player adds ≈ 70pt; keyboard keeps the mini-player.
 enum BottomChromeLayout {
     static func contentInset(hasActiveAudio: Bool, keyboardVisible: Bool) -> CGFloat {
         // Keyboard hides tab/FAB only; mini-player transport stays
@@ -451,6 +451,7 @@ struct NowPlayingBar: View {
     @Environment(AppState.self) private var appState
     @Environment(\.colorScheme) private var colorScheme
     @State private var showStopConfirm = false
+    @State private var stopSource: Source?
     var onOpen: () -> Void
 
     private enum Source { case reader, clip, live }
@@ -585,7 +586,7 @@ struct NowPlayingBar: View {
                         Label("Forward 15 seconds", systemImage: "goforward.15")
                     }
                 }
-                Button(role: .destructive) { showStopConfirm = true } label: {
+                Button(role: .destructive) { stopSource = source; showStopConfirm = true } label: {
                     Label("Stop and close", systemImage: "xmark.circle")
                 }
             }
@@ -604,7 +605,7 @@ struct NowPlayingBar: View {
                 .accessibilityLabel("Back 15 seconds")
             }
 
-            Button { showStopConfirm = true } label: {
+            Button { stopSource = source; showStopConfirm = true } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 13, weight: .bold))
                     .foregroundStyle(Theme.textSecondary)
@@ -665,7 +666,10 @@ struct NowPlayingBar: View {
     }
 
     private func stop() {
-        switch source {
+        // Act on the source the user confirmed, not whichever source
+        // became current while the dialog was up (e.g. a preview
+        // ending and the reader resuming behind the dialog).
+        switch stopSource ?? source {
         case .reader: appState.liveReader.stop()
         case .clip: appState.player.stop()
         case .live: appState.liveStream.stop()
@@ -673,7 +677,7 @@ struct NowPlayingBar: View {
     }
 }
 
-/// Floating translucent warm-glass 3-tab capsule paired beside the detached amber + FAB.
+/// Floating translucent warm-glass 4-tab capsule paired beside the detached amber + FAB.
 struct FloatingTabBar: View {
     @Environment(AppState.self) private var appState
     @Environment(\.colorScheme) private var colorScheme
@@ -958,6 +962,7 @@ struct HomeView: View {
                     }
                     Spacer(minLength: 4)
                 }
+                .frame(minHeight: Theme.minTouchTarget)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1312,7 +1317,8 @@ struct HomeView: View {
                     }
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Theme.textSecondary)
-                    .frame(minHeight: Theme.minTouchTarget)
+                    .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
+                    .contentShape(Rectangle())
                     .confirmationDialog(
                         "Clear Up Next?",
                         isPresented: $showClearUpNextConfirm,
@@ -1441,6 +1447,7 @@ struct HomeView: View {
                         .font(.caption.weight(.bold))
                         .foregroundStyle(Theme.accentText)
                 }
+                .frame(minHeight: Theme.minTouchTarget)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1866,9 +1873,10 @@ struct StatsView: View {
 
     private var goalText: String {
         let done = Int(todayMinutes.rounded())
-        let remaining = max(0, dailyGoalMinutes - done)
-        if remaining == 0 { return "\(done) of \(dailyGoalMinutes) min today · goal reached" }
-        return "\(done) of \(dailyGoalMinutes) min today · \(remaining) min left"
+        let goal = DailyGoalLogic.clamped(dailyGoalMinutes)
+        let remaining = max(0, goal - done)
+        if remaining == 0 { return "\(done) of \(goal) min today · goal reached" }
+        return "\(done) of \(goal) min today · \(remaining) min left"
     }
 
     private func weekCard(days: [WeekDay]) -> some View {
@@ -2420,7 +2428,7 @@ struct OnboardingView: View {
                 .foregroundStyle(notificationsAsked ? Theme.textSecondary : Theme.accentText)
                 .frame(minWidth: 64, minHeight: Theme.minTouchTarget)
                 .disabled(notificationsAsked)
-                .accessibilityLabel(notificationsAsked ? "Notifications enabled" : "Allow notifications when speech is ready")
+                .accessibilityLabel(notificationsAsked ? "Notifications enabled" : notificationsDenied ? "Open Settings to allow notifications" : "Allow notifications when speech is ready")
             }
         }
         .task {
@@ -2668,7 +2676,7 @@ struct ModelStatusView: View {
                     .foregroundStyle(Theme.accentText)
                 Text(appState.engine.isCachedOnDisk
                      ? "Voice model cached · ready to wake"
-                     : "Full voice model · ~\(TTSEngine.ModelPrecision.full.approximateMB) MB")
+                     : "\(appState.engine.precision.title) voice model · ~\(appState.engine.precision.approximateMB) MB")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(Theme.textSecondary)
                     .lineLimit(1)
@@ -2707,10 +2715,12 @@ struct ModelStatusView: View {
                     }
                     Button("Cancel", role: .destructive) { appState.engine.cancelPrepare() }
                         .font(.caption.weight(.semibold))
+                        .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
+                        .contentShape(Rectangle())
                 }
                 if let progress = appState.engine.downloadProgress {
                     ProgressView(value: progress).tint(Theme.accentColor)
-                    Text("\(Int((progress * Double(TTSEngine.ModelPrecision.full.approximateMB)).rounded())) of ~\(TTSEngine.ModelPrecision.full.approximateMB) MB")
+                    Text("\(Int((progress * Double(appState.engine.precision.approximateMB)).rounded())) of ~\(appState.engine.precision.approximateMB) MB")
                         .font(.caption2.monospacedDigit()).foregroundStyle(Theme.textSecondary)
                 }
             }

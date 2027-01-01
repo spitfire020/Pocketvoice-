@@ -140,8 +140,11 @@ struct VoicesView: View {
         activePreviewTask = nil
         isPreviewingActive = false
         let active = appState.selectedVoice
-        let key = activePreviewKey(for: active)
-        if appState.player.playingKey == key {
+        // Key embeds language/expressiveness/tuning: if any changed
+        // since the preview started, exact-key stop orphans it.
+        let prefix = "voice-preview-\(VoiceStore.favouriteKey(for: active))"
+        if let playingKey = appState.player.playingKey,
+           playingKey == prefix || playingKey.hasPrefix(prefix + "-") {
             appState.player.stop(persistPosition: false)
         }
     }
@@ -404,7 +407,7 @@ struct VoicesView: View {
             activePreviewTask = nil
             isPreviewingActive = false
             if appState.player.playingKey == key {
-                appState.player.stop()
+                appState.player.stop(persistPosition: false)
             }
             return
         }
@@ -612,6 +615,8 @@ private struct VoiceStudioSheet: View {
             }
             .navigationTitle("Voice Studio")
             .navigationBarTitleDisplayMode(.inline)
+            .scrollDismissesKeyboard(.interactively)
+            .keyboardDoneToolbar()
             .paperSheet()
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -681,6 +686,8 @@ private struct VoiceStudioSheet: View {
                             .font(.caption.weight(.semibold))
                     }
                     .foregroundStyle(appState.isSelected(voice) ? Theme.success(for: colorScheme) : Theme.accentText)
+                    .frame(minHeight: Theme.minTouchTarget)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
@@ -965,7 +972,10 @@ private struct VoiceStudioSheet: View {
         errorMessage = nil
         previewGeneration += 1
         let generation = previewGeneration
-        if isA { isPreviewingA = true } else { isPreviewingB = true }
+        // A superseded preview's defer must not leave its spinner
+        // stuck: starting one slot clears the other's flag.
+        isPreviewingA = isA
+        isPreviewingB = !isA
         defer {
             if generation == previewGeneration {
                 if isA { isPreviewingA = false } else { isPreviewingB = false }

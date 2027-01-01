@@ -882,27 +882,22 @@ final class OfflineGenerationQueue {
             voice: voice,
             languageRaw: languageRaw
         )
-        if added {
-            // Cross-action precedence (Task D / PR #106): a global
-            // pause (user / circuit breaker / background) outranks
-            // enqueue. Enqueue never clears isPaused/pauseReason; the
-            // new job waits as .paused (see upsertJob) until an
-            // explicit resumeAll()/retryFailed(). If persistence
-            // fails, roll back so the caller never reports a queued
-            // job that would vanish on relaunch.
-            if !save() {
-                jobs = previousJobs
-                isPaused = previousPaused
-                pauseReason = previousPauseReason
-                return false
-            }
-        } else if jobs != previousJobs && lastSaveError != nil {
-            // Identical re-enqueue whose title/voice-name refresh
-            // inside upsertJob failed to persist: roll the refresh
-            // back too, so memory never diverges from disk.
+        // Cross-action precedence (Task D / PR #106): a global
+        // pause (user / circuit breaker / background) outranks
+        // enqueue. Enqueue never clears isPaused/pauseReason; the
+        // new job waits as .paused (see upsertJob) until an
+        // explicit resumeAll()/retryFailed(). Persist any change
+        // (new job or title/voice-name refresh) here, once: an
+        // inner save inside upsertJob persisted partial batches
+        // that a later rollback could not undo on disk. If
+        // persistence fails, roll back so the caller never reports
+        // a queued job that would vanish on relaunch.
+        if jobs != previousJobs, !save() {
             jobs = previousJobs
             isPaused = previousPaused
             pauseReason = previousPauseReason
+            _ = save()
+            return false
         }
         return added
     }
@@ -937,22 +932,15 @@ final class OfflineGenerationQueue {
                 added += 1
             }
         }
-        if added > 0 {
-            // Same precedence as enqueue: pause (and its reason)
-            // outranks enqueue; persistence failure rolls the whole
-            // batch back and reports zero added.
-            if !save() {
-                jobs = previousJobs
-                isPaused = previousPaused
-                pauseReason = previousPauseReason
-                return 0
-            }
-        } else if jobs != previousJobs && lastSaveError != nil {
-            // Only title/voice-name refreshes happened and one failed
-            // to persist: roll them back (see enqueue).
+        // Same precedence as enqueue: pause (and its reason)
+        // outranks enqueue; persistence failure rolls the whole
+        // batch back (memory and disk) and reports zero added.
+        if jobs != previousJobs, !save() {
             jobs = previousJobs
             isPaused = previousPaused
             pauseReason = previousPauseReason
+            _ = save()
+            return 0
         }
         return added
     }
@@ -1416,7 +1404,21 @@ final class OfflineGenerationQueue {
         languageRaw: String?
     ) -> Bool {
         let now = Date()
-        if let idx = jobs.firstIndex(where: { $0.clipID == clipID && $0.chapterIndex == chapterIndex }) {
+        // Same (clip, chapter) can exist in several statuses (a
+        // running job + its F12 follow-up, completed history + a
+        // pending follow-up). First-match picked the completed
+        // record and resurrected it as a second pending job beside
+        // the follow-up, double-generating the chapter. Prefer the
+        // live record: running > pending > paused > failed >
+        // completed.
+        let pairIndices = jobs.indices.filter {
+            jobs[$0].clipID == clipID && jobs[$0].chapterIndex == chapterIndex
+        }
+        let priority: [GenerationQueueJob.Status] = [.running, .pending, .paused, .failed, .completed]
+        let preferredIdx = priority.lazy.compactMap { status in
+            pairIndices.first(where: { jobs[$0].status == status })
+        }.first
+        if let idx = preferredIdx {
             switch jobs[idx].status {
             case .running:
                 // In-flight generation keeps its snapshot, but a
@@ -1483,7 +1485,7 @@ final class OfflineGenerationQueue {
                         jobs[idx].title = title
                         jobs[idx].voiceName = voice.name
                         jobs[idx].updatedAt = now
-                        save()
+                        // Caller persists once (batch atomicity).
                     }
                     return false
                 }

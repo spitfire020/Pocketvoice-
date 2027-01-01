@@ -53,6 +53,7 @@ struct LibraryView: View {
     @State private var showSearchField = false
     @State private var clipToRename: LibraryClip?
     @State private var showClearFailedConfirm = false
+    @State private var showClearFailedConfirmInSheet = false
     @State private var showClearCompletedConfirm = false
     @State private var renameText = ""
     private enum ActiveFileExport {
@@ -548,7 +549,7 @@ struct LibraryView: View {
                                     if !showSearchField { searchText = "" }
                                 }
                             } label: {
-                                Image(systemName: (showSearchField || !searchText.isEmpty) ? "xmark" : "magnifyingglass")
+                                Image(systemName: showSearchField ? "xmark" : "magnifyingglass")
                                     .font(.system(size: 19, weight: .medium))
                                     .foregroundStyle(Theme.textPrimary)
                                     .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
@@ -1286,6 +1287,8 @@ struct LibraryView: View {
                                             .font(.caption2.weight(.semibold))
                                             .foregroundStyle(Theme.textSecondary)
                                     }
+                                    .frame(minHeight: Theme.minTouchTarget)
+                                    .contentShape(Rectangle())
                                 }
                             }
                             .padding(.vertical, 6)
@@ -1322,6 +1325,8 @@ struct LibraryView: View {
                                             .font(.caption2.weight(.semibold))
                                             .foregroundStyle(Theme.textSecondary)
                                     }
+                                    .frame(minHeight: Theme.minTouchTarget)
+                                    .contentShape(Rectangle())
                                 }
                             }
                             .padding(.vertical, 6)
@@ -1419,6 +1424,8 @@ struct LibraryView: View {
             }
             .font(.caption.weight(.semibold))
             .foregroundStyle(Theme.textSecondary)
+            .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
+            .contentShape(Rectangle())
         }
         .padding(12)
         .background(Theme.surfaceColor,
@@ -1604,7 +1611,7 @@ struct LibraryView: View {
                                 }
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(Theme.accentText)
-                                .frame(minHeight: Theme.minTouchTarget)
+                                .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
@@ -1717,7 +1724,7 @@ struct LibraryView: View {
                                 .buttonStyle(.plain)
 
                                 Button {
-                                    showClearFailedConfirm = true
+                                    showClearFailedConfirmInSheet = true
                                 } label: {
                                     Text("Clear (\(queue.failedCount))")
                                         .font(.subheadline.weight(.semibold))
@@ -1808,7 +1815,7 @@ struct LibraryView: View {
             }
             .confirmationDialog(
                 "Clear failed downloads?",
-                isPresented: $showClearFailedConfirm,
+                isPresented: $showClearFailedConfirmInSheet,
                 titleVisibility: .visible
             ) {
                 Button("Clear failed", role: .destructive) {
@@ -1878,6 +1885,8 @@ struct LibraryView: View {
             }
             .font(.subheadline.weight(.semibold))
             .foregroundStyle(Theme.accentText)
+            .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
+            .contentShape(Rectangle())
         }
         .padding(12)
         .background(Theme.surfaceColor,
@@ -2078,6 +2087,7 @@ struct LibraryView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .frame(minHeight: Theme.minTouchTarget)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -2268,7 +2278,8 @@ struct LibraryView: View {
                     Button("See all") { filter = .books }
                         .font(.caption.weight(.medium))
                         .foregroundStyle(Theme.textSecondary)
-                        .frame(minHeight: Theme.minTouchTarget)
+                        .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
+                        .contentShape(Rectangle())
                 }
             }
             VStack(spacing: 0) {
@@ -2379,12 +2390,14 @@ struct LibraryView: View {
                     Button("See all") { filter = .articles }
                         .font(.caption.weight(.medium))
                         .foregroundStyle(Theme.textSecondary)
-                        .frame(minHeight: Theme.minTouchTarget)
+                        .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
+                        .contentShape(Rectangle())
                 } else if playable.count > 1 {
                     Button("Play all") { playAll(playable) }
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(accent)
-                        .frame(minHeight: Theme.minTouchTarget)
+                        .frame(minWidth: Theme.minTouchTarget, minHeight: Theme.minTouchTarget)
+                        .contentShape(Rectangle())
                 }
             }
             // Lazy: rows (cover, menus, swipe actions) are only built

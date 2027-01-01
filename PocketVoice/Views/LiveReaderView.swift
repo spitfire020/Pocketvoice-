@@ -208,10 +208,22 @@ struct LiveReaderView: View {
             before: currentChapterIndex, in: bookChapters.map(\.index))
     }
     private var documentID: String {
-        if let bookClipID, isBookMode {
-            return "book-\(bookClipID.uuidString)"
+        // Clip/book annotations key by UUID (ReaderBookmarkStore
+        // .documentID(for:)), so a rename or text edit cannot
+        // orphan them; only ad-hoc text uses the title+text hash.
+        // Legacy hash-keyed annotations migrate in handleAppear.
+        if let bookClipID {
+            return isBookMode
+                ? "book-\(bookClipID.uuidString)"
+                : "clip-\(bookClipID.uuidString)"
         }
         return baseDocumentID
+    }
+
+    /// Display number (1-based position) for a chapter identity;
+    /// identities can be sparse, so `identity + 1` mislabels.
+    private func chapterDisplayNumber(_ identity: Int) -> Int {
+        (bookChapters.firstIndex { $0.index == identity } ?? identity) + 1
     }
 
     private var effectiveColorScheme: ColorScheme {
@@ -936,13 +948,13 @@ struct LiveReaderView: View {
         } label: {
             audioDockItem(
                 icon: "person.wave.2",
-                title: settings.voice.name,
+                title: effectiveReaderSettings.voice.name,
                 subtitle: nil,
                 tint: Theme.textPrimary
             )
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Voice: \(settings.voice.name). Opens quick voice picker")
+        .accessibilityLabel("Voice: \(effectiveReaderSettings.voice.name). Opens quick voice picker")
 
         Menu {
             Button("Off") {
@@ -1489,12 +1501,12 @@ struct LiveReaderView: View {
             title: title,
             settings: settings,
             engine: appState.engine,
-            autoplay: autoplay,
             persistenceIdentity: GenerationStorage.liveReaderIdentity(
                 clipID: appState.liveReaderClipID,
                 chapterIndex: appState.liveReaderChapterIndex,
                 text: text
-            )
+            ),
+            autoplay: autoplay
         )
         if resumeSentence == 0 && resumeOffset == 0 {
             // Already at the start from `start`; just honour a
@@ -1599,6 +1611,10 @@ struct LiveReaderView: View {
 
     private func handleAppear() {
         syncViewStateIfIdentityChanged()
+        if bookClipID != nil, !isBookMode, documentID != baseDocumentID {
+            bookmarkStore.migrate(documentID: baseDocumentID, to: documentID)
+            highlightStore.migrate(documentID: baseDocumentID, to: documentID)
+        }
         if reader.sentences.isEmpty || reader.isFinished {
             // Fresh session will be built from these settings.
             settings = initialSettings
@@ -1666,6 +1682,9 @@ struct LiveReaderView: View {
             // onlyIfNewSession left it where it was, so honour the
             // requested position/play state explicitly. (A fresh
             // session already seeked there in startReaderSession.)
+            if resumeSentence == 0, resumePaused, reader.isPlaybackRequested {
+                reader.pause()
+            }
             if resumeSentence > 0, !reader.sentences.isEmpty,
                reader.chapterContext?.chapterIndex == targetIndex {
                 let clamped = min(resumeSentence, reader.sentences.count - 1)
@@ -1755,6 +1774,9 @@ struct LiveReaderView: View {
             let resumePaused = appState.liveReaderResumePaused
             appState.liveReaderResumeSentence = 0
             appState.liveReaderResumePaused = false
+            if resumeSentence == 0, resumePaused, reader.isPlaybackRequested {
+                reader.pause()
+            }
             if resumeSentence > 0, !reader.sentences.isEmpty {
                 let clamped = min(resumeSentence, reader.sentences.count - 1)
                 if reader.currentIndex != clamped {
@@ -2341,14 +2363,14 @@ struct LiveReaderView: View {
         }
         if reader.isFinished { return "Finished · \(reader.sentences.count) sentences" }
         if reader.isOfflinePlayback {
-            return reader.isPlaying ? "Playing saved audio · \(settings.voice.name)" : "Saved audio · \(settings.voice.name)"
+            return reader.isPlaying ? "Playing saved audio · \(effectiveReaderSettings.voice.name)" : "Saved audio · \(effectiveReaderSettings.voice.name)"
         }
         if reader.isBuffering {
-            return "Buffering — generating \(reader.currentIndex + 1)/\(reader.sentences.count) · \(settings.voice.name)"
+            return "Buffering — generating \(reader.currentIndex + 1)/\(reader.sentences.count) · \(effectiveReaderSettings.voice.name)"
         }
-        var line = "Generating \(reader.generatedCount)/\(reader.sentences.count) · \(settings.voice.name)"
+        var line = "Generating \(reader.generatedCount)/\(reader.sentences.count) · \(effectiveReaderSettings.voice.name)"
         if reader.allGenerated {
-            line = "\(reader.currentIndex + 1)/\(reader.sentences.count) · \(settings.voice.name)"
+            line = "\(reader.currentIndex + 1)/\(reader.sentences.count) · \(effectiveReaderSettings.voice.name)"
         }
         if reader.sleepStopAtSentence != nil {
             line += " · Ch. end"
@@ -2385,9 +2407,9 @@ struct LiveReaderView: View {
             if isBookMode {
                 let chTitle = currentBookChapter?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 if !chTitle.isEmpty {
-                    return "CHAPTER \(currentChapterIndex + 1) · \(chTitle.uppercased())"
+                    return "CHAPTER \((currentChapterPosition ?? currentChapterIndex) + 1) · \(chTitle.uppercased())"
                 }
-                return "CHAPTER \(currentChapterIndex + 1) · \(title.uppercased())"
+                return "CHAPTER \((currentChapterPosition ?? currentChapterIndex) + 1) · \(title.uppercased())"
             }
             return title.uppercased()
         }()
@@ -2712,7 +2734,7 @@ struct LiveReaderView: View {
         }
         let timeStr = PocketFormatters.time(reader.elapsedDuration)
         let msg = added
-            ? (isBookMode ? "Saved Ch \(currentChapterIndex + 1) · \(timeStr)" : "Bookmarked · \(timeStr)")
+            ? (isBookMode ? "Saved Ch \(chapterDisplayNumber(currentChapterIndex)) · \(timeStr)" : "Bookmarked · \(timeStr)")
             : "Bookmark removed"
         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
             bookmarkUndoToast = (
@@ -2750,9 +2772,6 @@ struct LiveReaderView: View {
         .buttonStyle(.plain)
         .accessibilityLabel("Tap any sentence to play from there. Dismiss hint")
         .transition(.move(edge: .bottom).combined(with: .opacity))
-    }
-    private var followPill: some View {
-        EmptyView()
     }
     private var emptyState: some View {
         EmptyStateView(
@@ -3003,7 +3022,7 @@ struct LiveReaderView: View {
                         .font(.caption.weight(.semibold).monospacedDigit())
                         .foregroundStyle(abs(reader.playbackRate - 1.0) > 0.01 ? Theme.accentText : Theme.textPrimary)
                         .padding(.horizontal, 12)
-                        .frame(minHeight: 32)
+                        .frame(minHeight: Theme.minTouchTarget)
                         .background(Theme.elevatedColor.opacity(0.95), in: Capsule())
                 }
                 .accessibilityLabel("Playback speed, applies immediately")
@@ -3172,6 +3191,10 @@ struct LiveReaderView: View {
             Button {
                 showSearch = false
                 searchFieldFocused = false
+                searchQuery = ""
+                searchMatches = []
+                searchMatchesBySentence = [:]
+                currentMatchOrdinal = nil
             } label: {
                 Image(systemName: "xmark.circle.fill")
                     .foregroundStyle(Theme.textSecondary)
@@ -3496,7 +3519,7 @@ struct LiveReaderView: View {
                                     VStack(alignment: .leading, spacing: 1) {
                                         Text(title).font(Theme.headlineFont)
                                             .foregroundStyle(Theme.textPrimary).lineLimit(1)
-                                        Text(QuoteShareCard.positionCaption(currentIndex: reader.currentIndex, sentenceCount: reader.sentences.count, voiceName: settings.voice.name))
+                                        Text(QuoteShareCard.positionCaption(currentIndex: reader.currentIndex, sentenceCount: reader.sentences.count, voiceName: effectiveReaderSettings.voice.name))
                                             .font(.caption).foregroundStyle(Theme.textSecondary)
                                     }
                                 }
@@ -3726,7 +3749,7 @@ struct LiveReaderView: View {
                                     Text(voice.name).tag(VoiceStore.favouriteKey(for: voice))
                                 }
                                 ForEach(appState.voiceStore.clonedVoices.filter { $0.id != settings.voice.id }) { voice in
-                                    Text(voice.name).tag(voice.id.uuidString)
+                                    Text(voice.name).tag(VoiceStore.favouriteKey(for: voice))
                                 }
                             }
                             .pickerStyle(.menu)
@@ -4153,7 +4176,7 @@ struct LiveReaderView: View {
                             VStack(spacing: 0) {
                                 ForEach(Array(voices.enumerated()), id: \.element.id) { idx, voice in
                                     if idx > 0 { Divider().overlay(Theme.hairline) }
-                                    quickVoiceRow(voice: voice, isSelected: voice.name == selectedVoice.name && voice.isCloned == selectedVoice.isCloned)
+                                    quickVoiceRow(voice: voice, isSelected: VoiceStore.favouriteKey(for: voice) == VoiceStore.favouriteKey(for: selectedVoice))
                                 }
                             }
                         }
@@ -4423,7 +4446,7 @@ struct LiveReaderView: View {
                                     activeSheet = nil
                                 } label: {
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text(highlight.chapterIndex.map { "Chapter \($0 + 1) · Sentence \(highlight.sentenceIndex + 1)" }
+                                        Text(highlight.chapterIndex.map { "Chapter \(chapterDisplayNumber($0)) · Sentence \(highlight.sentenceIndex + 1)" }
                                              ?? "Sentence \(highlight.sentenceIndex + 1)")
                                             .font(.caption.weight(.semibold))
                                             .foregroundStyle(Theme.accentText)
@@ -4598,7 +4621,7 @@ struct LiveReaderView: View {
                                 jump(
                                     toChapter: ch.index,
                                     sentence: ch.lastSentence,
-                                    announcement: "Chapter \(ch.index + 1), sentence \(ch.lastSentence + 1)")
+                                    announcement: "Chapter \(chapterDisplayNumber(ch.index)), sentence \(ch.lastSentence + 1)")
                             } else {
                                 haptic()
                                 followPlayback = true
@@ -4606,7 +4629,7 @@ struct LiveReaderView: View {
                             }
                         } label: {
                             HStack(spacing: 12) {
-                                Text("\(ch.index + 1)")
+                                Text("\(chapterDisplayNumber(ch.index))")
                                     .font(.caption.weight(.bold).monospacedDigit())
                                     .foregroundStyle(isCurrent ? Theme.backgroundColor : Theme.textSecondary)
                                     .frame(width: 26, height: 26)
@@ -4818,7 +4841,7 @@ struct LiveReaderView: View {
                                     activeSheet = nil
                                 } label: {
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text(bookmark.chapterIndex.map { "Chapter \($0 + 1) · Sentence \(bookmark.sentenceIndex + 1)" }
+                                        Text(bookmark.chapterIndex.map { "Chapter \(chapterDisplayNumber($0)) · Sentence \(bookmark.sentenceIndex + 1)" }
                                              ?? "Sentence \(bookmark.sentenceIndex + 1)")
                                             .font(.caption.weight(.semibold))
                                             .foregroundStyle(accent)
@@ -4918,7 +4941,7 @@ struct LiveReaderView: View {
                                 activeSheet = nil
                             } label: {
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(match.chapterIndex.map { "Ch \($0 + 1) · Sentence \(match.sentenceIndex + 1)" }
+                                    Text(match.chapterIndex.map { "Ch \(chapterDisplayNumber($0)) · Sentence \(match.sentenceIndex + 1)" }
                                          ?? "Match \(match.id + 1) · Sentence \(match.sentenceIndex + 1)")
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(currentMatchOrdinal == match.id

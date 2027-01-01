@@ -144,11 +144,17 @@ final class LiveStreamPlayer {
         let localNode = AVAudioPlayerNode()
         let localTimePitch = AVAudioUnitTimePitch()
         localTimePitch.rate = playbackRate
+        var claimedOwnership = false
         do {
             let session = AVAudioSession.sharedInstance()
+            // Claim before touching the shared session (as the
+            // recorder does), so a failure path releases through
+            // the ownership coordinator and never reconfigures
+            // another owner's session unclaimed.
+            AudioOwnership.shared.claim(.liveStream)
+            claimedOwnership = true
             try session.setCategory(.playback, mode: .spokenAudio)
             try session.setActive(true)
-            AudioOwnership.shared.claim(.liveStream)
 
             localEngine.attach(localNode)
             localEngine.attach(localTimePitch)
@@ -185,10 +191,12 @@ final class LiveStreamPlayer {
             localNode.stop()
             localEngine.stop()
             errorMessage = "Live playback unavailable: \(error.localizedDescription)"
-            // Session was activated/claimed before the failure point;
-            // release it even though isActive never became true.
-            _ = AudioOwnership.shared.release(
-                .liveStream, deactivateSession: true, clearNowPlaying: true)
+            // Release only a claim this start actually made, even
+            // though isActive never became true.
+            if claimedOwnership {
+                _ = AudioOwnership.shared.release(
+                    .liveStream, deactivateSession: true, clearNowPlaying: true)
+            }
             stop(deactivateSession: true)
             return false
         }
@@ -404,26 +412,27 @@ final class LiveStreamPlayer {
         }
         let token = sessionToken
         tailWatchdog?.cancel()
-        let rate = Double(max(0.5, playbackRate))
-        let queuedSeconds = Double(bufferedSamples + spooledSamples) / sampleRate
-        let remainingSeconds = max(3.0, queuedSeconds / rate + 3.0)
+        // Remaining audio is debited at the *current* rate each
+        // tick: a fixed wall-clock budget computed at the old rate
+        // truncated the tail when the user slowed playback
+        // (2x -> 0.5x quadruples the tail's wall time). 3 s grace
+        // after the estimated end covers engine drain lag.
+        let queuedAudioSeconds = Double(bufferedSamples + spooledSamples) / sampleRate
         tailWatchdog = Task { [weak self] in
-            var waited: Double = 0
-            while waited < remainingSeconds {
+            var remainingAudioSeconds = queuedAudioSeconds
+            while remainingAudioSeconds > -3.0 {
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 guard !Task.isCancelled else { return }
-                let stillPaused = await MainActor.run { [weak self] in
-                    guard let self, self.sessionToken == token, self.isActive else { return false }
-                    return self.isPaused
+                let tick = await MainActor.run { [weak self] () -> (active: Bool, paused: Bool, rate: Double) in
+                    guard let self, self.sessionToken == token, self.isActive else {
+                        return (false, false, 1)
+                    }
+                    return (true, self.isPaused, Double(max(0.5, self.playbackRate)))
                 }
-                if !stillPaused {
-                    waited += 0.5
+                if !tick.active { return }
+                if !tick.paused {
+                    remainingAudioSeconds -= 0.5 * tick.rate
                 }
-                let active = await MainActor.run { [weak self] in
-                    guard let self else { return false }
-                    return self.sessionToken == token && self.isActive
-                }
-                if !active { return }
             }
             await MainActor.run { [weak self] in
                 guard let self, self.sessionToken == token, self.isActive else { return }
@@ -441,7 +450,8 @@ final class LiveStreamPlayer {
         sessionToken += 1
         inFlightBuffers = 0
         bufferedSamples = 0
-        droppedFrames = 0
+        // droppedFrames/didDropAudio survive stop() so the host can
+        // report loss after teardown; start() resets them.
         scheduledCount = 0
         hasStartedNode = false
         didFinishScheduling = false
