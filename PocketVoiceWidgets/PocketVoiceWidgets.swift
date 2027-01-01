@@ -20,12 +20,9 @@ struct NowPlayingProvider: TimelineProvider {
     static let stalePlayingThreshold: TimeInterval = 15 * 60
 
     static func resolvedIsPlaying(rawIsPlaying: Bool, updatedAt: Date?, now: Date = .now) -> Bool {
-        guard rawIsPlaying else { return false }
         // No timestamp = no proof of life; do not show playing forever.
-        guard let updatedAt else { return false }
-        guard updatedAt.timeIntervalSince1970.isFinite else { return false }
-        let age = now.timeIntervalSince(updatedAt)
-        return age >= -60 && age <= stalePlayingThreshold
+        WidgetSnapshotLogic.resolvedIsPlaying(
+            rawIsPlaying: rawIsPlaying, updatedAt: updatedAt, now: now)
     }
 
     func placeholder(in context: Context) -> NowPlayingEntry {
@@ -47,24 +44,16 @@ struct NowPlayingProvider: TimelineProvider {
     func getTimeline(in context: Context, completion: @escaping (Timeline<NowPlayingEntry>) -> Void) {
         let now = Date()
         let (snapshot, updatedAt) = entryWithTimestamp(now: now)
-        if snapshot.isPlaying {
-            let staleEntryDate = (updatedAt ?? now).addingTimeInterval(Self.stalePlayingThreshold)
-            var entries = [snapshot]
-            if staleEntryDate > now {
-                var staleSnapshot = snapshot
-                staleSnapshot.date = staleEntryDate
-                staleSnapshot.isPlaying = false
-                entries.append(staleSnapshot)
-            }
-            let refreshDate = min(
-                now.addingTimeInterval(60),
-                max(now.addingTimeInterval(15), staleEntryDate))
-            completion(Timeline(entries: entries, policy: .after(refreshDate)))
-        } else {
-            completion(Timeline(
-                entries: [snapshot],
-                policy: .after(now.addingTimeInterval(3_600))))
+        let plan = WidgetSnapshotLogic.timelinePlan(
+            isPlaying: snapshot.isPlaying, updatedAt: updatedAt, now: now)
+        var entries = [snapshot]
+        if let staleEntryDate = plan.staleEntryDate {
+            var staleSnapshot = snapshot
+            staleSnapshot.date = staleEntryDate
+            staleSnapshot.isPlaying = false
+            entries.append(staleSnapshot)
         }
+        completion(Timeline(entries: entries, policy: .after(plan.refreshDate)))
     }
 
     private func entryWithTimestamp(now: Date) -> (entry: NowPlayingEntry, updatedAt: Date?) {
@@ -82,8 +71,8 @@ struct NowPlayingProvider: TimelineProvider {
                 nil
             )
         }
-        let rawProgress = defaults.double(forKey: "widgetNowPlayingProgress")
-        let safeProgress = rawProgress.isFinite ? min(1.0, max(0.0, rawProgress)) : 0
+        let safeProgress = WidgetSnapshotLogic.safeProgress(
+            defaults.double(forKey: "widgetNowPlayingProgress"))
         let rawUpdatedAt: Date? = {
             if let date = defaults.object(forKey: Self.lastUpdatedKey) as? Date {
                 return date
@@ -98,16 +87,16 @@ struct NowPlayingProvider: TimelineProvider {
         return (
             NowPlayingEntry(
                 date: now,
-                title: defaults.string(forKey: "widgetNowPlayingTitle")
-                    .map { String($0.prefix(200)) },
-                subtitle: defaults.string(forKey: "widgetNowPlayingSubtitle")
-                    .map { String($0.prefix(200)) },
-                chapter: defaults.string(forKey: "widgetNowPlayingChapter")
-                    .map { String($0.prefix(200)) },
+                title: WidgetSnapshotLogic.cappedText(
+                    defaults.string(forKey: "widgetNowPlayingTitle")),
+                subtitle: WidgetSnapshotLogic.cappedText(
+                    defaults.string(forKey: "widgetNowPlayingSubtitle")),
+                chapter: WidgetSnapshotLogic.cappedText(
+                    defaults.string(forKey: "widgetNowPlayingChapter")),
                 progress: safeProgress,
                 isPlaying: isPlaying,
-                upNext: Array((defaults.stringArray(forKey: "widgetUpNextTitles") ?? [])
-                    .prefix(3)).map { String($0.prefix(200)) }
+                upNext: WidgetSnapshotLogic.cappedUpNext(
+                    defaults.stringArray(forKey: "widgetUpNextTitles") ?? [])
             ),
             rawUpdatedAt
         )
@@ -149,7 +138,7 @@ struct NowPlayingWidgetView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .containerBackground(paperBackground, for: .widget)
         .accessibilityElement(children: .contain)
-        .widgetURL(URL(string: "pocketvoice://continue"))
+        .widgetURL(WidgetSnapshotLogic.continueURL)
     }
 
     private func smallView(accent: Color) -> some View {
@@ -310,7 +299,7 @@ struct NowPlayingWidgetView: View {
 
 struct PocketVoiceNowPlayingWidget: Widget {
     var body: some WidgetConfiguration {
-        StaticConfiguration(kind: "PocketVoiceNowPlaying", provider: NowPlayingProvider()) { entry in
+        StaticConfiguration(kind: WidgetSnapshotLogic.kind, provider: NowPlayingProvider()) { entry in
             NowPlayingWidgetView(entry: entry)
         }
         .configurationDisplayName("Now Playing")
@@ -323,7 +312,7 @@ struct PocketVoiceLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: NowPlayingAttributes.self) { context in
             let accent = WidgetPalette.accentColor(for: .dark)
-            let effectivelyPlaying = context.state.isPlaying && !context.isStale
+            let effectivelyPlaying = LiveActivityLogic.effectivelyPlaying(state: context.state, isStale: context.isStale)
             HStack(spacing: 12) {
                 Image(systemName: effectivelyPlaying ? "waveform" : "pause.circle.fill")
                     .font(.title3.weight(.semibold))
@@ -344,9 +333,8 @@ struct PocketVoiceLiveActivity: Widget {
                             ProgressView(timerInterval: interval, countsDown: false)
                                 .tint(accent)
                         } else {
-                            let staticElapsed = (context.isStale && context.state.isPlaying)
-                                ? context.state.safeDuration
-                                : context.state.safeElapsed
+                            let staticElapsed = LiveActivityLogic.displayedElapsed(
+                                state: context.state, isStale: context.isStale)
                             ProgressView(value: staticElapsed,
                                          total: context.state.safeDuration)
                                 .tint(accent)
@@ -378,11 +366,11 @@ struct PocketVoiceLiveActivity: Widget {
                 }
             }
             .padding()
-            .widgetURL(URL(string: "pocketvoice://continue"))
+            .widgetURL(WidgetSnapshotLogic.continueURL)
             .activityBackgroundTint(Color(red: 23 / 255, green: 21 / 255, blue: 18 / 255))
             .activitySystemActionForegroundColor(Color(red: 245 / 255, green: 239 / 255, blue: 230 / 255))
         } dynamicIsland: { context in
-            let effectivelyPlaying = context.state.isPlaying && !context.isStale
+            let effectivelyPlaying = LiveActivityLogic.effectivelyPlaying(state: context.state, isStale: context.isStale)
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
                     Image(systemName: effectivelyPlaying ? "waveform" : "pause.circle.fill")
@@ -433,7 +421,7 @@ struct PocketVoiceLiveActivity: Widget {
                 Image(systemName: effectivelyPlaying ? "waveform" : "pause.fill")
                     .foregroundStyle(WidgetPalette.accentColor(for: .dark))
             }
-            .widgetURL(URL(string: "pocketvoice://continue"))
+            .widgetURL(WidgetSnapshotLogic.continueURL)
         }
     }
 }

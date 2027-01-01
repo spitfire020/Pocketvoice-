@@ -1709,4 +1709,119 @@ final class Matrix116ReaderTests: XCTestCase {
         XCTAssertFalse(player.isPlaybackRequested,
                        "seek past sleep stop must not keep playing")
     }
+
+    /// F14: preview pauses a buffering reader + playing stream;
+    /// preview-end resumes the stream and defers the reader behind
+    /// it. Natural stream end resumes the reader exactly once;
+    /// explicit stream pause/stop parks it; a stream ending under
+    /// a new preview stays pending for that preview's restore.
+    @MainActor
+    func testPreviewRestoreReaderBufferingAndStreamBoth() {
+        var policy = DeferredReaderResumePolicy()
+        // Nothing armed: stream events are inert.
+        XCTAssertEqual(
+            policy.streamEnded(reason: .natural, previewActive: false,
+                               hasReaderSession: true, readerWantsPlayback: true),
+            .none)
+        // Explicit pause wins and parks; later natural end must
+        // not resurrect the reader.
+        policy.arm()
+        XCTAssertEqual(policy.explicitStreamPause(), .parkReader)
+        XCTAssertEqual(
+            policy.streamEnded(reason: .natural, previewActive: false,
+                               hasReaderSession: true, readerWantsPlayback: true),
+            .none)
+        // Stream ends under a new preview: keep pending, then the
+        // natural-end resume fires exactly once (no double-resume).
+        policy.arm()
+        XCTAssertEqual(
+            policy.streamEnded(reason: .natural, previewActive: true,
+                               hasReaderSession: true, readerWantsPlayback: true),
+            .keepPending)
+        XCTAssertTrue(policy.isPending)
+        XCTAssertEqual(
+            policy.streamEnded(reason: .natural, previewActive: false,
+                               hasReaderSession: true, readerWantsPlayback: true),
+            .resumeReader)
+        XCTAssertEqual(
+            policy.streamEnded(reason: .natural, previewActive: false,
+                               hasReaderSession: true, readerWantsPlayback: true),
+            .none)
+        // Explicit stop / supersede / system stop park, never resume.
+        for reason in [LiveStreamPlayer.EndReason.explicitStop, .superseded, .systemStop] {
+            policy.arm()
+            XCTAssertEqual(
+                policy.streamEnded(reason: reason, previewActive: false,
+                                   hasReaderSession: true, readerWantsPlayback: true),
+                .parkReader)
+        }
+        // Reader deleted or explicitly paused meanwhile: consume
+        // silently instead of resuming/parking a dead session.
+        policy.arm()
+        XCTAssertEqual(
+            policy.streamEnded(reason: .natural, previewActive: false,
+                               hasReaderSession: false, readerWantsPlayback: false),
+            .none)
+        XCTAssertFalse(policy.isPending)
+        // Preview supersede/cancel clears deferred intent.
+        policy.arm()
+        policy.clear()
+        XCTAssertEqual(
+            policy.streamEnded(reason: .natural, previewActive: false,
+                               hasReaderSession: true, readerWantsPlayback: true),
+            .none)
+
+        // LiveStreamPlayer reports end/pause reasons faithfully.
+        let stream = LiveStreamPlayer()
+        var reasons: [LiveStreamPlayer.EndReason] = []
+        stream.onPlaybackEnded = { reasons.append($0) }
+        stream.configureBufferStateForTesting(
+            isActive: true, isPaused: false, inFlightBuffers: 0, bufferedSamples: 0)
+        stream.finishScheduling()
+        XCTAssertEqual(reasons, [.natural], "played-out tail ends naturally, once")
+        stream.configureBufferStateForTesting(
+            isActive: true, isPaused: false, inFlightBuffers: 0, bufferedSamples: 0)
+        stream.stop()
+        XCTAssertEqual(reasons, [.natural, .explicitStop])
+        stream.stop()
+        XCTAssertEqual(reasons.count, 2, "inactive stop does not re-fire")
+        var explicitPauses = 0
+        stream.onExplicitlyPaused = { explicitPauses += 1 }
+        stream.configureBufferStateForTesting(
+            isActive: true, isPaused: false, inFlightBuffers: 0, bufferedSamples: 0)
+        stream.pause(reason: .preview)
+        stream.configureBufferStateForTesting(
+            isActive: true, isPaused: false, inFlightBuffers: 0, bufferedSamples: 0)
+        stream.pause(reason: .system)
+        XCTAssertEqual(explicitPauses, 0, "preview/route pauses keep deferred intent")
+        stream.configureBufferStateForTesting(
+            isActive: true, isPaused: false, inFlightBuffers: 0, bufferedSamples: 0)
+        stream.pause()
+        XCTAssertEqual(explicitPauses, 1)
+
+        // Reader side: deferred intent parks and resumes as
+        // buffering intent without needing audible playback.
+        let reader = LiveReaderPlayer()
+        reader.configureLiveSessionForTesting(
+            text: "First sentence. Second sentence.",
+            settings: settings(), currentIndex: 0)
+        reader.restoreBufferingIntentAfterPreview()
+        XCTAssertTrue(reader.isPlaybackRequested)
+        reader.parkDeferredIntentAfterStreamEnd()
+        XCTAssertFalse(reader.isPlaybackRequested,
+                       "parked reader cannot auto-play when generation lands")
+        XCTAssertFalse(reader.isBuffering)
+        _ = AudioOwnership.shared.release(
+            .liveStream, deactivateSession: false, clearNowPlaying: false)
+        _ = AudioOwnership.shared.release(
+            .liveReader, deactivateSession: false, clearNowPlaying: false)
+        reader.resumeDeferredAfterStreamEnd()
+        XCTAssertTrue(reader.isPlaybackRequested)
+        XCTAssertTrue(reader.isBuffering)
+        XCTAssertEqual(AudioOwnership.shared.activeOwner, .liveReader,
+                       "deferred resume claims ownership/Now Playing")
+        reader.stop(deactivateSession: false)
+        _ = AudioOwnership.shared.release(
+            .liveReader, deactivateSession: false, clearNowPlaying: false)
+    }
 }

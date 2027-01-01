@@ -48,6 +48,63 @@ enum ListeningMode: String, CaseIterable, Identifiable {
         case .sleep: return 0.9
         }
     }
+    /// Sleep mode arms a 15-minute fade-out timer; other modes arm none.
+    var sleepTimerMinutes: Int? { self == .sleep ? 15 : nil }
+    /// Focus keeps chrome visible; Flow/Sleep fade it while playing.
+    var fadesChromeWhilePlaying: Bool { self != .focus }
+    /// Focus highlights word-by-word (karaoke); Flow/Sleep by sentence.
+    var usesWordHighlight: Bool { self == .focus }
+
+    /// Speed-coach suggestion: dense, long sentences suggest slower;
+    /// light text suggests brisker. Always a suggestion, never forced,
+    /// and always clamped to the reader's 0.75x-2x rate range in
+    /// 0.05 steps. Non-finite / empty input falls back to the mode rate.
+    func coachedRate(averageSentenceCharacters: Double?) -> Float {
+        guard let average = averageSentenceCharacters,
+              average.isFinite, average > 0 else { return suggestedRate }
+        var rate = suggestedRate
+        if average > 180 { rate -= 0.15 }
+        else if average > 130 { rate -= 0.05 }
+        else if average < 70 { rate += 0.1 }
+        return min(2.0, max(0.75, (rate * 20).rounded() / 20))
+    }
+}
+
+/// Pure transition plan for applying a listening mode: what the
+/// reader must change when moving `previous -> next`. Leaving Sleep
+/// cancels its timer (a stale fade-out must not pause Flow/Focus);
+/// entering Sleep (re)arms it; re-applying the same mode is
+/// idempotent apart from the Sleep re-arm, which the reader relies
+/// on when a pending mode applies to an existing session.
+struct ListeningModeTransition: Equatable {
+    var mode: ListeningMode
+    var cancelsSleepTimer: Bool
+    var sleepTimerMinutes: Int?
+    var usesWordHighlight: Bool
+    var dimsPlayedSentences: Bool
+    var showsChromeImmediately: Bool
+    var fadesChromeWhilePlaying: Bool
+    var followsPlayback: Bool
+
+    static func plan(
+        from previous: ListeningMode, to next: ListeningMode
+    ) -> ListeningModeTransition {
+        ListeningModeTransition(
+            mode: next,
+            cancelsSleepTimer: previous == .sleep && next != .sleep,
+            sleepTimerMinutes: next.sleepTimerMinutes,
+            usesWordHighlight: next.usesWordHighlight,
+            dimsPlayedSentences: true,
+            showsChromeImmediately: next == .focus,
+            fadesChromeWhilePlaying: next.fadesChromeWhilePlaying,
+            followsPlayback: true)
+    }
+
+    /// Persisted raw values from older/corrupt defaults resolve to
+    /// Focus, never to a mode the user did not choose.
+    static func resolvedMode(rawValue: String?) -> ListeningMode {
+        rawValue.flatMap(ListeningMode.init(rawValue:)) ?? .focus
+    }
 }
 
 /// App appearance, persisted from Settings. `system` follows iOS.
@@ -1921,7 +1978,7 @@ struct OnboardingAppearanceButtons: View {
     }
 }
 
-// MARK: - AirPlay (moved from deleted PlayerView, V1)
+// MARK: - AirPlay (live home; former dead player removed, V1)
 
 /// System AirPlay route picker that tracks the active Studio Palette live.
 struct AirPlayButton: UIViewRepresentable {
@@ -1938,6 +1995,49 @@ struct AirPlayButton: UIViewRepresentable {
     func updateUIView(_ uiView: AVRoutePickerView, context: Context) {
         uiView.tintColor = accentColor
         uiView.activeTintColor = accentColor
+        // Audio-only app: never offer video routes, even if the
+        // representable is reused after a trait/environment change.
+        uiView.prioritizesVideoDevices = false
+    }
+}
+
+/// Pure classification of an audio output port. "External" (any
+/// non-built-in output) is not the same as "AirPlay": wired
+/// headphones or Bluetooth must not light the AirPlay control or be
+/// announced as an AirPlay connection.
+enum AudioRouteClassification: Equatable {
+    case builtIn
+    case airPlay
+    case external
+
+    static func classify(portType: AVAudioSession.Port) -> AudioRouteClassification {
+        switch portType {
+        case .builtInSpeaker, .builtInReceiver:
+            return .builtIn
+        case .airPlay:
+            return .airPlay
+        default:
+            return .external
+        }
+    }
+
+    /// The route the UI should describe: AirPlay wins over other
+    /// external outputs when both are present, then any external
+    /// output, then built-in. Empty routes classify as built-in.
+    static func dominant(
+        _ classifications: [AudioRouteClassification]
+    ) -> AudioRouteClassification {
+        if classifications.contains(.airPlay) { return .airPlay }
+        if classifications.contains(.external) { return .external }
+        return .builtIn
+    }
+
+    var isExternal: Bool { self != .builtIn }
+    var isAirPlay: Bool { self == .airPlay }
+
+    /// Accessibility label for the route-picker control.
+    var airPlayAccessibilityLabel: String {
+        self == .airPlay ? "AirPlay, connected" : "AirPlay"
     }
 }
 
@@ -1947,6 +2047,8 @@ struct AirPlayButton: UIViewRepresentable {
 @MainActor
 final class AudioRouteMonitor {
     private(set) var isExternalOutputActive = false
+    private(set) var isAirPlayActive = false
+    private(set) var routeClassification: AudioRouteClassification = .builtIn
     private(set) var routeName: String?
     @ObservationIgnored private var observer: NSObjectProtocol?
 
@@ -1971,12 +2073,16 @@ final class AudioRouteMonitor {
 
     func refresh() {
         let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
-        if let external = outputs.first(where: { $0.portType != .builtInSpeaker && $0.portType != .builtInReceiver }) {
-            isExternalOutputActive = true
-            routeName = external.portName
-        } else {
-            isExternalOutputActive = false
-            routeName = nil
+        let classified = outputs.map {
+            (output: $0, kind: AudioRouteClassification.classify(portType: $0.portType))
         }
+        routeClassification = AudioRouteClassification.dominant(
+            classified.map(\.kind))
+        isExternalOutputActive = routeClassification.isExternal
+        isAirPlayActive = routeClassification.isAirPlay
+        // Name the output the classification describes, preferring
+        // the AirPlay device over e.g. simultaneously routed USB.
+        routeName = classified.first(where: { $0.kind == routeClassification })
+            .flatMap { $0.kind == .builtIn ? nil : $0.output.portName }
     }
 }

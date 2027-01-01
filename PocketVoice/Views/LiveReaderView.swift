@@ -64,7 +64,7 @@ struct LiveReaderView: View {
     @AppStorage("listeningModePendingApply") private var listeningModePendingApply = false
     @AppStorage("hapticTicks") private var hapticTicks = true
     private var listeningMode: ListeningMode {
-        ListeningMode(rawValue: listeningModeRaw) ?? .focus
+        ListeningModeTransition.resolvedMode(rawValue: listeningModeRaw)
     }
     private enum ActiveSheet: Identifiable {
         case settings, quickVoice, appearance, shareSentence, contents, highlightNote
@@ -927,7 +927,7 @@ struct LiveReaderView: View {
     @ViewBuilder
     private var sharedUtilityItems: some View {
         let isBookmarked = bookmarkedIndices.contains(reader.currentIndex)
-        let airPlayActive = routeMonitor.isExternalOutputActive
+        let airPlayActive = routeMonitor.isAirPlayActive
 
         Button {
             haptic()
@@ -2571,8 +2571,10 @@ struct LiveReaderView: View {
                 } label: {
                     Label("Copy paragraph", systemImage: "doc.on.doc")
                 }
-                ShareLink(item: "\u{201C}\(target.text)\u{201D}\n— \(title), via Pocket Reader") {
-                    Label("Share quote", systemImage: "square.and.arrow.up")
+                if let card = QuoteShareCard(sentence: target.text, title: title) {
+                    ShareLink(item: card.shareText) {
+                        Label("Share quote", systemImage: "square.and.arrow.up")
+                    }
                 }
             }
         }
@@ -2784,26 +2786,21 @@ struct LiveReaderView: View {
     }
 
     private func applyListeningMode(_ mode: ListeningMode, announce: Bool = true) {
-        let previousMode = listeningMode
+        let plan = ListeningModeTransition.plan(from: listeningMode, to: mode)
         listeningModeRaw = mode.rawValue
-        followPlayback = true
-        if previousMode == .sleep && mode != .sleep {
+        followPlayback = plan.followsPlayback
+        if plan.cancelsSleepTimer {
             reader.cancelSleepTimer()
         }
-        switch mode {
-        case .focus:
-            appearance.highlightMode = .word
-            appearance.dimPlayedSentences = true
+        appearance.highlightMode = plan.usesWordHighlight ? .word : .sentence
+        appearance.dimPlayedSentences = plan.dimsPlayedSentences
+        if let minutes = plan.sleepTimerMinutes {
+            reader.setSleepTimer(minutes: minutes)
+        }
+        if plan.showsChromeImmediately {
             showChrome()
-        case .flow:
-            appearance.highlightMode = .sentence
-            appearance.dimPlayedSentences = true
-            if reader.isPlaying { scheduleChromeFade() }
-        case .sleep:
-            appearance.highlightMode = .sentence
-            appearance.dimPlayedSentences = true
-            reader.setSleepTimer(minutes: 15)
-            if reader.isPlaying { scheduleChromeFade() }
+        } else if reader.isPlaying {
+            scheduleChromeFade()
         }
         if announce {
             AccessibilityAnnouncer.announce("\(mode.title) mode. \(mode.detail)")
@@ -2816,11 +2813,8 @@ struct LiveReaderView: View {
         guard !reader.sentences.isEmpty else { return listeningMode.suggestedRate }
         let averageChars = Double(reader.sentences.map(\.text.count).reduce(0, +))
             / Double(reader.sentences.count)
-        var rate = listeningMode.suggestedRate
-        if averageChars > 180 { rate -= 0.15 }
-        else if averageChars > 130 { rate -= 0.05 }
-        else if averageChars < 70 { rate += 0.1 }
-        return min(2.0, max(0.75, (rate * 20).rounded() / 20))
+        return listeningMode.coachedRate(
+            averageSentenceCharacters: averageChars)
     }
 
     private func haptic() {
@@ -3484,7 +3478,7 @@ struct LiveReaderView: View {
     private var shareSentenceSheet: some View {
         let sentence = reader.sentences.indices.contains(reader.currentIndex)
             ? reader.sentences[reader.currentIndex].text : ""
-        let cardText = "\u{201C}\(sentence)\u{201D}\n— \(title), via Pocket Reader"
+        let card = QuoteShareCard(sentence: sentence, title: title)
         return NavigationStack {
             ZStack {
                 AppBackground()
@@ -3493,7 +3487,7 @@ struct LiveReaderView: View {
                         Card(style: .hero, padding: 18) {
                             VStack(alignment: .leading, spacing: 10) {
                                 HStack(spacing: 10) {
-                                    Text(String(title.prefix(1)).uppercased())
+                                    Text(card?.initial ?? "P")
                                         .font(.system(.headline, design: .serif).weight(.bold))
                                         .foregroundStyle(.white)
                                         .frame(width: 40, height: 40)
@@ -3502,16 +3496,17 @@ struct LiveReaderView: View {
                                     VStack(alignment: .leading, spacing: 1) {
                                         Text(title).font(Theme.headlineFont)
                                             .foregroundStyle(Theme.textPrimary).lineLimit(1)
-                                        Text("Sentence \(reader.currentIndex + 1) of \(reader.sentences.count) · \(settings.voice.name)")
+                                        Text(QuoteShareCard.positionCaption(currentIndex: reader.currentIndex, sentenceCount: reader.sentences.count, voiceName: settings.voice.name))
                                             .font(.caption).foregroundStyle(Theme.textSecondary)
                                     }
                                 }
-                                Text(sentence)
+                                Text(card?.sentence ?? sentence)
                                     .font(.system(.title3, design: .serif))
                                     .foregroundStyle(Theme.textPrimary)
                             }
                         }
-                        ShareLink(item: cardText) {
+                        if let card {
+                        ShareLink(item: card.shareText) {
                             Label("Share text card", systemImage: "text.quote")
                                 .font(.headline.weight(.semibold))
                                 .foregroundStyle(Theme.onAccent)
@@ -3520,6 +3515,10 @@ struct LiveReaderView: View {
                                             in: RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous))
                         }
                         .accessibilityLabel("Share current sentence as text")
+                        } else {
+                            Text("This sentence has no shareable text yet.")
+                                .font(.caption).foregroundStyle(Theme.textSecondary)
+                        }
                         if let audioURL = reader.currentSentenceAudioURL() {
                             ShareLink(item: audioURL) {
                                 Label("Share sentence audio", systemImage: "waveform")
@@ -4586,11 +4585,11 @@ struct LiveReaderView: View {
 
                 ForEach(bookChapters) { ch in
                     let isCurrent = ch.index == currentChapterIndex
-                    let isSaved = bookClip.flatMap {
-                        appState.libraryStore.savedChapterAudioURL(
+                    let isSaved = bookClip.map {
+                        appState.libraryStore.hasDownloadedChapterAudioForExistence(
                             clipID: $0.id, chapterIndex: ch.index,
                             expectedVoice: effectiveReaderSettings.voice)
-                    } != nil
+                    } ?? false
                     let isQueued = bookClip.map { appState.offlineQueue.hasActiveJob(forClipID: $0.id, chapterIndex: ch.index) } ?? false
                     HStack(spacing: 8) {
                         Button {

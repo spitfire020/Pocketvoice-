@@ -221,7 +221,7 @@ struct LibraryView: View {
             isBook: clip.isBook,
             // Fingerprint-validated, not the stored flag: stale
             // wrong-voice/text audio is not offline-ready.
-            isDownloaded: appState.libraryStore.isClipAudioDownloaded(clip),
+            isDownloaded: appState.libraryStore.hasDownloadedClipAudioForExistence(clip),
             relevantChapters: stats?.relevant ?? 0,
             missingChapters: stats?.missing ?? 0,
             savedChapters: stats?.saved ?? 0)
@@ -247,7 +247,7 @@ struct LibraryView: View {
 
     private func isClipOfflineReady(_ clip: LibraryClip) -> Bool {
         guard clip.isBook else {
-            return appState.libraryStore.isClipAudioDownloaded(clip)
+            return appState.libraryStore.hasDownloadedClipAudioForExistence(clip)
         }
         let stats = chapterAudioStats(for: clip, skipFrontMatter: skipFrontMatter)
         return Self.isOfflineReady(
@@ -283,7 +283,7 @@ struct LibraryView: View {
             return ChapterAudioStats(missing: 0, saved: 0, relevant: 0, missingCharacterCount: 0)
         }
         guard clip.isBook, let chapters = clip.chapters, !chapters.isEmpty else {
-            let downloaded = appState.libraryStore.isClipAudioDownloaded(clip)
+            let downloaded = appState.libraryStore.hasDownloadedClipAudioForExistence(clip)
             return ChapterAudioStats(
                 missing: downloaded ? 0 : 1,
                 saved: downloaded ? 1 : 0,
@@ -305,7 +305,7 @@ struct LibraryView: View {
         var saved = 0
         var missingCharacters = 0
         for chapter in relevant {
-            if appState.libraryStore.savedChapterAudioURL(clipID: clip.id, chapterIndex: chapter.index) != nil {
+            if appState.libraryStore.hasDownloadedChapterAudioForExistence(clipID: clip.id, chapterIndex: chapter.index) {
                 saved += 1
             } else {
                 missingCharacters += max(0, chapter.characterCount)
@@ -865,12 +865,12 @@ struct LibraryView: View {
                         // while file cleanup retries.
                         let stillDownloaded = appState.libraryStore
                             .clip(withID: clipDownloadToDelete.id)
-                            .map { appState.libraryStore.isClipAudioDownloaded($0) } == true
+                            .map { appState.libraryStore.hasDownloadedClipAudioForExistence($0) } == true
                         let savedChaptersRemain = clipDownloadToDelete.isBook
                             && (clipDownloadToDelete.chapters ?? []).contains {
-                                appState.libraryStore.savedChapterAudioURL(
+                                appState.libraryStore.hasDownloadedChapterAudioForExistence(
                                     clipID: clipDownloadToDelete.id,
-                                    chapterIndex: $0.index) != nil
+                                    chapterIndex: $0.index)
                             }
                         if stillDownloaded || savedChaptersRemain {
                             errorMessage = "Downloaded copy of \"\(clipDownloadToDelete.displayTitle)\" could not be deleted. Try again."
@@ -2185,7 +2185,7 @@ struct LibraryView: View {
                     let frac = fraction(of: clip)
                     let shortDur = clip.durationSeconds.flatMap { d in
                         d >= 60 ? "\(Int((d / 60).rounded()))m" : (d > 0 ? "\(Int(d.rounded()))s" : nil)
-                    } ?? (appState.libraryStore.isClipAudioDownloaded(clip) ? "Audio" : "Read")
+                    } ?? (appState.libraryStore.hasDownloadedClipAudioForExistence(clip) ? "Audio" : "Read")
                     let chapterLabel = bookChapterProgressLabel(for: clip)
                     ZStack(alignment: .topTrailing) {
                         Button { openClip(clip) } label: {

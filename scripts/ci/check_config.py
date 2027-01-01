@@ -332,12 +332,64 @@ check("queueDeferredForUserSettingsSwitch" in app_state
       "F7 user settings switch defers queue restart")
 check("generationSettingsTag" in stores and "audioContentHash" in stores,
       "F8/F10 fingerprint carries settings tag + content hash")
+check("scopedSettingsTagPrefix" in tts and "voiceKeys:" in stores
+      and "hasDownloadedClipAudioForExistence" in stores
+      and "hasDownloadedChapterAudioForExistence" in stores
+      and "existenceOnly: true" in stores,
+      "F11/F8 strict playback vs Bool-only existence + scoped tag")
 check("pauseOriginRaw" in queue_src and "func resumeJob" in queue_src,
       "F13 pause origin tracked, per-job resume explicit")
 check("nextChapterIdentity" in player and "chapterIndices" in live_reader,
       "F18 chapter advance by identity")
 check("autoplay: autoplay," in live_reader,
       "F17 paused reopen passes autoplay into start")
+live_stream = read("PocketVoice/Services/LiveStreamPlayer.swift")
+check("onPlaybackEnded" in live_stream
+      and "reason: .natural" in live_stream
+      and "pause(reason: .preview)" in app_state
+      and "DeferredReaderResumePolicy" in app_state
+      and "resumeDeferredAfterStreamEnd" in player
+      and "parkDeferredIntentAfterStreamEnd" in player
+      and "testPreviewRestoreReaderBufferingAndStreamBoth" in all_tests,
+      "F14 stream-end callback resumes deferred reader, explicit stop/pause parks it")
+
+
+# Dead-as-shipped honesty (iCloud #60 / CarPlay #58 / PlayerView V1):
+# no paid entitlements are added, so dead code/UI must not return.
+# These file-absence checks require the deletions to land in the
+# same push as this gate (see NOTES DELETIONS list).
+check(not (ROOT / "PocketVoice/Views/PlayerView.swift").exists(),
+      "V1 PlayerView stub file deleted, not just out of target")
+check(not (ROOT / "PocketVoice/Services/CarPlaySceneDelegate.swift").exists()
+      and "CarPlaySceneDelegate" not in pbx,
+      "#58 dead CarPlay scene deleted and out of pbxproj")
+entitlements = read("PocketVoice/PocketVoice.entitlements")
+check("com.apple.developer.icloud" not in entitlements
+      and "com.apple.developer.carplay" not in entitlements
+      and "ubiquity" not in entitlements,
+      "no iCloud/CarPlay entitlement smuggled in (paid-team decision)")
+info_text = read("PocketVoice/Info.plist")
+check("CarPlay" not in info_text and "CPTemplate" not in info_text,
+      "Info.plist registers no dead CarPlay scene")
+about = read("PocketVoice/Views/AboutView.swift")
+check("iCloudChecked && iCloudContainerURL != nil && iCloudSyncEnabled" in about
+      and ".disabled(!iCloudChecked || iCloudContainerURL == nil)" in about
+      and "iCloud backup isn't available on this install" in about,
+      "#60 iCloud toggle effective-off + disabled + unavailable copy "
+      "when no container (stored On never displays as On)")
+design = read("PocketVoice/DesignSystem.swift")
+check("struct AirPlayButton" in design and "final class AudioRouteMonitor" in design,
+      "V1 live AirPlayButton/AudioRouteMonitor live in DesignSystem")
+check("First actionable reason wins (M1)" in queue_src
+      and "missingLanguagePackName" in queue_src
+      and "individuallyPausedCount" in queue_src
+      and "missingLanguagePackName: missingPackName" in app_state,
+      "M1/M4 pause-reason upgrade + job-language waiting reason present")
+
+area2_tests = read("PocketVoiceTests/Area2TTSRegressionTests.swift")
+check("@MainActor\nfinal class Matrix116QueueTests" in area2_tests,
+      "Matrix116QueueTests is @MainActor (OfflineGenerationQueue is "
+      "main-actor-isolated; nonisolated tests fail to compile)")
 
 
 if failures:

@@ -143,13 +143,15 @@ final class BackgroundGeneration {
     func finish(success: Bool, key: String = "default") {
         let resolvedTitle = tasks[key]?.title ?? lastTitle
         endBackgroundTask(forKey: key)
-        postCompletionNotificationIfBackgrounded(title: resolvedTitle, success: success)
+        postCompletionNotificationIfBackgrounded(
+            title: resolvedTitle, success: success, key: key)
     }
 
     /// Posts a completion notification without acquiring a dummy background task.
     func finish(title: String, success: Bool) {
         lastTitle = title
-        postCompletionNotificationIfBackgrounded(title: title, success: success)
+        postCompletionNotificationIfBackgrounded(
+            title: title, success: success, key: "default")
     }
 
     /// Explicit ask (onboarding): only prompts when undetermined.
@@ -174,13 +176,21 @@ final class BackgroundGeneration {
         return await notificationPermissionState()
     }
 
-    private func postCompletionNotificationIfBackgrounded(title: String, success: Bool) {
-        guard success, UIApplication.shared.applicationState != .active else { return }
+    private func postCompletionNotificationIfBackgrounded(
+        title: String, success: Bool, key: String
+    ) {
+        guard let plan = CompletionNotificationPolicy.plan(
+            title: title, success: success, key: key,
+            isAppActive: UIApplication.shared.applicationState == .active)
+        else { return }
         let content = UNMutableNotificationContent()
-        content.title = "Pocket Reader"
-        content.body = "\"\(title)\" is ready to play."
+        content.title = plan.title
+        content.body = plan.body
         content.sound = .default
-        let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+        // Stable identifier: re-finishing the same job replaces its
+        // earlier notification instead of stacking duplicates.
+        let request = UNNotificationRequest(
+            identifier: plan.identifier, content: content, trigger: nil)
         UNUserNotificationCenter.current().add(request)
     }
 
@@ -717,7 +727,9 @@ enum GenerationQueuePolicy {
         lowPowerMode: Bool,
         isForegroundBusy: Bool,
         nextBackoffDate: Date?,
-        now: Date = Date()
+        now: Date = Date(),
+        missingLanguagePackName: String? = nil,
+        individuallyPausedCount: Int = 0
     ) -> String {
         if isPaused {
             if let pauseReason, !pauseReason.isEmpty {
@@ -726,7 +738,21 @@ enum GenerationQueuePolicy {
             return "Waiting — queue paused. Tap Resume to continue."
         }
         if pendingCount <= 0 {
-            return hasRunningJob ? "Generating now…" : ""
+            if hasRunningJob { return "Generating now…" }
+            // M4: individually-paused jobs are not a global pause
+            // and must not read as an empty/idle queue.
+            if individuallyPausedCount > 0 {
+                return individuallyPausedCount == 1
+                    ? "Waiting — 1 download is paused individually and won't run until it is resumed."
+                    : "Waiting — \(individuallyPausedCount) downloads are paused individually and won't run until they are resumed."
+            }
+            return ""
+        }
+        // M4: the blocking pack is the pending job's language, not
+        // the currently selected one. Caller passes this only when
+        // no pending job can run in a cached language.
+        if let missingLanguagePackName, !missingLanguagePackName.isEmpty {
+            return "Waiting — download the \(missingLanguagePackName) pack in Settings first, then Resume."
         }
         if case .failed(let message) = modelState, !message.isEmpty {
             return "Waiting — voice model problem: \(message)"
@@ -1180,16 +1206,22 @@ final class OfflineGenerationQueue {
 
     func pauseAll(reason: String? = nil) {
         performMutation {
-            // First pause wins: a later pause (user tap, a stale
-            // drain's error handler, backgrounding) must not
-            // overwrite the recorded reason — the breaker/language
-            // reason is what tells the user what to fix before
-            // Resume can succeed. Resume/retry clears it.
-            let effectiveReason = (isPaused ? pauseReason : nil) ?? reason
+            // First actionable reason wins (M1): a later pause
+            // (user tap, a stale drain's error handler,
+            // backgrounding) must not overwrite a recorded
+            // breaker/language reason — that is what tells the
+            // user what to fix before Resume can succeed. But a
+            // reasonless first pause (plain user tap) must not
+            // hide a later actionable reason, so a non-empty
+            // reason upgrades an empty one. Resume/retry clears it.
+            let existingReason = isPaused ? pauseReason : nil
+            let effectiveReason = (existingReason?.isEmpty == false)
+                ? existingReason : (reason ?? existingReason)
             isPaused = true
             pauseReason = effectiveReason
             let now = Date()
-            for idx in jobs.indices where jobs[idx].status == .pending || jobs[idx].status == .running {
+            for idx in jobs.indices where jobs[idx].status == .pending || jobs[idx].status == .running
+                || (jobs[idx].status == .paused && jobs[idx].pauseOriginRaw == "global") {
                 if jobs[idx].status == .running && jobs[idx].attempts > 0 {
                     jobs[idx].attempts -= 1
                 }
@@ -1708,6 +1740,75 @@ final class OfflineGenerationQueue {
             lastSaveError = "Could not save offline queue: \(error.localizedDescription)"
             lastRecoveryNotice = lastSaveError
             return false
+        }
+    }
+}
+
+// MARK: - Completion notification policy (pure)
+
+/// Decides whether/what a generation-completion notification says.
+/// Delivery and permission prompting are system/device behaviour;
+/// the gate (success + backgrounded only), body sanitisation and
+/// de-duplication identifier are pure and unit tested.
+enum CompletionNotificationPolicy {
+    static let maxTitleCharacters = 120
+
+    struct Plan: Equatable {
+        var identifier: String
+        var title: String
+        var body: String
+    }
+
+    static func plan(
+        title: String, success: Bool, key: String, isAppActive: Bool
+    ) -> Plan? {
+        // Failures never notify (the in-app error surface owns them),
+        // and a foreground finish needs no banner.
+        guard success, !isAppActive else { return nil }
+        let cleanTitle = title
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        let displayTitle = cleanTitle.isEmpty
+            ? "Speech"
+            : String(cleanTitle.prefix(maxTitleCharacters))
+        return Plan(
+            identifier: identifier(key: key, title: displayTitle),
+            title: "Pocket Reader",
+            body: "\u{201C}\(displayTitle)\u{201D} is ready to play.")
+    }
+
+    /// Deterministic per job key + title, so a repeated finish for
+    /// the same job replaces rather than duplicates. FNV-1a keeps
+    /// the identifier bounded for arbitrary titles.
+    static func identifier(key: String, title: String) -> String {
+        var hash: UInt64 = 14695981039346656037
+        for byte in "\(key)\u{1}\(title)".utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1099511628211
+        }
+        let cleanKey = key
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+            .joined(separator: "-")
+        return "pocketvoice-generation-\(cleanKey.isEmpty ? "default" : cleanKey)-\(String(hash, radix: 16))"
+    }
+
+    /// Whether Settings/onboarding should offer the system prompt,
+    /// the iOS Settings route, or neither (already enabled).
+    enum PermissionAction: Equatable {
+        case prompt
+        case openSettings
+        case none
+    }
+
+    static func permissionAction(
+        for state: NotificationPermissionState
+    ) -> PermissionAction {
+        switch state {
+        case .notDetermined: return .prompt
+        case .denied: return .openSettings
+        case .enabled: return .none
         }
     }
 }

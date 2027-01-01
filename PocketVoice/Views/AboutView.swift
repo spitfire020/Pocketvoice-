@@ -891,7 +891,7 @@ struct AboutView: View {
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(Theme.textPrimary)
                         Spacer(minLength: 6)
-                        Text("\(appState.engine.language.displayName) · \(appState.engine.downloadedLanguages.count)/\(SpeechLanguage.allCases.count)")
+                        Text(LanguagePackPolicy.summary(active: appState.engine.language, downloaded: appState.engine.downloadedLanguages))
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(Theme.accentText)
                             .lineLimit(1)
@@ -908,9 +908,15 @@ struct AboutView: View {
                 if showLanguagePacks {
                     VStack(spacing: 8) {
                         ForEach(SpeechLanguage.allCases) { lang in
-                            let isActive = appState.engine.language == lang
-                            let isDownloaded = appState.engine.downloadedLanguages.contains(lang)
-                            let isBusy = appState.engine.modelState == .preparing || appState.engine.modelState == .loading
+                            let row = LanguagePackPolicy.rowState(
+                                language: lang,
+                                active: appState.engine.language,
+                                downloaded: appState.engine.downloadedLanguages,
+                                isBusy: appState.engine.modelState == .preparing
+                                    || appState.engine.modelState == .loading)
+                            let isActive = row.isActive
+                            let isDownloaded = row.isDownloaded
+                            let isBusy = !row.mutationsEnabled
                             HStack(spacing: 10) {
                                 Text(lang.codeBadge)
                                     .font(.caption2.weight(.bold).monospaced())
@@ -944,7 +950,7 @@ struct AboutView: View {
                                         .buttonStyle(PressableButtonStyle())
                                         .disabled(isBusy)
                                     }
-                                    if lang != .english && !isActive {
+                                    if row.showsDelete {
                                         Button(role: .destructive) {
                                             languagePackToDelete = lang
                                         } label: {
@@ -1496,9 +1502,19 @@ struct AboutView: View {
 
     private var iCloudExpandedContent: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Toggle("Back up to iCloud", isOn: $iCloudSyncEnabled)
+            // Effective binding (dead-as-shipped honesty): a stored
+            // "on" from an entitled install must never display as On
+            // when this install has no iCloud container. The stored
+            // preference is preserved for a future entitled install;
+            // only the displayed/effective state is forced off.
+            Toggle("Back up to iCloud", isOn: Binding(
+                get: { iCloudChecked && iCloudContainerURL != nil && iCloudSyncEnabled },
+                set: { iCloudSyncEnabled = $0 }
+            ))
                 .font(.caption.weight(.medium))
                 .disabled(!iCloudChecked || iCloudContainerURL == nil)
+                .accessibilityHint(iCloudContainerURL == nil && iCloudChecked
+                                   ? "Unavailable on this install" : "")
                 .tint(Theme.accentColor)
                 .onChange(of: iCloudSyncEnabled) { _, enabled in
                     if enabled {
@@ -1511,7 +1527,9 @@ struct AboutView: View {
                     .font(.caption2)
                     .foregroundStyle(Theme.textSecondary)
             } else if iCloudContainerURL == nil {
-                Label("iCloud backup isn't available on this install. Your library stays on this iPhone.",
+                Label(iCloudSyncEnabled
+                      ? "iCloud backup isn't available on this install, so backup can't run here even though it was turned on. Your library stays on this iPhone."
+                      : "iCloud backup isn't available on this install. Your library stays on this iPhone.",
                       systemImage: "icloud.slash")
                     .font(.caption2)
                     .foregroundStyle(Theme.textSecondary)

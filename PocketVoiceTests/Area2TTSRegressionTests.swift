@@ -1057,7 +1057,9 @@ final class MatrixFix2QueueTests: XCTestCase {
             thermalState: ProcessInfo.ThermalState = .nominal,
             lowPowerMode: Bool = false,
             isForegroundBusy: Bool = false,
-            nextBackoffDate: Date? = nil
+            nextBackoffDate: Date? = nil,
+            missingLanguagePackName: String? = nil,
+            individuallyPausedCount: Int = 0
         ) -> String {
             GenerationQueuePolicy.waitingReason(
                 isPaused: isPaused, pauseReason: pauseReason,
@@ -1067,7 +1069,9 @@ final class MatrixFix2QueueTests: XCTestCase {
                 lowPowerMode: lowPowerMode,
                 isForegroundBusy: isForegroundBusy,
                 nextBackoffDate: nextBackoffDate,
-                now: Date(timeIntervalSince1970: 1_000))
+                now: Date(timeIntervalSince1970: 1_000),
+                missingLanguagePackName: missingLanguagePackName,
+                individuallyPausedCount: individuallyPausedCount)
         }
 
         XCTAssertEqual(
@@ -1107,6 +1111,38 @@ final class MatrixFix2QueueTests: XCTestCase {
         XCTAssertEqual(reason(pendingCount: 0, hasRunningJob: true),
                        "Generating now…")
         XCTAssertEqual(reason(pendingCount: 0), "")
+        // M4: job-language pack + individually-paused are named,
+        // not hidden behind current-language/idle wording.
+        XCTAssertTrue(reason(missingLanguagePackName: "French")
+            .contains("download the French pack in Settings"))
+        XCTAssertTrue(reason(pendingCount: 0, individuallyPausedCount: 2)
+            .contains("2 downloads are paused individually"))
+        XCTAssertTrue(reason(pendingCount: 0, individuallyPausedCount: 1)
+            .contains("1 download is paused individually"))
+    }
+
+    /// M1: a reasonless first pause must not hide a later
+    /// actionable reason; first actionable reason still wins.
+    func testPauseAllReasonlessFirstPauseUpgradesToActionableReason() throws {
+        let dir = try makeTempDir("MatrixPauseReasonUpgrade")
+        let queue = makeQueue(in: dir)
+        XCTAssertTrue(queue.enqueue(
+            clipID: UUID(), chapterIndex: nil, title: "A",
+            voice: PresetVoices.defaultVoice))
+        queue.pauseAll()
+        XCTAssertNil(queue.pauseReason)
+        queue.pauseAll(reason: "Download the French pack in Settings first, then Resume.")
+        XCTAssertEqual(queue.pauseReason,
+                       "Download the French pack in Settings first, then Resume.")
+        XCTAssertEqual(queue.jobs.first?.lastError, queue.pauseReason,
+                       "already-paused job picks up the upgraded reason")
+        queue.pauseAll(reason: "Speech model keeps failing on-device.")
+        XCTAssertEqual(queue.pauseReason,
+                       "Download the French pack in Settings first, then Resume.",
+                       "first actionable reason wins")
+        queue.pauseAll()
+        XCTAssertEqual(queue.pauseReason,
+                       "Download the French pack in Settings first, then Resume.")
     }
 
     /// Concurrent acquire/release are serialised FIFO: no stranded
@@ -1162,6 +1198,10 @@ final class MatrixFix2QueueTests: XCTestCase {
 }
 
 /// PR #116 matrix fixes (F6, F12, F13, F16): queue behaviour.
+/// OfflineGenerationQueue is @MainActor; without this the class
+/// fails to compile (main-actor-isolated init/methods called from
+/// a synchronous nonisolated context).
+@MainActor
 final class Matrix116QueueTests: XCTestCase {
     private func makeTempDir(_ prefix: String) throws -> URL {
         let dir = FileManager.default.temporaryDirectory

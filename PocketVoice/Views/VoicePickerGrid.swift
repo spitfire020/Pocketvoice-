@@ -54,7 +54,7 @@ struct VoicePickerGrid: View {
     @State private var audiblePreviewKey: String?
     @State private var errorMessage: String?
 
-    private enum ToneFilter: String, CaseIterable, Identifiable {
+    enum ToneFilter: String, CaseIterable, Identifiable {
         case all = "All"
         case favourites = "Favourites"
         case calm = "Calm"
@@ -72,13 +72,13 @@ struct VoicePickerGrid: View {
             case .favourites: return isFavourite
             case .cloned: return voice.isCloned
             case .calm:
-                return (tone.contains("calm") || tone.contains("unhurried") || tone.contains("measured") || tone.contains("steady") || tone.contains("smooth") || tone.contains("balanced"))
+                return (tone.contains("calm") || tone.contains("unhurried") || tone.contains("measured") || tone.contains("steady") || tone.contains("smooth") || tone.contains("balanced") || tone.contains("serene") || tone.contains("gentle"))
             case .deep:
-                return (tone.contains("deep") || tone.contains("baritone"))
+                return (tone.contains("deep") || tone.contains("baritone") || tone.contains("bold"))
             case .warm:
                 return (tone.contains("warm") || tone.contains("mellow") || tone.contains("storytelling"))
             case .bright:
-                return (tone.contains("bright") || tone.contains("high") || tone.contains("light") || tone.contains("clear") || tone.contains("lively") || tone.contains("energetic") || tone.contains("crisp") || tone.contains("brisk"))
+                return (tone.contains("bright") || tone.contains("high") || tone.contains("light") || tone.contains("clear") || tone.contains("lively") || tone.contains("energetic") || tone.contains("crisp") || tone.contains("brisk") || tone.contains("youthful"))
             }
         }
     }
@@ -114,30 +114,12 @@ struct VoicePickerGrid: View {
     }
 
     private var filteredVoices: [VoiceProfile] {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        return allVoices.filter { voice in
-            let isFav = appState.voiceStore.isFavourite(voice)
-            if favouritesOnly && !isFav {
-                return false
-            }
-            if !toneFilter.matches(voice, isFavourite: isFav) {
-                return false
-            }
-            if query.isEmpty { return true }
-            let licence = voice.presetID.flatMap { PresetVoices.licences[$0] } ?? ""
-            let designed = voice.designedRecipe
-            let fields = [
-                voice.name,
-                voice.toneDescription,
-                voice.presetID ?? "",
-                voice.isDesigned ? "designed" : (voice.isCloned ? "cloned custom personal" : "preset narrator"),
-                licence,
-                designed?.character ?? "",
-                designed?.seedName ?? "",
-                designed?.licence ?? "",
-            ]
-            return fields.contains { $0.localizedCaseInsensitiveContains(query) }
-        }
+        VoicePickerFilter.filtered(
+            allVoices,
+            query: searchText,
+            toneFilter: toneFilter,
+            favouritesOnly: favouritesOnly,
+            isFavourite: { appState.voiceStore.isFavourite($0) })
     }
 
     var body: some View {
@@ -918,11 +900,12 @@ struct VoicePickerGrid: View {
             return
         }
         let key = previewKey(for: voice)
-        let armStillFresh = armedKey == key && armedIsFresh
-        let isArmedOrActive = armStillFresh
-            || synthesizingKey == key
-            || (appState.player.isPlaying && appState.player.playingKey == key)
-        guard isArmedOrActive else {
+        let decision = VoicePickerTapDecision.decide(
+            armedKey: armedKey, armedAt: armedAt, key: key,
+            synthesizingKey: synthesizingKey,
+            playingKey: appState.player.isPlaying
+                ? appState.player.playingKey : nil)
+        guard decision == .select else {
             armedKey = key
             armedAt = Date()
             armedExpiryTask?.cancel()
@@ -1213,5 +1196,89 @@ struct VoicePickerGrid: View {
                 if armedKey == key { armedKey = nil }
             }
         }
+    }
+}
+
+// MARK: - Voice picker filtering / tap state (pure)
+
+/// Search + tone + favourites filtering, extracted from the view so
+/// the catalogue behaviour (including designed voices, which are
+/// presets with a recipe, never clones) is unit testable.
+enum VoicePickerFilter {
+    static func searchableFields(for voice: VoiceProfile) -> [String] {
+        let licence = voice.presetID.flatMap { PresetVoices.licences[$0] } ?? ""
+        let designed = voice.designedRecipe
+        return [
+            voice.name,
+            voice.toneDescription,
+            voice.presetID ?? "",
+            voice.isDesigned
+                ? "designed"
+                : (voice.isCloned ? "cloned custom personal" : "preset narrator"),
+            licence,
+            designed?.character ?? "",
+            designed?.seedName ?? "",
+            designed?.licence ?? "",
+        ]
+    }
+
+    static func matches(
+        _ voice: VoiceProfile,
+        query: String,
+        toneFilter: VoicePickerGrid.ToneFilter,
+        favouritesOnly: Bool,
+        isFavourite: Bool
+    ) -> Bool {
+        if favouritesOnly && !isFavourite { return false }
+        if !toneFilter.matches(voice, isFavourite: isFavourite) {
+            return false
+        }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return true }
+        return searchableFields(for: voice).contains {
+            $0.localizedCaseInsensitiveContains(trimmed)
+        }
+    }
+
+    static func filtered(
+        _ voices: [VoiceProfile],
+        query: String,
+        toneFilter: VoicePickerGrid.ToneFilter,
+        favouritesOnly: Bool,
+        isFavourite: (VoiceProfile) -> Bool
+    ) -> [VoiceProfile] {
+        voices.filter { voice in
+            matches(
+                voice, query: query, toneFilter: toneFilter,
+                favouritesOnly: favouritesOnly,
+                isFavourite: isFavourite(voice))
+        }
+    }
+}
+
+/// Two-tap preview-then-select: the first tap on a voice previews and
+/// arms it; a second tap while the arm is fresh (10s), while its
+/// preview is synthesising, or while its preview is audible selects
+/// it. Any other tap (different voice, expired arm) previews again —
+/// it must never select a voice the user has not just heard.
+enum VoicePickerTapDecision: Equatable {
+    case preview
+    case select
+
+    static func decide(
+        armedKey: String?,
+        armedAt: Date?,
+        key: String,
+        synthesizingKey: String?,
+        playingKey: String?,
+        now: Date = Date()
+    ) -> VoicePickerTapDecision {
+        if armedKey == key,
+           VoicePickerGrid.isArmedFresh(armedAt: armedAt, now: now) {
+            return .select
+        }
+        if synthesizingKey == key { return .select }
+        if playingKey == key { return .select }
+        return .preview
     }
 }

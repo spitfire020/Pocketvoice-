@@ -426,11 +426,13 @@ final class VoiceStore {
 /// clip: `<clipID>.audio-fingerprint.json`) and every downloaded /
 /// use check validates it against the current text and narrator.
 ///
-/// Identity is text + voice + language. Expressiveness, speed,
-/// pronunciation and tuning edits deliberately do NOT invalidate a
-/// finished render (they invalidate checkpoints/live sentences,
-/// where stitching would mix settings); a cloned voice's sample or
-/// designed recipe change does, via `voiceFingerprint`.
+/// Identity is text + voice + language + dialogue/second voice +
+/// a settings tag scoped to this render's voices and the
+/// pronunciation entries occurring in its text (F8/F11): an
+/// unrelated voice's tuning or dictionary edit does not
+/// invalidate this download, a relevant one does. A cloned
+/// voice's sample or designed recipe change invalidates via
+/// `voiceFingerprint`.
 ///
 /// Decoding is tolerant: fields added later decode as nil/false so
 /// sidecars written by older builds of this schema still load. A
@@ -1851,7 +1853,15 @@ final class LibraryStore {
             dialogue: dialogue,
             languageRaw: languageRaw,
             audioByteCount: Self.fileSize(at: audioURL),
-            generationSettingsTag: TTSEngine.generationSettingsTag(),
+            // F8 scoped: only this render's voices + pronunciation
+            // entries that occur in this text, not every tuning /
+            // dictionary entry on the device.
+            generationSettingsTag: TTSEngine.generationSettingsTag(
+                voiceKeys: [voice.map { VoiceStore.favouriteKey(for: $0) }
+                    ?? recordedIdentity.key,
+                    secondVoice.map { VoiceStore.favouriteKey(for: $0) }]
+                    .compactMap { $0 },
+                text: text),
             audioContentHash: Self.audioContentHash(at: audioURL),
             legacyAdopted: legacyAdopted
         )
@@ -1868,7 +1878,14 @@ final class LibraryStore {
         expectedVoiceFingerprint: String?,
         expectedSecondVoice: VoiceProfile?,
         expectedDialogue: Bool?,
-        expectedLanguageRaw: String?
+        expectedLanguageRaw: String?,
+        expectedText: String? = nil,
+        defaultLanguageRaw: String? = nil,
+        // Existence queries (downloaded counts / delete checks)
+        // may accept any dialogue state, but they only ever
+        // return Bool to callers; URL-returning playback paths
+        // always pass false here (F11).
+        existenceOnly: Bool = false
     ) -> Bool {
         guard record.clipID == clipID,
               record.chapterIndex == chapterIndex,
@@ -1885,29 +1902,44 @@ final class LibraryStore {
            recordFingerprint != expectedVoiceFingerprint {
             return false
         }
-        // F11: a record asserting dialogue/second-voice/language
-        // the caller did not assert must not validate for a
-        // caller expecting plain single-voice audio. Callers that
-        // only ask "is it downloaded" pass the stored language;
-        // dialogue records validate only for dialogue callers.
-        if let expectedDialogue {
-            guard record.dialogue == expectedDialogue else { return false }
-            if expectedDialogue, let expectedSecondVoice {
-                guard let recordSecond = record.secondVoiceKey,
-                      Self.voiceIdentityMatches(
-                          recordKey: recordSecond, recordName: nil,
-                          expectedKey: VoiceStore.favouriteKey(for: expectedSecondVoice),
-                          expectedName: expectedSecondVoice.name)
-                else { return false }
+        // F11: unasserted dialogue means single-voice, never
+        // "any". A dialogue / second-voice record the caller did
+        // not assert must not validate for playback; only
+        // Bool-only existence queries may accept any dialogue
+        // state, and they cannot hand back a playable URL.
+        if !existenceOnly {
+            let assertedDialogue = expectedDialogue ?? false
+            guard record.dialogue == assertedDialogue else { return false }
+            if assertedDialogue {
+                if let expectedSecondVoice {
+                    guard let recordSecond = record.secondVoiceKey,
+                          Self.voiceIdentityMatches(
+                              recordKey: recordSecond, recordName: nil,
+                              expectedKey: VoiceStore.favouriteKey(for: expectedSecondVoice),
+                              expectedName: expectedSecondVoice.name)
+                    else { return false }
+                } else if record.secondVoiceKey != nil {
+                    // Dialogue asserted but second voice not: an
+                    // unasserted second voice must not validate.
+                    return false
+                }
+            } else if record.secondVoiceKey != nil {
+                return false
             }
         }
-        // Dialogue unasserted = downloaded-existence query (no
-        // stored dialogue expectation exists on the clip);
-        // playback callers assert dialogue/second-voice above.
         if let recordLanguage = record.languageRaw {
             guard let expectedLanguageRaw, recordLanguage == expectedLanguageRaw else {
                 return false
             }
+        }
+        // Nil-language records (stamped before language was
+        // always recorded) cannot prove a non-default language:
+        // they validate only for the stored/default expectation,
+        // never for an explicitly different asserted language.
+        // New stamps always record a language (stamp* below).
+        if record.languageRaw == nil, let expectedLanguageRaw,
+           let defaultLanguageRaw, expectedLanguageRaw != defaultLanguageRaw {
+            return false
         }
         if let byteCount = record.audioByteCount,
            byteCount != Self.fileSize(at: audioURL) {
@@ -1916,9 +1948,22 @@ final class LibraryStore {
         // F8: generation settings changed since the render
         // (pronunciation/expressiveness/precision/compat/prosody/
         // model) -> stale, regenerate instead of serving it.
-        if let tag = record.generationSettingsTag,
-           tag != TTSEngine.generationSettingsTag() {
-            return false
+        // Scoped tags recompute from this record's voices + the
+        // expected text, so an unrelated voice's tuning or a
+        // pronunciation for a word absent from this text does
+        // not invalidate this download. Pre-scoping global tags
+        // still compare globally until the audio is restamped.
+        if let tag = record.generationSettingsTag {
+            if tag.hasPrefix(TTSEngine.scopedSettingsTagPrefix) {
+                guard let expectedText,
+                      tag == TTSEngine.generationSettingsTag(
+                          voiceKeys: [record.voiceKey, record.secondVoiceKey]
+                              .compactMap { $0 },
+                          text: expectedText)
+                else { return false }
+            } else if tag != TTSEngine.generationSettingsTag() {
+                return false
+            }
         }
         // F10: same-size replacement/corruption.
         if let hash = record.audioContentHash,
@@ -1975,6 +2020,10 @@ final class LibraryStore {
         return textEditedAt <= audioModified
     }
 
+    /// Playback/share certification: unasserted dialogue means
+    /// single-voice (F11). Existence/count callers must use
+    /// `hasDownloadedClipAudioForExistence`, which returns Bool
+    /// only and can never certify dialogue audio for playback.
     func validatedClipAudioURL(
         for clip: LibraryClip,
         expectedVoice: VoiceProfile? = nil,
@@ -1982,6 +2031,31 @@ final class LibraryStore {
         expectedSecondVoice: VoiceProfile? = nil,
         expectedDialogue: Bool? = nil,
         expectedLanguageRaw: String? = nil
+    ) -> URL? {
+        validatedClipAudioURLImpl(
+            for: clip, expectedVoice: expectedVoice,
+            expectedText: expectedText,
+            expectedSecondVoice: expectedSecondVoice,
+            expectedDialogue: expectedDialogue,
+            expectedLanguageRaw: expectedLanguageRaw,
+            existenceOnly: false)
+    }
+
+    /// Downloaded-count / delete-check existence only: accepts
+    /// any dialogue state so legit dialogue downloads still
+    /// count, but returns Bool only (F11).
+    func hasDownloadedClipAudioForExistence(_ clip: LibraryClip) -> Bool {
+        validatedClipAudioURLImpl(for: clip, existenceOnly: true) != nil
+    }
+
+    private func validatedClipAudioURLImpl(
+        for clip: LibraryClip,
+        expectedVoice: VoiceProfile? = nil,
+        expectedText: String? = nil,
+        expectedSecondVoice: VoiceProfile? = nil,
+        expectedDialogue: Bool? = nil,
+        expectedLanguageRaw: String? = nil,
+        existenceOnly: Bool
     ) -> URL? {
         _ = chapterAudioRevision
         guard let stored = self.clip(withID: clip.id), !stored.isBook, stored.isDownloaded,
@@ -2009,7 +2083,10 @@ final class LibraryStore {
                 expectedVoiceFingerprint: expectedVoice.map { TTSEngine.voiceFingerprintKey(for: $0) },
                 expectedSecondVoice: expectedSecondVoice,
                 expectedDialogue: expectedDialogue,
-                expectedLanguageRaw: expectedLanguageRaw ?? defaultExpectedLanguageRaw(for: stored)
+                expectedLanguageRaw: expectedLanguageRaw ?? defaultExpectedLanguageRaw(for: stored),
+                expectedText: text,
+                defaultLanguageRaw: defaultExpectedLanguageRaw(for: stored),
+                existenceOnly: existenceOnly
             ) ? audioURL : nil
         }
         // Legacy adoption: trust-on-first-use, but only for the
@@ -2021,6 +2098,10 @@ final class LibraryStore {
         else { return nil }
         guard legacyAdoptionAllowed(audioURL: audioURL, textEditedAt: stored.textEditedAt)
         else { return nil }
+        // An existence query must not stamp an adoption record
+        // asserting single-voice/default-language it never
+        // verified; adoption stamps only on the strict path.
+        if existenceOnly { return audioURL }
         let adopted = fingerprintRecord(
             clipID: stored.id, chapterIndex: nil, audioURL: audioURL, text: text,
             voice: expectedVoice, recordedIdentity: recorded,
@@ -2031,13 +2112,22 @@ final class LibraryStore {
         return audioURL
     }
 
+    /// Strict certification (promote / enqueue / job-complete
+    /// gates): unasserted dialogue means single-voice. Counts
+    /// use `hasDownloadedClipAudioForExistence` instead.
     func isClipAudioDownloaded(
         _ clip: LibraryClip,
         expectedVoice: VoiceProfile? = nil,
-        expectedText: String? = nil
+        expectedText: String? = nil,
+        expectedSecondVoice: VoiceProfile? = nil,
+        expectedDialogue: Bool? = nil,
+        expectedLanguageRaw: String? = nil
     ) -> Bool {
         validatedClipAudioURL(
-            for: clip, expectedVoice: expectedVoice, expectedText: expectedText) != nil
+            for: clip, expectedVoice: expectedVoice, expectedText: expectedText,
+            expectedSecondVoice: expectedSecondVoice,
+            expectedDialogue: expectedDialogue,
+            expectedLanguageRaw: expectedLanguageRaw) != nil
     }
 
     /// Raw on-disk presence, ignoring fingerprint validity. Only
@@ -2199,6 +2289,9 @@ final class LibraryStore {
     /// pending deletion tombstone all count as not downloaded.
     /// Legacy audio with no sidecar is adopted once against the
     /// recorded narrator/text (see `SavedAudioFingerprint`).
+    /// Playback certification: unasserted dialogue means
+    /// single-voice (F11). Counts use the Bool-only existence
+    /// query below.
     func savedChapterAudioURL(
         clipID: UUID,
         chapterIndex: Int,
@@ -2207,6 +2300,36 @@ final class LibraryStore {
         expectedSecondVoice: VoiceProfile? = nil,
         expectedDialogue: Bool? = nil,
         expectedLanguageRaw: String? = nil
+    ) -> URL? {
+        savedChapterAudioURLImpl(
+            clipID: clipID, chapterIndex: chapterIndex,
+            expectedVoice: expectedVoice, expectedText: expectedText,
+            expectedSecondVoice: expectedSecondVoice,
+            expectedDialogue: expectedDialogue,
+            expectedLanguageRaw: expectedLanguageRaw,
+            existenceOnly: false)
+    }
+
+    /// Downloaded-count / chapter-list existence only: any
+    /// dialogue state counts, Bool only, never a playable URL.
+    func hasDownloadedChapterAudioForExistence(
+        clipID: UUID, chapterIndex: Int,
+        expectedVoice: VoiceProfile? = nil
+    ) -> Bool {
+        savedChapterAudioURLImpl(
+            clipID: clipID, chapterIndex: chapterIndex,
+            expectedVoice: expectedVoice, existenceOnly: true) != nil
+    }
+
+    private func savedChapterAudioURLImpl(
+        clipID: UUID,
+        chapterIndex: Int,
+        expectedVoice: VoiceProfile? = nil,
+        expectedText: String? = nil,
+        expectedSecondVoice: VoiceProfile? = nil,
+        expectedDialogue: Bool? = nil,
+        expectedLanguageRaw: String? = nil,
+        existenceOnly: Bool
     ) -> URL? {
         _ = chapterAudioRevision
         guard let stored = clip(withID: clipID),
@@ -2236,6 +2359,13 @@ final class LibraryStore {
         let loaded = loadAudioFingerprint(at: sidecarURL)
         if loaded.corrupt { return nil }
         if let record = loaded.record {
+            // Scoped settings tags (F8) recompute from the text;
+            // load it only for scoped records.
+            let scopedText = expectedText ?? (
+                record.generationSettingsTag?.hasPrefix(
+                    TTSEngine.scopedSettingsTagPrefix) == true
+                    ? try? chapterText(clipID: clipID, chapterIndex: chapterIndex)
+                    : nil)
             return candidates.first {
                 fingerprintMatches(
                     record, clipID: clipID, chapterIndex: chapterIndex, audioURL: $0,
@@ -2246,7 +2376,10 @@ final class LibraryStore {
                     },
                     expectedSecondVoice: expectedSecondVoice,
                     expectedDialogue: expectedDialogue,
-                    expectedLanguageRaw: expectedLanguageRaw ?? defaultExpectedLanguageRaw(for: stored))
+                    expectedLanguageRaw: expectedLanguageRaw ?? defaultExpectedLanguageRaw(for: stored),
+                    expectedText: scopedText,
+                    defaultLanguageRaw: defaultExpectedLanguageRaw(for: stored),
+                    existenceOnly: existenceOnly)
             }
         }
         // Legacy adoption, recorded narrator only.
@@ -2261,6 +2394,7 @@ final class LibraryStore {
             forKeys: [.contentModificationDateKey]))?.contentModificationDate
         guard legacyAdoptionAllowed(audioURL: audioURL, textEditedAt: textModified)
         else { return nil }
+        if existenceOnly { return audioURL }
         let text = expectedText
             ?? (try? chapterText(clipID: clipID, chapterIndex: chapterIndex))
         if let text {
@@ -2292,10 +2426,13 @@ final class LibraryStore {
         skipFrontMatter: Bool? = nil,
         expectedVoice: VoiceProfile? = nil
     ) -> [BookChapter] {
+        // Existence semantics: a legit dialogue chapter is not
+        // "missing" (requeueing would overwrite it single-voice);
+        // playback still validates dialogue strictly (F11).
         queueableChapters(for: clip, skipFrontMatter: skipFrontMatter).filter {
-            savedChapterAudioURL(
+            !hasDownloadedChapterAudioForExistence(
                 clipID: clip.id, chapterIndex: $0.index,
-                expectedVoice: expectedVoice) == nil
+                expectedVoice: expectedVoice)
         }
     }
 
@@ -2478,7 +2615,7 @@ final class LibraryStore {
             text: text, voice: voice,
             recordedIdentity: recordedNarratorIdentity(for: stored),
             secondVoice: secondVoice, dialogue: dialogue,
-            languageRaw: languageRaw ?? stored.preferredLanguageRaw,
+            languageRaw: languageRaw ?? defaultExpectedLanguageRaw(for: stored),
             legacyAdopted: false)
         writeAudioFingerprint(
             record,
@@ -2500,7 +2637,7 @@ final class LibraryStore {
             text: text, voice: voice,
             recordedIdentity: recordedNarratorIdentity(for: clip),
             secondVoice: secondVoice, dialogue: dialogue,
-            languageRaw: languageRaw ?? clip.preferredLanguageRaw,
+            languageRaw: languageRaw ?? defaultExpectedLanguageRaw(for: clip),
             legacyAdopted: false)
         writeAudioFingerprint(
             record,
@@ -2697,10 +2834,13 @@ final class LibraryStore {
         _ = chapterAudioRevision
         guard let stored = self.clip(withID: clip.id),
               let chapters = stored.chapters, !chapters.isEmpty else { return [] }
+        // Export-only existence semantics (dialogue chapters
+        // export too); never use this list for playback, which
+        // must assert dialogue via savedChapterAudioURL (F11).
         return chapters.compactMap { chapter in
-            guard let audioURL = savedChapterAudioURL(
+            guard let audioURL = savedChapterAudioURLImpl(
                 clipID: stored.id, chapterIndex: chapter.index,
-                expectedVoice: expectedVoice) else {
+                expectedVoice: expectedVoice, existenceOnly: true) else {
                 return nil
             }
             return (chapter: chapter, url: audioURL)
@@ -2720,7 +2860,9 @@ final class LibraryStore {
         // compress: converting wrong-voice/stale WAV and restamping
         // it would launder it into a trusted download.
         let wavChapters = wavChapterAudioURLs(for: clipID).filter {
-            savedChapterAudioURL(clipID: clipID, chapterIndex: $0.chapterIndex) == $0.url
+            savedChapterAudioURLImpl(
+                clipID: clipID, chapterIndex: $0.chapterIndex,
+                existenceOnly: true) == $0.url
         }
         guard !wavChapters.isEmpty else { return (0, 0) }
         var converted = 0

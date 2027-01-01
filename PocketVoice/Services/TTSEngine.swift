@@ -20,6 +20,74 @@ fileprivate extension SpeechLanguage {
     }
 }
 
+/// Pure model-pack / compute-unit decisions, extracted so language
+/// pack completeness, cache keys and compatibility-mode precedence
+/// are unit testable without FluidAudio or a downloaded pack.
+enum ModelPackLogic {
+    enum ComputeChoice: Equatable {
+        /// Background generation: CPU only, whatever Settings say.
+        case cpuOnly
+        /// Compatibility mode: skip the Neural Engine.
+        case avoidNeuralEngine
+        case standard
+    }
+
+    /// Precedence: background CPU mode wins over compatibility mode,
+    /// which wins over the standard (ANE-eligible) placement. A
+    /// background refill must never submit GPU/ANE work even when
+    /// the user enabled compatibility mode for foreground stalls.
+    static func computeChoice(
+        backgroundCPUMode: Bool, compatibilityMode: Bool
+    ) -> ComputeChoice {
+        if backgroundCPUMode { return .cpuOnly }
+        if compatibilityMode { return .avoidNeuralEngine }
+        return .standard
+    }
+
+    /// Defaults key holding a pack's on-disk root. English keeps the
+    /// legacy unsuffixed key so existing installs find their pack.
+    static func cacheRootKey(
+        precisionRawValue: String, language: SpeechLanguage
+    ) -> String {
+        language == .english
+            ? "cachedModelRoot_\(precisionRawValue)"
+            : "cachedModelRoot_\(precisionRawValue)_\(language.rawValue)"
+    }
+
+    /// Marker model that must exist for a pack to count as present.
+    static func markerFilename(precisionRawValue: String) -> String {
+        precisionRawValue == "int8"
+            ? "flowlm_stepv2.mlmodelc" : "flowlm_step.mlmodelc"
+    }
+
+    static let minPackFileCount = 3
+    static let minPackBytes: Int64 = 200_000_000
+
+    /// A single marker file is not a usable pack: completeness also
+    /// requires a plausible file count and total size, so a partial
+    /// download is repaired instead of failing initialize forever.
+    static func isPackComplete(
+        markerExists: Bool, fileCount: Int, totalBytes: Int64
+    ) -> Bool {
+        markerExists && fileCount >= minPackFileCount
+            && totalBytes >= minPackBytes
+    }
+
+    /// Free-space preflight for a pack download (pack + headroom).
+    static func requiredFreeBytes(approximateMB: Int) -> Int64 {
+        Int64(max(0, approximateMB) + 200) * 1_000_000
+    }
+
+    static func hasSufficientStorage(
+        freeBytes: Int64?, approximateMB: Int
+    ) -> Bool {
+        // Unknown free space must not block the download attempt;
+        // the downloader surfaces a real out-of-space error.
+        guard let freeBytes else { return true }
+        return freeBytes >= requiredFreeBytes(approximateMB: approximateMB)
+    }
+}
+
 /// Adapter around FluidAudio's Pocket TTS manager.
 ///
 /// This is the ONLY file that talks to FluidAudio, so if the upstream API
@@ -491,16 +559,15 @@ final class TTSEngine {
     }
 
     private static func cacheRootKey(for precision: ModelPrecision, language: SpeechLanguage) -> String {
-        language == .english
-            ? "cachedModelRoot_\(precision.rawValue)"
-            : "cachedModelRoot_\(precision.rawValue)_\(language.rawValue)"
+        ModelPackLogic.cacheRootKey(
+            precisionRawValue: precision.rawValue, language: language)
     }
 
     private static func isModelCached(for precision: ModelPrecision, language: SpeechLanguage) -> Bool {
         guard let rootPath = UserDefaults.standard.string(forKey: cacheRootKey(for: precision, language: language)) else {
             return false
         }
-        let marker = precision == .compact ? "flowlm_stepv2.mlmodelc" : "flowlm_step.mlmodelc"
+        let marker = ModelPackLogic.markerFilename(precisionRawValue: precision.rawValue)
         return FileManager.default.fileExists(atPath: URL(fileURLWithPath: rootPath).appendingPathComponent(marker).path)
     }
 
@@ -530,7 +597,8 @@ final class TTSEngine {
                 totalBytes += Int64(values?.fileSize ?? 0)
             }
         }
-        return fileCount >= 3 && totalBytes >= 200_000_000
+        return ModelPackLogic.isPackComplete(
+            markerExists: true, fileCount: fileCount, totalBytes: totalBytes)
     }
 
     var isModelPackCompleteOnDisk: Bool {
@@ -735,14 +803,20 @@ final class TTSEngine {
                     )
                 }
                 if !packComplete, let freeBytes = Self.freeStorageBytes() {
-                    let requiredBytes = Int64(selectedPrecision.approximateMB + 200) * 1_000_000
-                    if freeBytes < requiredBytes {
+                    if !ModelPackLogic.hasSufficientStorage(
+                        freeBytes: freeBytes,
+                        approximateMB: selectedPrecision.approximateMB) {
                         throw EngineError.insufficientStorage("Not enough free storage to download the \(selectedLanguage.displayName) pack (needs \(selectedPrecision.title) plus headroom; \(freeBytes / 1_000_000) MB free). Free up space and try again.")
                     }
                 }
-                let computeUnits: PocketTtsComputeUnits = bgCPUMode
-                    ? .uniform(.cpuOnly)
-                    : (useCompat ? .avoidNeuralEngine : .default)
+                let computeUnits: PocketTtsComputeUnits
+                switch ModelPackLogic.computeChoice(
+                    backgroundCPUMode: bgCPUMode,
+                    compatibilityMode: useCompat) {
+                case .cpuOnly: computeUnits = .uniform(.cpuOnly)
+                case .avoidNeuralEngine: computeUnits = .avoidNeuralEngine
+                case .standard: computeUnits = .default
+                }
                 // `placement` only selects the model variant (.gpu pairs with
                 // .avoidNeuralEngine / CPU-only per FluidAudio docs); actual
                 // compute placement is governed by `computeUnits` above, so
@@ -1171,6 +1245,93 @@ final class TTSEngine {
             "gaps=\(prosody.sentenceGapSeconds)/\(prosody.paragraphGapSeconds)/\(prosody.chapterGapSeconds)",
             "spoken\(spokenTextSettingsTag())",
         ].joined(separator: "|")
+    }
+
+    /// Prefix distinguishing per-render scoped tags (F8) from
+    /// the legacy global tag, which hashed the whole
+    /// pronunciation dictionary and every voice's tunings: any
+    /// edit, however unrelated, invalidated every download.
+    nonisolated static let scopedSettingsTagPrefix = "scoped1|"
+
+    /// Per-render settings identity: global scalars that truly
+    /// apply to every render (model/precision/expressiveness/
+    /// compat/prosody gaps) plus only (a) pronunciation entries
+    /// whose word occurs in `text` and (b) pace/style/relevant
+    /// pronunciations of `voiceKeys`. Editing another voice's
+    /// tuning or a dictionary word absent from this text leaves
+    /// the tag unchanged, so only affected downloads go stale.
+    /// An undecodable settings file falls back to a whole-file
+    /// hash part (fail-safe: edits still invalidate).
+    nonisolated static func generationSettingsTag(
+        voiceKeys: [String],
+        text: String,
+        defaults: UserDefaults = .standard,
+        pronunciationsURL: URL = AppDirectories.documents
+            .appendingPathComponent("pronunciations.json"),
+        tuningsURL: URL = AppDirectories.voices
+            .appendingPathComponent("voice_tunings.json")
+    ) -> String {
+        func occurs(_ word: String) -> Bool {
+            let w = word.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !w.isEmpty else { return false }
+            // Whole-word, case-insensitive, matching how
+            // PronunciationStore.apply replaces whole words.
+            let pattern = "(?<![\\p{L}\\p{N}])"
+                + NSRegularExpression.escapedPattern(for: w)
+                + "(?![\\p{L}\\p{N}])"
+            guard let regex = try? NSRegularExpression(
+                pattern: pattern, options: [.caseInsensitive]) else {
+                return text.localizedCaseInsensitiveContains(w)
+            }
+            return regex.firstMatch(
+                in: text, range: NSRange(text.startIndex..., in: text)) != nil
+        }
+        func relevant(_ entries: [PronunciationEntry]) -> String {
+            PronunciationStore.sanitized(entries)
+                .filter { occurs($0.word) }
+                .map { "\($0.word.lowercased())=\($0.spoken)" }
+                .sorted().joined(separator: ",")
+        }
+        func fileHash(_ url: URL) -> String {
+            guard let data = try? Data(contentsOf: url), !data.isEmpty
+            else { return "absent" }
+            return SHA256.hash(data: data).prefix(8)
+                .map { String(format: "%02x", $0) }.joined()
+        }
+        var parts = [generationSettingsTag(defaults: defaults)
+            .components(separatedBy: "|spoken").first ?? ""]
+        if let data = try? Data(contentsOf: pronunciationsURL), !data.isEmpty {
+            if let entries = try? JSONDecoder().decode(
+                [PronunciationEntry].self, from: data) {
+                parts.append("pron[\(relevant(entries))]")
+            } else {
+                parts.append("pronFile=\(fileHash(pronunciationsURL))")
+            }
+        } else {
+            parts.append("pron[]")
+        }
+        var tunings: [String: VoiceStudioTuning] = [:]
+        var tuningsDecodable = true
+        if let data = try? Data(contentsOf: tuningsURL), !data.isEmpty {
+            if let decoded = try? JSONDecoder().decode(
+                [String: VoiceStudioTuning].self, from: data) {
+                tunings = decoded
+            } else {
+                tuningsDecodable = false
+            }
+        }
+        if tuningsDecodable {
+            for key in Set(voiceKeys).sorted() {
+                let tuning = tunings[key] ?? VoiceStudioTuning()
+                parts.append(
+                    "voice[\(key):pace=\(tuning.pace)"
+                    + ":style=\(tuning.stylePresetRaw)"
+                    + ":pron=\(relevant(tuning.pronunciations))]")
+            }
+        } else {
+            parts.append("tuningsFile=\(fileHash(tuningsURL))")
+        }
+        return scopedSettingsTagPrefix + parts.joined(separator: "|")
     }
 
     nonisolated static func spokenTextSettingsTag() -> String {

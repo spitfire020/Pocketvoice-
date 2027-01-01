@@ -9,7 +9,6 @@
 /* Begin PBXBuildFile section */
 		2A063FB7DCB7566136CFAB1C /* PhraseBoardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E73F7EFAA21622E629FD050 /* PhraseBoardView.swift */; };
 		D288C92D1786980986A04D4A /* CloneSafety.swift in Sources */ = {isa = PBXBuildFile; fileRef = F3925E58B1305234EE6AE906 /* CloneSafety.swift */; };
-		AA10000330A749A8FD887903 /* CarPlaySceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA10000430A749A8FD887904 /* CarPlaySceneDelegate.swift */; };
 		AA10000130A749A8FD887901 /* BackgroundGeneration.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA10000230A749A8FD887902 /* BackgroundGeneration.swift */; };
 		CE7A35DCE676C0AEEAAE7B8D /* PocketVoiceApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B4C579DEAB8C97D248DE6658 /* PocketVoiceApp.swift */; };
 		82FDB5029E6F8623BBAF7240 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 48E0F96C682DC1558B12A4D3 /* ContentView.swift */; };
@@ -87,6 +86,7 @@
 		A7C1000730A749A8FD887A07 /* Area2TTSRegressionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7C1000830A749A8FD887A08 /* Area2TTSRegressionTests.swift */; };
 		CA11000130A749A8FD887A01 /* CoverArt.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA11000230A749A8FD887A02 /* CoverArt.swift */; };
 		CA11000330A749A8FD887A03 /* UIUXOverhaulTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA11000430A749A8FD887A04 /* UIUXOverhaulTests.swift */; };
+		CA11000730A749A8FD887A07 /* UncoveredFeaturesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA11000830A749A8FD887A08 /* UncoveredFeaturesTests.swift */; };
 		CA11000530A749A8FD887A05 /* OpenDyslexic-Regular.otf in Resources */ = {isa = PBXBuildFile; fileRef = CA11000630A749A8FD887A06 /* OpenDyslexic-Regular.otf */; };
 		CC40000130A749A8FD887A01 /* VoicePreviews in Resources */ = {isa = PBXBuildFile; fileRef = CC40000230A749A8FD887A02 /* VoicePreviews */; };
 		DA10000130A749A8FD887B01 /* PaperPalette.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA10000230A749A8FD887B02 /* PaperPalette.swift */; };
@@ -136,7 +136,6 @@
 /* Begin PBXFileReference section */
 		6E73F7EFAA21622E629FD050 /* PhraseBoardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhraseBoardView.swift; sourceTree = "<group>"; };
 		F3925E58B1305234EE6AE906 /* CloneSafety.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloneSafety.swift; sourceTree = "<group>"; };
-		AA10000430A749A8FD887904 /* CarPlaySceneDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CarPlaySceneDelegate.swift; sourceTree = "<group>"; };
 		AA10000230A749A8FD887902 /* BackgroundGeneration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackgroundGeneration.swift; sourceTree = "<group>"; };
 		B4C579DEAB8C97D248DE6658 /* PocketVoiceApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PocketVoiceApp.swift; sourceTree = "<group>"; };
 		48E0F96C682DC1558B12A4D3 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
@@ -210,6 +209,7 @@
 		F1A0000230A749A8FD887902 /* ImportCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImportCoordinator.swift; sourceTree = "<group>"; };
 		CA11000230A749A8FD887A02 /* CoverArt.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoverArt.swift; sourceTree = "<group>"; };
 		CA11000430A749A8FD887A04 /* UIUXOverhaulTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UIUXOverhaulTests.swift; sourceTree = "<group>"; };
+		CA11000830A749A8FD887A08 /* UncoveredFeaturesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UncoveredFeaturesTests.swift; sourceTree = "<group>"; };
 		CA11000630A749A8FD887A06 /* OpenDyslexic-Regular.otf */ = {isa = PBXFileReference; lastKnownFileType = file; name = "OpenDyslexic-Regular.otf"; path = "Resources/Fonts/OpenDyslexic-Regular.otf"; sourceTree = "<group>"; };
 		CC40000230A749A8FD887A02 /* VoicePreviews */ = {isa = PBXFileReference; lastKnownFileType = folder; path = VoicePreviews; sourceTree = "<group>"; };
 		F1A0000430A749A8FD887904 /* ImportHostModifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImportHostModifier.swift; sourceTree = "<group>"; };
@@ -300,7 +300,6 @@
 				EE60000330A749A8FD8879A3 /* AppGroupResolver.swift */,
 				EE60000630A749A8FD8879A6 /* SpeakDraftStore.swift */,
 				EE70000230A749A8FD8879B2 /* ReaderSupport.swift */,
-				AA10000430A749A8FD887904 /* CarPlaySceneDelegate.swift */,
 				AA10000230A749A8FD887902 /* BackgroundGeneration.swift */,
 				D0C1A0022B3C4D5E6F700002 /* DocumentImporter.swift */,
 				BB20000230A749A8FD887912 /* SpeechTextNormalizer.swift */,
@@ -404,6 +403,7 @@
 				A7C1000630A749A8FD887A06 /* Area1CoreStorageTests.swift */,
 				A7C1000830A749A8FD887A08 /* Area2TTSRegressionTests.swift */,
 				CA11000430A749A8FD887A04 /* UIUXOverhaulTests.swift */,
+				CA11000830A749A8FD887A08 /* UncoveredFeaturesTests.swift */,
 			);
 			path = PocketVoiceTests;
 			sourceTree = "<group>";
@@ -601,7 +601,6 @@
 				DD50000130A749A8FD887B01 /* DesignedVoicePreviews.swift in Sources */,
 				9AFD3D94695262A170E2297F /* DesignSystem.swift in Sources */,
 				3491CAFC30A749A8FD88794C /* TTSEngine.swift in Sources */,
-				AA10000330A749A8FD887903 /* CarPlaySceneDelegate.swift in Sources */,
 				AA10000130A749A8FD887901 /* BackgroundGeneration.swift in Sources */,
 				5EDFE3D26AC867EB8262AF14 /* AudioRecorder.swift in Sources */,
 				DD3928DC30A871FED27B10D8 /* AudioPlayer.swift in Sources */,
@@ -690,6 +689,7 @@
 				A7C1000530A749A8FD887A05 /* Area1CoreStorageTests.swift in Sources */,
 				A7C1000730A749A8FD887A07 /* Area2TTSRegressionTests.swift in Sources */,
 				CA11000330A749A8FD887A03 /* UIUXOverhaulTests.swift in Sources */,
+				CA11000730A749A8FD887A07 /* UncoveredFeaturesTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

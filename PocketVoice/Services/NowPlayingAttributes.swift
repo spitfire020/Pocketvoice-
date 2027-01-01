@@ -97,3 +97,173 @@ struct SkipBackwardIntent: LiveActivityIntent {
         return .result()
     }
 }
+
+// MARK: - Widget snapshot / timeline logic (pure, shared app+widget)
+
+/// Sanitisation and timeline planning for the home-screen widget.
+/// Lives in this shared file (compiled into both the app and the
+/// widget extension) so the app-side snapshot writer and the
+/// widget-side reader apply identical bounds, and so the logic is
+/// unit testable from the app test target.
+enum WidgetSnapshotLogic {
+    static let kind = "PocketVoiceNowPlaying"
+    static let maxTextCharacters = 200
+    static let maxUpNext = 3
+    /// Stops showing "playing" after 15 minutes without an update
+    /// (covers long chapters without false pauses; a killed app must
+    /// not show playing forever).
+    static let stalePlayingThreshold: TimeInterval = 15 * 60
+    /// Clock-skew allowance: an update timestamp slightly in the
+    /// future still counts as proof of life.
+    static let futureSkewAllowance: TimeInterval = 60
+
+    /// Caps and trims display text; blank becomes nil so the widget
+    /// shows its placeholder instead of an empty title with a play
+    /// button.
+    static func cappedText(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return String(trimmed.prefix(maxTextCharacters))
+    }
+
+    static func cappedUpNext(_ titles: [String]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for title in titles {
+            guard let capped = cappedText(title),
+                  seen.insert(capped).inserted else { continue }
+            result.append(capped)
+            if result.count == maxUpNext { break }
+        }
+        return result
+    }
+
+    static func safeProgress(_ progress: Double) -> Double {
+        progress.isFinite ? min(1.0, max(0.0, progress)) : 0
+    }
+
+    /// 5%-step bucket used to avoid reloading widget timelines on
+    /// every progress tick.
+    static func progressBucket(_ progress: Double) -> Int {
+        Int((safeProgress(progress) * 20).rounded())
+    }
+
+    static func resolvedIsPlaying(
+        rawIsPlaying: Bool, updatedAt: Date?, now: Date = .now
+    ) -> Bool {
+        guard rawIsPlaying, let updatedAt,
+              updatedAt.timeIntervalSince1970.isFinite else { return false }
+        let age = now.timeIntervalSince(updatedAt)
+        return age >= -futureSkewAllowance && age <= stalePlayingThreshold
+    }
+
+    /// Timeline plan: while playing, a second entry flips the widget
+    /// to not-playing at the stale instant even if the app never
+    /// updates again, and the timeline refreshes within a minute;
+    /// while paused/idle it refreshes hourly.
+    struct TimelinePlan: Equatable {
+        var staleEntryDate: Date?
+        var refreshDate: Date
+    }
+
+    static func timelinePlan(
+        isPlaying: Bool, updatedAt: Date?, now: Date
+    ) -> TimelinePlan {
+        guard isPlaying else {
+            return TimelinePlan(
+                staleEntryDate: nil,
+                refreshDate: now.addingTimeInterval(3_600))
+        }
+        let staleDate = (updatedAt ?? now)
+            .addingTimeInterval(stalePlayingThreshold)
+        return TimelinePlan(
+            staleEntryDate: staleDate > now ? staleDate : nil,
+            refreshDate: min(
+                now.addingTimeInterval(60),
+                max(now.addingTimeInterval(15), staleDate)))
+    }
+
+    /// Whether a snapshot change is worth a timeline reload.
+    static func shouldReload(
+        title: String?, subtitle: String?, chapter: String?,
+        upNext: [String], isPlaying: Bool, progress: Double,
+        lastTitle: String?, lastSubtitle: String?, lastChapter: String?,
+        lastUpNext: [String], lastIsPlaying: Bool?, lastProgressBucket: Int
+    ) -> Bool {
+        title != lastTitle || subtitle != lastSubtitle
+            || chapter != lastChapter || upNext != lastUpNext
+            || isPlaying != lastIsPlaying
+            || progressBucket(progress) != lastProgressBucket
+    }
+
+    static let continueURL = URL(string: "pocketvoice://continue")
+    static func tabURL(_ tab: String) -> URL? {
+        URL(string: "pocketvoice://tab/\(tab)")
+    }
+}
+
+// MARK: - Live Activity logic (pure, shared app+widget)
+
+/// Content-state sanitisation and stale-date planning for the Live
+/// Activity. The ActivityKit lifecycle itself (request/update/end,
+/// authorisation, Dynamic Island rendering) is device-only; every
+/// value that can be decided without ActivityKit is decided here.
+enum LiveActivityLogic {
+    /// Paused activities expire after 15 minutes so a killed app's
+    /// activity does not show stale playback forever.
+    static let pausedStaleInterval: TimeInterval = 15 * 60
+
+    /// Builds a sanitised content state, or nil when there is
+    /// nothing truthful to show (blank title or clip key). Elapsed /
+    /// duration are clamped finite and in range.
+    static func contentState(
+        title: String?, isPlaying: Bool,
+        elapsed: Double, duration: Double, clipKey: String?,
+        subtitle: String? = nil, chapterTitle: String? = nil
+    ) -> NowPlayingAttributes.ContentState? {
+        guard let title = WidgetSnapshotLogic.cappedText(title),
+              let clipKey = WidgetSnapshotLogic.cappedText(clipKey)
+        else { return nil }
+        let safeDuration = duration.isFinite ? max(0, duration) : 0
+        let safeElapsed = elapsed.isFinite
+            ? min(max(0, elapsed), safeDuration) : 0
+        return NowPlayingAttributes.ContentState(
+            title: title,
+            isPlaying: isPlaying,
+            elapsed: safeElapsed,
+            duration: safeDuration,
+            clipKey: clipKey,
+            subtitle: WidgetSnapshotLogic.cappedText(subtitle),
+            chapterTitle: WidgetSnapshotLogic.cappedText(chapterTitle))
+    }
+
+    /// Playing with time remaining: stale at the expected end.
+    /// Paused, finished, or unknown duration: stale in 15 minutes.
+    static func staleDate(
+        isPlaying: Bool, elapsed: Double, duration: Double,
+        now: Date = .now
+    ) -> Date {
+        let safeDuration = duration.isFinite ? max(0, duration) : 0
+        let safeElapsed = elapsed.isFinite
+            ? min(max(0, elapsed), safeDuration) : 0
+        if isPlaying, safeDuration > safeElapsed {
+            return now.addingTimeInterval(safeDuration - safeElapsed)
+        }
+        return now.addingTimeInterval(pausedStaleInterval)
+    }
+
+    /// Progress the Lock Screen bar should show: a stale playing
+    /// activity reads as finished, never as still ticking.
+    static func displayedElapsed(
+        state: NowPlayingAttributes.ContentState, isStale: Bool
+    ) -> Double {
+        (isStale && state.isPlaying) ? state.safeDuration : state.safeElapsed
+    }
+
+    static func effectivelyPlaying(
+        state: NowPlayingAttributes.ContentState, isStale: Bool
+    ) -> Bool {
+        state.isPlaying && !isStale
+    }
+}

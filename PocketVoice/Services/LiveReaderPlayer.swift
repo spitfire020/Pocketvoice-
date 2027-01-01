@@ -1260,6 +1260,95 @@ final class LiveReaderPlayer {
         updateNowPlaying()
     }
 
+    /// The owner this reader was deferred behind (live stream after
+    /// a preview restore, F14) ended naturally: become audible.
+    /// Unlike `resume()`, no smart-rewind — the reader was not
+    /// user-paused, it was buffering behind another owner — and
+    /// ownership/Now Playing are claimed up front so the lock
+    /// screen republishes reader metadata even while the current
+    /// sentence is still generating.
+    func resumeDeferredAfterStreamEnd() {
+        guard hasTransportSession, !isFinished else { return }
+        let owner = AudioOwnership.shared.activeOwner
+        guard owner == .none || owner == .liveReader else { return }
+        pausedAt = nil
+        wantsPlayback = true
+        wantsGeneration = true
+        isGenerationRequested = true
+        // Rebuild a sleep deadline banked when the preview paused
+        // this reader, exactly as resume() does.
+        if let sleepRemaining = sleepRemainingWhenPaused {
+            sleepRemainingWhenPaused = nil
+            setSleepTimer(remainingSeconds: sleepRemaining)
+        }
+        AudioOwnership.shared.claim(.liveReader)
+        kickGeneration()
+        if pendingChapterAdvance != nil {
+            pendingChapterAdvance?.autoplay = true
+            isBuffering = true
+            isPlaying = false
+            updateNowPlaying()
+            persistResumeState()
+            return
+        }
+        if isOfflinePlayback {
+            guard activateOfflineSession() else {
+                isBuffering = true
+                isPlaying = false
+                updateNowPlaying()
+                return
+            }
+            offlinePlayer?.play()
+            isPlaying = true
+            isBuffering = false
+            listeningAnchorDate = Date()
+            startOfflineTimer()
+            updateNowPlaying()
+            return
+        }
+        if scheduledIndex == currentIndex, let playerNode {
+            guard activateSession() else {
+                isBuffering = true
+                isPlaying = false
+                updateNowPlaying()
+                return
+            }
+            playerNode.play()
+            isPlaying = true
+            isBuffering = false
+            listeningAnchorDate = Date()
+            positionAnchorSeconds = positionInSentence
+            positionAnchorDate = Date()
+            startPositionTimer()
+            updateNowPlaying()
+            return
+        }
+        isBuffering = true
+        isPlaying = false
+        updateNowPlaying()
+        playCurrentIfReady(startingAt: max(pendingStartOffset, positionInSentence))
+    }
+
+    /// Explicit stream stop/pause (or a system stop) wins over
+    /// deferred intent (F14): park this reader paused — session,
+    /// position and generation prebuffer survive, but
+    /// `wantsPlayback` clears so a sentence finishing generation
+    /// after ownership frees cannot auto-play over the user's
+    /// action. Deliberately not `pause()`: no sleep banking, no
+    /// `onPlaybackIntentEnded` queue restart under the stream.
+    /// Now Playing republishes only when ownership is free
+    /// (explicit stop); while the stream is merely paused its
+    /// metadata stays.
+    func parkDeferredIntentAfterStreamEnd() {
+        guard hasTransportSession, !isFinished else { return }
+        wantsPlayback = false
+        isBuffering = false
+        isPlaying = false
+        pausedAt = Date()
+        persistResumeState()
+        updateNowPlaying()
+    }
+
     func resume() {
         // A preview owns playback until it ends and restores this
         // session; resuming over it would double-play.
@@ -2766,9 +2855,17 @@ final class LiveReaderPlayer {
     func currentSentenceAudioURL() -> URL? {
         // Only ready audio is shareable: a pending/generating
         // current sentence (e.g. discarded for a voice or
-        // pronunciation change) must not offer its stale file.
-        guard sentences.indices.contains(currentIndex),
-              isReady(currentIndex) else { return nil }
+        // pronunciation change) must not offer its stale file, and
+        // a ready sentence whose cache file was evicted/deleted
+        // must not offer a ShareLink to a missing file.
+        guard SentenceShareSelection.isShareable(
+            index: currentIndex,
+            sentenceCount: sentences.count,
+            isReady: sentences.indices.contains(currentIndex)
+                && isReady(currentIndex),
+            fileExists: sentences.indices.contains(currentIndex)
+                && hasCachedAudio(currentIndex))
+        else { return nil }
         return sentenceFiles[currentIndex]
     }
 
