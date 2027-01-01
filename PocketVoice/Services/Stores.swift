@@ -329,6 +329,14 @@ final class VoiceStore {
         var seen: Set<UUID> = []
         var takenNames = Set(PresetVoices.all.map { foldedVoiceName($0.name) })
         return voices.compactMap { voice in
+            // Designed voices are permanent bundled presets now;
+            // a previously saved designed clone is the same voice
+            // in the narrator picker, so drop the stored copy
+            // instead of showing a duplicate ("Rowan 2").
+            if let recipe = voice.designedRecipe,
+               DesignedVoices.all.contains(where: { $0.id == recipe.id }) {
+                return nil
+            }
             guard seen.insert(voice.id).inserted else { return nil }
             var sanitized = voice
             // Pre-existing duplicates (or a clone named like a

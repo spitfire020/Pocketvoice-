@@ -15,12 +15,7 @@ struct VoicesView: View {
     @State private var voiceToDelete: VoiceProfile?
     @State private var studioVoice: VoiceProfile?
     @State private var isPreviewingActive = false
-    @State private var designedBusyIDs: Set<String> = []
-    @State private var designedError: String?
     @State private var voicesError: String?
-    @State private var designedReferenceCache: [String: Data] = [:]
-    @State private var designedAuditionTask: Task<Void, Never>?
-    @State private var designedAuditionID: String?
     @State private var activePreviewTask: Task<Void, Never>?
     @State private var phraseStore = PhraseStore()
     @ScaledMetric(relativeTo: .largeTitle) private var headerTitleSize: CGFloat = 36
@@ -50,7 +45,9 @@ struct VoicesView: View {
                         } else {
                             cloneHeroBanner
                             activeNarratorStrip
-                            designedVoicesSection
+                            if let voicesError {
+                                ErrorBanner(message: voicesError)
+                            }
                             Text("NARRATORS")
                                 .font(.caption2.weight(.bold)).tracking(1.3)
                                 .foregroundStyle(Theme.textSecondary)
@@ -134,19 +131,14 @@ struct VoicesView: View {
         }
     }
 
-    /// Stops only previews this screen owns (active narrator strip and
-    /// designed audition), never another surface's playback.
+    /// Stops only previews this screen owns (active narrator strip),
+    /// never another surface's playback. Designed voices are
+    /// permanent presets in the narrator picker below — bundled
+    /// previews, no audition/generate/save step.
     private func stopVoicesPreviews() {
         activePreviewTask?.cancel()
         activePreviewTask = nil
         isPreviewingActive = false
-        designedAuditionTask?.cancel()
-        designedAuditionTask = nil
-        if let designedAuditionID,
-           appState.player.playingKey == "designed-audition-\(designedAuditionID)" {
-            appState.player.stop(persistPosition: false)
-        }
-        designedAuditionID = nil
         let active = appState.selectedVoice
         let key = activePreviewKey(for: active)
         if appState.player.playingKey == key {
@@ -456,230 +448,6 @@ struct VoicesView: View {
         }
     }
 
-    // MARK: - Designed voices (Voice Studio)
-
-    private var designedVoicesSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("DESIGNED VOICES")
-                .font(.caption2.weight(.bold)).tracking(1.3)
-                .foregroundStyle(Theme.textSecondary)
-            Text("New narrators designed on-device from licensed preset seeds. Audition, then save — the saved voice reads like any clone.")
-                .font(.caption)
-                .foregroundStyle(Theme.textSecondary)
-            if let voicesError {
-                ErrorBanner(message: voicesError)
-            }
-            if let designedError {
-                ErrorBanner(message: designedError)
-            }
-            ForEach(DesignedVoices.all) { recipe in
-                designedCard(recipe)
-            }
-        }
-    }
-
-    private func designedCard(_ recipe: DesignedVoiceRecipe) -> some View {
-        let saved = appState.voiceStore.clonedVoices.first { $0.designedRecipe?.id == recipe.id }
-        let busy = designedBusyIDs.contains(recipe.id)
-        let auditionKey = "designed-audition-\(recipe.id)"
-        let isAuditioning = designedAuditionID == recipe.id
-            && appState.player.playingKey == auditionKey && appState.player.isPlaying
-        return HStack(spacing: 12) {
-            AcousticVoiceOrb(name: recipe.name, size: 44, isCloned: true, isActive: saved.map(appState.isSelected) ?? false)
-            VStack(alignment: .leading, spacing: 2) {
-                // Name and character on separate lines: the combined
-                // single line truncated to "Rowan · Warm St…" at phone
-                // width once play + Save buttons took their share.
-                Text(recipe.name)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Theme.textPrimary)
-                    .lineLimit(1)
-                Text(recipe.character)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(Theme.textSecondary)
-                    .lineLimit(1)
-                Text(saved == nil
-                     ? "Designed from \(recipe.seedName) · \(recipe.licence)"
-                     : "Saved · Designed from \(recipe.seedName) · \(recipe.licence)")
-                    .font(.caption2)
-                    .foregroundStyle(Theme.textSecondary)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .layoutPriority(1)
-            Spacer(minLength: 4)
-            Button {
-                if isAuditioning || (busy && designedAuditionID == recipe.id) {
-                    designedAuditionTask?.cancel()
-                    designedAuditionTask = nil
-                    designedAuditionID = nil
-                    if appState.player.playingKey == auditionKey {
-                        appState.player.stop(persistPosition: false)
-                    }
-                } else {
-                    designedAuditionID = recipe.id
-                    designedAuditionTask = Task { await auditionDesigned(recipe) }
-                }
-            } label: {
-                if busy && !isAuditioning {
-                    ProgressView().controlSize(.small)
-                } else {
-                    Image(systemName: isAuditioning ? "stop.fill" : "play.fill")
-                        .font(.caption.weight(.bold))
-                }
-            }
-            .frame(width: Theme.minTouchTarget, height: Theme.minTouchTarget)
-            .background(Theme.elevatedColor.opacity(0.75), in: Circle())
-            .buttonStyle(PressableButtonStyle())
-            .accessibilityLabel(isAuditioning
-                ? "Stop reference audition of \(recipe.name)"
-                : "Audition designed voice \(recipe.name), \(recipe.character), reference transform")
-            Button(saved == nil ? "Save" : "Use") {
-                if let saved {
-                    appState.select(saved)
-                } else {
-                    // Claim busy synchronously, before spawning the
-                    // task: busy was previously inserted inside the
-                    // async save, so a double-tap before the task ran
-                    // (or the view re-rendered disabled) saved twice.
-                    guard designedBusyIDs.insert(recipe.id).inserted else { return }
-                    Task { await saveDesigned(recipe, busyAlreadyHeld: true) }
-                }
-            }
-            .font(.caption.weight(.bold))
-            .foregroundStyle(Theme.accentText)
-            .padding(.horizontal, 14)
-            .frame(minHeight: Theme.minTouchTarget)
-            .background(Theme.surfaceColor, in: Capsule())
-            .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.75))
-            .buttonStyle(PressableButtonStyle())
-            .disabled(busy)
-            .accessibilityLabel(saved == nil ? "Save designed voice \(recipe.name)" : "Use saved designed voice \(recipe.name)")
-        }
-        .padding(12)
-        .background(Theme.surfaceColor.opacity(0.65), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.75))
-    }
-
-    /// Seed passage -> DSP variant reference WAV. Only the most recent
-    /// reference is retained in memory (bounded cache); auditioning or
-    /// saving another recipe regenerates instead of holding 8 WAVs.
-    private func designedReference(_ recipe: DesignedVoiceRecipe) async throws -> Data {
-        if let cached = designedReferenceCache[recipe.cacheKey] { return cached }
-        guard recipe.isLicenceClean, let seed = recipe.seedVoice else {
-            throw TTSEngine.EngineError.cloneFailed("Designed voice seed is not licence-clean.")
-        }
-        let seedWAV = try await appState.engine.synthesize(
-            text: DesignedVoices.referencePassage, voice: seed)
-        try Task.checkCancellation()
-        guard let variant = CloneSafety.designedVariantWAV(from: seedWAV, recipe: recipe) else {
-            throw TTSEngine.EngineError.cloneFailed("Could not design this voice from its seed sample.")
-        }
-        designedReferenceCache = [recipe.cacheKey: variant]
-        return variant
-    }
-
-    private func auditionDesigned(_ recipe: DesignedVoiceRecipe) async {
-        designedError = nil
-        designedBusyIDs.insert(recipe.id)
-        defer {
-            designedBusyIDs.remove(recipe.id)
-            if designedAuditionID == recipe.id && !Task.isCancelled {
-                // Keep ID while audio plays so Stop targets this key;
-                // cleared by stop/tab-switch. Generation done here.
-            }
-        }
-        do {
-            let wav = try await designedReference(recipe)
-            try Task.checkCancellation()
-            let url = FileManager.default.temporaryDirectory
-                .appendingPathComponent("designed-audition-\(recipe.id).wav")
-            appState.engine.registerActiveTempURL(url)
-            try wav.write(to: url, options: .atomic)
-            appState.player.play(
-                url: url, key: "designed-audition-\(recipe.id)",
-                title: "\(recipe.name) reference audition", text: DesignedVoices.referencePassage)
-        } catch is CancellationError {
-            if designedAuditionID == recipe.id { designedAuditionID = nil }
-        } catch {
-            if designedAuditionID == recipe.id { designedAuditionID = nil }
-            designedError = "Audition failed: \(TTSEngine.friendlyMessage(for: error))"
-        }
-    }
-
-    private func saveDesigned(
-        _ recipe: DesignedVoiceRecipe, busyAlreadyHeld: Bool = false
-    ) async {
-        // Guard even for non-button callers: a second concurrent
-        // save of the same recipe is a no-op, and an already-saved
-        // recipe is never duplicated.
-        if !busyAlreadyHeld {
-            guard designedBusyIDs.insert(recipe.id).inserted else { return }
-        }
-        defer { designedBusyIDs.remove(recipe.id) }
-        guard !appState.voiceStore.clonedVoices.contains(
-            where: { $0.designedRecipe?.id == recipe.id }) else { return }
-        designedError = nil
-        let id = UUID()
-        let referenceFilename = "\(id.uuidString)-reference.wav"
-        let voiceDataFilename = "\(id.uuidString)-voice.bin"
-        let referenceDestination = AppDirectories.voices.appendingPathComponent(referenceFilename)
-        let voiceDataDestination = AppDirectories.voices.appendingPathComponent(voiceDataFilename)
-        let tempURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("designed-reference-\(id.uuidString).wav")
-        appState.engine.registerActiveTempURL(tempURL)
-        defer {
-            appState.engine.unregisterActiveTempURL(tempURL)
-            try? FileManager.default.removeItem(at: tempURL)
-        }
-        do {
-            let wav = try await designedReference(recipe)
-            try wav.write(to: tempURL, options: .atomic)
-            AppDirectories.ensureCreated()
-            _ = try await Task.detached(priority: .userInitiated) {
-                try CloneSafety.prepareReferenceWAV(
-                    sourceURL: tempURL, destinationURL: referenceDestination,
-                    startSeconds: 0, durationSeconds: 10)
-            }.value
-            try await appState.engine.cloneVoice(
-                referenceURL: referenceDestination, savingTo: voiceDataDestination)
-            let voice = VoiceProfile(
-                id: id,
-                name: appState.voiceStore.uniqueVoiceName(recipe.name),
-                kind: .cloned, presetID: nil,
-                referenceFilename: referenceFilename,
-                voiceDataFilename: voiceDataFilename,
-                createdAt: Date(), designedRecipe: recipe)
-            appState.voiceStore.add(voice)
-            guard appState.voiceStore.clonedVoices.contains(where: { $0.id == id }) else {
-                // Silent store rollback: do not select a missing voice
-                // or leave its files orphaned.
-                try? FileManager.default.removeItem(at: referenceDestination)
-                try? FileManager.default.removeItem(at: voiceDataDestination)
-                designedError = "\(recipe.name) could not be saved on this device. Try again."
-                return
-            }
-            let versionedDest = TTSEngine.cachedVoiceDataURL(
-                for: id, language: appState.engine.language)
-            if versionedDest.standardizedFileURL != voiceDataDestination.standardizedFileURL {
-                try? FileManager.default.removeItem(at: versionedDest)
-                do {
-                    try FileManager.default.copyItem(at: voiceDataDestination, to: versionedDest)
-                } catch {
-                    designedError = "\(recipe.name) saved, but its cached voice data could not be copied: \(error.localizedDescription)"
-                }
-            }
-            // Select the stored voice (its name may have been
-            // disambiguated), never a stale local copy.
-            appState.select(
-                appState.voiceStore.clonedVoices.first(where: { $0.id == id }) ?? voice)
-        } catch {
-            try? FileManager.default.removeItem(at: referenceDestination)
-            try? FileManager.default.removeItem(at: voiceDataDestination)
-            designedError = "Saving \(recipe.name) failed: \(TTSEngine.friendlyMessage(for: error))"
-        }
-    }
-
     private var deleteClipCount: Int {
         guard let voiceToDelete else { return 0 }
         return appState.libraryStore.clips.filter { $0.voiceID == voiceToDelete.id }.count
@@ -708,12 +476,10 @@ struct VoicesView: View {
                 // usable, including its cached previews and any
                 // preview currently playing.
                 // Picker/active-strip keys are suffixed with language,
-                // expressiveness and tuning — stop by voice prefix, and a
-                // designed audition for the same recipe.
+                // expressiveness and tuning — stop by voice prefix.
                 let prefix = "voice-preview-\(voiceToDelete.id.uuidString)"
                 if let playingKey = appState.player.playingKey,
-                   playingKey == prefix || playingKey.hasPrefix(prefix + "-")
-                    || (voiceToDelete.designedRecipe.map { playingKey == "designed-audition-\($0.id)" } ?? false) {
+                   playingKey == prefix || playingKey.hasPrefix(prefix + "-") {
                     appState.player.stop(persistPosition: false)
                 }
                 let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]

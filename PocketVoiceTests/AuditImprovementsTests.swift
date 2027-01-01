@@ -1592,10 +1592,13 @@ final class AuditImprovementsTests: XCTestCase {
     @MainActor
     func testBundledVoicePreviewsResolveAndSkipActivePlaybackSafeWhenIdle() {
         let appState = AppState()
-        // 22 commercially usable presets: 19 original + estelle/giovanni/lola.
-        XCTAssertEqual(PresetVoices.all.count, 22)
+        // 30 permanent presets: 22 upstream (19 original +
+        // estelle/giovanni/lola) + 8 designed voices bundled like
+        // default voices, no generate/save step.
+        XCTAssertEqual(PresetVoices.all.count, 30)
+        XCTAssertEqual(PresetVoices.upstream.count, 22)
         let ids = Set(PresetVoices.all.compactMap(\.presetID))
-        XCTAssertEqual(ids.count, 22, "Preset IDs must be unique")
+        XCTAssertEqual(ids.count, 30, "Preset IDs must be unique")
         XCTAssertTrue(ids.isDisjoint(with: PresetVoices.excludedIDs),
                       "Non-commercial / unstated-licence voices must never ship")
         for id in ids {
@@ -1607,7 +1610,7 @@ final class AuditImprovementsTests: XCTestCase {
         // Preview debt is pinned exactly (Area 6 P2-2/P2-3): a new preset
         // without a bundled preview fails here instead of silently
         // joining the debt. Shrink this set as previews are rendered
-        // (codemagic generate-voice-previews now renders all 22).
+        // (codemagic generate-voice-previews renders the upstream set).
         XCTAssertEqual(ids.subtracting(PresetVoices.bundledPreviewIDs),
                        ["estelle", "giovanni", "lola"],
                        "Bundled-preview debt changed: render previews or update this pin deliberately")

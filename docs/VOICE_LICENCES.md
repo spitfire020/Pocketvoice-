@@ -9,7 +9,7 @@ its source recording, per Kyutai's `kyutai/tts-voices` README.
 Only voices with a clear commercial licence (CC0 or CC BY 4.0) ship.
 CC BY voices require attribution to the source dataset/speaker, given below.
 
-## Shipped presets (22)
+## Shipped upstream presets (22)
 
 | ID | Name | Source | Recording licence |
 |---|---|---|---|
@@ -44,9 +44,7 @@ yet rendered — the voice picker synthesises the preview on first tap
 Area 6: the Codemagic `generate-voice-previews` workflow now renders all
 22 presets (estelle/giovanni/lola added); the debt closes only when that
 run's M4As are committed and `bundledPreviewIDs` grows — a unit test pins
-the missing set to exactly {estelle, giovanni, lola} until then. Designed
-(Voice Studio) voices have no bundled previews either; rendering those
-needs a seed+DSP render decision, still owed.
+the missing set to exactly {estelle, giovanni, lola} until then.
 
 ## Excluded upstream voices (never ship)
 
@@ -81,14 +79,29 @@ Until a download-pack mechanism exists, the shipped set is every
 commercially clear voice already present in the FluidAudio English pack:
 22 of 27, with the 5 above excluded on licence grounds.
 
-## Designed voices (Voice Studio)
+## Designed voices (permanent bundled presets, 8)
 
-Designed voices are created on-device: a licence-clean preset seed speaks a
-fixed passage, the reference is pitch/pace/EQ transformed, then encoded
-through the normal clone pipeline. No cloud-TTS-derived audio is used.
-Each saved voice stores its recipe (seed, licence, parameters) in
-`voices.json`. Seeds: caro_davy (CC0), paul (CC BY 4.0), charles (CC BY 4.0),
-jane (CC BY 4.0), mary (CC BY 4.0), marius (CC0), anna (CC BY 4.0),
-eve (CC BY 4.0). Excluded voices above are never seeds; a unit test pins
-this. Pocket conditioning-frame/KV blending is not exposed as a supported
-FluidAudio API, so designed voices are DSP variants, not embedding blends.
+The 8 designed voices ship permanently in the app like the default
+voices — selectable directly in the narrator picker, bundled preview
+(`VoicePreviews/preview_designed-*.m4a`), no audition/generate/save
+step in the app. At design time a licence-clean preset seed spoke a
+fixed passage and the reference was pitch/pace/EQ transformed; that
+recording ships in the bundle and doubles as preview and conditioning
+reference. No cloud-TTS-derived audio is used.
+
+| ID | Name | Character | Seed | Recording licence |
+|---|---|---|---|---|
+| designed-warm-storyteller | Rowan | Warm Storyteller | caro_davy | CC0 |
+| designed-calm-historian | Ellis | Calm Historian | paul | CC BY 4.0 |
+| designed-deep-documentarian | Marcus | Deep Documentarian | charles | CC BY 4.0 |
+| designed-bright-companion | Mira | Bright Companion | jane | CC BY 4.0 |
+| designed-serene-guide | Noor | Serene Guide | mary | CC BY 4.0 |
+| designed-bold-adventurer | Diego | Bold Adventurer | marius | CC0 |
+| designed-gentle-poet | Wren | Gentle Poet | anna | CC BY 4.0 |
+| designed-youthful-spark | Kiko | Youthful Spark | eve | CC BY 4.0 |
+
+Excluded voices above are never seeds; a unit test pins this. Pocket
+conditioning-frame/KV blending is not exposed as a supported
+FluidAudio API, so designed voices are DSP variants, not embedding
+blends. Previously saved designed clones are migrated away on load —
+the same voice is now the bundled preset.
