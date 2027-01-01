@@ -82,7 +82,7 @@ final class TTSCachePerformanceTests: XCTestCase {
         // prosody gap are read live because they depend on the
         // test host's saved settings; everything else is pinned.
         let gap = ReaderProsodySettings.preferred.paragraphGapSeconds
-        let material = "pocket-tts-fluid-0.18.8-v2|fp16|compat=false"
+        let material = "pocket-tts-fluid-0.18.8-v3|fp16|compat=false"
             + "|pause=\(gap)|natural|t0.30|n1"
             + "\(TTSEngine.spokenTextSettingsTag())|alba|hello"
         let expected = SHA256.hash(data: Data(material.utf8))

@@ -1875,7 +1875,7 @@ final class TTSEngine {
     }
 
     /// Model/runtime identity baked into cache + checkpoint fingerprints.
-    static let modelVersionTag = "pocket-tts-fluid-0.18.8-v2"
+    static let modelVersionTag = "pocket-tts-fluid-0.18.8-v3"
 
     /// Complete voice identity for cache keys: preset id, or for
     /// cloned/designed voices the profile id, clone cache version,
@@ -2309,7 +2309,7 @@ final class TTSEngine {
         return manager
     }
 
-    nonisolated static let cloneCacheVersion = "v3"
+    nonisolated static let cloneCacheVersion = "v4"
 
     nonisolated static func cachedVoiceDataURL(
         for voiceID: UUID,
@@ -3307,7 +3307,12 @@ final class TTSEngine {
                                 watchdogBox.recordFrame()
                                 samples.append(contentsOf: frame.samples)
                             }
-                            state.resolve(.success(samples))
+                            // Long/streaming path bypassed FluidAudio's
+                            // de-ess/rumble chain (streaming API has no
+                            // deEss): apply parity DSP here so live,
+                            // checkpoint and saved audio match preview.
+                            state.resolve(.success(
+                                AudioProcessing.deEssAndRumble(samples)))
                         } catch is CancellationError {
                             state.resolve(.failure(CancellationError()))
                         } catch {
