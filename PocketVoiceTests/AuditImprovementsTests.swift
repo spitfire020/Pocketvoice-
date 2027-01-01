@@ -2154,6 +2154,7 @@ final class AuditImprovementsTests: XCTestCase {
 
     @MainActor
     func testPreviewRestoresInterruptedClipQueueAndRate() throws {
+        try XCTSkipIf(ProcessInfo.processInfo.environment["POCKETVOICE_HEADLESS_CODEC_SKIP"] == "1", "headless HAL hang on Codemagic (#39 restart); still runs on GitHub CI")
         let dir = try makeTempDir(prefix: "PreviewRestore")
         func wav(_ name: String) throws -> URL {
             let url = dir.appendingPathComponent(name)
