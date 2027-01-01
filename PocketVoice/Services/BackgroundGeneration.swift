@@ -1412,11 +1412,11 @@ final class OfflineGenerationQueue {
         // live record: running > pending > paused > failed >
         // completed.
         let pairIndices = jobs.indices.filter {
-            jobs[$0].clipID == clipID && jobs[$0].chapterIndex == chapterIndex
+            self.jobs[$0].clipID == clipID && self.jobs[$0].chapterIndex == chapterIndex
         }
         let priority: [GenerationQueueJob.Status] = [.running, .pending, .paused, .failed, .completed]
         let preferredIdx = priority.lazy.compactMap { status in
-            pairIndices.first(where: { jobs[$0].status == status })
+            pairIndices.first(where: { self.jobs[$0].status == status })
         }.first
         if let idx = preferredIdx {
             switch jobs[idx].status {
@@ -1436,9 +1436,9 @@ final class OfflineGenerationQueue {
                 // An existing follow-up for this clip/chapter takes
                 // the newest snapshot instead of stacking duplicates.
                 if let followIdx = jobs.indices.first(where: {
-                    $0 != idx && jobs[$0].clipID == clipID
-                        && jobs[$0].chapterIndex == chapterIndex
-                        && (jobs[$0].status == .pending || jobs[$0].status == .paused)
+                    $0 != idx && self.jobs[$0].clipID == clipID
+                        && self.jobs[$0].chapterIndex == chapterIndex
+                        && (self.jobs[$0].status == .pending || jobs[$0].status == .paused)
                 }) {
                     jobs[followIdx].title = title
                     jobs[followIdx].voicePresetID = voice.presetID

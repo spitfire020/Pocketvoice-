@@ -2,6 +2,7 @@ import XCTest
 @testable import PocketVoice
 
 /// Regression tests for the PR #117 Area 1 line-by-line review fixes.
+@MainActor
 final class Area1LineByLineFixTests: XCTestCase {
 
     private func makeTempDir(_ prefix: String) throws -> URL {
