@@ -1462,23 +1462,18 @@ struct LibraryView: View {
             }
             return nil
         }()
-        let pausedReason: String? = queue.isPaused
-            ? queue.jobs.first(where: { $0.status == .paused && $0.lastError != nil })?.lastError
-            : nil
+        // Why pending jobs are waiting (paused / model / thermal /
+        // Low Power Mode / live reading), never a bare "Waiting…".
+        let waitingReason = appState.offlineQueueWaitingReason
+        let pausedReason: String? = queue.isPaused ? waitingReason : nil
         let etaText: String = {
             if let activeProgress {
                 if activeProgress.progress.fraction >= 0.96 { return "Finishing up…" }
                 if let eta = activeProgress.progress.etaSeconds { return PocketFormatters.eta(eta) }
                 return "Estimating time…"
             }
-            if queue.isPaused { return "Paused" }
-            if appState.engine.modelState == .preparing || appState.engine.modelState == .loading {
-                return appState.engine.downloadPhaseText.isEmpty ? "Preparing voice model…" : appState.engine.downloadPhaseText
-            }
-            if queue.nextBackoffDate() != nil {
-                return "Retrying soon…"
-            }
-            return "Waiting…"
+            if queue.runningJob != nil { return "Generating…" }
+            return waitingReason
         }()
 
         return VStack(alignment: .leading, spacing: 10) {
@@ -1611,7 +1606,7 @@ struct LibraryView: View {
         .overlay(RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
             .strokeBorder(Theme.hairline, lineWidth: 0.75))
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("\(titleText), \(subtitleText)")
+        .accessibilityLabel("\(titleText), \(subtitleText), \(waitingReason)")
     }
 
     private func offlineQueueSheet(accent: Color) -> some View {
@@ -1648,6 +1643,13 @@ struct LibraryView: View {
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading)
                             }
+                        }
+
+                        if queue.pendingCount > 0 || queue.isPaused {
+                            Text(appState.offlineQueueWaitingReason)
+                                .font(.caption)
+                                .foregroundStyle(Theme.textSecondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                         }
 
                         Card(style: .standard, padding: 14) {
@@ -1738,7 +1740,7 @@ struct LibraryView: View {
                                                 Text(jobStatusLabel(job))
                                                     .font(.caption2.monospacedDigit())
                                                     .foregroundStyle(job.status == .failed ? Theme.danger : Theme.textSecondary)
-                                                    .lineLimit(1)
+                                                    .lineLimit(2)
                                             }
                                             Spacer(minLength: 4)
                                             if job.status != .running {
@@ -1811,9 +1813,12 @@ struct LibraryView: View {
             if let next = job.nextAttemptAt, next > Date() {
                 return job.lastError.map { "Retrying soon · \($0)" } ?? "Retrying soon…"
             }
-            return "Queued"
+            // Reason, not a bare "Queued": paused / model /
+            // thermal / Low Power Mode / live reading / behind
+            // the chapter generating now.
+            return appState.offlineQueueWaitingReason
         case .paused:
-            return job.lastError ?? "Paused"
+            return job.lastError ?? appState.offlineQueueWaitingReason
         case .failed:
             return job.lastError ?? "Failed"
         case .completed:
@@ -2897,7 +2902,7 @@ struct LibraryView: View {
                 let isQueuedOrBusy = regeneratingID == clip.id || downloadProgress?.clipID == clip.id || appState.offlineQueue.hasActiveJob(forClipID: clip.id)
                 Label(
                     isQueuedOrBusy
-                        ? (downloadStatusText(for: clip) ?? "Queued for offline…")
+                        ? (downloadStatusText(for: clip) ?? appState.offlineQueueWaitingReason)
                         : "Generate offline audio",
                     systemImage: "arrow.down.circle"
                 )

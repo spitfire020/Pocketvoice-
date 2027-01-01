@@ -667,6 +667,99 @@ enum GenerationQueuePolicy {
     static func canStartForegroundDrain(appIsActive: Bool) -> Bool {
         appIsActive
     }
+
+    /// Voice-model readiness as the queue UI needs it, decoupled
+    /// from TTSEngine so the waiting-reason wording is unit-testable.
+    enum WaitingModelState: Equatable {
+        case ready
+        case preparing
+        case loading
+        case notPrepared
+        case failed(String)
+    }
+
+    /// Why pending offline jobs are not generating yet, in plain
+    /// language. Pending rows used to say only "Queued" and the
+    /// banner only "Waiting…", which hid the actual blocker: a
+    /// paused queue (user / circuit breaker / thermal / storage),
+    /// a voice model still downloading or failed, a warm device,
+    /// live reading owning the model, retry backoff, or Low Power
+    /// Mode slowing generation to save battery. Priority follows
+    /// the action/conflict matrix: an explicit pause (the only
+    /// state needing a Resume tap) wins, then model failure, then
+    /// thermal, then model preparation, then foreground work.
+    /// Low Power Mode never blocks the foreground drain, so it is
+    /// reported as slowing generation, never as the blocker.
+    static func waitingReason(
+        isPaused: Bool,
+        pauseReason: String?,
+        pendingCount: Int,
+        hasRunningJob: Bool,
+        modelState: WaitingModelState,
+        modelPhaseText: String = "",
+        isModelCached: Bool = true,
+        thermalState: ProcessInfo.ThermalState,
+        lowPowerMode: Bool,
+        isForegroundBusy: Bool,
+        nextBackoffDate: Date?,
+        now: Date = Date()
+    ) -> String {
+        if isPaused {
+            if let pauseReason, !pauseReason.isEmpty {
+                return "Waiting — queue paused: \(pauseReason)"
+            }
+            return "Waiting — queue paused. Tap Resume to continue."
+        }
+        if pendingCount <= 0 {
+            return hasRunningJob ? "Generating now…" : ""
+        }
+        if case .failed(let message) = modelState, !message.isEmpty {
+            return "Waiting — voice model problem: \(message)"
+        }
+        switch thermalState {
+        case .critical:
+            return "Waiting — device too warm. Generation resumes when it cools down."
+        case .serious:
+            return "Waiting — device is warm, so generation is slowed and background generation is paused until it cools down."
+        case .nominal, .fair:
+            break
+        @unknown default:
+            break
+        }
+        switch modelState {
+        case .preparing:
+            let phase = modelPhaseText.isEmpty
+                ? "Preparing voice model…" : modelPhaseText
+            return "Waiting — voice model: \(phase)"
+        case .loading:
+            return "Waiting — loading voice model…"
+        case .notPrepared where !isModelCached:
+            return "Waiting — voice model needs to download before generation can start."
+        case .ready, .notPrepared, .failed(_):
+            break
+        }
+        if isForegroundBusy {
+            return "Waiting — live reading is using the voice model; the queue resumes when it finishes."
+        }
+        if let nextBackoffDate, nextBackoffDate > now {
+            return "Waiting — retrying soon after a temporary failure."
+        }
+        let slowedNote: String? = lowPowerMode
+            ? "Low Power Mode is on, so generation is slowed to save battery."
+            : (thermalState == .fair
+                ? "Device is warm, so generation is slowed."
+                : nil)
+        if hasRunningJob {
+            if let slowedNote {
+                return "Queued behind the chapter generating now. \(slowedNote)"
+            }
+            return "Queued behind the chapter generating now."
+        }
+        if let slowedNote {
+            return "Waiting to start — \(slowedNote)"
+        }
+        return "Waiting to start…"
+    }
 }
 
 @Observable

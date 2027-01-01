@@ -4579,7 +4579,7 @@ struct LiveReaderView: View {
                                     .controlSize(.mini)
                                     .tint(accent)
                                     .frame(width: 34, height: 34)
-                                    .accessibilityLabel("Queued chapter \(ch.index + 1)")
+                                    .accessibilityLabel("Chapter \(ch.index + 1) queued. \(appState.offlineQueueWaitingReason)")
                             } else if isSaved {
                                 Image(systemName: "arrow.down.circle.fill")
                                     .font(.body)

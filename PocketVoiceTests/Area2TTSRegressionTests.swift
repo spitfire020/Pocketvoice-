@@ -1029,6 +1029,76 @@ final class MatrixFix2QueueTests: XCTestCase {
             appIsActive: false))
     }
 
+    /// Pending offline jobs explain why they are waiting instead
+    /// of a bare "Queued": paused (with its reason), thermal,
+    /// voice-model preparation/failure, live reading owning the
+    /// model, retry backoff, and Low Power Mode slowing (never
+    /// blocking) generation. Pause wins over every other reason
+    /// because it is the only state needing a Resume tap.
+    func testOfflineQueueWaitingReasonMessages() {
+        func reason(
+            isPaused: Bool = false,
+            pauseReason: String? = nil,
+            pendingCount: Int = 3,
+            hasRunningJob: Bool = false,
+            modelState: GenerationQueuePolicy.WaitingModelState = .ready,
+            modelPhaseText: String = "",
+            isModelCached: Bool = true,
+            thermalState: ProcessInfo.ThermalState = .nominal,
+            lowPowerMode: Bool = false,
+            isForegroundBusy: Bool = false,
+            nextBackoffDate: Date? = nil
+        ) -> String {
+            GenerationQueuePolicy.waitingReason(
+                isPaused: isPaused, pauseReason: pauseReason,
+                pendingCount: pendingCount, hasRunningJob: hasRunningJob,
+                modelState: modelState, modelPhaseText: modelPhaseText,
+                isModelCached: isModelCached, thermalState: thermalState,
+                lowPowerMode: lowPowerMode,
+                isForegroundBusy: isForegroundBusy,
+                nextBackoffDate: nextBackoffDate,
+                now: Date(timeIntervalSince1970: 1_000))
+        }
+
+        XCTAssertEqual(
+            reason(isPaused: true, pauseReason: "Device too warm."),
+            "Waiting — queue paused: Device too warm.")
+        XCTAssertEqual(
+            reason(isPaused: true),
+            "Waiting — queue paused. Tap Resume to continue.")
+        // Pause outranks thermal + low power: Resume is the action.
+        XCTAssertTrue(reason(
+            isPaused: true, thermalState: .critical, lowPowerMode: true
+        ).contains("queue paused"))
+        XCTAssertTrue(reason(thermalState: .critical).contains("too warm"))
+        XCTAssertTrue(reason(thermalState: .serious).contains("device is warm"))
+        XCTAssertTrue(reason(modelState: .failed("Model files missing."))
+            .contains("voice model problem: Model files missing."))
+        XCTAssertTrue(reason(
+            modelState: .preparing,
+            modelPhaseText: "Downloading voice model… 42%")
+            .contains("Downloading voice model… 42%"))
+        XCTAssertTrue(reason(modelState: .loading)
+            .contains("loading voice model"))
+        XCTAssertTrue(reason(modelState: .notPrepared, isModelCached: false)
+            .contains("needs to download"))
+        XCTAssertTrue(reason(isForegroundBusy: true)
+            .contains("live reading is using the voice model"))
+        XCTAssertTrue(reason(
+            nextBackoffDate: Date(timeIntervalSince1970: 1_060))
+            .contains("retrying soon"))
+        XCTAssertTrue(reason(lowPowerMode: true)
+            .contains("Low Power Mode is on"))
+        XCTAssertTrue(reason(hasRunningJob: true, lowPowerMode: true)
+            .contains("Queued behind the chapter generating now"))
+        XCTAssertTrue(reason(hasRunningJob: true, lowPowerMode: true)
+            .contains("Low Power Mode"))
+        XCTAssertEqual(reason(), "Waiting to start…")
+        XCTAssertEqual(reason(pendingCount: 0, hasRunningJob: true),
+                       "Generating now…")
+        XCTAssertEqual(reason(pendingCount: 0), "")
+    }
+
     /// Concurrent acquire/release are serialised FIFO: no stranded
     /// CPU mode with zero owners, no GPU swap-back under a holder,
     /// and a second acquire during the first swap reports the mode

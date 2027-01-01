@@ -1619,6 +1619,33 @@ final class AppState {
         engine.activeForegroundWaiters > 0 || liveReader.isGenerating
     }
 
+    /// Plain-language reason pending offline jobs are waiting
+    /// (paused / model / thermal / Low Power Mode / live reading),
+    /// shown instead of a bare "Queued" / "Waiting…".
+    var offlineQueueWaitingReason: String {
+        let modelState: GenerationQueuePolicy.WaitingModelState = {
+            switch engine.modelState {
+            case .ready: return .ready
+            case .preparing: return .preparing
+            case .loading: return .loading
+            case .notPrepared: return .notPrepared
+            case .failed(let message): return .failed(message)
+            }
+        }()
+        return GenerationQueuePolicy.waitingReason(
+            isPaused: offlineQueue.isPaused,
+            pauseReason: offlineQueue.pauseReason,
+            pendingCount: offlineQueue.pendingCount,
+            hasRunningJob: offlineQueue.runningJob != nil,
+            modelState: modelState,
+            modelPhaseText: engine.downloadPhaseText,
+            isModelCached: engine.isCachedOnDisk,
+            thermalState: ProcessInfo.processInfo.thermalState,
+            lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
+            isForegroundBusy: isForegroundSynthesisBusy,
+            nextBackoffDate: offlineQueue.nextBackoffDate())
+    }
+
     init() {
         selectedVoiceKey = UserDefaults.standard.string(forKey: Self.selectedVoiceDefaultsKey)
             ?? PresetVoices.defaultVoice.presetID

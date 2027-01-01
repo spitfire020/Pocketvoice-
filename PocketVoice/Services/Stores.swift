@@ -1896,7 +1896,7 @@ final class LibraryStore {
         expectedLanguageRaw: String? = nil
     ) -> URL? {
         _ = chapterAudioRevision
-        guard let stored = clip(withID: clip.id), !stored.isBook, stored.isDownloaded,
+        guard let stored = self.clip(withID: clip.id), !stored.isBook, stored.isDownloaded,
               !isDeletionPending(clipID: stored.id, kind: .clip),
               !isDeletionPending(clipID: stored.id, kind: .download),
               let audioURL = Self.containedFileURL(filename: stored.filename, under: libraryRoot),
@@ -1958,7 +1958,7 @@ final class LibraryStore {
             || deletionTombstone(clipID: clip.id, kind: .clip) != nil {
             return true
         }
-        guard let stored = clip(withID: clip.id) else { return false }
+        guard let stored = self.clip(withID: clip.id) else { return false }
         if stored.isBook {
             let dir = AppDirectories.bookAudioDirectory(for: stored.id, under: libraryRoot)
             let files = (try? FileManager.default.contentsOfDirectory(

@@ -169,6 +169,19 @@ self_shadow = re.findall(
 check(not self_shadow,
       f"no self-shadowing let/var calling same-named method {self_shadow}")
 
+# Parameter shadowing (PR #115 CI, Stores validatedClipAudioURL /
+# hasSavedAudioFiles): a parameter named like the method it calls
+# (`for clip: LibraryClip` + bare `clip(withID: clip.id)`) shadows
+# that method and breaks compilation ("cannot call value of
+# non-function type"). Qualify with self. (`self.clip(withID:)`).
+# Lowercase-only so type constructors (ImportedText(title:
+# ImportedText.…)) stay legal.
+param_shadow = re.findall(
+    r"(?<![\w.])([a-z_]\w*)\s*\(\s*\w+\s*:\s*\1\s*\.",
+    swift_sources)
+check(not param_shadow,
+      f"no parameter-shadowed bare method call, use self. {param_shadow}")
+
 # Type-checker budget (CI 2026-12-31): LibraryView:840, AboutView:129
 # and ImportCoordinator:752 were single huge expressions the compiler
 # could not type-check in reasonable time. Bodies stay split into
