@@ -111,6 +111,29 @@ struct LiveReaderView: View {
     @State private var cachedParagraphs: [(index: Int, sentences: [LiveReaderPlayer.Sentence])] = []
     @State private var cachedParagraphStarts: [Int] = []
     @State private var cachedStartFractions: [Double] = []
+    /// Derived reader marks, cached instead of rebuilt on every
+    /// body evaluation: `chapterBySentence` used to rebuild its
+    /// dictionary per paragraph per word tick, and the bookmark/
+    /// highlight index sets were re-derived from their stores on
+    /// every access (header, scrubber, every paragraph). Refreshed
+    /// by `refreshReaderMarkCaches()` at every mutation point in
+    /// this file (chapter load, bookmark toggle/remove, highlight
+    /// upsert/remove, session/identity change).
+    @State private var cachedChapterBySentence: [Int: ReaderChapter] = [:]
+    @State private var cachedBookmarkedIndices: Set<Int> = []
+    @State private var cachedChapterMarkIndices: Set<Int> = []
+    @State private var cachedHighlightedIndices: Set<Int> = []
+    /// Per-sentence base AttributedString (text + tap link),
+    /// built once per session in `rebuildCachedParagraphs`.
+    /// Highlight/search segmentation still runs exactly as before
+    /// for the current/searched sentences; unmarked sentences copy
+    /// this base and set the foreground, producing the identical
+    /// single attributed run without re-scanning the text.
+    @State private var cachedSentenceBaseText: [Int: AttributedString] = [:]
+    /// Cover image cached per clip so audio-mode body evaluations
+    /// (position ticks) do not re-enter CoverArt lookup/decode.
+    @State private var cachedCoverImage: UIImage?
+    @State private var cachedCoverClipID: UUID?
 
     // Search in text
     @State private var showSearch = false
@@ -247,21 +270,35 @@ struct LiveReaderView: View {
     @State private var noteDraft = ""
     @State private var noteSentenceIndex: Int?
     private var bookmarks: [ReaderBookmark] { bookmarkStore.bookmarks(for: documentID) }
-    private var bookmarkedIndices: Set<Int> {
-        Set(bookmarks.compactMap { bookmark in
+    private var bookmarkedIndices: Set<Int> { cachedBookmarkedIndices }
+    private var highlightedIndices: Set<Int> { cachedHighlightedIndices }
+
+    /// Re-derive the cached mark sets/dictionary from their
+    /// stores, with exactly the filtering the computed properties
+    /// used to apply on every access.
+    private func refreshReaderMarkCaches() {
+        cachedChapterBySentence = Dictionary(
+            chapters.map { ($0.sentenceIndex, $0) },
+            uniquingKeysWith: { first, _ in first })
+        cachedChapterMarkIndices = Set(chapters.map(\.sentenceIndex))
+        cachedBookmarkedIndices = Set(bookmarks.compactMap { bookmark in
             if isBookMode {
                 return bookmark.chapterIndex == currentChapterIndex ? bookmark.sentenceIndex : nil
             }
             return bookmark.sentenceIndex
         })
+        cachedHighlightedIndices = Set(
+            highlightStore.highlights(for: documentID).compactMap { highlight in
+                if isBookMode {
+                    return highlight.chapterIndex == currentChapterIndex ? highlight.sentenceIndex : nil
+                }
+                return highlight.sentenceIndex
+            })
     }
-    private var highlightedIndices: Set<Int> {
-        Set(highlightStore.highlights(for: documentID).compactMap { highlight in
-            if isBookMode {
-                return highlight.chapterIndex == currentChapterIndex ? highlight.sentenceIndex : nil
-            }
-            return highlight.sentenceIndex
-        })
+
+    private func refreshCoverCache() {
+        cachedCoverClipID = bookClipID
+        cachedCoverImage = bookClip.flatMap { CoverArt.image(for: $0) }
     }
     /// Settings the session is actually using (live changes win
     /// over the open-time snapshot).
@@ -296,7 +333,7 @@ struct LiveReaderView: View {
         return nil
     }
     private var chapterBySentence: [Int: ReaderChapter] {
-        Dictionary(chapters.map { ($0.sentenceIndex, $0) }, uniquingKeysWith: { first, _ in first })
+        cachedChapterBySentence
     }
     private let rates: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 3.5, 4.0]
 
@@ -673,7 +710,9 @@ struct LiveReaderView: View {
                 height: 238,
                 cornerRadius: 12,
                 progress: nil,
-                image: bookClip.flatMap { CoverArt.image(for: $0) },
+                image: cachedCoverClipID == bookClipID
+                    ? cachedCoverImage
+                    : bookClip.flatMap { CoverArt.image(for: $0) },
                 author: bookClip?.author,
                 coverStyle: .classic
             )
@@ -1066,7 +1105,7 @@ struct LiveReaderView: View {
         let displayIndex = scrubPreviewIndex ?? currentIndex
         let playedFrac = Double(displayIndex + 1) / Double(max(1, count))
         let generatedFrac = Double(generatedCount) / Double(max(1, count))
-        let chapterMarks = Set(chapters.map(\.sentenceIndex))
+        let chapterMarks = cachedChapterMarkIndices
         let bmMarks = bookmarkedIndices
 
         return GeometryReader { geo in
@@ -1215,6 +1254,7 @@ struct LiveReaderView: View {
                             snippet: toast.snippet,
                             chapterIndex: toast.chapterIndex
                         )
+                        refreshReaderMarkCaches()
                         if let error = bookmarkStore.errorMessage {
                             AccessibilityAnnouncer.announce(error)
                         }
@@ -1372,6 +1412,18 @@ struct LiveReaderView: View {
         cachedParagraphs = groups
         cachedParagraphStarts = starts
         cachedStartFractions = cumulativeSentenceStartFractions()
+        var baseText: [Int: AttributedString] = [:]
+        baseText.reserveCapacity(reader.sentences.count)
+        for sentence in reader.sentences {
+            var piece = AttributedString(sentence.text)
+            if !sentence.text.isEmpty {
+                piece[piece.startIndex..<piece.endIndex].link =
+                    URL(string: "pocketvoice-sentence://\(sentence.id)")
+            }
+            baseText[sentence.id] = piece
+        }
+        cachedSentenceBaseText = baseText
+        refreshReaderMarkCaches()
     }
 
     private func applyReaderSettings(_ updated: LiveReaderSettings) {
@@ -1570,6 +1622,13 @@ struct LiveReaderView: View {
         pendingChapterJump = nil
         saved = false
         followPlayback = true
+        cachedChapterBySentence = [:]
+        cachedBookmarkedIndices = []
+        cachedChapterMarkIndices = []
+        cachedHighlightedIndices = []
+        cachedSentenceBaseText = [:]
+        cachedCoverImage = nil
+        cachedCoverClipID = nil
     }
 
     /// A generation input outside `LiveReaderSettings` changed
@@ -1615,6 +1674,7 @@ struct LiveReaderView: View {
             bookmarkStore.migrate(documentID: baseDocumentID, to: documentID)
             highlightStore.migrate(documentID: baseDocumentID, to: documentID)
         }
+        refreshCoverCache()
         if reader.sentences.isEmpty || reader.isFinished {
             // Fresh session will be built from these settings.
             settings = initialSettings
@@ -1792,6 +1852,7 @@ struct LiveReaderView: View {
         rebuildCachedParagraphs()
         chapters = ReaderContents.chapters(
             text: text, sentences: reader.sentences.map(\.text))
+        refreshReaderMarkCaches()
         recomputeSearchMatches()
         // Lock-screen / headset commands route to the reader while
         // it is open (AudioPlayer owns the MPRemoteCommandCenter
@@ -2096,6 +2157,7 @@ struct LiveReaderView: View {
         rebuildCachedParagraphs()
         chapters = ReaderContents.chapters(
             text: chapterText, sentences: reader.sentences.map(\.text))
+        refreshReaderMarkCaches()
         recomputeSearchMatches()
         regroupSearchMatchesForCurrentChapter()
         if let pending = pendingChapterJump, pending.chapter == chapterIndex {
@@ -2498,225 +2560,77 @@ struct LiveReaderView: View {
         }
     }
 
+    /// Builds one paragraph with only the inputs that can change
+    /// its rendering. `ReaderParagraphView` is Equatable, so on a
+    /// word-highlight tick only the paragraph containing the
+    /// current sentence rebuilds its attributed text; every other
+    /// visible paragraph compares equal and is skipped by
+    /// SwiftUI. Previously every visible paragraph rebuilt its
+    /// chapter dictionary lookup, bookmark/highlight sets, and
+    /// full AttributedString segmentation on every tick.
     private func paragraphView(_ sentences: [LiveReaderPlayer.Sentence]) -> some View {
-        let chapterID = sentences.first(where: { chapterBySentence[$0.id] != nil })?.id
-        let bookmarkID = sentences.first(where: { bookmarkedIndices.contains($0.id) })?.id
-        return VStack(alignment: .leading, spacing: 4) {
-            ForEach(sentences) { sentence in
-                if let chapter = chapterBySentence[sentence.id],
-                   sentence.blockKind != .heading,
-                   !sentence.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    .lowercased()
-                    .hasPrefix(chapter.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) {
-                    Text(chapter.title)
-                        .font(.caption.weight(.bold))
-                        .textCase(.uppercase)
-                        .foregroundStyle(Theme.accentText)
-                        .accessibilityHidden(true)
+        let currentID = sentences.contains(where: { $0.id == reader.currentIndex })
+            ? reader.currentIndex : nil
+        let target = sentences.first(where: { $0.id == reader.currentIndex })
+            ?? sentences.first
+        return ReaderParagraphView(
+            sentences: sentences,
+            playedFlags: sentences.map {
+                $0.id < reader.currentIndex || reader.isFinished
+            },
+            currentSentenceID: currentID,
+            highlightSentenceID: (!reader.isFinished && currentID != nil)
+                ? currentID : nil,
+            currentSentenceFraction: (currentID != nil && !reader.isFinished)
+                ? reader.currentSentenceFraction : 0,
+            appearance: appearance,
+            renderedFontSize: renderedFontSize,
+            colorScheme: effectiveColorScheme,
+            chapterHeadings: sentences.compactMap { sentence in
+                chapterBySentence[sentence.id].map {
+                    ReaderParagraphView.ChapterHeading(
+                        sentenceID: sentence.id, title: $0.title)
                 }
-            }
-            paragraphText(sentences)
-                .font(paragraphFont(for: sentences.first?.blockKind ?? .paragraph))
-                .padding(.horizontal, 4)
-                .padding(.vertical, sentences.first?.blockKind == .code ? 8 : 0)
-                .background(
-                    paragraphBackground(for: sentences),
-                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                )
-                .textRenderer(RoundedHighlightRenderer(
-                    sentenceColor: effectiveColorScheme == .dark
-                        ? Theme.highlightColor.opacity(0.42)
-                        : Color(red: 0.99, green: 0.91, blue: 0.65).opacity(0.92),
-                    wordColor: Theme.accentColor.opacity(effectiveColorScheme == .dark ? 0.48 : 0.30),
-                    searchColor: accent.opacity(0.22)))
-                .lineSpacing(appearance.lineSpacing(forRenderedSize: renderedFontSize))
-                .multilineTextAlignment(.leading)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .fixedSize(horizontal: false, vertical: true)
-                .tint(.primary)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.leading, sentences.first?.blockKind == .listItem
-                 || sentences.first?.blockKind == .quote ? 18 : 0)
-        .overlay(alignment: .leading) {
-            if sentences.first?.blockKind == .quote {
-                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                    .fill(Theme.accentColor)
-                    .frame(width: 3)
-            }
-        }
-        .padding(.top, sentences.first?.blockKind == .heading ? 14 : 0)
-        .overlay(alignment: .topTrailing) {
-            if sentences.contains(where: { bookmarkedIndices.contains($0.id) }) {
-                Image(systemName: "bookmark.fill")
-                    .font(.caption2)
-                    .foregroundStyle(Theme.accentColor)
-                    .offset(x: 14, y: 3)
-                    .accessibilityHidden(true)
-            }
-        }
-        .modifier(OptionalRotorEntryModifier(id: chapterID, namespace: rotorNamespace))
-        .modifier(OptionalRotorEntryModifier(id: bookmarkID, namespace: rotorNamespace))
-        .contextMenu {
-            if let target = sentences.first(where: { $0.id == reader.currentIndex }) ?? sentences.first {
-                if target.id != reader.currentIndex {
-                    Button {
-                        haptic()
-                        followPlayback = true
-                        reader.seek(toSentence: target.id)
-                    } label: {
-                        Label("Play from here", systemImage: "play.fill")
-                    }
+            },
+            chapterRotorID: sentences.first(
+                where: { chapterBySentence[$0.id] != nil })?.id,
+            bookmarkRotorID: sentences.first(
+                where: { bookmarkedIndices.contains($0.id) })?.id,
+            isBookmarked: sentences.contains(
+                where: { bookmarkedIndices.contains($0.id) }),
+            isHighlighted: sentences.contains(
+                where: { highlightedIndices.contains($0.id) }),
+            targetIsBookmarked: target.map {
+                bookmarkedIndices.contains($0.id)
+            } ?? false,
+            searchSpans: sentences.flatMap { sentence in
+                (searchMatchesBySentence[sentence.id] ?? []).map {
+                    ReaderParagraphView.SearchSpan(
+                        sentenceID: sentence.id,
+                        start: $0.startOffset, end: $0.endOffset)
                 }
-                Button {
-                    toggleBookmark(target)
-                } label: {
-                    Label(bookmarkedIndices.contains(target.id) ? "Remove bookmark" : "Bookmark this paragraph",
-                          systemImage: bookmarkedIndices.contains(target.id) ? "bookmark.slash" : "bookmark")
-                }
-                Button {
-                    noteSentenceIndex = target.id
-                    noteDraft = highlightStore.highlight(
-                        documentID: documentID,
-                        sentenceIndex: target.id,
-                        chapterIndex: isBookMode ? currentChapterIndex : nil
-                    )?.note ?? ""
-                    activeSheet = .highlightNote
-                } label: {
-                    Label("Highlight with note", systemImage: "highlighter")
-                }
-                Divider()
-                Button {
-                    #if canImport(UIKit)
-                    UIPasteboard.general.string = sentences.map(\.text).joined(separator: " ")
-                    #endif
-                } label: {
-                    Label("Copy paragraph", systemImage: "doc.on.doc")
-                }
-                if let card = QuoteShareCard(sentence: target.text, title: title) {
-                    ShareLink(item: card.shareText) {
-                        Label("Share quote", systemImage: "square.and.arrow.up")
-                    }
-                }
+            },
+            title: title,
+            contextKey: "\(documentID)|\(currentChapterIndex)|\(isBookMode)",
+            baseAttributedStrings: cachedSentenceBaseText,
+            rotorNamespace: rotorNamespace,
+            onPlayFromHere: { id in
+                haptic()
+                followPlayback = true
+                reader.seek(toSentence: id)
+            },
+            onToggleBookmark: { toggleBookmark($0) },
+            onHighlightNote: { id in
+                noteSentenceIndex = id
+                noteDraft = highlightStore.highlight(
+                    documentID: documentID,
+                    sentenceIndex: id,
+                    chapterIndex: isBookMode ? currentChapterIndex : nil
+                )?.note ?? ""
+                activeSheet = .highlightNote
             }
-        }
-    }
-
-    private func paragraphFont(for kind: BlockKind) -> Font {
-        switch kind {
-        case .heading:
-            return appearance.readerFont(size: renderedFontSize * 1.2).weight(.bold)
-        case .code:
-            return .system(size: max(14, renderedFontSize - 2), design: .monospaced)
-        case .quote:
-            return readerFont.italic()
-        default:
-            return readerFont
-        }
-    }
-
-    private func paragraphBackground(for sentences: [LiveReaderPlayer.Sentence]) -> Color {
-        if sentences.first?.blockKind == .code {
-            return Theme.elevatedColor
-        }
-        if sentences.contains(where: { highlightedIndices.contains($0.id) }) {
-            return Theme.highlightColor.opacity(effectiveColorScheme == .dark ? 0.22 : 0.35)
-        }
-        return .clear
-    }
-
-    /// One flowing paragraph: sentences carry tap links, played
-    /// dimming, and rounded sentence/word/search highlights drawn by
-    /// `RoundedHighlightRenderer` behind marked Text pieces. Word
-    /// weight stays constant so line breaks never reflow mid-sentence.
-    private func paragraphText(_ sentences: [LiveReaderPlayer.Sentence]) -> Text {
-        var result = Text(verbatim: "")
-        if sentences.first?.blockKind == .listItem {
-            result = result + Text(verbatim: "•  ")
-        }
-        for (offset, sentence) in sentences.enumerated() {
-            if offset > 0 { result = result + Text(verbatim: " ") }
-            result = result + sentenceText(sentence)
-        }
-        return result
-    }
-
-    private func sentenceText(_ sentence: LiveReaderPlayer.Sentence) -> Text {
-        let isCurrent = sentence.id == reader.currentIndex && !reader.isFinished
-        let isPlayed = sentence.id < reader.currentIndex || reader.isFinished
-        let chars = Array(sentence.text)
-        let length = chars.count
-
-        // Current word range (character offsets), keeping the active word
-        // highlighted smoothly across inter-word whitespace.
-        var wordRange: Range<Int>?
-        if isCurrent && appearance.highlightMode == .word && length > 0 {
-            let targetChar = min(max(0, Int(reader.currentSentenceFraction * Double(length))), length - 1)
-            var i = 0
-            var lastWord: Range<Int>?
-            while i < length {
-                while i < length && chars[i].isWhitespace { i += 1 }
-                guard i < length else { break }
-                let start = i
-                while i < length && !chars[i].isWhitespace { i += 1 }
-                let span = start..<i
-                if span.contains(targetChar) {
-                    wordRange = span
-                    break
-                }
-                if start <= targetChar {
-                    lastWord = span
-                } else {
-                    break
-                }
-            }
-            if wordRange == nil { wordRange = lastWord }
-        }
-        let matches = searchMatchesBySentence[sentence.id] ?? []
-
-        // Segment at every highlight boundary so each piece carries
-        // exactly the marks that apply to it.
-        var bounds: Set<Int> = [0, length]
-        if let wordRange { bounds.insert(wordRange.lowerBound); bounds.insert(wordRange.upperBound) }
-        for match in matches {
-            bounds.insert(max(0, min(length, match.startOffset)))
-            bounds.insert(max(0, min(length, match.endOffset)))
-        }
-        let sorted = bounds.sorted()
-        var result = Text(verbatim: "")
-        for (a, b) in zip(sorted, sorted.dropFirst()) where b > a {
-            var piece = AttributedString(String(chars[a..<b]))
-            let full = piece.startIndex..<piece.endIndex
-            piece[full].link = URL(string: "pocketvoice-sentence://\(sentence.id)")
-            piece[full].foregroundColor =
-                sentenceForeground(isCurrent: isCurrent, isPlayed: isPlayed)
-            var text = Text(piece)
-            if isCurrent && appearance.highlightMode != .off {
-                text = text.customAttribute(SentenceHighlightAttribute())
-            }
-            if matches.contains(where: { a >= $0.startOffset && a < $0.endOffset }) {
-                text = text.customAttribute(SearchHighlightAttribute())
-            }
-            if let wordRange, a >= wordRange.lowerBound, a < wordRange.upperBound {
-                text = text.customAttribute(WordHighlightAttribute())
-            }
-            result = result + text
-        }
-        return result
-    }
-
-    private func sentenceForeground(isCurrent: Bool, isPlayed: Bool) -> Color {
-        if isSepia {
-            if isCurrent { return sepiaText }
-            return sepiaText.opacity(isPlayed && appearance.dimPlayedSentences ? 0.68 : 0.92)
-        }
-        if isCurrent { return Theme.textPrimary }
-        if isPlayed {
-            return appearance.dimPlayedSentences
-                ? Theme.textSecondary
-                : Theme.textPrimary
-        }
-        return Theme.textPrimary
+        )
+        .equatable()
     }
 
     private func toggleBookmark(_ sentence: LiveReaderPlayer.Sentence) {
@@ -2728,6 +2642,7 @@ struct LiveReaderView: View {
             snippet: sentence.text,
             chapterIndex: chIdx
         )
+        refreshReaderMarkCaches()
         if let error = bookmarkStore.errorMessage {
             AccessibilityAnnouncer.announce(error)
             return
@@ -3358,25 +3273,17 @@ struct LiveReaderView: View {
     /// ungenerated (grey). Dragging snaps to sentence boundaries; seeking
     /// beyond the frontier prioritises generation there.
     private func cumulativeSentenceStartFractions() -> [Double] {
-        let count = reader.sentences.count
-        guard count > 0 else { return [] }
-        let total = reader.totalDuration
-        guard total > 0 else { return Array(repeating: 0, count: count) }
-        var fractions: [Double] = []
-        fractions.reserveCapacity(count)
-        var elapsed = 0.0
-        for i in 0..<count {
-            fractions.append(min(1, elapsed / total))
-            elapsed += reader.duration(of: i)
-        }
-        return fractions
+        // Player-cached prefix-sum fractions (identical values);
+        // this used to rescan every sentence duration on each
+        // generated-count change.
+        reader.sentenceStartFractions()
     }
 
     private var scrubber: some View {
         let fractions = cachedStartFractions.count == reader.sentences.count
             ? cachedStartFractions
             : cumulativeSentenceStartFractions()
-        let markIndices = Set(chapters.map(\.sentenceIndex)).union(bookmarkedIndices)
+        let markIndices = cachedChapterMarkIndices.union(bookmarkedIndices)
         return VStack(spacing: 4) {
             if let preview = scrubPreviewIndex, reader.sentences.indices.contains(preview) {
                 VStack(alignment: .leading, spacing: 1) {
@@ -3769,6 +3676,7 @@ struct LiveReaderView: View {
                                 set: { preset in
                                     prosodyDraft = ReaderProsodySettings.settings(for: preset)
                                     prosodyDraft.save()
+                                    GenerationSettingsEpoch.bump()
                                 }
                             )
                         )
@@ -3779,6 +3687,7 @@ struct LiveReaderView: View {
                                 set: {
                                     prosodyDraft.sentenceGapSeconds = $0
                                     prosodyDraft.save()
+                                    GenerationSettingsEpoch.bump()
                                 }
                             ), in: 0.0...0.8, step: 0.05)
                             .tint(Theme.accentColor)
@@ -3793,6 +3702,7 @@ struct LiveReaderView: View {
                                 set: {
                                     prosodyDraft.paragraphGapSeconds = $0
                                     prosodyDraft.save()
+                                    GenerationSettingsEpoch.bump()
                                 }
                             ), in: 0.15...1.5, step: 0.05)
                             .tint(Theme.accentColor)
@@ -3807,6 +3717,7 @@ struct LiveReaderView: View {
                                 set: {
                                     prosodyDraft.chapterGapSeconds = $0
                                     prosodyDraft.save()
+                                    GenerationSettingsEpoch.bump()
                                 }
                             ), in: 0.5...2.5, step: 0.1)
                             .tint(Theme.accentColor)
@@ -4398,6 +4309,7 @@ struct LiveReaderView: View {
                                 note: noteDraft,
                                 chapterIndex: isBookMode ? currentChapterIndex : nil
                             )
+                            refreshReaderMarkCaches()
                             if let error = highlightStore.errorMessage {
                                 AccessibilityAnnouncer.announce(error)
                                 return
@@ -4493,6 +4405,7 @@ struct LiveReaderView: View {
             Button("Delete", role: .destructive) {
                 if let highlight = highlightToDelete {
                     highlightStore.remove(documentID: documentID, highlightID: highlight.id)
+                    refreshReaderMarkCaches()
                     if let error = highlightStore.errorMessage {
                         AccessibilityAnnouncer.announce(error)
                     }
@@ -4885,6 +4798,7 @@ struct LiveReaderView: View {
                 if let bookmark = bookmarkToDelete {
                     bookmarkStore.remove(
                         documentID: documentID, bookmarkID: bookmark.id)
+                    refreshReaderMarkCaches()
                     if let error = bookmarkStore.errorMessage {
                         AccessibilityAnnouncer.announce(error)
                     } else {
@@ -5010,6 +4924,323 @@ private struct ZeroChromeOverlay: View {
             .padding(.bottom, 14)
         }
         .transition(.opacity)
+    }
+}
+
+/// One reader paragraph, extracted as an Equatable view so
+/// word-highlight ticks rebuild only the current paragraph (plan
+/// P2-16). Rendering is byte-for-byte the previous inline
+/// `paragraphView`: same text pieces, links, foreground colours,
+/// rounded sentence/word/search highlight attributes, chapter
+/// headings, bookmark marker, rotor entries, and context menu.
+///
+/// Equality covers every input that can change the rendering or
+/// the context-menu actions. Excluded, with reason:
+/// - `baseAttributedStrings`: derived deterministically from
+///   `sentences` (id + text + tap link) once per session, so equal
+///   sentences imply identical bases;
+/// - `rotorNamespace`: stable for the parent view's lifetime;
+/// - the action closures: everything they capture that can change
+///   (document/chapter via `contextKey`, title, target bookmark
+///   state, current sentence) is itself a compared input, and
+///   the rest is reference state (reader, stores, @State storage)
+///   that stays live through the captured wrappers.
+private struct ReaderParagraphView: View, Equatable {
+    struct SearchSpan: Equatable {
+        var sentenceID: Int
+        var start: Int
+        var end: Int
+    }
+    struct ChapterHeading: Equatable {
+        var sentenceID: Int
+        var title: String
+    }
+
+    let sentences: [LiveReaderPlayer.Sentence]
+    let playedFlags: [Bool]
+    /// Current sentence id when it is in this paragraph.
+    let currentSentenceID: Int?
+    /// Sentence to highlight (nil when finished / not here).
+    let highlightSentenceID: Int?
+    let currentSentenceFraction: Double
+    let appearance: ReaderAppearance
+    let renderedFontSize: CGFloat
+    let colorScheme: ColorScheme
+    let chapterHeadings: [ChapterHeading]
+    let chapterRotorID: Int?
+    let bookmarkRotorID: Int?
+    let isBookmarked: Bool
+    let isHighlighted: Bool
+    let targetIsBookmarked: Bool
+    let searchSpans: [SearchSpan]
+    let title: String
+    let contextKey: String
+    let baseAttributedStrings: [Int: AttributedString]
+    let rotorNamespace: Namespace.ID
+    let onPlayFromHere: (Int) -> Void
+    let onToggleBookmark: (LiveReaderPlayer.Sentence) -> Void
+    let onHighlightNote: (Int) -> Void
+
+    static func == (lhs: ReaderParagraphView, rhs: ReaderParagraphView) -> Bool {
+        lhs.sentences == rhs.sentences
+            && lhs.playedFlags == rhs.playedFlags
+            && lhs.currentSentenceID == rhs.currentSentenceID
+            && lhs.highlightSentenceID == rhs.highlightSentenceID
+            && lhs.currentSentenceFraction == rhs.currentSentenceFraction
+            && lhs.appearance == rhs.appearance
+            && lhs.renderedFontSize == rhs.renderedFontSize
+            && lhs.colorScheme == rhs.colorScheme
+            && lhs.chapterHeadings == rhs.chapterHeadings
+            && lhs.chapterRotorID == rhs.chapterRotorID
+            && lhs.bookmarkRotorID == rhs.bookmarkRotorID
+            && lhs.isBookmarked == rhs.isBookmarked
+            && lhs.isHighlighted == rhs.isHighlighted
+            && lhs.targetIsBookmarked == rhs.targetIsBookmarked
+            && lhs.searchSpans == rhs.searchSpans
+            && lhs.title == rhs.title
+            && lhs.contextKey == rhs.contextKey
+    }
+
+    private var isSepia: Bool { appearance.theme == .sepia }
+    private var sepiaText: Color { PaperPalette.sepiaInk.color }
+    private var accent: Color { Theme.adaptiveAccent(for: colorScheme) }
+    private var readerFont: Font {
+        appearance.readerFont(size: renderedFontSize)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(sentences) { sentence in
+                if let heading = chapterHeadings.first(
+                        where: { $0.sentenceID == sentence.id }),
+                   sentence.blockKind != .heading,
+                   !sentence.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                    .hasPrefix(heading.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) {
+                    Text(heading.title)
+                        .font(.caption.weight(.bold))
+                        .textCase(.uppercase)
+                        .foregroundStyle(Theme.accentText)
+                        .accessibilityHidden(true)
+                }
+            }
+            paragraphText
+                .font(paragraphFont(for: sentences.first?.blockKind ?? .paragraph))
+                .padding(.horizontal, 4)
+                .padding(.vertical, sentences.first?.blockKind == .code ? 8 : 0)
+                .background(
+                    paragraphBackground,
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                )
+                .textRenderer(RoundedHighlightRenderer(
+                    sentenceColor: colorScheme == .dark
+                        ? Theme.highlightColor.opacity(0.42)
+                        : Color(red: 0.99, green: 0.91, blue: 0.65).opacity(0.92),
+                    wordColor: Theme.accentColor.opacity(colorScheme == .dark ? 0.48 : 0.30),
+                    searchColor: accent.opacity(0.22)))
+                .lineSpacing(appearance.lineSpacing(forRenderedSize: renderedFontSize))
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .tint(.primary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.leading, sentences.first?.blockKind == .listItem
+                 || sentences.first?.blockKind == .quote ? 18 : 0)
+        .overlay(alignment: .leading) {
+            if sentences.first?.blockKind == .quote {
+                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                    .fill(Theme.accentColor)
+                    .frame(width: 3)
+            }
+        }
+        .padding(.top, sentences.first?.blockKind == .heading ? 14 : 0)
+        .overlay(alignment: .topTrailing) {
+            if isBookmarked {
+                Image(systemName: "bookmark.fill")
+                    .font(.caption2)
+                    .foregroundStyle(Theme.accentColor)
+                    .offset(x: 14, y: 3)
+                    .accessibilityHidden(true)
+            }
+        }
+        .modifier(OptionalRotorEntryModifier(id: chapterRotorID, namespace: rotorNamespace))
+        .modifier(OptionalRotorEntryModifier(id: bookmarkRotorID, namespace: rotorNamespace))
+        .contextMenu {
+            if let target = sentences.first(where: { $0.id == currentSentenceID })
+                ?? sentences.first {
+                if currentSentenceID == nil {
+                    Button {
+                        onPlayFromHere(target.id)
+                    } label: {
+                        Label("Play from here", systemImage: "play.fill")
+                    }
+                }
+                Button {
+                    onToggleBookmark(target)
+                } label: {
+                    Label(targetIsBookmarked ? "Remove bookmark" : "Bookmark this paragraph",
+                          systemImage: targetIsBookmarked ? "bookmark.slash" : "bookmark")
+                }
+                Button {
+                    onHighlightNote(target.id)
+                } label: {
+                    Label("Highlight with note", systemImage: "highlighter")
+                }
+                Divider()
+                Button {
+                    #if canImport(UIKit)
+                    UIPasteboard.general.string = sentences.map(\.text).joined(separator: " ")
+                    #endif
+                } label: {
+                    Label("Copy paragraph", systemImage: "doc.on.doc")
+                }
+                if let card = QuoteShareCard(sentence: target.text, title: title) {
+                    ShareLink(item: card.shareText) {
+                        Label("Share quote", systemImage: "square.and.arrow.up")
+                    }
+                }
+            }
+        }
+    }
+
+    private func paragraphFont(for kind: BlockKind) -> Font {
+        switch kind {
+        case .heading:
+            return appearance.readerFont(size: renderedFontSize * 1.2).weight(.bold)
+        case .code:
+            return .system(size: max(14, renderedFontSize - 2), design: .monospaced)
+        case .quote:
+            return readerFont.italic()
+        default:
+            return readerFont
+        }
+    }
+
+    private var paragraphBackground: Color {
+        if sentences.first?.blockKind == .code {
+            return Theme.elevatedColor
+        }
+        if isHighlighted {
+            return Theme.highlightColor.opacity(colorScheme == .dark ? 0.22 : 0.35)
+        }
+        return .clear
+    }
+
+    /// One flowing paragraph: sentences carry tap links, played
+    /// dimming, and rounded sentence/word/search highlights drawn by
+    /// `RoundedHighlightRenderer` behind marked Text pieces. Word
+    /// weight stays constant so line breaks never reflow mid-sentence.
+    private var paragraphText: Text {
+        var spansBySentence: [Int: [SearchSpan]] = [:]
+        for span in searchSpans {
+            spansBySentence[span.sentenceID, default: []].append(span)
+        }
+        var result = Text(verbatim: "")
+        if sentences.first?.blockKind == .listItem {
+            result = result + Text(verbatim: "•  ")
+        }
+        for (offset, sentence) in sentences.enumerated() {
+            if offset > 0 { result = result + Text(verbatim: " ") }
+            result = result + sentenceText(
+                sentence,
+                isPlayed: playedFlags.indices.contains(offset)
+                    ? playedFlags[offset] : false,
+                matches: spansBySentence[sentence.id] ?? [])
+        }
+        return result
+    }
+
+    private func sentenceText(
+        _ sentence: LiveReaderPlayer.Sentence,
+        isPlayed: Bool,
+        matches: [SearchSpan]
+    ) -> Text {
+        let isCurrent = sentence.id == highlightSentenceID
+        // Unmarked sentence: copy the cached base (text + link)
+        // and set the foreground — the identical single attributed
+        // run the segmentation below produced, without re-scanning
+        // the text into a character array on every rebuild.
+        if matches.isEmpty,
+           !isCurrent || appearance.highlightMode == .off,
+           !sentence.text.isEmpty,
+           var piece = baseAttributedStrings[sentence.id] {
+            piece[piece.startIndex..<piece.endIndex].foregroundColor =
+                sentenceForeground(isCurrent: isCurrent, isPlayed: isPlayed)
+            return Text(piece)
+        }
+        let chars = Array(sentence.text)
+        let length = chars.count
+
+        // Current word range (character offsets), keeping the active word
+        // highlighted smoothly across inter-word whitespace.
+        var wordRange: Range<Int>?
+        if isCurrent && appearance.highlightMode == .word && length > 0 {
+            let targetChar = min(max(0, Int(currentSentenceFraction * Double(length))), length - 1)
+            var i = 0
+            var lastWord: Range<Int>?
+            while i < length {
+                while i < length && chars[i].isWhitespace { i += 1 }
+                guard i < length else { break }
+                let start = i
+                while i < length && !chars[i].isWhitespace { i += 1 }
+                let span = start..<i
+                if span.contains(targetChar) {
+                    wordRange = span
+                    break
+                }
+                if start <= targetChar {
+                    lastWord = span
+                } else {
+                    break
+                }
+            }
+            if wordRange == nil { wordRange = lastWord }
+        }
+
+        // Segment at every highlight boundary so each piece carries
+        // exactly the marks that apply to it.
+        var bounds: Set<Int> = [0, length]
+        if let wordRange { bounds.insert(wordRange.lowerBound); bounds.insert(wordRange.upperBound) }
+        for match in matches {
+            bounds.insert(max(0, min(length, match.start)))
+            bounds.insert(max(0, min(length, match.end)))
+        }
+        let sorted = bounds.sorted()
+        var result = Text(verbatim: "")
+        for (a, b) in zip(sorted, sorted.dropFirst()) where b > a {
+            var piece = AttributedString(String(chars[a..<b]))
+            let full = piece.startIndex..<piece.endIndex
+            piece[full].link = URL(string: "pocketvoice-sentence://\(sentence.id)")
+            piece[full].foregroundColor =
+                sentenceForeground(isCurrent: isCurrent, isPlayed: isPlayed)
+            var text = Text(piece)
+            if isCurrent && appearance.highlightMode != .off {
+                text = text.customAttribute(SentenceHighlightAttribute())
+            }
+            if matches.contains(where: { a >= $0.start && a < $0.end }) {
+                text = text.customAttribute(SearchHighlightAttribute())
+            }
+            if let wordRange, a >= wordRange.lowerBound, a < wordRange.upperBound {
+                text = text.customAttribute(WordHighlightAttribute())
+            }
+            result = result + text
+        }
+        return result
+    }
+
+    private func sentenceForeground(isCurrent: Bool, isPlayed: Bool) -> Color {
+        if isSepia {
+            if isCurrent { return sepiaText }
+            return sepiaText.opacity(isPlayed && appearance.dimPlayedSentences ? 0.68 : 0.92)
+        }
+        if isCurrent { return Theme.textPrimary }
+        if isPlayed {
+            return appearance.dimPlayedSentences
+                ? Theme.textSecondary
+                : Theme.textPrimary
+        }
+        return Theme.textPrimary
     }
 }
 

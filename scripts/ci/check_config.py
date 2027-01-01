@@ -415,6 +415,249 @@ check("@MainActor\nfinal class Matrix116QueueTests" in area2_tests,
       "main-actor-isolated; nonisolated tests fail to compile)")
 
 
+# Snappy-performance gates (2027-01-01, docs/PERFORMANCE.md).
+# Three provable classes only; anything needing judgement stays in
+# review, not in a regex:
+#  1. No synchronous file IO directly in a SwiftUI `body`.
+#  2. PerfSignpost privacy: closed names, counts/buckets only,
+#     no scattered signposters outside the facade.
+#  3. DOCX aggregate decompressed-XML budget + compiled-regex reuse
+#     cannot silently regress to per-part caps / per-call compiles.
+
+# --- 1. Synchronous IO in view bodies ---
+# Direct body expressions only: IO inside .task/.onAppear/actions
+# or helper functions is out of scope for this static check (the
+# helper may still be called from body — review owns that). A
+# deliberate exception needs `// perf-gate: allow-sync-io <reason>`
+# on the same or previous line so it is visible in review.
+_sync_io_patterns = [
+    r"Data\(contentsOf:",
+    r"String\(contentsOf:",
+    r"UIImage\(contentsOfFile:",
+    r"FileHandle\(forReadingFrom:",
+    r"contentsOfDirectory\(",
+    r"FileManager\.default\.contents\(atPath:",
+    r"FileManager\.default\.fileExists\(atPath:",
+    r"attributesOfItem\(atPath:",
+    r"\.resourceValues\(forKeys:",
+]
+_sync_io_hits = []
+_view_files = sorted((ROOT / "PocketVoice/Views").rglob("*.swift"))
+_content_view = ROOT / "PocketVoice/ContentView.swift"
+if _content_view.exists():
+    _view_files.append(_content_view)
+for _view_path in _view_files:
+    _lines = _view_path.read_text().splitlines()
+    for _i, _line in enumerate(_lines):
+        if not re.search(r"\bvar body: some View \{", _line):
+            continue
+        _depth = 0
+        for _j in range(_i, len(_lines)):
+            _stripped = re.sub(r'"(?:\\.|[^"\\])*"', '""', _lines[_j])
+            _depth += _stripped.count("{") - _stripped.count("}")
+            if _j >= _i:
+                # Search the raw line (not string-stripped) so IO
+                # inside a string interpolation in body is caught;
+                # a pattern named in a plain string literal is a
+                # rare false positive with the allowlist escape.
+                for _pattern in _sync_io_patterns:
+                    if re.search(_pattern, _lines[_j]):
+                        _context = _lines[_j] + (
+                            _lines[_j - 1] if _j > 0 else "")
+                        if "perf-gate: allow-sync-io" not in _context:
+                            _sync_io_hits.append(
+                                f"{_view_path.relative_to(ROOT)}:{_j + 1} "
+                                f"{_lines[_j].strip()[:80]}")
+            if _j > _i and _depth <= 0:
+                break
+check(not _sync_io_hits,
+      "no synchronous file IO directly in a view body "
+      f"(move it off-main or allowlist with reason) {_sync_io_hits}")
+
+# --- 2. PerfSignpost privacy ---
+_perf_path = ROOT / "PocketVoice/Services/PerfSignpost.swift"
+check(_perf_path.exists(), "PerfSignpost facade exists")
+check("PerfSignpost.swift" in pbx,
+      "PerfSignpost.swift is wired into the app target (pbxproj)")
+check("PerformanceInstrumentationTests.swift" in pbx,
+      "PerformanceInstrumentationTests.swift is wired into the test target")
+if _perf_path.exists():
+    _perf = _perf_path.read_text()
+    check('subsystem = "com.vignesh.pocketvoice"' in _perf,
+          "PerfSignpost subsystem is com.vignesh.pocketvoice")
+    check("URLSession" not in _perf and "import Network" not in _perf,
+          "PerfSignpost has no network path (local-only diagnostics)")
+    # Every string interpolation in the facade must be a count, a
+    # counter value, or a bucket derived from one. Anything else
+    # (text/title/name/url/...) fails here, by construction.
+    _allowed_interpolations = {
+        "count", "value",
+        "CountBucket(count: count).rawValue",
+        "CountBucket(count: value).rawValue",
+    }
+    _interpolations = set(re.findall(r"\\\(([^()]*(?:\([^()]*\))?[^()]*)\)", _perf))
+    check(_interpolations <= _allowed_interpolations,
+          "PerfSignpost interpolates counts/buckets only "
+          f"(found {sorted(_interpolations)})")
+    # Interval/event/counter names are unique (baselines key on them).
+    _names = re.findall(r'case \w+ = "([a-z]+\.[a-zA-Z]+)"', _perf)
+    check(len(_names) == len(set(_names)) and len(_names) >= 40,
+          f"PerfSignpost names unique and complete ({len(_names)} names)")
+# No scattered signposters, and call sites pass counts only: no
+# string literals and no content-bearing identifiers as arguments.
+_scattered = []
+_bad_calls = []
+for _swift_path in sorted(ROOT.glob("PocketVoice/**/*.swift")):
+    if _swift_path == _perf_path:
+        continue
+    for _lineno, _line in enumerate(
+            _swift_path.read_text().splitlines(), start=1):
+        if "OSSignposter(" in _line or "os_signpost(" in _line:
+            _scattered.append(
+                f"{_swift_path.relative_to(ROOT)}:{_lineno}")
+        if "PerfSignpost." in _line and not _line.strip().startswith("//"):
+            _call = _line.split("PerfSignpost.", 1)[1]
+            if '"' in _call or re.search(
+                    r"\b(text|title|fileName|url|path)\b\s*[:),]", _call):
+                _bad_calls.append(
+                    f"{_swift_path.relative_to(ROOT)}:{_lineno} "
+                    f"{_line.strip()[:80]}")
+check(not _scattered,
+      f"signposts only via PerfSignpost facade {_scattered}")
+check(not _bad_calls,
+      "PerfSignpost call sites pass counts/buckets only, never "
+      f"text/titles/URLs {_bad_calls}")
+
+# --- 3. DOCX aggregate budget + regex reuse + detached import ---
+_advanced = read("PocketVoice/Services/AdvancedImporter.swift")
+_document = read("PocketVoice/Services/DocumentImporter.swift")
+check("maxDOCXAggregateXMLBytes = 50_000_000" in _advanced
+      and "budgetedEntry(named:" in _advanced,
+      "DOCX aggregate decompressed-XML budget (50 MB) present")
+check(_advanced.count("ZipReader.entry(") == 1,
+      "every DOCX part goes through the aggregate-budgeted entry "
+      f"point (found {_advanced.count('ZipReader.entry(')} direct calls)")
+_regex_compiles = _advanced.count("NSRegularExpression(")
+_regex_region = _advanced.split("enum AdvancedImporter {")[0]
+check(_regex_compiles == _regex_region.count("NSRegularExpression(")
+      and _regex_compiles > 0,
+      "DOCX regexes compile once in DOCXRegex, never per call "
+      f"({_regex_compiles} compiles, all in the cache)")
+check("extractDOCXImportedTextDetached" in _advanced
+      and "extractDOCXImportedTextDetached" in _document,
+      "DOCX import runs detached from DocumentImporter")
+check("decodeBoundedCGImageForOCR" in _document
+      and ".imageDecode" in _document,
+      "image read+decode runs detached before OCR")
+
+# Performance procedure doc is part of the gate: baselines and the
+# matrix gate must stay documented where contributors will find them.
+_perf_doc_path = ROOT / "docs/PERFORMANCE.md"
+check(_perf_doc_path.exists(), "docs/PERFORMANCE.md exists")
+if _perf_doc_path.exists():
+    _perf_doc = _perf_doc_path.read_text()
+    check("baseline" in _perf_doc.lower()
+          and "matrix" in _perf_doc.lower()
+          and "679" in _perf_doc,
+          "docs/PERFORMANCE.md documents baselines + 679/111/70 matrix gate")
+
+
+# --- 4. Area A TTS/cache perf parity ---
+# Fingerprint memo must keep ctime+inode in its signature
+# (same-size/same-mtime replacement detection), prune must stay
+# index-based, batched invalidation API must exist and be adopted.
+# Removing any of these silently reintroduces P0-1/2/5 or
+# stale-audio serving.
+_tts = read("PocketVoice/Services/TTSEngine.swift")
+for _needle in ("st_ctimespec", "st_ino", "class SynthesisCacheIndex",
+                "func invalidateFileFingerprintMemo"):
+    check(_needle in _tts,
+          f"TTSEngine perf-parity marker present: {_needle}")
+check("pruneSynthesisCacheIfNeeded" not in _tts,
+      "per-sentence whole-cache prune scan not reintroduced")
+_gcs = read("PocketVoice/Services/GenerationCheckpointStore.swift")
+check("func removeSentences(" in _gcs,
+      "batched manifest invalidation API present")
+_player = read("PocketVoice/Services/LiveReaderPlayer.swift")
+check(_player.count("diskStore.removeSentences(") >= 3,
+      "LiveReaderPlayer invalidation loops use batched "
+      "removeSentences (pronunciation/stale-version/unplayed)")
+
+# --- 5. Area B library/stores perf parity ---
+# Every clips mutation must bump the revision views cache on.
+_stores = read("PocketVoice/Services/Stores.swift")
+_stores_lines = _stores.splitlines()
+_clips_mut = re.compile(
+    r"^\s*(clips(\.insert|\.remove|\.removeAll| = |"
+    r"\[.+\] =|\[.+\]\.[a-zA-Z]+ =)|mutate\(&clips)")
+_unbumped = []
+for _i, _line in enumerate(_stores_lines):
+    if _clips_mut.search(_line) and "==" not in _line:
+        # 24-line window: the dedupe field-fill block bumps once
+        # after filling several fields (16 lines at integration).
+        _window = "\n".join(_stores_lines[_i:_i + 24])
+        if "noteClipsMutated" not in _window:
+            _unbumped.append(f"{_i + 1}: {_line.strip()[:60]}")
+check(not _unbumped,
+      f"every clips mutation bumps clipsRevision {_unbumped}")
+# Validation memo must stay keyed on epoch + chapter-audio revision.
+check("epoch: GenerationSettingsEpoch.value" in _stores
+      and _stores.count("validationCache.updateValue") == 2,
+      "validation memo keyed on generation-settings epoch "
+      "(clip + chapter paths)")
+# Epoch writers outside Stores.swift must bump, or memoised
+# validation survives a precision/compat/prosody change.
+check(_tts.count("GenerationSettingsEpoch.bump()") >= 4,
+      "TTSEngine precision/compat/language/expressiveness "
+      "writers bump GenerationSettingsEpoch")
+_live_reader = read("PocketVoice/Views/LiveReaderView.swift")
+check(_live_reader.count("GenerationSettingsEpoch.bump()") >= 4
+      and "GenerationSettingsEpoch.bump()"
+      in read("PocketVoice/Views/AboutView.swift"),
+      "prosody writers (reader + About) bump "
+      "GenerationSettingsEpoch")
+# Library must not regress to per-body clips.map onChange or
+# offline-readiness cache bypass.
+_library = read("PocketVoice/Views/LibraryView.swift")
+check("clips.map" not in _library.split(
+          "onChange(of: appState.libraryStore")[1].split(")")[0],
+      "library note-search refresh keys on clipsRevision, "
+      "not a per-body clips.map")
+check("offlineFileInfo(for: clip).ready" in _library,
+      "offline readiness routed through the cached "
+      "offlineFileInfo formula")
+
+# --- 6. Area C reader/player perf parity ---
+check("struct ReadySentenceIndex" in _player
+      and "updateSentenceState" in _player
+      and "bufferedAheadSeconds" in _player,
+      "P1-9 buffered/ready counters incremental, "
+      "single write path")
+check(_player.count("states[index] = state") == 1
+      and not re.search(r"^\s+states\[[^\]]+\] = ",
+                        _player.replace(
+                            "states[index] = state", "", 1),
+                        re.M),
+      "P1-9 no direct states[] writes outside "
+      "updateSentenceState")
+check("struct PreloadedSentenceToken" in _player
+      and "preloadToken(for:" in _player,
+      "P1-10 preload decode is version-token checked")
+check("struct ReaderParagraphView: View, Equatable" in _live_reader
+      and "cachedChapterBySentence" in _live_reader,
+      "P2-16 reader paragraph Equatable + cached "
+      "chapter dictionary")
+for _test_file in ("PerformanceCacheTests.swift",
+                   "PerformanceLibraryTests.swift",
+                   "PerformanceReaderTests.swift",
+                   "PerformanceInstrumentationTests.swift"):
+    check(_test_file in pbx
+          and (ROOT / "PocketVoiceTests" / _test_file).exists(),
+          f"{_test_file} present and wired into the "
+          "test target (pbxproj)")
+
+
+
 if failures:
     print(f"\n{len(failures)} config check(s) FAILED")
     sys.exit(1)

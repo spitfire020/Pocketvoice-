@@ -52,8 +52,12 @@ struct ContentView: View {
             // and the visible flag resets even if the hide
             // notification is swallowed by a cover presentation.
             .onChange(of: appState.selectedTab) { _, tab in
+                // Handler cost only; incoming-tab body build is
+                // measured by Instruments signpost overlap.
+                let perfToken = PerfSignpost.begin(.tabSwitch)
                 visitedTabs.insert(tab)
                 dismissKeyboard()
+                PerfSignpost.end(perfToken)
             }
             .onChange(of: appState.presentLiveReader) { _, _ in
                 dismissKeyboard()
@@ -759,6 +763,17 @@ struct HomeView: View {
     @AppStorage("homeSafariTipDismissed") private var safariTipDismissed = false
     @ScaledMetric(relativeTo: .largeTitle) private var greetingTitleSize: CGFloat = 36
     @State private var showClearUpNextConfirm = false
+    /// Home sections memoised by library revision: progress ticks
+    /// and queue/download updates re-render Home without changing
+    /// the clip set, so they no longer re-sort the whole library.
+    /// Any clip mutation bumps the revision and recomputes, so
+    /// sections (and the clip snapshots in them) are identical to
+    /// deriving them fresh on every body pass.
+    private final class HomeSectionsCache {
+        var revision: Int?
+        var sections: HomeSections?
+    }
+    @State private var homeSectionsCache = HomeSectionsCache()
 
     /// Drop stale/duplicate reader-queue IDs so Up Next never renders
     /// an empty card (or duplicate ForEach identities) for clips that
@@ -792,6 +807,18 @@ struct HomeView: View {
     }
 
     private func homeSections() -> HomeSections {
+        let revision = appState.libraryStore.clipsRevision
+        if homeSectionsCache.revision == revision,
+           let cached = homeSectionsCache.sections {
+            return cached
+        }
+        let sections = deriveHomeSections()
+        homeSectionsCache.revision = revision
+        homeSectionsCache.sections = sections
+        return sections
+    }
+
+    private func deriveHomeSections() -> HomeSections {
         let sorted = appState.libraryStore.clips.sorted { $0.createdAt > $1.createdAt }
         let shelf = CoverArt.continueClips(from: sorted)
         let continueClip = shelf.first

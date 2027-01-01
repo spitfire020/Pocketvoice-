@@ -164,7 +164,12 @@ enum DocumentImporter {
         if sniffed == .pdf {
             imported = try await AdvancedImporter.extractPDFImportedText(from: url)
         } else if sniffed == .docx {
-            imported = try await AdvancedImporter.extractDOCXImportedText(from: url)
+            // Detached: DOCX read + XML parse must not run on the
+            // caller's (possibly main) actor. Security scope stays
+            // the caller's, held open across the await — same
+            // arrangement as the EPUB/sniff routes below/above.
+            imported = try await AdvancedImporter
+                .extractDOCXImportedTextDetached(from: url)
         } else if sniffed == .image {
             imported = try await extractImageOCR(url)
         } else if isEPUB(url) || sniffed == .epub {
@@ -246,6 +251,15 @@ enum DocumentImporter {
     /// Validates an image's encoded pixel dimensions without allocating its full
     /// bitmap, then decodes a downsampled CGImage suitable for Vision OCR.
     static func decodeBoundedImageForOCR(data: Data) throws -> UIImage {
+        UIImage(cgImage: try decodeBoundedCGImageForOCR(data: data))
+    }
+
+    /// `CGImage` core of `decodeBoundedImageForOCR`, split out so
+    /// the read+decode can run detached and hand back an immutable
+    /// image (see `SendableCGImage`) instead of a `UIImage`.
+    /// Validation, pixel cap, thumbnail size and errors are
+    /// identical to the previous single function.
+    static func decodeBoundedCGImageForOCR(data: Data) throws -> CGImage {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
@@ -266,15 +280,46 @@ enum DocumentImporter {
         guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
             throw ImportError.unreadable("not a valid image")
         }
-        return UIImage(cgImage: cgImage)
+        return cgImage
+    }
+
+    /// Immutable `CGImage` crossing from the detached decode back
+    /// to the caller. `CGImage` is thread-safe for reading; the
+    /// `@unchecked` is confined to this box.
+    private struct SendableCGImage: @unchecked Sendable {
+        let image: CGImage
     }
 
     private static func extractImageOCR(_ url: URL) async throws -> ImportedText {
-        let data = try withCoordinatedAccess(to: url) { try readCapped($0, limit: maxBytes) }
-        let image = try decodeBoundedImageForOCR(data: data)
+        // Read + bounded decode detached: both were synchronous on
+        // the caller's (possibly main) actor before OCR started.
+        // Coordinated access runs inside the detached task, and
+        // the caller's security scope stays open across the await,
+        // exactly as on the EPUB route. OCR itself is unchanged
+        // (same image, same accuracy settings, same errors).
+        let decodeTask = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            let data = try withCoordinatedAccess(to: url) {
+                try readCapped($0, limit: maxBytes)
+            }
+            let cgImage = try PerfSignpost.measure(
+                .imageDecode, count: data.count
+            ) {
+                try decodeBoundedCGImageForOCR(data: data)
+            }
+            return SendableCGImage(image: cgImage)
+        }
+        let decoded = try await withTaskCancellationHandler {
+            try await decodeTask.value
+        } onCancel: {
+            decodeTask.cancel()
+        }
+        let image = UIImage(cgImage: decoded.image)
         let ocr: OCRProcessingResult
         do {
-            ocr = try await OCRService.recognizeText(in: image)
+            ocr = try await PerfSignpost.measure(.importOCR) {
+                try await OCRService.recognizeText(in: image)
+            }
         } catch is CancellationError {
             throw CancellationError()
         } catch {

@@ -3,6 +3,82 @@ import Foundation
 import PDFKit
 import UIKit
 
+/// Compiled DOCX regexes, built once and reused.
+///
+/// Every pattern string below is byte-identical to the pattern the
+/// previous code compiled at each call site, with the same (empty)
+/// options, so match results — and therefore extracted text,
+/// warnings and chapter splits — are unchanged; only compilation
+/// cost is removed. `NSRegularExpression` matching is thread-safe,
+/// so sharing instances across concurrent imports is safe. The two
+/// name-parameterised families (attribute lookup, `<w:name>` tag
+/// lookup) are cached by name behind a lock; the pattern is built
+/// only on a cache miss, from the same interpolation as before.
+private enum DOCXRegex {
+    static let comment = try? NSRegularExpression(
+        pattern: #"<w:comment\b([^>]*)>([\s\S]*?)</w:comment>"#)
+    static let commentAnchor = try? NSRegularExpression(
+        pattern: #"<w:commentRangeStart\b[^>]*w:id="([^"]*)"[^>]*/>([\s\S]*?)<w:commentRangeEnd\b[^>]*w:id="\1"[^>]*/>"#)
+    static let abstractNum = try? NSRegularExpression(
+        pattern: #"<w:abstractNum\b([^>]*)>([\s\S]*?)</w:abstractNum>"#)
+    static let lvl = try? NSRegularExpression(
+        pattern: #"<w:lvl\b([^>]*)>([\s\S]*?)</w:lvl>"#)
+    static let num = try? NSRegularExpression(
+        pattern: #"<w:num\b([^>]*)>([\s\S]*?)</w:num>"#)
+    static let lvlOverride = try? NSRegularExpression(
+        pattern: #"<w:lvlOverride\b([^>]*)>([\s\S]*?)</w:lvlOverride>"#)
+    static let style = try? NSRegularExpression(
+        pattern: #"<w:style\b([^>]*)>([\s\S]*?)</w:style>"#)
+    static let basedOn = try? NSRegularExpression(
+        pattern: #"<w:basedOn\b[^>]*>"#)
+    static let numPr = try? NSRegularExpression(
+        pattern: #"<w:numPr>([\s\S]*?)</w:numPr>"#)
+    static let footnote = try? NSRegularExpression(
+        pattern: #"<w:footnote\b([^>]*)>([\s\S]*?)</w:footnote>"#)
+    static let alternateContentFallback = try? NSRegularExpression(
+        pattern: #"<mc:Fallback\b[^>]*>[\s\S]*?</mc:Fallback>"#)
+    static let tag = try? NSRegularExpression(
+        pattern: #"<!\[CDATA\[[\s\S]*?\]\]>|<(?:"[^"]*"|'[^']*'|[^>"'])*>"#)
+    static let entity = try? NSRegularExpression(
+        pattern: #"&(?:([a-zA-Z]+)|#(\d+)|#x([0-9a-fA-F]+));"#)
+
+    private final class NameCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var attributeRegexes: [String: NSRegularExpression?] = [:]
+        private var tagRegexes: [String: NSRegularExpression?] = [:]
+
+        func attribute(named name: String) -> NSRegularExpression? {
+            lock.lock()
+            defer { lock.unlock() }
+            if let cached = attributeRegexes[name] { return cached }
+            let pattern = "\(NSRegularExpression.escapedPattern(for: name))\\s*=\\s*\"([^\"]*)\""
+            let regex = try? NSRegularExpression(pattern: pattern)
+            attributeRegexes[name] = regex
+            return regex
+        }
+
+        func tag(named name: String) -> NSRegularExpression? {
+            lock.lock()
+            defer { lock.unlock() }
+            if let cached = tagRegexes[name] { return cached }
+            let regex = try? NSRegularExpression(
+                pattern: "<w:\(name)\\b[^>]*>")
+            tagRegexes[name] = regex
+            return regex
+        }
+    }
+
+    private static let nameCache = NameCache()
+
+    static func attribute(named name: String) -> NSRegularExpression? {
+        nameCache.attribute(named: name)
+    }
+
+    static func tag(named name: String) -> NSRegularExpression? {
+        nameCache.tag(named: name)
+    }
+}
+
 /// DOCX, scanned-PDF and camera-scan text import.
 ///
 /// Complements the basic txt/md importers:
@@ -34,6 +110,17 @@ enum AdvancedImporter {
     }
 
     static let maxDocumentBytes = 25_000_000
+    /// Aggregate decompressed-XML budget across every DOCX part
+    /// (document, numbering, styles, footnotes, comments, endnotes,
+    /// headers/footers). Each part was already capped at
+    /// `maxDocumentBytes`, but 24 parts at 25 MB each allowed
+    /// ~600 MB of decompression + regex work from a 25 MB file.
+    /// 50 MB is twice the single-part cap: `word/document.xml` is
+    /// read first and can never be newly rejected by this budget
+    /// (25 MB <= 50 MB), and an optional part that no longer fits
+    /// is skipped exactly as a part over the old per-part cap was
+    /// skipped (same output shape, same warnings, no new error).
+    static let maxDOCXAggregateXMLBytes = 50_000_000
     /// PDFs are read lazily via PDFKit, so allow up to 150 MB (matching EPUBs).
     static let maxBookPDFBytes = 150_000_000
     static let maxPDFPages = 200
@@ -57,7 +144,7 @@ enum AdvancedImporter {
     static func extractImportedText(from url: URL) async throws -> ImportedText {
         switch url.pathExtension.lowercased() {
         case "docx":
-            return try extractDOCXImportedText(from: url)
+            return try await extractDOCXImportedTextDetached(from: url)
         case "pdf":
             return try await extractPDFImportedText(from: url)
         default:
@@ -80,14 +167,69 @@ enum AdvancedImporter {
         try extractDOCXImportedText(from: url).text
     }
 
+    /// DOCX read + parse off the caller's actor. The synchronous
+    /// entry points above stay for tests and existing callers;
+    /// async callers (which may be on the main actor) must not run
+    /// up to 25 MB of file IO plus XML regex work inline.
+    ///
+    /// Security scope: access remains the caller's responsibility,
+    /// exactly as documented on `extractImportedText`. The caller
+    /// awaits this function, so a scope it opened stays open for
+    /// the whole detached read — the same arrangement the EPUB and
+    /// sniffing routes in `DocumentImporter` already rely on.
+    /// Cancellation of the awaiting task cancels the detached work;
+    /// checkpoints between DOCX parts turn that into
+    /// `CancellationError` instead of a late result.
+    static func extractDOCXImportedTextDetached(
+        from url: URL
+    ) async throws -> ImportedText {
+        let task = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            return try extractDOCXImportedText(from: url)
+        }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
     /// DOCX extraction from raw container bytes. Split from the URL
     /// entry point so tests can build fixtures in code.
-    static func docxImportedText(from data: Data, title: String?) throws -> ImportedText {
-        guard let xmlData = ZipReader.entry(
-                named: "word/document.xml",
-                in: data,
-                maxOutputBytes: maxDocumentBytes
-              ),
+    static func docxImportedText(
+        from data: Data,
+        title: String?,
+        aggregateXMLBudgetBytes: Int = maxDOCXAggregateXMLBytes
+    ) throws -> ImportedText {
+        try PerfSignpost.measure(.docxParse, count: data.count) {
+            try docxImportedTextMeasured(
+                from: data, title: title,
+                aggregateXMLBudgetBytes: aggregateXMLBudgetBytes)
+        }
+    }
+
+    private static func docxImportedTextMeasured(
+        from data: Data,
+        title: String?,
+        aggregateXMLBudgetBytes: Int
+    ) throws -> ImportedText {
+        // Remaining aggregate decompressed-XML budget. Each part is
+        // extracted with the smaller of the per-part cap and the
+        // remaining budget, and its decompressed size is charged
+        // whether or not it decodes. `ZipReader.entry` returns nil
+        // over its cap, so an over-budget optional part degrades
+        // exactly like an absent/corrupt/over-cap part did before.
+        var remainingXMLBytes = max(0, aggregateXMLBudgetBytes)
+        func budgetedEntry(named name: String) -> Data? {
+            let cap = min(maxDocumentBytes, remainingXMLBytes)
+            guard cap > 0,
+                  let part = ZipReader.entry(
+                    named: name, in: data, maxOutputBytes: cap)
+            else { return nil }
+            remainingXMLBytes -= part.count
+            return part
+        }
+        guard let xmlData = budgetedEntry(named: "word/document.xml"),
               let xml = String(data: xmlData, encoding: .utf8)
         else {
             throw ImportError.unreadable("not a valid .docx file")
@@ -96,23 +238,16 @@ enum AdvancedImporter {
         // True list numbering (word/numbering.xml) and style-linked
         // numbering (word/styles.xml): without these every list was
         // flattened to bullets and numbered steps lost their order.
-        let numbering = ZipReader.entry(
-                named: "word/numbering.xml", in: data,
-                maxOutputBytes: maxDocumentBytes)
+        let numbering = budgetedEntry(named: "word/numbering.xml")
             .flatMap { String(data: $0, encoding: .utf8) }
             .map { docxNumbering(fromXML: $0) } ?? DOCXNumbering()
-        let styles = ZipReader.entry(
-                named: "word/styles.xml", in: data,
-                maxOutputBytes: maxDocumentBytes)
+        let styles = budgetedEntry(named: "word/styles.xml")
             .flatMap { String(data: $0, encoding: .utf8) }
             .map { docxStyles(fromXML: $0) } ?? [:]
         var text = String(docxText(fromXML: xml, numbering: numbering, styles: styles)
             .prefix(ArticleExtractor.maxArticleCharacters))
-        if let footnotesData = ZipReader.entry(
-                named: "word/footnotes.xml",
-                in: data,
-                maxOutputBytes: maxDocumentBytes
-           ),
+        try Task.checkCancellation()
+        if let footnotesData = budgetedEntry(named: "word/footnotes.xml"),
            let footnotesXML = String(data: footnotesData, encoding: .utf8) {
             let footnotes = docxFootnotes(fromXML: footnotesXML)
             if !footnotes.isEmpty {
@@ -128,9 +263,8 @@ enum AdvancedImporter {
         // Comments (word/comments.xml) were silently dropped.
         // Include them labelled, with author and the anchored text
         // they refer to, like footnotes.
-        if let commentsData = ZipReader.entry(
-                named: "word/comments.xml", in: data,
-                maxOutputBytes: maxDocumentBytes),
+        try Task.checkCancellation()
+        if let commentsData = budgetedEntry(named: "word/comments.xml"),
            let commentsXML = String(data: commentsData, encoding: .utf8) {
             let comments = docxComments(
                 fromXML: commentsXML, documentXML: xml,
@@ -169,8 +303,8 @@ enum AdvancedImporter {
                                index == 1 ? "Footer" : "Footer \(index)"))
         }
         for (part, label) in partLabels {
-            if let partData = ZipReader.entry(
-                    named: part, in: data, maxOutputBytes: maxDocumentBytes),
+            try Task.checkCancellation()
+            if let partData = budgetedEntry(named: part),
                let partXML = String(data: partData, encoding: .utf8) {
                 let partText = docxText(
                     fromXML: partXML, numbering: numbering, styles: styles)
@@ -215,13 +349,9 @@ enum AdvancedImporter {
         styles: [String: DOCXStyle] = [:]
     ) -> [DOCXComment] {
         let cleaned = strippingAlternateContentFallback(xml)
-        guard let regex = try? NSRegularExpression(
-            pattern: #"<w:comment\b([^>]*)>([\s\S]*?)</w:comment>"#
-        ) else { return [] }
+        guard let regex = DOCXRegex.comment else { return [] }
         var anchors: [String: String] = [:]
-        if let anchorRegex = try? NSRegularExpression(
-            pattern: #"<w:commentRangeStart\b[^>]*w:id="([^"]*)"[^>]*/>([\s\S]*?)<w:commentRangeEnd\b[^>]*w:id="\1"[^>]*/>"#
-        ) {
+        if let anchorRegex = DOCXRegex.commentAnchor {
             let nsRange = NSRange(documentXML.startIndex..., in: documentXML)
             for match in anchorRegex.matches(in: documentXML, range: nsRange) {
                 guard let idRange = Range(match.range(at: 1), in: documentXML),
@@ -293,8 +423,10 @@ enum AdvancedImporter {
 
     static func docxNumbering(fromXML xml: String) -> DOCXNumbering {
         var numbering = DOCXNumbering()
-        func blocks(_ pattern: String, in text: String) -> [(attrs: String, body: String)] {
-            guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        func blocks(
+            _ regex: NSRegularExpression?, in text: String
+        ) -> [(attrs: String, body: String)] {
+            guard let regex else { return [] }
             let range = NSRange(text.startIndex..., in: text)
             return regex.matches(in: text, range: range).compactMap { match in
                 guard let a = Range(match.range(at: 1), in: text),
@@ -303,18 +435,17 @@ enum AdvancedImporter {
             }
         }
         func childValue(_ name: String, in body: String) -> String? {
-            guard let regex = try? NSRegularExpression(
-                pattern: "<w:\(name)\\b[^>]*>") else { return nil }
+            guard let regex = DOCXRegex.tag(named: name) else { return nil }
             let range = NSRange(body.startIndex..., in: body)
             guard let match = regex.firstMatch(in: body, range: range),
                   let tagRange = Range(match.range, in: body) else { return nil }
             return attributeValue(named: "w:val", in: String(body[tagRange]))
         }
-        for abstract in blocks(#"<w:abstractNum\b([^>]*)>([\s\S]*?)</w:abstractNum>"#, in: xml) {
+        for abstract in blocks(DOCXRegex.abstractNum, in: xml) {
             guard let idText = attributeValue(named: "w:abstractNumId", in: abstract.attrs),
                   let abstractID = Int(idText) else { continue }
             var levels: [Int: DOCXNumberingLevel] = [:]
-            for lvl in blocks(#"<w:lvl\b([^>]*)>([\s\S]*?)</w:lvl>"#, in: abstract.body) {
+            for lvl in blocks(DOCXRegex.lvl, in: abstract.body) {
                 guard let ilvlText = attributeValue(named: "w:ilvl", in: lvl.attrs),
                       let ilvl = Int(ilvlText), (0...8).contains(ilvl) else { continue }
                 levels[ilvl] = DOCXNumberingLevel(
@@ -327,14 +458,14 @@ enum AdvancedImporter {
             numbering.abstractLevels[abstractID] = levels
         }
         // <w:num> after abstractNum definitions; lvlOverride inside.
-        for num in blocks(#"<w:num\b([^>]*)>([\s\S]*?)</w:num>"#, in: xml) {
+        for num in blocks(DOCXRegex.num, in: xml) {
             guard let idText = attributeValue(named: "w:numId", in: num.attrs),
                   let numID = Int(idText),
                   let abstractText = childValue("abstractNumId", in: num.body),
                   let abstractID = Int(abstractText) else { continue }
             numbering.abstractIDByNumID[numID] = abstractID
             var overrides: [Int: Int] = [:]
-            for override in blocks(#"<w:lvlOverride\b([^>]*)>([\s\S]*?)</w:lvlOverride>"#, in: num.body) {
+            for override in blocks(DOCXRegex.lvlOverride, in: num.body) {
                 guard let ilvlText = attributeValue(named: "w:ilvl", in: override.attrs),
                       let ilvl = Int(ilvlText),
                       let startText = childValue("startOverride", in: override.body),
@@ -348,9 +479,7 @@ enum AdvancedImporter {
 
     static func docxStyles(fromXML xml: String) -> [String: DOCXStyle] {
         var styles: [String: DOCXStyle] = [:]
-        guard let regex = try? NSRegularExpression(
-            pattern: #"<w:style\b([^>]*)>([\s\S]*?)</w:style>"#
-        ) else { return styles }
+        guard let regex = DOCXRegex.style else { return styles }
         let range = NSRange(xml.startIndex..., in: xml)
         for match in regex.matches(in: xml, range: range) {
             guard let attrsRange = Range(match.range(at: 1), in: xml),
@@ -360,21 +489,19 @@ enum AdvancedImporter {
             else { continue }
             let body = String(xml[bodyRange])
             var style = DOCXStyle()
-            if let basedOn = try? NSRegularExpression(pattern: #"<w:basedOn\b[^>]*>"#),
+            if let basedOn = DOCXRegex.basedOn,
                let m = basedOn.firstMatch(
                 in: body, range: NSRange(body.startIndex..., in: body)),
                let r = Range(m.range, in: body) {
                 style.basedOn = attributeValue(named: "w:val", in: String(body[r]))
             }
-            if let numPr = try? NSRegularExpression(
-                pattern: #"<w:numPr>([\s\S]*?)</w:numPr>"#),
+            if let numPr = DOCXRegex.numPr,
                let m = numPr.firstMatch(
                 in: body, range: NSRange(body.startIndex..., in: body)),
                let r = Range(m.range(at: 1), in: body) {
                 let inner = String(body[r])
                 for (name, assign) in [("ilvl", 0), ("numId", 1)] {
-                    if let tag = try? NSRegularExpression(
-                        pattern: "<w:\(name)\\b[^>]*>"),
+                    if let tag = DOCXRegex.tag(named: name),
                        let tm = tag.firstMatch(
                         in: inner, range: NSRange(inner.startIndex..., in: inner)),
                        let tr = Range(tm.range, in: inner),
@@ -439,9 +566,7 @@ enum AdvancedImporter {
     /// continuation entries Word writes into `word/footnotes.xml`.
     static func docxFootnotes(fromXML xml: String) -> [String] {
         let cleaned = strippingAlternateContentFallback(xml)
-        guard let regex = try? NSRegularExpression(
-            pattern: #"<w:footnote\b([^>]*)>([\s\S]*?)</w:footnote>"#
-        ) else { return [] }
+        guard let regex = DOCXRegex.footnote else { return [] }
         let skippedTypes: Set<String> = [
             "separator", "continuationSeparator", "continuationNotice",
         ]
@@ -472,10 +597,13 @@ enum AdvancedImporter {
     /// the only copy of the content.
     static func strippingAlternateContentFallback(_ xml: String) -> String {
         guard xml.contains("<mc:Choice") else { return xml }
-        return xml.replacingOccurrences(
-            of: #"<mc:Fallback\b[^>]*>[\s\S]*?</mc:Fallback>"#,
-            with: "",
-            options: .regularExpression
+        guard let regex = DOCXRegex.alternateContentFallback else {
+            return xml
+        }
+        return regex.stringByReplacingMatches(
+            in: xml,
+            range: NSRange(xml.startIndex..., in: xml),
+            withTemplate: ""
         )
     }
 
@@ -524,8 +652,7 @@ enum AdvancedImporter {
         let cleaned = strippingAlternateContentFallback(xml)
         // Quote-aware tag scan: `>` inside an attribute value or a
         // CDATA section must not end the tag early.
-        guard let tagRegex = try? NSRegularExpression(
-            pattern: #"<!\[CDATA\[[\s\S]*?\]\]>|<(?:"[^"]*"|'[^']*'|[^>"'])*>"#) else {
+        guard let tagRegex = DOCXRegex.tag else {
             return []
         }
         var blocks: [DOCXBlock] = []
@@ -809,8 +936,7 @@ enum AdvancedImporter {
     }
 
     private static func attributeValue(named name: String, in tag: String) -> String? {
-        let pattern = "\(NSRegularExpression.escapedPattern(for: name))\\s*=\\s*\"([^\"]*)\""
-        guard let regex = try? NSRegularExpression(pattern: pattern),
+        guard let regex = DOCXRegex.attribute(named: name),
               let match = regex.firstMatch(
                 in: tag,
                 range: NSRange(tag.startIndex..., in: tag)
@@ -820,13 +946,15 @@ enum AdvancedImporter {
         return String(tag[range])
     }
 
+    private static let namedEntities: [String: String] = [
+        "lt": "<", "gt": ">", "quot": "\"", "apos": "'", "amp": "&", "nbsp": " ",
+    ]
+
     private static func decodeEntities(_ text: String) -> String {
-        guard let regex = try? NSRegularExpression(pattern: #"&(?:([a-zA-Z]+)|#(\d+)|#x([0-9a-fA-F]+));"#) else {
+        guard let regex = DOCXRegex.entity else {
             return text
         }
-        let named: [String: String] = [
-            "lt": "<", "gt": ">", "quot": "\"", "apos": "'", "amp": "&", "nbsp": " ",
-        ]
+        let named = namedEntities
         var result = ""
         result.reserveCapacity(text.count)
         var cursor = text.startIndex

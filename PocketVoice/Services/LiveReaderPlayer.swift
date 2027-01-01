@@ -79,7 +79,16 @@ final class LiveReaderPlayer {
     }
 
     private(set) var sentences: [Sentence] = [] {
-        didSet { derivedCacheVersion &+= 1 }
+        didSet {
+            derivedCacheVersion &+= 1
+            // Keep the incremental ready index sized to the session
+            // and rebuilt from the authoritative dictionaries, so a
+            // session swap (even to the same sentence count) can
+            // never carry counts across documents. O(N) once per
+            // session assignment; per-sentence updates are O(log N)
+            // through the update helpers below.
+            rebuildReadyIndex()
+        }
     }
     private(set) var states: [Int: SentenceState] = [:] {
         didSet { derivedCacheVersion &+= 1 }
@@ -129,7 +138,21 @@ final class LiveReaderPlayer {
     }
 
     private(set) var title = "Pocket Reader"
-    private(set) var sessionText = ""
+    private(set) var sessionText = "" {
+        didSet {
+            // Hash the whole session text once per session, not per
+            // sentence: persistResumeState (every advance + 5 s tick)
+            // and generateSentence (every save) both need this exact
+            // fingerprint, and re-hashing a chapter each time was
+            // pure overhead on the sentence boundary. The value is
+            // byte-identical to GenerationStorage.textHash(sessionText)
+            // by construction; every assignment rehashes, so a new
+            // session/chapter can never inherit a stale fingerprint.
+            cachedSessionTextHash = GenerationStorage.textHash(sessionText)
+        }
+    }
+    @ObservationIgnored private var cachedSessionTextHash =
+        GenerationStorage.textHash("")
     private(set) var chapterContext: ChapterContext?
     /// True while this session is playing a saved WAV/M4A instead of live TTS.
     private(set) var isOfflinePlayback = false
@@ -412,6 +435,81 @@ final class LiveReaderPlayer {
         return totalChars > 0 ? min(max(beforeChars / totalChars, 0.0), 1.0) : 0
     }
 
+    /// Batch form of `audioFraction(forSentenceIndex:in:paragraphTimings:)`
+    /// for every sentence, in O(sentences + timings) instead of
+    /// O(sentences^2): the single form filters and re-reduces the
+    /// whole sentence list per call, and offline start called it
+    /// once per sentence. Results are identical to calling the
+    /// single form per index (assuming sentence ids are their
+    /// positions, as `SentenceTiming.spans` produces): character
+    /// weights are integers, so prefix sums are exact in Double
+    /// and every division/clamp below mirrors the single form,
+    /// including index 0 mapping to 0 and the first timing per
+    /// paragraph winning.
+    nonisolated static func audioFractions(
+        in sentences: [Sentence],
+        paragraphTimings: [ParagraphTiming]?
+    ) -> [Double] {
+        guard !sentences.isEmpty else { return [] }
+        if let timings = paragraphTimings, !timings.isEmpty {
+            var timingByParagraph: [Int: ParagraphTiming] = [:]
+            for timing in timings where timingByParagraph[timing.paragraphIndex] == nil {
+                timingByParagraph[timing.paragraphIndex] = timing
+            }
+            var totalWeightByParagraph: [Int: Double] = [:]
+            for sentence in sentences
+            where timingByParagraph[sentence.paragraphIndex] != nil {
+                totalWeightByParagraph[sentence.paragraphIndex, default: 0]
+                    += Double(max(1, sentence.text.count))
+            }
+            var beforeWeightByParagraph: [Int: Double] = [:]
+            var fractions: [Double] = []
+            fractions.reserveCapacity(sentences.count)
+            // Fallback totals for paragraphs without a timing,
+            // matching the single form's whole-text proportion.
+            let totalChars = Double(
+                sentences.reduce(0) { $0 + max(1, $1.text.count) })
+            var beforeChars = 0.0
+            for (index, sentence) in sentences.enumerated() {
+                let weight = Double(max(1, sentence.text.count))
+                if index == 0 {
+                    fractions.append(0)
+                } else if let timing = timingByParagraph[sentence.paragraphIndex] {
+                    let totalWeight = totalWeightByParagraph[sentence.paragraphIndex] ?? 0
+                    let beforeWeight = beforeWeightByParagraph[sentence.paragraphIndex] ?? 0
+                    let localFraction = totalWeight > 0
+                        ? beforeWeight / totalWeight : 0
+                    fractions.append(min(max(
+                        timing.startFraction
+                            + localFraction
+                                * (timing.endFraction - timing.startFraction),
+                        0.0), 1.0))
+                } else {
+                    fractions.append(totalChars > 0
+                        ? min(max(beforeChars / totalChars, 0.0), 1.0) : 0)
+                }
+                beforeWeightByParagraph[sentence.paragraphIndex, default: 0] += weight
+                beforeChars += weight
+            }
+            return fractions
+        }
+        let totalChars = Double(
+            sentences.reduce(0) { $0 + max(1, $1.text.count) })
+        var fractions: [Double] = []
+        fractions.reserveCapacity(sentences.count)
+        var beforeChars = 0.0
+        for (index, sentence) in sentences.enumerated() {
+            if index == 0 {
+                fractions.append(0)
+            } else {
+                fractions.append(totalChars > 0
+                    ? min(max(beforeChars / totalChars, 0.0), 1.0) : 0)
+            }
+            beforeChars += Double(max(1, sentence.text.count))
+        }
+        return fractions
+    }
+
     /// Window of sentence indices generation may work on for a playhead.
     static func generationWindow(
         currentIndex: Int, sentenceCount: Int,
@@ -474,6 +572,281 @@ final class LiveReaderPlayer {
     @ObservationIgnored private var lastPeriodicResumePersist: Date?
     @ObservationIgnored private var settingsVersion = 0
     @ObservationIgnored private var sentenceVersions: [Int: Int] = [:]
+
+    /// Incremental index over sentence readiness, replacing the
+    /// O(N) scans (with a file stat per ready sentence) that
+    /// `bufferedAheadSeconds` and `allGeneratedWithCurrentSettings`
+    /// used to run on every sentence boundary / render.
+    ///
+    /// Semantics are exactly the old scans, over in-memory state:
+    /// - `readyCount` = sentences whose state is `.ready`
+    ///   (the old derived-cache count);
+    /// - `currentSettingsReadyCount` = ready sentences whose
+    ///   recorded version equals `settingsVersion` (so
+    ///   all-generated-with-current-settings is
+    ///   `readyCount == count && currentSettingsReadyCount == count`);
+    /// - `bufferedSeconds(from:position:)` = sum of ready durations
+    ///   for the consecutive run starting at the playhead where each
+    ///   sentence is ready *and* has a recorded cache file, minus
+    ///   the intra-sentence position, floored at 0.
+    ///
+    /// The one deliberate difference from the old scan: file
+    /// *existence* is trusted from memory instead of stat-ing every
+    /// ready file (plan P1-9: trust in-memory ready, validate on
+    /// play/restore/error). A cache file purged externally is still
+    /// caught by the generation-window repair in
+    /// `nextGenerationTarget()` (bounded to the lookahead window,
+    /// run before the buffered guards) and by `playCurrentIfReady`
+    /// before anything audible, so stale audio can never play; at
+    /// worst generation of the replacement starts when the window
+    /// reaches the purged sentence instead of immediately.
+    ///
+    /// Durations are summed with a Fenwick tree, so the buffered
+    /// total can differ from the old left-to-right sum by floating
+    /// -point reassociation (~1e-13 relative) — inaudible, and only
+    /// ever compared against pre-buffer targets. Counts are exact.
+    ///
+    /// Every mutation of `states` / `sentenceFiles` /
+    /// `sentenceVersions` / `settingsVersion` in this file goes
+    /// through the `updateSentence*` / `replaceSentence*` /
+    /// `bumpSettingsVersion` helpers so the index cannot drift;
+    /// bulk/session changes rebuild it from the dictionaries.
+    struct ReadySentenceIndex: Equatable {
+        private(set) var count = 0
+        private(set) var settingsVersion = 0
+        private(set) var readyCount = 0
+        private(set) var currentSettingsReadyCount = 0
+        /// Ready duration per index, nil when not ready.
+        private var readyDurations: [Double?] = []
+        private var hasFile: [Bool] = []
+        private var versions: [Int?] = []
+        /// Fenwick trees (1-based) over buffered contribution:
+        /// duration where ready+file, presence where ready+file.
+        private var durationTree: [Double] = [0]
+        private var presenceTree: [Int] = [0]
+
+        init() {}
+
+        /// Full rebuild from authoritative state. O(N); used for
+        /// session/bulk changes only.
+        mutating func rebuild(
+            count: Int,
+            states: [Int: SentenceState],
+            fileIndices: Set<Int>,
+            versions: [Int: Int],
+            settingsVersion: Int
+        ) {
+            self.count = max(0, count)
+            self.settingsVersion = settingsVersion
+            readyDurations = Array(repeating: nil, count: self.count)
+            hasFile = Array(repeating: false, count: self.count)
+            self.versions = Array(repeating: nil, count: self.count)
+            readyCount = 0
+            currentSettingsReadyCount = 0
+            for index in 0..<self.count {
+                if case .ready(let duration) = states[index] {
+                    readyDurations[index] = duration
+                    readyCount += 1
+                    if versions[index] == settingsVersion {
+                        currentSettingsReadyCount += 1
+                    }
+                }
+                hasFile[index] = fileIndices.contains(index)
+                self.versions[index] = versions[index]
+            }
+            durationTree = Array(repeating: 0, count: self.count + 1)
+            presenceTree = Array(repeating: 0, count: self.count + 1)
+            for index in 0..<self.count where isBuffered(index) {
+                addToTrees(index: index, duration: readyDurations[index] ?? 0, presence: 1)
+            }
+        }
+
+        private func isBuffered(_ index: Int) -> Bool {
+            readyDurations[index] != nil && hasFile[index]
+        }
+
+        private mutating func addToTrees(index: Int, duration: Double, presence: Int) {
+            var i = index + 1
+            while i < durationTree.count {
+                durationTree[i] += duration
+                presenceTree[i] += presence
+                i += i & -i
+            }
+        }
+
+        /// Sum over `0..<end`.
+        private func prefixDuration(upTo end: Int) -> Double {
+            var i = min(max(0, end), count)
+            var total = 0.0
+            while i > 0 {
+                total += durationTree[i]
+                i -= i & -i
+            }
+            return total
+        }
+
+        private func prefixPresence(upTo end: Int) -> Int {
+            var i = min(max(0, end), count)
+            var total = 0
+            while i > 0 {
+                total += presenceTree[i]
+                i -= i & -i
+            }
+            return total
+        }
+
+        /// Reconcile one index's contribution after any of its
+        /// inputs changed. `mutate` edits the stored inputs; the
+        /// before/after contributions drive exact counter/tree
+        /// deltas, so repeated or no-op updates cannot drift.
+        private mutating func reconcile(index: Int, mutate: (inout ReadySentenceIndex) -> Void) {
+            guard readyDurations.indices.contains(index) else {
+                // Out-of-session index: dictionaries remain
+                // authoritative and the next rebuild (sentences
+                // assignment) picks it up if it comes into range.
+                return
+            }
+            let wasReady = readyDurations[index] != nil
+            let wasCurrent = wasReady && versions[index] == settingsVersion
+            let wasBuffered = isBuffered(index)
+            let oldDuration = wasBuffered ? (readyDurations[index] ?? 0) : 0
+            mutate(&self)
+            let isReady = readyDurations[index] != nil
+            let isCurrent = isReady && versions[index] == settingsVersion
+            let nowBuffered = isBuffered(index)
+            let newDuration = nowBuffered ? (readyDurations[index] ?? 0) : 0
+            readyCount += (isReady ? 1 : 0) - (wasReady ? 1 : 0)
+            currentSettingsReadyCount += (isCurrent ? 1 : 0) - (wasCurrent ? 1 : 0)
+            if wasBuffered || nowBuffered {
+                addToTrees(
+                    index: index,
+                    duration: newDuration - oldDuration,
+                    presence: (nowBuffered ? 1 : 0) - (wasBuffered ? 1 : 0))
+            }
+        }
+
+        mutating func setState(_ state: SentenceState?, for index: Int) {
+            reconcile(index: index) { index_ in
+                if case .ready(let duration) = state {
+                    index_.readyDurations[index] = duration
+                } else {
+                    index_.readyDurations[index] = nil
+                }
+            }
+        }
+
+        mutating func setHasFile(_ present: Bool, for index: Int) {
+            reconcile(index: index) { $0.hasFile[index] = present }
+        }
+
+        mutating func setVersion(_ version: Int?, for index: Int) {
+            reconcile(index: index) { $0.versions[index] = version }
+        }
+
+        /// Settings version changed: every ready sentence's
+        /// current-settings contribution is re-derived. O(N), but
+        /// only on a user settings/voice change, which already
+        /// invalidates unplayed sentences in O(N).
+        mutating func setSettingsVersion(_ version: Int) {
+            settingsVersion = version
+            currentSettingsReadyCount = 0
+            for index in 0..<count
+            where readyDurations[index] != nil && versions[index] == version {
+                currentSettingsReadyCount += 1
+            }
+        }
+
+        /// Consecutive buffered seconds from `start`, exactly the
+        /// old scan's run definition. O(log^2 N).
+        func bufferedSeconds(from start: Int, position: Double) -> Double {
+            guard start >= 0, start < count, isBuffered(start) else { return 0 }
+            // First index >= start that is not buffered: binary
+            // search the run end using presence prefix counts.
+            var low = start + 1
+            var high = count
+            let presentBefore = prefixPresence(upTo: start)
+            while low < high {
+                let mid = (low + high + 1) / 2
+                if prefixPresence(upTo: mid) - presentBefore == mid - start {
+                    low = mid
+                } else {
+                    high = mid - 1
+                }
+            }
+            let total = prefixDuration(upTo: low) - prefixDuration(upTo: start)
+            return max(0, total - position)
+        }
+    }
+
+    @ObservationIgnored private var readyIndex = ReadySentenceIndex()
+
+    private func rebuildReadyIndex() {
+        readyIndex.rebuild(
+            count: sentences.count,
+            states: states,
+            fileIndices: Set(sentenceFiles.keys),
+            versions: sentenceVersions,
+            settingsVersion: settingsVersion)
+    }
+
+    /// Single write path for sentence state: dictionary (observed,
+    /// drives the UI) and incremental index stay in step, and a
+    /// preloaded decode of this sentence is dropped because its
+    /// audio may no longer be the sentence's audio.
+    private func updateSentenceState(_ state: SentenceState, for index: Int) {
+        states[index] = state
+        readyIndex.setState(state, for: index)
+        invalidatePreload(ifIndex: index)
+    }
+
+    private func updateSentenceFile(_ url: URL?, for index: Int) {
+        sentenceFiles[index] = url
+        readyIndex.setHasFile(url != nil, for: index)
+        invalidatePreload(ifIndex: index)
+    }
+
+    private func updateSentenceVersion(_ version: Int?, for index: Int) {
+        sentenceVersions[index] = version
+        readyIndex.setVersion(version, for: index)
+        invalidatePreload(ifIndex: index)
+    }
+
+    private func replaceSentenceStates(_ newStates: [Int: SentenceState]) {
+        states = newStates
+        rebuildReadyIndex()
+        invalidatePreload()
+    }
+
+    private func replaceSentenceVersions(_ newVersions: [Int: Int]) {
+        sentenceVersions = newVersions
+        rebuildReadyIndex()
+        invalidatePreload()
+    }
+
+    private func clearSentenceFiles() {
+        sentenceFiles.removeAll()
+        rebuildReadyIndex()
+        invalidatePreload()
+    }
+
+    private func clearSentenceVersions() {
+        sentenceVersions.removeAll()
+        rebuildReadyIndex()
+        invalidatePreload()
+    }
+
+    private func bumpSettingsVersion() {
+        settingsVersion += 1
+        readyIndex.setSettingsVersion(settingsVersion)
+        invalidatePreload()
+    }
+
+    private func resetSettingsVersion() {
+        settingsVersion = 0
+        readyIndex.setSettingsVersion(0)
+        invalidatePreload()
+    }
+
     /// Snapshot of generation inputs that live outside
     /// `LiveReaderSettings`: speech language plus the
     /// pronunciation/voice-tunings tag. Captured when a session
@@ -533,6 +906,40 @@ final class LiveReaderPlayer {
     @ObservationIgnored private var timePitchNode: AVAudioUnitTimePitch?
     @ObservationIgnored private var format: AVAudioFormat?
     @ObservationIgnored private var scheduledIndex: Int?
+    /// Next-sentence decode preload (plan P1-10): the whole-WAV
+    /// read + scalar decode + clamp used to run on the main actor
+    /// in `playCurrentIfReady`, exactly at the sentence boundary.
+    /// While the current sentence plays, the next ready sentence is
+    /// decoded off-main into this single slot (current + next only,
+    /// never the whole lookahead).
+    ///
+    /// Stale audio can never play from the slot: samples are used
+    /// only when the token captured at decode time still equals the
+    /// token derived from live state at play time. The token pins
+    /// the session (seek/stop/new session bump it), the sentence
+    /// index, its cache file URL, the settings version, the
+    /// sentence's recorded version, its pronunciation-invalidation
+    /// token, and its ready duration. Every state/file/version
+    /// write for that index also clears the slot through the
+    /// `updateSentence*` helpers, and settings-version bumps clear
+    /// it unconditionally — so voice/settings/pronunciation/seek/
+    /// delete/regeneration all invalidate, while pause/resume and
+    /// playback-rate changes (which do not change the audio) keep
+    /// it. Anything that does not match falls back to the exact
+    /// synchronous decode this replaced.
+    struct PreloadedSentenceToken: Equatable {
+        var sessionToken: Int
+        var index: Int
+        var fileURL: URL
+        var settingsVersion: Int
+        var sentenceVersion: Int?
+        var sentenceGenerationToken: Int
+        var readyDuration: Double
+    }
+    @ObservationIgnored private var preloadedSentence:
+        (token: PreloadedSentenceToken, samples: [Float])?
+    @ObservationIgnored private var preloadTask: Task<Void, Never>?
+    @ObservationIgnored private var preloadTaskToken: PreloadedSentenceToken?
     @ObservationIgnored private var baseOffsetSeconds: Double = 0
     /// Intra-sentence start offset for the current sentence, set by an
     /// offset seek / offline-to-live transition and consumed when the
@@ -566,6 +973,10 @@ final class LiveReaderPlayer {
     @ObservationIgnored private var offlineTimer: Timer?
     @ObservationIgnored private var offlineParagraphTimings: [ParagraphTiming]?
     @ObservationIgnored private var offlineSentenceStarts: [Double] = []
+    /// Bumped whenever the offline session changes, so a detached
+    /// waveform computation for a superseded file never publishes
+    /// over the current session's bars.
+    @ObservationIgnored private var waveformGeneration = 0
     @ObservationIgnored private var pausedAt: Date?
     /// Versioned cache for derived progress (prefix sums of sentence
     /// durations, generated frontier/count). totalDuration /
@@ -578,6 +989,8 @@ final class LiveReaderPlayer {
     @ObservationIgnored private var cachedPrefixSums: [Double] = [0]
     @ObservationIgnored private var cachedGeneratedFrontier = 0
     @ObservationIgnored private var cachedGeneratedCount = 0
+    @ObservationIgnored private var cachedStartFractions: [Double] = []
+    @ObservationIgnored private var cachedStartFractionsVersion = -1
     /// Throttle + chapter-list cache for Now Playing updates (see
     /// updateNowPlaying).
     @ObservationIgnored private var lastNowPlayingUpdate: Date?
@@ -657,14 +1070,45 @@ final class LiveReaderPlayer {
         return min(1, cachedPrefixSums[cachedGeneratedFrontier] / total)
     }
 
+    /// Sentence start fractions for the scrubber, from the cached
+    /// duration prefix sums. The reader view used to recompute
+    /// these with an O(N) duration scan on every generated-count
+    /// change (O(N^2) over a chapter); now the array is built once
+    /// per derived-cache version and shared. Values are identical:
+    /// prefix sums are the same left-to-right additions, divided
+    /// by the same total, clamped the same way.
+    func sentenceStartFractions() -> [Double] {
+        refreshDerivedCacheIfNeeded()
+        if cachedStartFractionsVersion == derivedCacheVersion,
+           cachedStartFractions.count == sentences.count {
+            return cachedStartFractions
+        }
+        let total = cachedPrefixSums.last ?? 0
+        let fractions: [Double]
+        if sentences.isEmpty {
+            fractions = []
+        } else if total > 0 {
+            fractions = sentences.indices.map {
+                min(1, cachedPrefixSums[$0] / total)
+            }
+        } else {
+            fractions = Array(repeating: 0, count: sentences.count)
+        }
+        cachedStartFractions = fractions
+        cachedStartFractionsVersion = derivedCacheVersion
+        return fractions
+    }
+
     var playedFraction: Double {
         guard totalDuration > 0 else { return 0 }
         return min(1, max(0, elapsedDuration / totalDuration))
     }
 
     var generatedCount: Int {
-        refreshDerivedCacheIfNeeded()
-        return cachedGeneratedCount
+        // Incremental counter (ReadySentenceIndex); identical to
+        // the derived cache's ready count without forcing an O(N)
+        // prefix-sum refresh on every render.
+        readyIndex.readyCount
     }
 
     var allGenerated: Bool { !sentences.isEmpty && generatedCount == sentences.count }
@@ -676,10 +1120,17 @@ final class LiveReaderPlayer {
     /// stamping it as the current voice certifies a mixed render
     /// as a single-voice download (F2).
     var allGeneratedWithCurrentSettings: Bool {
-        allGenerated && sentences.indices.allSatisfy {
-            sentenceVersions[$0] == settingsVersion
-        }
+        // O(1) counter form of the old allSatisfy scan: every
+        // sentence ready (allGenerated) and every ready sentence
+        // recorded at the current settings version. Equivalence is
+        // covered by PerformanceReaderTests against the scan.
+        allGenerated
+            && readyIndex.currentSettingsReadyCount == sentences.count
     }
+
+    /// Test seam: incremental counters, for equivalence tests
+    /// against the naive scans they replaced.
+    var readyIndexForTesting: ReadySentenceIndex { readyIndex }
 
     /// Re-arm the all-generated announcement after a promote was
     /// suppressed or failed, so the next completion re-fires it
@@ -731,6 +1182,8 @@ final class LiveReaderPlayer {
               let identity = persistenceIdentity else { return }
         isPersistingResume = true
         defer { isPersistingResume = false }
+        let perfToken = PerfSignpost.begin(.resumePersist, count: sentences.count)
+        defer { PerfSignpost.end(perfToken) }
         if isOfflinePlayback {
             // Keep the sentence/offset in step with the file
             // playhead before snapshotting.
@@ -774,7 +1227,7 @@ final class LiveReaderPlayer {
             expressivenessRaw: settings.expressiveness.rawValue,
             dialogue: settings.dialogue,
             languageRaw: engine?.language.rawValue ?? existing?.languageRaw,
-            textFingerprint: GenerationStorage.textHash(sessionText),
+            textFingerprint: cachedSessionTextHash,
             isPaused: !wantsPlayback,
             sessionKey: identity,
             sentenceCount: sentences.count,
@@ -836,8 +1289,15 @@ final class LiveReaderPlayer {
         engine: TTSEngine,
         persistenceIdentity: String? = nil,
         diskStore: LiveReaderDiskStore? = nil,
-        autoplay: Bool = true
+        autoplay: Bool = true,
+        // Snapshot the caller already computed in this same
+        // synchronous stack (invalidation paths): reusing it avoids
+        // re-reading/re-hashing the pronunciation/tunings files
+        // two or three times for one user action. Nil = compute.
+        inputSnapshotOverride: GenerationInputSnapshot? = nil
     ) {
+        let perfToken = PerfSignpost.begin(.readerOpen, count: text.utf8.count)
+        defer { PerfSignpost.end(perfToken) }
         let preservedChapter = chapterContext
         stop(deactivateSession: false, releaseBackgroundCPUHold: false)
         suppressResumePersist = true
@@ -850,14 +1310,15 @@ final class LiveReaderPlayer {
         errorMessage = nil
         isOfflinePlayback = false
         self.engine = engine
-        generationInputSnapshot = currentGenerationInputSnapshot()
+        generationInputSnapshot = inputSnapshotOverride
+            ?? currentGenerationInputSnapshot()
         self.sessionText = text
         self.title = title
         self.settings = settings
         if let diskStore {
             self.diskStore = diskStore
         }
-        settingsVersion = 0
+        resetSettingsVersion()
         didAnnounceAllGenerated = false
         heardSentenceIndices = []
         clonedVoiceNameUsed = nil
@@ -868,7 +1329,7 @@ final class LiveReaderPlayer {
             Sentence(id: $0.id, text: $0.text, paragraphIndex: $0.paragraphIndex, blockKind: $0.blockKind,
                      estimatedDuration: max(0.6, Double($0.text.count) / 14.0))
         }
-        states = Dictionary(uniqueKeysWithValues: sentences.map { ($0.id, SentenceState.pending) })
+        replaceSentenceStates(Dictionary(uniqueKeysWithValues: sentences.map { ($0.id, SentenceState.pending) }))
         guard !sentences.isEmpty else {
             // Empty text is an error state, never "playing" silence:
             // no play/generation intent for the mini-player or
@@ -884,19 +1345,25 @@ final class LiveReaderPlayer {
         let identity = persistenceIdentity
             ?? GenerationStorage.liveReaderIdentity(clipID: nil, chapterIndex: nil, text: text)
         self.persistenceIdentity = identity
-        let textHash = GenerationStorage.textHash(text)
+        let textHash = cachedSessionTextHash
+        // Computed once and shared with restore: cacheFingerprint
+        // hashes voice/settings files, and prepare + restore used
+        // to each pay for it in the same synchronous session start.
+        let settingsFingerprint = settings.cacheFingerprint(engine: engine)
         do {
             _ = try self.diskStore.prepare(
                 identity: identity,
                 textHash: textHash,
                 sentenceCount: sentences.count,
-                settingsFingerprint: settings.cacheFingerprint(engine: engine)
+                settingsFingerprint: settingsFingerprint
             )
         } catch {
             errorMessage = "Could not open the reader audio cache: \(error.localizedDescription)"
         }
         cacheDirectory = self.diskStore.directory(for: identity)
-        restorePersistedSentences(identity: identity, textHash: textHash)
+        restorePersistedSentences(
+            identity: identity, textHash: textHash,
+            settingsFingerprint: settingsFingerprint)
         currentIndex = 0
         positionInSentence = 0
         pendingStartOffset = 0
@@ -913,10 +1380,12 @@ final class LiveReaderPlayer {
             ensureAudioEngine()
         }
         // Generation (and durable per-sentence saving) starts either
-        // way; only playback waits for the user's tap.
-        kickGeneration()
+        // way; only playback waits for the user's tap. The input
+        // snapshot was captured above in this same synchronous
+        // stack, so neither call needs to re-hash it to reconcile.
+        kickGeneration(reconcileExternalInputs: false)
         if autoplay {
-            playCurrentIfReady()
+            playCurrentIfReady(reconcileExternalInputs: false)
         }
         announceAllGeneratedIfNeeded()
     }
@@ -943,12 +1412,16 @@ final class LiveReaderPlayer {
     }
 
     /// Reloads durable sentence WAVs written by a previous session.
-    private func restorePersistedSentences(identity: String, textHash: String) {
+    private func restorePersistedSentences(
+        identity: String, textHash: String,
+        settingsFingerprint: String? = nil
+    ) {
         guard let manifest = diskStore.loadValidManifest(
             identity: identity,
             textHash: textHash,
             sentenceCount: sentences.count,
-            settingsFingerprint: settings?.cacheFingerprint(engine: engine)
+            settingsFingerprint: settingsFingerprint
+                ?? settings?.cacheFingerprint(engine: engine)
         ) else { return }
         for record in manifest.sentences where sentences.indices.contains(record.index) {
             if let settings,
@@ -958,10 +1431,10 @@ final class LiveReaderPlayer {
             }
             guard let file = LibraryStore.containedFileURL(filename: record.filename, under: diskStore.directory(for: identity)),
                   FileManager.default.fileExists(atPath: file.path) else { continue }
-            sentenceFiles[record.index] = file
+            updateSentenceFile(file, for: record.index)
             sampleCounts[record.index] = record.sampleCount
-            sentenceVersions[record.index] = settingsVersion
-            states[record.index] = .ready(duration: record.duration)
+            updateSentenceVersion(settingsVersion, for: record.index)
+            updateSentenceState(.ready(duration: record.duration), for: record.index)
         }
     }
 
@@ -978,6 +1451,8 @@ final class LiveReaderPlayer {
         engine: TTSEngine? = nil,
         persistenceIdentity: String? = nil
     ) {
+        let perfToken = PerfSignpost.begin(.readerOpen, count: text.utf8.count)
+        defer { PerfSignpost.end(perfToken) }
         let preservedChapter = chapterContext
         stop(deactivateSession: false, releaseBackgroundCPUHold: false)
         suppressResumePersist = true
@@ -1005,7 +1480,22 @@ final class LiveReaderPlayer {
             offlinePlayer = player
             let duration = max(player.duration, 0.1)
             applyOfflineDurations(total: duration)
-            waveformAmplitudes = Self.waveformAmplitudes(from: url, barCount: 48)
+            // Waveform peaks read the whole file; compute them
+            // off-main and publish when ready instead of blocking
+            // offline start on main. Bars show the view's synthetic
+            // fallback until the real peaks land (same values as
+            // the synchronous computation, just not instant).
+            waveformAmplitudes = []
+            waveformGeneration += 1
+            let generation = waveformGeneration
+            Task { [weak self] in
+                let amplitudes = await Task.detached(priority: .utility) {
+                    Self.waveformAmplitudes(from: url, barCount: 48)
+                }.value
+                guard let self, self.waveformGeneration == generation,
+                      self.isOfflinePlayback else { return }
+                self.waveformAmplitudes = amplitudes
+            }
             errorMessage = nil
             isFinished = false
             wantsPlayback = autoplay
@@ -1014,7 +1504,7 @@ final class LiveReaderPlayer {
         } catch {
             isOfflinePlayback = false
             sentences = []
-            states = [:]
+            replaceSentenceStates([:])
             errorMessage = "Couldn't play saved audio: \(error.localizedDescription)"
         }
     }
@@ -1074,6 +1564,7 @@ final class LiveReaderPlayer {
         offlinePlayer?.stop()
         offlinePlayer = nil
         isOfflinePlayback = false
+        waveformGeneration += 1
         waveformAmplitudes = []
         offlineParagraphTimings = nil
         offlineSentenceStarts = []
@@ -1081,7 +1572,7 @@ final class LiveReaderPlayer {
         timePitchNode = nil
         audioEngine = nil
         format = nil
-        sentenceFiles.removeAll()
+        clearSentenceFiles()
         sampleCounts.removeAll()
         // Durable live-reader audio stays on disk so returning to the
         // same item can play already-generated sentences.
@@ -1089,7 +1580,7 @@ final class LiveReaderPlayer {
         persistenceIdentity = nil
         didAnnounceAllGenerated = false
         heardSentenceIndices = []
-        sentenceVersions.removeAll()
+        clearSentenceVersions()
         sentenceGenerationTokens.removeAll()
         isGenerationPausedForBackground = false
         clonedVoiceNameUsed = nil
@@ -1099,7 +1590,7 @@ final class LiveReaderPlayer {
         // A stopped reader has no session: the mini-player hides and the
         // next open starts fresh. (Minimising never calls stop().)
         sentences = []
-        states = [:]
+        replaceSentenceStates([:])
         sessionText = ""
         settings = nil
         chapterContext = nil
@@ -1326,6 +1817,7 @@ final class LiveReaderPlayer {
             positionAnchorDate = Date()
             startPositionTimer()
             updateNowPlaying()
+            preloadSentenceIfReady(currentIndex + 1)
             return
         }
         isBuffering = true
@@ -1419,9 +1911,8 @@ final class LiveReaderPlayer {
             // Land at the exact rewound position, not the start of
             // whichever sentence contains it (which could rewind far
             // more than the smart-resume amount).
-            let target = Self.skipTarget(
-                elapsed: elapsedDuration, bySeconds: -rewind,
-                durations: sentences.indices.map { duration(of: $0) })
+            let target = skipTargetFromPrefixSums(
+                elapsed: elapsedDuration, bySeconds: -rewind)
             seek(toSentence: target.index, offset: target.offset, autoplay: true)
             return
         }
@@ -1434,6 +1925,7 @@ final class LiveReaderPlayer {
             positionAnchorDate = Date()
             startPositionTimer()
             updateNowPlaying()
+            preloadSentenceIfReady(currentIndex + 1)
         } else {
             // Resume mid-sentence when a paused seek / skip / offline
             // transition left the playhead inside the sentence.
@@ -1489,16 +1981,17 @@ final class LiveReaderPlayer {
             // Explicit tap/seek-to-play on a failed sentence retries
             // it (like resume does) instead of clearing play intent
             // in playCurrentIfReady and sitting paused on the error.
-            states[index] = .pending
+            updateSentenceState(.pending, for: index)
             sentenceGenerationTokens[index, default: 0] += 1
             errorMessage = nil
         }
         sessionToken += 1
+        invalidatePreload()
         generationTask?.cancel()
         generationTask = nil
         generatingIndex = nil
         if let g = states.first(where: { $0.value == .generating })?.key {
-            states[g] = .pending
+            updateSentenceState(.pending, for: g)
         }
         playerNode?.stop()
         scheduledIndex = nil
@@ -1532,7 +2025,8 @@ final class LiveReaderPlayer {
         wantsGeneration = true
         isGenerationRequested = true
         kickGeneration()
-        playCurrentIfReady()
+        // kickGeneration just reconciled in this synchronous stack.
+        playCurrentIfReady(reconcileExternalInputs: false)
         updateNowPlaying()
         persistResumeState()
     }
@@ -1591,6 +2085,40 @@ final class LiveReaderPlayer {
         return (durations.count - 1, 0)
     }
 
+    /// `skipTarget` over the cached duration prefix sums:
+    /// O(log N) instead of mapping every sentence duration per
+    /// skip/rewind/remote-position. Landing maths mirror the
+    /// static form exactly for the non-negative durations this
+    /// player produces (estimated >= 0.6 s, ready > 0): prefix
+    /// sums are the same left-to-right additions the static form
+    /// accumulates, and the search finds the first sentence whose
+    /// end is at or past the target, as its linear scan does.
+    private func skipTargetFromPrefixSums(
+        elapsed: Double, bySeconds seconds: Double
+    ) -> (index: Int, offset: Double) {
+        guard !sentences.isEmpty else { return (0, 0) }
+        refreshDerivedCacheIfNeeded()
+        let total = cachedPrefixSums.last ?? 0
+        guard total > 0 else { return (0, 0) }
+        let rawTarget = (elapsed.isFinite ? elapsed : 0)
+            + (seconds.isFinite ? seconds : 0)
+        let target = min(max(0, rawTarget), max(0, total - 0.05))
+        var low = 0
+        var high = sentences.count - 1
+        while low < high {
+            let mid = (low + high) / 2
+            if target <= cachedPrefixSums[mid + 1] {
+                high = mid
+            } else {
+                low = mid + 1
+            }
+        }
+        let cursor = cachedPrefixSums[low]
+        let clampedDuration = max(0, duration(of: low))
+        return (low, min(max(0, target - cursor),
+                         max(0, clampedDuration - 0.05)))
+    }
+
     /// Skip by seconds, landing at the exact target position inside
     /// whichever sentence contains it. A +15 s skip inside a long
     /// sentence moves forward within it instead of restarting it, and
@@ -1605,9 +2133,8 @@ final class LiveReaderPlayer {
             return
         }
         guard !sentences.isEmpty, totalDuration > 0 else { return }
-        let target = Self.skipTarget(
-            elapsed: elapsedDuration, bySeconds: seconds,
-            durations: sentences.indices.map { duration(of: $0) })
+        let target = skipTargetFromPrefixSums(
+            elapsed: elapsedDuration, bySeconds: seconds)
         seekPreservingPlayState(toSentence: target.index, offset: target.offset)
     }
 
@@ -1748,9 +2275,8 @@ final class LiveReaderPlayer {
                 return true
             }
             guard totalDuration > 0 else { return false }
-            let target = Self.skipTarget(
-                elapsed: 0, bySeconds: seconds,
-                durations: sentences.indices.map { duration(of: $0) })
+            let target = skipTargetFromPrefixSums(
+                elapsed: 0, bySeconds: seconds)
             seekPreservingPlayState(toSentence: target.index, offset: target.offset)
         case .changeRate(let rate):
             // Offline rate menus cap at 2x (AVAudioPlayer); a remote
@@ -1784,8 +2310,12 @@ final class LiveReaderPlayer {
             && words.contains {
                 ReaderPronunciation.sentence(sentences[currentIndex].text, containsWord: $0)
             }
+        // One snapshot for the whole synchronous invalidation:
+        // the offline->live restart and the final stamp below used
+        // to each re-read/re-hash the pronunciation files.
+        let liveSnapshot = currentGenerationInputSnapshot()
         guard !affected.isEmpty || currentAffected else {
-            generationInputSnapshot = currentGenerationInputSnapshot()
+            generationInputSnapshot = liveSnapshot
             return []
         }
         if currentAffected {
@@ -1794,28 +2324,44 @@ final class LiveReaderPlayer {
             _ = discardReadyNeverHeardCurrentSentence()
         }
         if isOfflinePlayback, let current = settings, engine != nil {
-            _ = transitionOfflineToLive(newSettings: current, startHardware: true)
+            _ = transitionOfflineToLive(
+                newSettings: current, startHardware: true,
+                inputSnapshotOverride: liveSnapshot)
         }
+        var removedIndexes: [Int] = []
         for index in affected {
             sentenceGenerationTokens[index, default: 0] += 1
             if isReady(index) || states[index] == .failed {
-                states[index] = .pending
-                if let identity = persistenceIdentity {
-                    diskStore.removeSentence(identity: identity, index: index)
+                updateSentenceState(.pending, for: index)
+                if persistenceIdentity != nil {
+                    removedIndexes.append(index)
                 } else if let file = sentenceFiles[index] {
                     try? FileManager.default.removeItem(at: file)
                 }
-                sentenceFiles[index] = nil
+                updateSentenceFile(nil, for: index)
                 sampleCounts[index] = nil
-                sentenceVersions[index] = nil
+                updateSentenceVersion(nil, for: index)
             }
             // A sentence generating right now keeps its .generating state;
             // its token mismatch discards the stale result on completion.
         }
-        generationInputSnapshot = currentGenerationInputSnapshot()
+        generationInputSnapshot = liveSnapshot
         didAnnounceAllGenerated = false
-        updateManifestFingerprintAfterInvalidation()
-        kickGeneration()
+        // One manifest decode/write for the whole set, with the
+        // post-invalidation fingerprint stamped in the same commit
+        // (previously one rewrite per sentence plus a separate
+        // fingerprint rewrite). Same final manifest; a crash before
+        // the batch leaves the old manifest/fingerprint, which the
+        // changed pronunciation tag then mismatches on relaunch.
+        if let identity = persistenceIdentity {
+            diskStore.removeSentences(
+                identity: identity,
+                indexes: removedIndexes,
+                settingsFingerprint: settings?.cacheFingerprint(engine: engine))
+        } else {
+            updateManifestFingerprintAfterInvalidation()
+        }
+        kickGeneration(reconcileExternalInputs: false)
         return settingsApplyFromCurrentSentence && currentAffected
             ? [currentIndex] + affected : affected
     }
@@ -1832,7 +2378,10 @@ final class LiveReaderPlayer {
     }
 
     @discardableResult
-    func transitionOfflineToLive(newSettings: LiveReaderSettings, startHardware: Bool = true) -> Bool {
+    func transitionOfflineToLive(
+        newSettings: LiveReaderSettings, startHardware: Bool = true,
+        inputSnapshotOverride: GenerationInputSnapshot? = nil
+    ) -> Bool {
         guard isOfflinePlayback else { return false }
         let resumeIdx = min(max(0, currentIndex), max(0, sentences.count - 1))
         // Carry the intra-sentence position across: the current
@@ -1854,7 +2403,8 @@ final class LiveReaderPlayer {
                 title: savedTitle,
                 settings: newSettings,
                 engine: savedEngine,
-                persistenceIdentity: savedIdentity
+                persistenceIdentity: savedIdentity,
+                inputSnapshotOverride: inputSnapshotOverride
             )
             nowPlayingArtwork = artwork
             nowPlayingAuthor = author
@@ -1868,16 +2418,16 @@ final class LiveReaderPlayer {
         waveformAmplitudes = []
         offlineParagraphTimings = nil
         offlineSentenceStarts = []
-        sentenceFiles.removeAll()
+        clearSentenceFiles()
         sampleCounts.removeAll()
-        sentenceVersions.removeAll()
+        clearSentenceVersions()
         heardSentenceIndices = []
         scheduledIndex = nil
         isOfflinePlayback = false
         settings = newSettings
         wantsGeneration = true
         isGenerationRequested = true
-        states = Dictionary(uniqueKeysWithValues: sentences.map { ($0.id, SentenceState.pending) })
+        replaceSentenceStates(Dictionary(uniqueKeysWithValues: sentences.map { ($0.id, SentenceState.pending) }))
         currentIndex = resumeIdx
         positionInSentence = resumeOffset
         pendingStartOffset = resumeOffset
@@ -1911,7 +2461,7 @@ final class LiveReaderPlayer {
             return
         }
         settings = newSettings
-        settingsVersion += 1
+        bumpSettingsVersion()
         didAnnounceAllGenerated = false
         discardMidGeneratedCurrentSentenceIfBuffering()
         _ = discardReadyNeverHeardCurrentSentence()
@@ -1921,18 +2471,16 @@ final class LiveReaderPlayer {
         // voice-only fast path) played up to `maxLookaheadSentences`
         // already-generated sentences in the old voice, violating
         // "applies only to succeeding sentences not yet played".
-        invalidateReadyUnplayedSentences()
-        // Fingerprint last (F20): updating it before invalidation
-        // let a force-close in the window restore stale unplayed
-        // sentences under the new fingerprint.
-        if let identity = persistenceIdentity {
-            diskStore.updateSettingsFingerprint(
-                identity: identity,
-                fingerprint: newSettings.cacheFingerprint(engine: engine)
-            )
-        }
+        // Fingerprint in the same manifest commit as the removals
+        // (F20): updating it before invalidation let a force-close
+        // in the window restore stale unplayed sentences under the
+        // new fingerprint; the batched commit has no such window.
+        invalidateReadyUnplayedSentences(
+            manifestFingerprint: persistenceIdentity == nil
+                ? nil
+                : newSettings.cacheFingerprint(engine: engine))
         if sentences.indices.contains(currentIndex), states[currentIndex] == .failed {
-            states[currentIndex] = .pending
+            updateSentenceState(.pending, for: currentIndex)
             errorMessage = nil
         }
         // Voice change while paused: unplayed lookahead was just
@@ -1944,7 +2492,11 @@ final class LiveReaderPlayer {
         // Voice/settings change mid-buffer: intent unchanged; if the
         // current sentence is not audible, stay buffering and
         // auto-resume with the new voice when ready.
-        if wantsPlayback && !isPlaying { playCurrentIfReady() }
+        // kickGeneration above just reconciled external inputs in
+        // this same synchronous stack; do not re-hash to re-check.
+        if wantsPlayback && !isPlaying {
+            playCurrentIfReady(reconcileExternalInputs: false)
+        }
         persistResumeState()
     }
 
@@ -1961,9 +2513,14 @@ final class LiveReaderPlayer {
     /// has to remember to notify the reader. Returns true when a
     /// change was reconciled.
     @discardableResult
-    func reconcileExternalGenerationInputsIfNeeded() -> Bool {
+    func reconcileExternalGenerationInputsIfNeeded(
+        liveSnapshot: GenerationInputSnapshot? = nil
+    ) -> Bool {
         guard !sentences.isEmpty, settings != nil else { return false }
-        let live = currentGenerationInputSnapshot()
+        // Callers that just computed the live snapshot in this same
+        // synchronous stack pass it in instead of paying a second
+        // pronunciation-file hash for the identical value.
+        let live = liveSnapshot ?? currentGenerationInputSnapshot()
         guard let snapshot = generationInputSnapshot else {
             generationInputSnapshot = live
             return false
@@ -1975,10 +2532,7 @@ final class LiveReaderPlayer {
         // adopting inputs the saved audio does not reflect.
         if isOfflinePlayback, engine == nil { return false }
         generationInputSnapshot = live
-        _ = invalidateAllUnplayedSentences()
-        // invalidateAll refreshes the snapshot again; keep `live`
-        // (identical unless inputs changed again mid-invalidation,
-        // in which case the next boundary reconciles once more).
+        _ = invalidateAllUnplayedSentences(liveSnapshot: live)
         generationInputSnapshot = live
         return true
     }
@@ -1989,18 +2543,26 @@ final class LiveReaderPlayer {
     /// switching offline playback to live like a voice change does.
     /// Returns the invalidated sentence indices.
     @discardableResult
-    func invalidateAllUnplayedSentences() -> [Int] {
-        generationInputSnapshot = currentGenerationInputSnapshot()
+    func invalidateAllUnplayedSentences(
+        liveSnapshot: GenerationInputSnapshot? = nil
+    ) -> [Int] {
+        let live = liveSnapshot ?? currentGenerationInputSnapshot()
+        generationInputSnapshot = live
         if isOfflinePlayback, let current = settings, engine != nil {
-            _ = transitionOfflineToLive(newSettings: current, startHardware: true)
+            _ = transitionOfflineToLive(
+                newSettings: current, startHardware: true,
+                inputSnapshotOverride: live)
         }
-        settingsVersion += 1
+        bumpSettingsVersion()
         didAnnounceAllGenerated = false
         discardMidGeneratedCurrentSentenceIfBuffering()
         _ = discardReadyNeverHeardCurrentSentence()
-        let invalidated = invalidateReadyUnplayedSentences()
-        updateManifestFingerprintAfterInvalidation()
-        kickGeneration()
+        let invalidated = invalidateReadyUnplayedSentences(
+            manifestFingerprint: persistenceIdentity == nil
+                ? nil
+                : settings?.cacheFingerprint(engine: engine))
+        // Snapshot was just stamped from `live` above.
+        kickGeneration(reconcileExternalInputs: false)
         return invalidated
     }
 
@@ -2019,17 +2581,20 @@ final class LiveReaderPlayer {
         var invalidated: [Int] = []
         for i in sentences.indices where i >= start {
             guard isReady(i), sentenceVersions[i] != settingsVersion else { continue }
-            states[i] = .pending
+            updateSentenceState(.pending, for: i)
             sentenceGenerationTokens[i, default: 0] += 1
-            if let identity = persistenceIdentity {
-                diskStore.removeSentence(identity: identity, index: i)
-            } else if let file = sentenceFiles[i] {
+            if persistenceIdentity == nil, let file = sentenceFiles[i] {
                 try? FileManager.default.removeItem(at: file)
             }
-            sentenceFiles[i] = nil
+            updateSentenceFile(nil, for: i)
             sampleCounts[i] = nil
-            sentenceVersions[i] = nil
+            updateSentenceVersion(nil, for: i)
             invalidated.append(i)
+        }
+        // Batched manifest removal: one decode/write for the set
+        // instead of one per sentence; same final manifest.
+        if let identity = persistenceIdentity, !invalidated.isEmpty {
+            diskStore.removeSentences(identity: identity, indexes: invalidated)
         }
         if !invalidated.isEmpty {
             didAnnounceAllGenerated = false
@@ -2049,16 +2614,16 @@ final class LiveReaderPlayer {
               scheduledIndex != currentIndex,
               !heardSentenceIndices.contains(currentIndex)
         else { return false }
-        states[currentIndex] = .pending
+        updateSentenceState(.pending, for: currentIndex)
         sentenceGenerationTokens[currentIndex, default: 0] += 1
         if let identity = persistenceIdentity {
             diskStore.removeSentence(identity: identity, index: currentIndex)
         } else if let file = sentenceFiles[currentIndex] {
             try? FileManager.default.removeItem(at: file)
         }
-        sentenceFiles[currentIndex] = nil
+        updateSentenceFile(nil, for: currentIndex)
         sampleCounts[currentIndex] = nil
-        sentenceVersions[currentIndex] = nil
+        updateSentenceVersion(nil, for: currentIndex)
         settingsApplyFromCurrentSentence = true
         priorityIndex = currentIndex
         isBuffering = wantsPlayback
@@ -2078,7 +2643,7 @@ final class LiveReaderPlayer {
         generationTask = nil
         generationID += 1
         generatingIndex = nil
-        states[currentIndex] = .pending
+        updateSentenceState(.pending, for: currentIndex)
         // Drop any stale cached audio for the discarded sentence:
         // share/export must never offer the old-voice file while
         // the sentence regenerates (currentSentenceAudioURL also
@@ -2088,9 +2653,9 @@ final class LiveReaderPlayer {
         } else if let file = sentenceFiles[currentIndex] {
             try? FileManager.default.removeItem(at: file)
         }
-        sentenceFiles[currentIndex] = nil
+        updateSentenceFile(nil, for: currentIndex)
         sampleCounts[currentIndex] = nil
-        sentenceVersions[currentIndex] = nil
+        updateSentenceVersion(nil, for: currentIndex)
         settingsApplyFromCurrentSentence = true
         priorityIndex = currentIndex
         if isInSentenceGap {
@@ -2108,7 +2673,9 @@ final class LiveReaderPlayer {
     /// generation of an unplayed sentence so it restarts with the
     /// latest inputs. Played/current audio is untouched.
     @discardableResult
-    private func invalidateReadyUnplayedSentences() -> [Int] {
+    private func invalidateReadyUnplayedSentences(
+        manifestFingerprint: String? = nil
+    ) -> [Int] {
         var invalidated: [Int] = []
         // Finished: restart replays from sentence 0, so every ready
         // sentence is unplayed for the new settings. Otherwise a
@@ -2117,17 +2684,28 @@ final class LiveReaderPlayer {
         let lowerBound = isFinished ? -1 : currentIndex
         for i in sentences.indices where i > lowerBound {
             if isReady(i) || states[i] == .failed {
-                states[i] = .pending
-                if let identity = persistenceIdentity {
-                    diskStore.removeSentence(identity: identity, index: i)
-                } else if let file = sentenceFiles[i] {
+                updateSentenceState(.pending, for: i)
+                if persistenceIdentity == nil, let file = sentenceFiles[i] {
                     try? FileManager.default.removeItem(at: file)
                 }
-                sentenceFiles[i] = nil
+                updateSentenceFile(nil, for: i)
                 sampleCounts[i] = nil
-                sentenceVersions[i] = nil
+                updateSentenceVersion(nil, for: i)
                 invalidated.append(i)
             }
+        }
+        // Batched manifest removal (one decode/write for the set),
+        // with the caller's post-invalidation fingerprint stamped
+        // in the same commit when supplied: no crash window where
+        // stale records sit under the new fingerprint (F20), and
+        // no per-sentence manifest rewrites. An empty set with a
+        // fingerprint still stamps, as the separate call did.
+        if let identity = persistenceIdentity,
+           !invalidated.isEmpty || manifestFingerprint != nil {
+            diskStore.removeSentences(
+                identity: identity,
+                indexes: invalidated,
+                settingsFingerprint: manifestFingerprint)
         }
         if !invalidated.isEmpty {
             didAnnounceAllGenerated = false
@@ -2138,7 +2716,7 @@ final class LiveReaderPlayer {
             generationID += 1
             self.generatingIndex = nil
             if case .generating = states[generatingIndex] {
-                states[generatingIndex] = .pending
+                updateSentenceState(.pending, for: generatingIndex)
             }
             if !invalidated.contains(generatingIndex) {
                 invalidated.append(generatingIndex)
@@ -2177,18 +2755,45 @@ final class LiveReaderPlayer {
     /// paused, so foreground generation prebuffers minutes, not the
     /// old 8-sentence window that ran dry and then hit the GPU ban.
     var bufferedAheadSeconds: Double {
-        var total = 0.0
-        var index = currentIndex
-        while sentences.indices.contains(index), isReady(index), hasCachedAudio(index) {
-            total += duration(of: index)
-            index += 1
-        }
-        return max(0, total - positionInSentence)
+        // Incremental consecutive-run sum (ReadySentenceIndex):
+        // same run definition as the old scan, without stat-ing
+        // every ready file on every call. See the index's doc
+        // comment for the in-memory-trust contract and where
+        // purged files are still caught.
+        readyIndex.bufferedSeconds(
+            from: currentIndex, position: positionInSentence)
     }
 
     private func nextGenerationTarget() -> Int? {
         guard wantsGeneration else { return nil }
         let paused = !wantsPlayback
+        let window = Self.generationWindow(
+            currentIndex: currentIndex, sentenceCount: sentences.count,
+            // Window is only the search range; the seconds-based
+            // guards below are the caps. Take the widest window
+            // either branch needs so neither the 180 s playing
+            // prebuffer nor the paused bank is window-starved.
+            lookahead: max(
+                BackgroundSynthesisPolicy.prebufferMaxSentences,
+                paused ? Self.pausedPrebufferMaxSentences
+                       : Self.maxLookaheadSentences))
+        // A sentence in the window marked ready whose cache file vanished
+        // (temp purge) goes back to pending so it regenerates instead of
+        // stalling. Scoped to the window so this stays O(lookahead).
+        // This repair now runs BEFORE the buffered guards:
+        // bufferedAheadSeconds trusts in-memory readiness (no stat
+        // per ready file), so the window repair is what keeps the
+        // guard honest about purged files near the playhead. A
+        // purged file beyond the window can only overstate the
+        // buffer until the window slides onto it — still a full
+        // lookahead before it could become audible — and
+        // playCurrentIfReady validates the current file before
+        // playing regardless.
+        for i in window where isReady(i) && !hasCachedAudio(i) {
+            updateSentenceState(.pending, for: i)
+            updateSentenceFile(nil, for: i)
+            sampleCounts[i] = nil
+        }
         if paused {
             // PR #105 paused prebuffer: bank saved audio ahead up
             // to the thermal/battery/storage-bounded target, then
@@ -2215,24 +2820,6 @@ final class LiveReaderPlayer {
             // the playhead returns to them; the window slides as
             // playback advances.
             return nil
-        }
-        let window = Self.generationWindow(
-            currentIndex: currentIndex, sentenceCount: sentences.count,
-            // Window is only the search range; the seconds-based
-            // guards above are the caps. Take the widest window
-            // either branch needs so neither the 180 s playing
-            // prebuffer nor the paused bank is window-starved.
-            lookahead: max(
-                BackgroundSynthesisPolicy.prebufferMaxSentences,
-                paused ? Self.pausedPrebufferMaxSentences
-                       : Self.maxLookaheadSentences))
-        // A sentence in the window marked ready whose cache file vanished
-        // (temp purge) goes back to pending so it regenerates instead of
-        // stalling. Scoped to the window so this stays O(lookahead).
-        for i in window where isReady(i) && !hasCachedAudio(i) {
-            states[i] = .pending
-            sentenceFiles[i] = nil
-            sampleCounts[i] = nil
         }
         if let priorityIndex, states[priorityIndex] != nil,
            states[priorityIndex] != .failed,
@@ -2266,7 +2853,7 @@ final class LiveReaderPlayer {
         generationTask?.cancel()
         generationTask = nil
         if let generatingIndex, case .generating = states[generatingIndex] {
-            states[generatingIndex] = .pending
+            updateSentenceState(.pending, for: generatingIndex)
         }
         generatingIndex = nil
         if pendingChapterAdvance != nil, wantsPlayback {
@@ -2518,7 +3105,7 @@ final class LiveReaderPlayer {
         generationTask?.cancel()
         generationTask = nil
         if let idx = generatingIndex, case .generating = states[idx] {
-            states[idx] = .pending
+            updateSentenceState(.pending, for: idx)
         }
         generatingIndex = nil
         BackgroundGeneration.shared.endKeepalive(key: "live-reader")
@@ -2583,10 +3170,15 @@ final class LiveReaderPlayer {
     var currentSessionTokenForTesting: Int { sessionToken }
     var currentGenerationIDForTesting: Int { generationID }
 
-    private func kickGeneration() {
+    private func kickGeneration(reconcileExternalInputs: Bool = true) {
         // External pronunciation/language edits reconcile before
         // any new sentence is generated under mixed inputs.
-        _ = reconcileExternalGenerationInputsIfNeeded()
+        // Callers that captured/stamped the snapshot in this same
+        // synchronous stack pass false to avoid a duplicate hash;
+        // every other boundary still reconciles.
+        if reconcileExternalInputs {
+            _ = reconcileExternalGenerationInputsIfNeeded()
+        }
         guard !isOfflinePlayback, !isGenerationPausedForBackground,
               wantsGeneration, generationTask == nil, settings != nil, engine != nil else { return }
         let token = sessionToken
@@ -2628,7 +3220,7 @@ final class LiveReaderPlayer {
         // error / cancellation handlers could clobber the new
         guard let settings, let engine, sentences.indices.contains(index) else { return }
         generatingIndex = index
-        states[index] = .generating
+        updateSentenceState(.generating, for: index)
         let snapshotAtStart = generationInputSnapshot
         let versionAtStart = settingsVersion
         let tokenAtStart = sentenceGenerationTokens[index, default: 0]
@@ -2669,23 +3261,25 @@ final class LiveReaderPlayer {
                 // stale audio; the loop will regenerate it with new settings.
                 if versionAtStart != settingsVersion,
                    index > currentIndex || (index == currentIndex && (!isPlaying || isInSentenceGap)) {
-                    states[index] = .pending
+                    updateSentenceState(.pending, for: index)
                     return
                 }
                 // External pronunciation/language changed while this
                 // unplayed sentence was generating: its audio mixes
                 // snapshots, so discard and let reconciliation
                 // regenerate it (and the lookahead) consistently.
-                if snapshotAtStart != currentGenerationInputSnapshot(),
+                let liveSnapshot = currentGenerationInputSnapshot()
+                if snapshotAtStart != liveSnapshot,
                    index > currentIndex || (index == currentIndex && (!isPlaying || isInSentenceGap)) {
-                    states[index] = .pending
-                    _ = reconcileExternalGenerationInputsIfNeeded()
+                    updateSentenceState(.pending, for: index)
+                    _ = reconcileExternalGenerationInputsIfNeeded(
+                        liveSnapshot: liveSnapshot)
                     return
                 }
                 // Pronunciation edit invalidated this sentence mid-generation.
                 if tokenAtStart != sentenceGenerationTokens[index, default: 0],
                    index > currentIndex || (index == currentIndex && (!isPlaying || isInSentenceGap)) {
-                    states[index] = .pending
+                    updateSentenceState(.pending, for: index)
                     return
                 }
                 let targetRate = Int(sampleRate)
@@ -2723,18 +3317,20 @@ final class LiveReaderPlayer {
             guard isCurrentGeneration(sessionToken: token, generationID: id) else { return }
             if versionAtStart != settingsVersion,
                index > currentIndex || (index == currentIndex && (!isPlaying || isInSentenceGap)) {
-                states[index] = .pending
+                updateSentenceState(.pending, for: index)
                 return
             }
-            if snapshotAtStart != currentGenerationInputSnapshot(),
+            let liveSnapshot = currentGenerationInputSnapshot()
+            if snapshotAtStart != liveSnapshot,
                index > currentIndex || (index == currentIndex && (!isPlaying || isInSentenceGap)) {
-                states[index] = .pending
-                _ = reconcileExternalGenerationInputsIfNeeded()
+                updateSentenceState(.pending, for: index)
+                _ = reconcileExternalGenerationInputsIfNeeded(
+                    liveSnapshot: liveSnapshot)
                 return
             }
             if tokenAtStart != sentenceGenerationTokens[index, default: 0],
                index > currentIndex || (index == currentIndex && (!isPlaying || isInSentenceGap)) {
-                states[index] = .pending
+                updateSentenceState(.pending, for: index)
                 return
             }
             // Disk-backed cache: write this sentence off the main actor and drop its samples.
@@ -2746,7 +3342,7 @@ final class LiveReaderPlayer {
             let sampleCount = sentenceSamples.count
             let rate = Int(sampleRate)
             let store = diskStore
-            let expectedTextHash = GenerationStorage.textHash(sessionText)
+            let expectedTextHash = cachedSessionTextHash
             let expectedSentenceCount = sentences.count
             let expectedFingerprint = (self.settings ?? settings).cacheFingerprint(engine: engine)
             let record = try await Task.detached(priority: .userInitiated) {
@@ -2785,27 +3381,38 @@ final class LiveReaderPlayer {
                     || tokenAtStart != sentenceGenerationTokens[index, default: 0]),
                index > currentIndex || (index == currentIndex && (!isPlaying || isInSentenceGap)) {
                 diskStore.removeSentence(identity: identity, index: index)
-                states[index] = .pending
-                sentenceFiles[index] = nil
+                updateSentenceState(.pending, for: index)
+                updateSentenceFile(nil, for: index)
                 sampleCounts[index] = nil
-                sentenceVersions[index] = nil
+                updateSentenceVersion(nil, for: index)
                 return
             }
             guard isCurrentGeneration(sessionToken: token, generationID: id) else { return }
             let fileURL = diskStore.directory(for: identity).appendingPathComponent(record.filename)
-            sentenceFiles[index] = fileURL
+            updateSentenceFile(fileURL, for: index)
             sampleCounts[index] = sampleCount
-            sentenceVersions[index] = versionAtStart
-            states[index] = .ready(duration: duration)
+            updateSentenceVersion(versionAtStart, for: index)
+            updateSentenceState(.ready(duration: duration), for: index)
             if priorityIndex == index { priorityIndex = nil }
             if index == currentIndex {
+                if isInSentenceGap {
+                    // Regenerated during the prosody gap: decode
+                    // off-main during the remaining gap instead of
+                    // synchronously when the gap task fires.
+                    preloadSentenceIfReady(index)
+                }
                 playCurrentIfReady()
+            } else if index == currentIndex + 1,
+                      isPlaying, scheduledIndex == currentIndex {
+                // Became ready during the current sentence: decode
+                // it off-main now instead of at the boundary.
+                preloadSentenceIfReady(index)
             }
             announceAllGeneratedIfNeeded()
         } catch is CancellationError {
             if isCurrentGeneration(sessionToken: token, generationID: id),
                case .generating = states[index] {
-                states[index] = .pending
+                updateSentenceState(.pending, for: index)
             }
         } catch {
             // A stale generation's failure must not fail the current
@@ -2815,13 +3422,16 @@ final class LiveReaderPlayer {
             // make the detached save throw fingerprint validation.
             // That is staleness, not failure: regenerate with the
             // new settings instead of marking the sentence failed.
+            let liveSnapshot = versionAtStart == settingsVersion
+                ? currentGenerationInputSnapshot() : nil
             if versionAtStart != settingsVersion
-                || snapshotAtStart != currentGenerationInputSnapshot()
+                || (liveSnapshot != nil && snapshotAtStart != liveSnapshot)
                 || tokenAtStart != sentenceGenerationTokens[index, default: 0] {
                 if case .generating = states[index] {
-                    states[index] = .pending
+                    updateSentenceState(.pending, for: index)
                 }
-                _ = reconcileExternalGenerationInputsIfNeeded()
+                _ = reconcileExternalGenerationInputsIfNeeded(
+                    liveSnapshot: liveSnapshot)
                 return
             }
             if BackgroundSynthesisPolicy.isBackgroundGPUError(error) {
@@ -2830,7 +3440,7 @@ final class LiveReaderPlayer {
                 // continues, no raw CoreML card, and foreground
                 // resume regenerates exactly this sentence.
                 if case .generating = states[index] {
-                    states[index] = .pending
+                    updateSentenceState(.pending, for: index)
                 }
                 if priorityIndex == index { priorityIndex = nil }
                 pauseGenerationForBackground()
@@ -2844,7 +3454,7 @@ final class LiveReaderPlayer {
                 updateNowPlaying()
                 return
             }
-            states[index] = .failed
+            updateSentenceState(.failed, for: index)
             // A failed sentence must never stay the priority target:
             // nextGenerationTarget would retry it forever.
             if priorityIndex == index { priorityIndex = nil }
@@ -3212,14 +3822,118 @@ final class LiveReaderPlayer {
         }
     }
 
-    private func playCurrentIfReady(startingAt: TimeInterval? = nil) {
+    /// Token for the sentence's currently recorded ready audio, or
+    /// nil when it is not ready with a cache file.
+    private func preloadToken(for index: Int) -> PreloadedSentenceToken? {
+        guard sentences.indices.contains(index),
+              case .ready(let duration) = states[index],
+              let file = sentenceFiles[index] else { return nil }
+        return PreloadedSentenceToken(
+            sessionToken: sessionToken,
+            index: index,
+            fileURL: file,
+            settingsVersion: settingsVersion,
+            sentenceVersion: sentenceVersions[index],
+            sentenceGenerationToken: sentenceGenerationTokens[index, default: 0],
+            readyDuration: duration)
+    }
+
+    /// Drop the preloaded decode (and cancel an in-flight one).
+    /// With `ifIndex`, only when it belongs to that sentence, so
+    /// invalidating an unrelated sentence keeps a still-valid
+    /// preload (e.g. pronunciation edit elsewhere).
+    private func invalidatePreload(ifIndex index: Int? = nil) {
+        if let index,
+           preloadedSentence?.token.index != index,
+           preloadTaskToken?.index != index {
+            return
+        }
+        preloadedSentence = nil
+        preloadTask?.cancel()
+        preloadTask = nil
+        preloadTaskToken = nil
+    }
+
+    /// Decode `index` off-main into the preload slot if it is
+    /// ready. No-op when the same token is already decoded or in
+    /// flight. Completion re-derives the token from live state and
+    /// discards the result on any mismatch, so a decode that raced
+    /// a seek/voice/settings/pronunciation change is never stored.
+    private func preloadSentenceIfReady(_ index: Int) {
+        guard !isOfflinePlayback,
+              let token = preloadToken(for: index) else { return }
+        if preloadedSentence?.token == token
+            || preloadTaskToken == token { return }
+        invalidatePreload()
+        preloadTaskToken = token
+        let file = token.fileURL
+        preloadTask = Task { [weak self] in
+            let samples: [Float]? = await Task.detached(
+                priority: .userInitiated
+            ) {
+                guard let data = try? Data(contentsOf: file),
+                      let decoded = VoiceAudioProcessor.decodeWAV(data),
+                      !decoded.samples.isEmpty else { return nil }
+                // Pre-clamp exactly as the boundary copy loop did,
+                // so scheduling is a plain memcpy of identical
+                // channel values.
+                return decoded.samples.map {
+                    $0.isFinite ? max(-1, min(1, $0)) : 0
+                }
+            }.value
+            guard let self, !Task.isCancelled,
+                  self.preloadTaskToken == token else { return }
+            self.preloadTask = nil
+            self.preloadTaskToken = nil
+            guard let samples,
+                  self.preloadToken(for: index) == token else { return }
+            self.preloadedSentence = (token: token, samples: samples)
+        }
+    }
+
+    /// Preloaded samples for `index` iff the token still matches
+    /// live state exactly. Peeks without consuming: the caller
+    /// consumes via `consumePreload` only once scheduling is
+    /// certain, so an owner/gap early-return keeps the preload
+    /// for the retry instead of forcing a synchronous re-decode.
+    private func preloadedSamples(for index: Int) -> [Float]? {
+        guard let preloaded = preloadedSentence,
+              preloaded.token == preloadToken(for: index)
+        else {
+            if preloadedSentence?.token.index == index {
+                invalidatePreload(ifIndex: index)
+            }
+            return nil
+        }
+        return preloaded.samples
+    }
+
+    private func consumePreload(for index: Int) {
+        if preloadedSentence?.token.index == index {
+            preloadedSentence = nil
+        }
+    }
+
+    /// Test seam: current preload token for a sentence.
+    func preloadTokenForTesting(index: Int) -> PreloadedSentenceToken? {
+        preloadToken(for: index)
+    }
+
+    private func playCurrentIfReady(
+        startingAt: TimeInterval? = nil,
+        reconcileExternalInputs: Bool = true
+    ) {
         guard wantsPlayback, !sentences.isEmpty else { return }
         // Never start a sentence generated under a stale external
         // snapshot when the change can still apply to it: reconcile
         // invalidates unplayed lookahead (and a mid-generated
         // current); a ready current sentence is the documented
         // finish-under-old-inputs case and plays as-is.
-        if pendingChapterAdvance == nil {
+        // `reconcileExternalInputs: false` is only for callers that
+        // reconciled/stamped the snapshot in this same synchronous
+        // stack (start/seek/applySettings), where re-checking would
+        // re-hash the pronunciation files for an identical result.
+        if reconcileExternalInputs, pendingChapterAdvance == nil {
             _ = reconcileExternalGenerationInputsIfNeeded()
         }
         // Failed current sentence (main circuit breaker + PR #105
@@ -3245,19 +3959,35 @@ final class LiveReaderPlayer {
             }
             return
         }
+        // Already scheduled, or regenerated during the sentence
+        // gap: nothing to start yet, and decoding now would be
+        // discarded by the guards below. The gap task / completion
+        // callback re-enters here when the sentence may start, and
+        // missing/corrupt handling then runs exactly as before.
+        guard scheduledIndex != currentIndex, !isInSentenceGap else { return }
         // Load only the current sentence from the disk cache.
+        // Prefer the off-main preload when its token still matches
+        // live state exactly; otherwise the original synchronous
+        // read+decode, unchanged (including missing/corrupt-file
+        // handling below).
         let sentenceSamples: [Float]?
-        if isReady(currentIndex), let file = sentenceFiles[currentIndex],
+        let samplesArePreClamped: Bool
+        if let preloaded = preloadedSamples(for: currentIndex) {
+            sentenceSamples = preloaded
+            samplesArePreClamped = true
+        } else if isReady(currentIndex), let file = sentenceFiles[currentIndex],
            let data = try? Data(contentsOf: file) {
             sentenceSamples = VoiceAudioProcessor.decodeWAV(data)?.samples
+            samplesArePreClamped = false
         } else {
             sentenceSamples = nil
+            samplesArePreClamped = false
         }
         guard let sentenceSamples, !sentenceSamples.isEmpty else {
             if isReady(currentIndex) {
                 // Cache file missing/corrupt: regenerate rather than stall.
-                states[currentIndex] = .pending
-                sentenceFiles[currentIndex] = nil
+                updateSentenceState(.pending, for: currentIndex)
+                updateSentenceFile(nil, for: currentIndex)
                 sampleCounts[currentIndex] = nil
             }
             if !wantsGeneration {
@@ -3311,11 +4041,6 @@ final class LiveReaderPlayer {
             isPlaying = false
             return
         }
-        guard scheduledIndex != currentIndex else { return }
-        // Regenerated during the sentence gap: ready audio still
-        // waits for the gap task, which clears the flag and calls
-        // back here, so the prosody gap is not cut short.
-        guard !isInSentenceGap else { return }
         ensureAudioEngine()
         guard let format, let playerNode else { return }
         guard activateSession() else {
@@ -3334,10 +4059,23 @@ final class LiveReaderPlayer {
               let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount),
               let channel = buffer.floatChannelData?[0] else { return }
         buffer.frameLength = frameCount
-        for i in 0..<remainingCount {
-            let s = sentenceSamples[startFrame + i]
-            channel[i] = s.isFinite ? max(-1, min(1, s)) : 0
+        if samplesArePreClamped {
+            // Identical channel values to the clamp loop below
+            // (clamping happened off-main at decode time).
+            sentenceSamples.withUnsafeBufferPointer { source in
+                if let base = source.baseAddress {
+                    channel.update(
+                        from: base.advanced(by: startFrame),
+                        count: remainingCount)
+                }
+            }
+        } else {
+            for i in 0..<remainingCount {
+                let s = sentenceSamples[startFrame + i]
+                channel[i] = s.isFinite ? max(-1, min(1, s)) : 0
+            }
         }
+        consumePreload(for: currentIndex)
         let token = sessionToken
         let index = currentIndex
         pendingStartOffset = 0
@@ -3363,6 +4101,9 @@ final class LiveReaderPlayer {
         updateNowPlaying()
         // Keep generating ahead while this sentence plays.
         kickGeneration()
+        // Decode the next sentence off-main during this one so the
+        // boundary does no file IO or scalar decode on main.
+        preloadSentenceIfReady(index + 1)
     }
 
     func advanceAfterSentence(_ index: Int) {
@@ -3459,6 +4200,9 @@ final class LiveReaderPlayer {
         isInSentenceGap = true
         let token = sessionToken
         kickGeneration()
+        // Use the prosody gap to decode the incoming sentence
+        // off-main; token-checked again when it plays.
+        preloadSentenceIfReady(currentIndex)
         gapTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
             guard let self, !Task.isCancelled, self.sessionToken == token, self.wantsPlayback else { return }
@@ -3488,10 +4232,10 @@ final class LiveReaderPlayer {
             Sentence(id: $0.id, text: $0.text, paragraphIndex: $0.paragraphIndex, blockKind: $0.blockKind,
                      estimatedDuration: max(0.6, Double($0.text.count) / 14.0))
         }
-        states = Dictionary(uniqueKeysWithValues: sentences.map { ($0.id, SentenceState.pending) })
-        sentenceFiles.removeAll()
+        replaceSentenceStates(Dictionary(uniqueKeysWithValues: sentences.map { ($0.id, SentenceState.pending) }))
+        clearSentenceFiles()
         sampleCounts.removeAll()
-        restorePersistedSentences(identity: identity, textHash: GenerationStorage.textHash(text))
+        restorePersistedSentences(identity: identity, textHash: cachedSessionTextHash)
         cacheDirectory = store.directory(for: identity)
     }
 
@@ -3520,7 +4264,7 @@ final class LiveReaderPlayer {
     /// Test seam: mark a sentence mid-generation (buffering).
     func simulateGeneratingForTesting(index: Int) {
         generatingIndex = index
-        states[index] = .generating
+        updateSentenceState(.generating, for: index)
         wantsPlayback = true
         // Mid-generation implies generation was requested, as in a
         // real session (start/resume/seek set it before generating).
@@ -3543,12 +4287,12 @@ final class LiveReaderPlayer {
 
     /// Test seam: attach a cached sentence file (share export).
     func setSentenceFileForTesting(index: Int, url: URL) {
-        sentenceFiles[index] = url
+        updateSentenceFile(url, for: index)
     }
 
     /// Test seam: mark a sentence failed (terminal until retry).
     func simulateFailedForTesting(index: Int) {
-        states[index] = .failed
+        updateSentenceState(.failed, for: index)
     }
 
     /// Test seam: enter generation-lag buffering with play intent.
@@ -3577,7 +4321,7 @@ final class LiveReaderPlayer {
         sessionText = ""
         self.settings = settings
         sentences = []
-        states = [:]
+        replaceSentenceStates([:])
         isOfflinePlayback = true
         currentIndex = 0
         positionInSentence = 0
@@ -3598,7 +4342,7 @@ final class LiveReaderPlayer {
             Sentence(id: $0.id, text: $0.text, paragraphIndex: $0.paragraphIndex, blockKind: $0.blockKind,
                      estimatedDuration: 1.0)
         }
-        states = Dictionary(uniqueKeysWithValues: sentences.map { ($0.id, SentenceState.ready(duration: 1.0)) })
+        replaceSentenceStates(Dictionary(uniqueKeysWithValues: sentences.map { ($0.id, SentenceState.ready(duration: 1.0)) }))
         isOfflinePlayback = true
         self.currentIndex = min(max(0, currentIndex), max(0, sentences.count - 1))
         self.positionInSentence = positionInSentence
@@ -3637,14 +4381,14 @@ final class LiveReaderPlayer {
                      estimatedDuration: 1.0)
         }
         let ready = readyIndices ?? Array(sentences.indices)
-        states = Dictionary(uniqueKeysWithValues: sentences.map {
+        replaceSentenceStates(Dictionary(uniqueKeysWithValues: sentences.map {
             ($0.id, ready.contains($0.id)
                 ? SentenceState.ready(duration: 1.0)
                 : SentenceState.pending)
-        })
+        }))
         isOfflinePlayback = false
         generationInputSnapshot = currentGenerationInputSnapshot()
-        sentenceVersions = Dictionary(uniqueKeysWithValues: ready.map { ($0, settingsVersion) })
+        replaceSentenceVersions(Dictionary(uniqueKeysWithValues: ready.map { ($0, settingsVersion) }))
         // A session configured mid-book has heard up to the
         // playhead unless a test says otherwise (F4 seam).
         heardSentenceIndices = heardIndices.map(Set.init)
@@ -3727,8 +4471,8 @@ final class LiveReaderPlayer {
     /// Retries synthesis for a single sentence that previously entered `.failed`.
     func retryFailedSentence(at index: Int) {
         guard sentences.indices.contains(index), states[index] == .failed else { return }
-        states[index] = .pending
-        sentenceFiles[index] = nil
+        updateSentenceState(.pending, for: index)
+        updateSentenceFile(nil, for: index)
         sampleCounts[index] = nil
         sentenceGenerationTokens[index, default: 0] += 1
         errorMessage = nil
@@ -3813,12 +4557,11 @@ final class LiveReaderPlayer {
         var starts: [Double] = []
         starts.reserveCapacity(count)
         if let timings = offlineParagraphTimings, !timings.isEmpty {
-            for sentence in sentences {
-                let frac = Self.audioFraction(
-                    forSentenceIndex: sentence.id,
-                    in: sentences,
-                    paragraphTimings: timings
-                )
+            // Prefix-sum batch form: identical fractions to the
+            // per-sentence calls this replaced, without the
+            // O(sentences^2) filter/reduce per sentence.
+            for frac in Self.audioFractions(
+                in: sentences, paragraphTimings: timings) {
                 starts.append(frac * total)
             }
         } else {
@@ -3841,7 +4584,7 @@ final class LiveReaderPlayer {
             let end = i + 1 < starts.count ? starts[i + 1] : total
             newStates[i] = .ready(duration: max(0.2, end - start))
         }
-        states = newStates
+        replaceSentenceStates(newStates)
     }
 
     private func seekOffline(toTime time: Double, autoplay: Bool) {
