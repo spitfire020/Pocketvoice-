@@ -312,16 +312,16 @@ enum PerfSignpost {
     }
 
     static func begin(_ interval: Interval, count: Int? = nil) -> IntervalToken {
-        let signposter = signposter(for: interval.category)
+        let sp = signposter(for: interval.category)
         let state: OSSignpostIntervalState
         if let count {
-            state = signposter.beginInterval(
+            state = sp.beginInterval(
                 interval.signpostName,
-                id: signposter.makeSignpostID(),
+                id: sp.makeSignpostID(),
                 "count=\(count) bucket=\(CountBucket(count: count).rawValue)")
         } else {
-            state = signposter.beginInterval(
-                interval.signpostName, id: signposter.makeSignpostID())
+            state = sp.beginInterval(
+                interval.signpostName, id: sp.makeSignpostID())
         }
         return IntervalToken(
             interval: interval,
@@ -363,15 +363,15 @@ enum PerfSignpost {
     // MARK: - Events and counters
 
     static func event(_ event: Event, count: Int? = nil) {
-        let signposter = signposter(for: event.category)
+        let sp = signposter(for: event.category)
         if let count {
-            signposter.emitEvent(
+            sp.emitEvent(
                 event.signpostName,
-                id: signposter.makeSignpostID(),
+                id: sp.makeSignpostID(),
                 "count=\(count) bucket=\(CountBucket(count: count).rawValue)")
         } else {
-            signposter.emitEvent(
-                event.signpostName, id: signposter.makeSignpostID())
+            sp.emitEvent(
+                event.signpostName, id: sp.makeSignpostID())
         }
         if aggregationEnabled {
             record(event: event)
@@ -379,10 +379,10 @@ enum PerfSignpost {
     }
 
     static func counter(_ counter: Counter, value: Int) {
-        let signposter = signposter(for: counter.category)
-        signposter.emitEvent(
+        let sp = signposter(for: counter.category)
+        sp.emitEvent(
             counter.signpostName,
-            id: signposter.makeSignpostID(),
+            id: sp.makeSignpostID(),
             "value=\(value) bucket=\(CountBucket(count: value).rawValue)")
         if aggregationEnabled {
             record(counter: counter, value: value)
