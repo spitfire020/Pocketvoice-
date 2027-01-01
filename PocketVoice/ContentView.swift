@@ -419,6 +419,10 @@ struct NowPlayingBar: View {
 
     private enum Source { case reader, clip, live }
     private var source: Source {
+        // A preview (even paused) is the transport the user hears;
+        // the reader behind it is paused for restore and must not
+        // be resumed/skipped/stopped from the mini-player.
+        if appState.player.isPreviewActive { return .clip }
         if appState.hasLiveReaderSession && appState.liveReader.isPlaybackRequested { return .reader }
         if appState.player.playingKey != nil && appState.player.isPlaying { return .clip }
         if appState.liveStream.isActive && !appState.liveStream.isPaused { return .live }
@@ -1869,6 +1873,7 @@ struct OnboardingView: View {
     @State private var sampleGeneration = 0
     @State private var showSampleDownloadConfirm = false
     @State private var notificationsAsked = false
+    @State private var notificationsDenied = false
     @State private var onboardingPreviewMessage: String?
     @State private var showAllOnboardingVoices = false
     @ScaledMetric(relativeTo: .largeTitle) private var titleSizeLarge: CGFloat = 36
@@ -2343,8 +2348,15 @@ struct OnboardingView: View {
                         .font(.subheadline).foregroundStyle(Theme.textSecondary)
                 }
                 Spacer(minLength: 0)
-                Button(notificationsAsked ? "Enabled" : "Notify me") {
-                    requestNotifications()
+                Button(notificationsAsked ? "Enabled"
+                       : notificationsDenied ? "Open Settings" : "Notify me") {
+                    if notificationsDenied {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(url)
+                        }
+                    } else {
+                        requestNotifications()
+                    }
                 }
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(notificationsAsked ? Theme.textSecondary : Theme.accentText)
@@ -2354,10 +2366,10 @@ struct OnboardingView: View {
             }
         }
         .task {
-            let settings = await UNUserNotificationCenter.current().notificationSettings()
-            notificationsAsked = settings.authorizationStatus == .authorized
-                || settings.authorizationStatus == .provisional
-                || settings.authorizationStatus == .ephemeral
+            let state = await BackgroundGeneration.shared
+                .notificationPermissionState()
+            notificationsAsked = state == .enabled
+            notificationsDenied = state == .denied
         }
     }
 
@@ -2365,22 +2377,11 @@ struct OnboardingView: View {
     /// authorization status (polled until the user answers the system
     /// prompt), never an optimistic "enabled".
     private func requestNotifications() {
-        BackgroundGeneration.shared.requestNotificationPermission()
         Task { @MainActor in
-            for _ in 0..<20 {
-                try? await Task.sleep(nanoseconds: 500_000_000)
-                let settings = await UNUserNotificationCenter.current().notificationSettings()
-                switch settings.authorizationStatus {
-                case .authorized, .provisional, .ephemeral:
-                    notificationsAsked = true
-                    return
-                case .denied:
-                    notificationsAsked = false
-                    return
-                default:
-                    continue
-                }
-            }
+            let state = await BackgroundGeneration.shared
+                .requestNotificationPermissionAndReport()
+            notificationsAsked = state == .enabled
+            notificationsDenied = state == .denied
         }
     }
 
@@ -2526,7 +2527,9 @@ struct OnboardingView: View {
                         Button {
                             requestNotifications()
                         } label: {
-                            Label(notificationsAsked ? "Will notify" : "Notify when complete",
+                            Label(notificationsAsked ? "Will notify"
+                                  : notificationsDenied ? "Notifications off — open Settings"
+                                  : "Notify when complete",
                                   systemImage: notificationsAsked ? "checkmark" : "bell")
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(notificationsAsked ? Theme.textSecondary : Theme.textPrimary)

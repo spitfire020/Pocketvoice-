@@ -683,7 +683,7 @@ struct SpeakView: View {
 
     private var continueClip: LibraryClip? {
         let downloaded = appState.libraryStore.clips
-            .filter(\.isDownloaded)
+            .filter { appState.libraryStore.isClipAudioDownloaded($0) }
             .sorted { $0.createdAt > $1.createdAt }
         let resumable = downloaded.first { clip in
             guard clip.lastPosition > 5 else { return false }
@@ -1025,7 +1025,7 @@ struct SpeakView: View {
                 return nil
             }
             savedClipID = result.clip.id
-            savedToLibrary = result.clip.isDownloaded
+            savedToLibrary = appState.libraryStore.isClipAudioDownloaded(result.clip)
             return result
         }
         guard let result = appState.libraryStore.addOrFindText(
@@ -1037,7 +1037,7 @@ struct SpeakView: View {
             return nil
         }
         savedClipID = result.clip.id
-        savedToLibrary = result.clip.isDownloaded
+        savedToLibrary = appState.libraryStore.isClipAudioDownloaded(result.clip)
         return result
     }
 
@@ -1170,15 +1170,24 @@ struct SpeakView: View {
                             Task { @MainActor [weak appState] in
                                 defer { try? FileManager.default.removeItem(at: fileURL) }
                                 guard let appState else { return }
-                                let activeIndex = appState.liveReaderChapterIndex ?? chapterIndex
+                                // The assembled file is for the chapter
+                                // that was opened, not wherever the
+                                // reader has navigated since; saving
+                                // under the live index (and stamping
+                                // that chapter's text) mislabels audio.
                                 do {
                                     _ = try await appState.libraryStore.saveChapterAudioAsM4AAsync(
                                         wavFileURL: fileURL,
                                         clipID: clip.id,
-                                        chapterIndex: activeIndex,
-                                        disclosureVoiceName: voiceForSave.isCloned ? voiceForSave.name : nil
+                                        chapterIndex: chapterIndex,
+                                        disclosureVoiceName: voiceForSave.isCloned ? voiceForSave.name : nil,
+                                        voice: voiceForSave,
+                                        expectedText: chapterText,
+                                        secondVoice: readerSettings.secondVoice,
+                                        dialogue: readerSettings.dialogue,
+                                        languageRaw: appState.engine.language.rawValue
                                     )
-                                    appState.importCoordinator.notice = "Saved offline audio for Chapter \(activeIndex + 1)."
+                                    appState.importCoordinator.notice = "Saved offline audio for Chapter \(chapterIndex + 1)."
                                 } catch {
                                     appState.importCoordinator.errorMessage = "Couldn't save chapter audio: \(error.localizedDescription)"
                                 }
@@ -1200,7 +1209,11 @@ struct SpeakView: View {
                                     try await appState.libraryStore.attachAudioAsync(
                                         to: clip.id,
                                         wavFileURL: fileURL,
-                                        voice: voiceForSave
+                                        voice: voiceForSave,
+                                        expectedText: clip.text,
+                                        secondVoice: readerSettings.secondVoice,
+                                        dialogue: readerSettings.dialogue,
+                                        languageRaw: appState.engine.language.rawValue
                                     )
                                     appState.importCoordinator.notice = "Saved offline audio for \u{201C}\(clip.displayTitle)\u{201D}."
                                 } catch {
@@ -1390,7 +1403,15 @@ struct SpeakView: View {
                     },
                     onStreamStart: wantsStream ? {
                         guard activeGenerationID == runID else { return false }
-                        appState.player.stop()
+                        appState.player.stop(supersedingPreview: true)
+                        // Exactly one audio owner: a playing or
+                        // buffering reader must not keep playing (or
+                        // auto-resume) under the live stream. Pause
+                        // (not stop) preserves its place/session.
+                        if appState.liveReader.isPlaybackRequested
+                            || appState.liveReader.isPlaying {
+                            appState.liveReader.pause()
+                        }
                         didStartStream = appState.liveStream.start(
                             title: streamTitle,
                             subtitle: voice.name,
@@ -1554,7 +1575,7 @@ struct SpeakView: View {
            let savedClipID,
            let existing = appState.libraryStore.clips.first(where: { $0.id == savedClipID }),
            existing.text.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedSnapshot,
-           existing.isDownloaded,
+           appState.libraryStore.isClipAudioDownloaded(existing),
            existing.voiceName == voiceNameSnapshot,
            existing.voiceID == voiceIDSnapshot,
            existing.voicePresetID == voicePresetIDSnapshot {
@@ -1599,7 +1620,8 @@ struct SpeakView: View {
                 to: targetID,
                 wavFileURL: url,
                 voice: voiceSnapshot,
-                paragraphTimings: timingsSnapshot
+                paragraphTimings: timingsSnapshot,
+                languageRaw: appState.engine.language.rawValue
             ) {
                 clip = updated
             } else {

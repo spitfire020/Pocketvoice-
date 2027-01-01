@@ -873,7 +873,7 @@ struct CloneView: View {
                               systemImage: isPreviewPlaying ? "stop.fill" : "play.fill")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(Theme.textPrimary)
-                            .frame(maxWidth: .infinity, minHeight: 42)
+                            .frame(maxWidth: .infinity, minHeight: 44)
                             .background(Theme.elevatedColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.75))
                             .contentShape(Rectangle())
@@ -1612,11 +1612,18 @@ struct CloneView: View {
                 replaceSample(url: result.url, duration: result.duration, name: "Recorded sample", isImported: false)
             }
         } else {
-            if appState.liveReader.isPlaying {
+            // Buffering/intent counts, not only audible playback:
+            // a buffering reader would otherwise auto-resume into
+            // the recording when its next sentence is ready.
+            if appState.liveReader.isPlaybackRequested
+                || appState.liveReader.isPlaying {
                 appState.liveReader.pause()
             }
             if appState.player.isPlaying {
-                appState.player.stop()
+                // Recording supersedes a preview; restoring the
+                // interrupted clip/reader into the recording would
+                // reintroduce the overlap this stop prevents.
+                appState.player.stop(supersedingPreview: true)
             }
             if appState.liveStream.isActive {
                 appState.liveStream.stop()
@@ -1689,8 +1696,13 @@ struct CloneView: View {
     private func saveClone() async {
         guard !isCloning, canSave else { return }
         guard let clonedSampleURL = sampleURL else { return }
-        let trimmedName = CloneWizardLogic.normalizedVoiceName(voiceName)
-        guard !trimmedName.isEmpty else { return }
+        let normalizedName = CloneWizardLogic.normalizedVoiceName(voiceName)
+        guard !normalizedName.isEmpty else { return }
+        // Duplicate names are disambiguated ("Name 2") before saving
+        // so the stored-name verification below compares the exact
+        // name that will be stored.
+        let trimmedName = appState.voiceStore.uniqueVoiceName(
+            normalizedName, excludingID: replacingVoice?.id)
         errorMessage = nil
         lastCreatedVoice = nil
         stopWindowPreview()

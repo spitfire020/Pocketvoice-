@@ -160,8 +160,53 @@ final class VoiceStore {
         return allVoices.first(where: { $0.id == id }) ?? PresetVoices.defaultVoice
     }
 
+    // MARK: - Unique voice names
+    //
+    // Duplicate names made voices indistinguishable in the picker,
+    // Now Playing, and delete confirmations (matrix V19). Names are
+    // unique across presets + clones under case/diacritic/whitespace
+    // folding; a colliding save/rename is disambiguated with a
+    // numeric suffix ("Alba 2") instead of being blocked, and
+    // already-stored duplicates are disambiguated on load.
+
+    nonisolated static func foldedVoiceName(_ name: String) -> String {
+        name.folding(options: [.caseInsensitive, .diacriticInsensitive],
+                     locale: Locale(identifier: "en_US_POSIX"))
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+    }
+
+    /// First free variant of `name` ("Name", "Name 2", "Name 3", …)
+    /// against presets + stored clones, ignoring `excludingID`
+    /// (the voice being renamed/replaced).
+    func uniqueVoiceName(_ name: String, excludingID: UUID? = nil) -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = trimmed.isEmpty ? "Voice" : trimmed
+        let taken = Set(
+            (PresetVoices.all + clonedVoices)
+                .filter { $0.id != excludingID }
+                .map { Self.foldedVoiceName($0.name) }
+        )
+        return Self.uniqueVoiceName(base, takenFoldedNames: taken)
+    }
+
+    nonisolated static func uniqueVoiceName(
+        _ base: String, takenFoldedNames: Set<String>
+    ) -> String {
+        if !takenFoldedNames.contains(foldedVoiceName(base)) {
+            return base
+        }
+        var suffix = 2
+        while takenFoldedNames.contains(foldedVoiceName("\(base) \(suffix)")) {
+            suffix += 1
+        }
+        return "\(base) \(suffix)"
+    }
+
     func add(_ voice: VoiceProfile) {
         guard !clonedVoices.contains(where: { $0.id == voice.id }) else { return }
+        var voice = voice
+        voice.name = uniqueVoiceName(voice.name, excludingID: voice.id)
         clonedVoices.append(voice)
         if !save() {
             clonedVoices.removeAll { $0.id == voice.id }
@@ -173,7 +218,7 @@ final class VoiceStore {
         guard voice.isCloned, !trimmed.isEmpty,
               let index = clonedVoices.firstIndex(where: { $0.id == voice.id }) else { return }
         let previousName = clonedVoices[index].name
-        clonedVoices[index].name = trimmed
+        clonedVoices[index].name = uniqueVoiceName(trimmed, excludingID: voice.id)
         if !save() {
             clonedVoices[index].name = previousName
         }
@@ -282,9 +327,25 @@ final class VoiceStore {
     /// from restored/crafted metadata.
     private static func sanitizedLoadedVoices(_ voices: [VoiceProfile], voicesDirectory: URL) -> [VoiceProfile] {
         var seen: Set<UUID> = []
+        var takenNames = Set(PresetVoices.all.map { foldedVoiceName($0.name) })
         return voices.compactMap { voice in
+            // Designed voices are permanent bundled presets now;
+            // a previously saved designed clone is the same voice
+            // in the narrator picker, so drop the stored copy
+            // instead of showing a duplicate ("Rowan 2").
+            if let recipe = voice.designedRecipe,
+               DesignedVoices.all.contains(where: { $0.id == recipe.id }) {
+                return nil
+            }
             guard seen.insert(voice.id).inserted else { return nil }
             var sanitized = voice
+            // Pre-existing duplicates (or a clone named like a
+            // preset) become distinguishable deterministically by
+            // stored order; the suffixed name persists on next save.
+            sanitized.name = uniqueVoiceName(
+                sanitized.name.trimmingCharacters(in: .whitespacesAndNewlines),
+                takenFoldedNames: takenNames)
+            takenNames.insert(foldedVoiceName(sanitized.name))
             if let ref = sanitized.referenceFilename,
                LibraryStore.containedFileURL(filename: ref, under: voicesDirectory) == nil {
                 sanitized.referenceFilename = nil
@@ -353,6 +414,195 @@ final class VoiceStore {
     }
 }
 
+
+/// Fingerprint sidecar for saved (downloaded) chapter/clip audio.
+///
+/// Saved audio used to be existence-only: any file at the chapter /
+/// clip path counted as downloaded, so audio generated for a
+/// different voice or older text was served and counted as the
+/// current narrator's offline copy. Every save now stamps this
+/// record beside the audio (chapter: `books/<id>/audio/<n>.fingerprint.json`,
+/// clip: `<clipID>.audio-fingerprint.json`) and every downloaded /
+/// use check validates it against the current text and narrator.
+///
+/// Identity is text + voice + language. Expressiveness, speed,
+/// pronunciation and tuning edits deliberately do NOT invalidate a
+/// finished render (they invalidate checkpoints/live sentences,
+/// where stitching would mix settings); a cloned voice's sample or
+/// designed recipe change does, via `voiceFingerprint`.
+///
+/// Decoding is tolerant: fields added later decode as nil/false so
+/// sidecars written by older builds of this schema still load. A
+/// sidecar from a newer schema, or a corrupt one, is preserved and
+/// treated as not-downloaded, never overwritten by adoption.
+struct SavedAudioFingerprint: Codable, Equatable, Sendable {
+    static let currentSchemaVersion = 1
+
+    var schemaVersion: Int = Self.currentSchemaVersion
+    var clipID: UUID
+    var chapterIndex: Int?
+    /// Basename of the audio file this record describes. A record
+    /// left behind by a replaced/converted file must not validate
+    /// its successor.
+    var audioFilename: String
+    /// SHA-256 of the exact stored text the audio was generated from.
+    var textHash: String
+    /// Stable narrator identity: clone UUID, preset ID, or
+    /// `name:<lowercased name>` when only a display name is known
+    /// (legacy clips with no voice ID/preset recorded).
+    var voiceKey: String
+    var voiceName: String?
+    /// Content identity of the voice (clone sample/recipe hash via
+    /// `TTSEngine.voiceFingerprintKey`); nil when stamped from
+    /// recorded metadata without a live voice profile.
+    var voiceFingerprint: String?
+    var secondVoiceKey: String?
+    var dialogue: Bool = false
+    var languageRaw: String?
+    /// Size of the audio file at stamp time; catches truncation and
+    /// same-name replacement even when text/voice still match.
+    var audioByteCount: Int64?
+    /// True when adopted from pre-fingerprint audio on first
+    /// validation (trust-on-first-use against the then-recorded
+    /// narrator/text; see `LibraryStore` legacy handling).
+    var legacyAdopted: Bool = false
+    var createdAt: Date = Date()
+
+    init(
+        clipID: UUID,
+        chapterIndex: Int?,
+        audioFilename: String,
+        textHash: String,
+        voiceKey: String,
+        voiceName: String? = nil,
+        voiceFingerprint: String? = nil,
+        secondVoiceKey: String? = nil,
+        dialogue: Bool = false,
+        languageRaw: String? = nil,
+        audioByteCount: Int64? = nil,
+        legacyAdopted: Bool = false,
+        createdAt: Date = Date()
+    ) {
+        self.clipID = clipID
+        self.chapterIndex = chapterIndex
+        self.audioFilename = audioFilename
+        self.textHash = textHash
+        self.voiceKey = voiceKey
+        self.voiceName = voiceName
+        self.voiceFingerprint = voiceFingerprint
+        self.secondVoiceKey = secondVoiceKey
+        self.dialogue = dialogue
+        self.languageRaw = languageRaw
+        self.audioByteCount = audioByteCount
+        self.legacyAdopted = legacyAdopted
+        self.createdAt = createdAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion)
+            ?? Self.currentSchemaVersion
+        clipID = try container.decode(UUID.self, forKey: .clipID)
+        chapterIndex = try container.decodeIfPresent(Int.self, forKey: .chapterIndex)
+        audioFilename = try container.decodeIfPresent(String.self, forKey: .audioFilename) ?? ""
+        textHash = try container.decodeIfPresent(String.self, forKey: .textHash) ?? ""
+        voiceKey = try container.decodeIfPresent(String.self, forKey: .voiceKey) ?? ""
+        voiceName = try container.decodeIfPresent(String.self, forKey: .voiceName)
+        voiceFingerprint = try container.decodeIfPresent(String.self, forKey: .voiceFingerprint)
+        secondVoiceKey = try container.decodeIfPresent(String.self, forKey: .secondVoiceKey)
+        dialogue = try container.decodeIfPresent(Bool.self, forKey: .dialogue) ?? false
+        languageRaw = try container.decodeIfPresent(String.self, forKey: .languageRaw)
+        audioByteCount = try container.decodeIfPresent(Int64.self, forKey: .audioByteCount)
+        legacyAdopted = try container.decodeIfPresent(Bool.self, forKey: .legacyAdopted) ?? false
+        createdAt = (try? container.decodeIfPresent(Date.self, forKey: .createdAt)) ?? nil
+            ?? Date(timeIntervalSince1970: 0)
+    }
+}
+
+/// Durable record of a clip/download deletion that has committed
+/// (or is committing) but whose prune + file removal may not have
+/// finished. Written before the metadata commit, phase-flipped to
+/// `committed` after it, and cleared only after queue/resume/
+/// annotation pruning and file deletion are verified. A crash or a
+/// failed prune therefore retries on next launch/foreground
+/// instead of resurrecting the clip/download or orphaning files.
+///
+/// Stored in a hidden file in the library root so book backup /
+/// restore (which copies visible trees) never resurrects a
+/// tombstone onto a restored library. Only relative filenames are
+/// recorded; every path is re-derived and containment-checked
+/// under the current library root at finish time.
+struct LibraryDeletionTombstone: Codable, Equatable, Sendable {
+    enum Kind: String, Codable, Sendable {
+        case clip
+        case download
+    }
+
+    enum Phase: String, Codable, Sendable {
+        /// Recorded, metadata commit not yet confirmed. Recovery
+        /// decides from library state whether the commit landed.
+        case intent
+        /// Metadata commit landed; prune/files are owed.
+        case committed
+    }
+
+    static let currentSchemaVersion = 1
+
+    var schemaVersion: Int = Self.currentSchemaVersion
+    var clipID: UUID
+    var kind: Kind
+    var phase: Phase = .intent
+    var isBook: Bool = false
+    /// Clip audio basename at delete time (download + clip kinds).
+    var audioFilename: String?
+    var coverFilename: String?
+    /// Annotation document keys (UUID + legacy hash) captured while
+    /// the stored clip still existed; after the metadata commit the
+    /// legacy key can no longer be recomputed.
+    var documentIDs: [String] = []
+    var createdAt: Date = Date()
+    var updatedAt: Date = Date()
+
+    init(
+        clipID: UUID,
+        kind: Kind,
+        phase: Phase = .intent,
+        isBook: Bool = false,
+        audioFilename: String? = nil,
+        coverFilename: String? = nil,
+        documentIDs: [String] = [],
+        createdAt: Date = Date(),
+        updatedAt: Date = Date()
+    ) {
+        self.clipID = clipID
+        self.kind = kind
+        self.phase = phase
+        self.isBook = isBook
+        self.audioFilename = audioFilename
+        self.coverFilename = coverFilename
+        self.documentIDs = documentIDs
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion)
+            ?? Self.currentSchemaVersion
+        clipID = try container.decode(UUID.self, forKey: .clipID)
+        kind = try container.decode(Kind.self, forKey: .kind)
+        phase = (try? container.decodeIfPresent(Phase.self, forKey: .phase)) ?? nil ?? .intent
+        isBook = try container.decodeIfPresent(Bool.self, forKey: .isBook) ?? false
+        audioFilename = try container.decodeIfPresent(String.self, forKey: .audioFilename)
+        coverFilename = try container.decodeIfPresent(String.self, forKey: .coverFilename)
+        documentIDs = try container.decodeIfPresent([String].self, forKey: .documentIDs) ?? []
+        createdAt = (try? container.decodeIfPresent(Date.self, forKey: .createdAt)) ?? nil
+            ?? Date(timeIntervalSince1970: 0)
+        updatedAt = (try? container.decodeIfPresent(Date.self, forKey: .updatedAt)) ?? nil
+            ?? createdAt
+    }
+}
+
 /// Persists generated clips (metadata JSON + WAV/M4A files) in Documents/Library.
 @Observable
 @MainActor
@@ -390,8 +640,140 @@ final class LibraryStore {
     /// the key starts.
     @ObservationIgnored private var bookImportOutcomes: [String: UUID?] = [:]
     @ObservationIgnored private var inFlightAttachClipIDs: Set<UUID> = []
+    /// HxI tombstones: delete wins over an import that *started*
+    /// before the delete. `importIntentToken()` snapshots the delete
+    /// sequence when extraction begins; `delete` records identity
+    /// keys at a higher sequence. A commit carrying an older token
+    /// for a tombstoned identity is refused instead of resurrecting
+    /// the clip, while an import started after the delete (token >=
+    /// tombstone) is an explicit re-import and proceeds. In-memory
+    /// only: extraction tasks do not survive process death, and a
+    /// staged external import confirmed after relaunch is a fresh,
+    /// explicit intent. Bounded FIFO so keys cannot grow forever.
+    @ObservationIgnored private var deleteSequence = 0
+    @ObservationIgnored private var importTombstones: [String: Int] = [:]
+    @ObservationIgnored private var importTombstoneOrder: [String] = []
+
+    /// Snapshot to capture when an import starts (extraction, file
+    /// pick, URL fetch) and pass to the eventual commit.
+    func importIntentToken() -> Int { deleteSequence }
+
+    private func recordImportTombstones(for clip: LibraryClip) {
+        deleteSequence += 1
+        for key in Self.deletedIdentityKeys(for: clip, chapterText: {
+            cachedChapterText(clipID: clip.id, chapterIndex: $0)
+        }) {
+            if importTombstones[key] == nil {
+                importTombstoneOrder.append(key)
+            }
+            importTombstones[key] = deleteSequence
+        }
+        while importTombstoneOrder.count > 512 {
+            let oldest = importTombstoneOrder.removeFirst()
+            importTombstones.removeValue(forKey: oldest)
+        }
+    }
+
+    private func isImportTombstoned(keys: [String], intentToken: Int?) -> Bool {
+        guard let intentToken else { return false }
+        return keys.contains { (importTombstones[$0] ?? 0) > intentToken }
+    }
+
+    private static func deletedImportError() -> NSError {
+        NSError(
+            domain: "PocketVoice", code: 22,
+            userInfo: [NSLocalizedDescriptionKey: "That item was deleted while it was importing, so it was not added again."]
+        )
+    }
+
+    /// Identity keys shared by import commits and delete tombstones.
+    /// The exact key proves same content; the broader source /
+    /// title+shape keys cover an edition whose bytes changed while
+    /// extraction ran. Broad keys are safe because they only block
+    /// imports that started before the delete — retrying after the
+    /// delete carries a fresh token and succeeds.
+    private static func bookIdentityKeys(
+        title: String?, sourceURL: String?, sourceKind: BookSourceKind,
+        chapters: [ImportedChapter]
+    ) -> [String] {
+        var keys = [GenerationStorage.textHash(
+            [title ?? "", sourceURL ?? "", sourceKind.rawValue]
+                .joined(separator: "\u{1}")
+                + chapters.map { "\($0.title)\u{1}\($0.text.count)\u{1}\(GenerationStorage.textHash($0.text))" }
+                    .joined(separator: "\u{2}")
+        )]
+        if let sourceURL, !sourceURL.isEmpty {
+            keys.append("book-source:\(sourceURL)")
+        }
+        let totalChars = chapters.reduce(0) { $0 + $1.text.count }
+        keys.append("book-shape:\(title?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "")\u{1}\(sourceKind.rawValue)\u{1}\(chapters.count)\u{1}\(totalChars)")
+        return keys
+    }
+
+    private static func textIdentityKeys(text: String, sourceURL: String?) -> [String] {
+        var keys = ["text:\(GenerationStorage.textHash(text))"]
+        if let sourceURL, !sourceURL.isEmpty {
+            keys.append("text-source:\(sourceURL)\u{1}\(GenerationStorage.textHash(text))")
+        }
+        return keys
+    }
+
+    private static func deletedIdentityKeys(
+        for clip: LibraryClip, chapterText: (Int) -> String?
+    ) -> [String] {
+        if clip.isBook, let chapters = clip.chapters, let kind = clip.bookSourceKind {
+            var imported: [ImportedChapter] = []
+            var complete = true
+            for chapter in chapters {
+                guard let text = chapterText(chapter.index) else {
+                    complete = false
+                    break
+                }
+                imported.append(ImportedChapter(
+                    title: chapter.title, text: text,
+                    sourceRef: chapter.sourceRef, needsOCR: chapter.needsOCR))
+            }
+            if complete {
+                return bookIdentityKeys(
+                    title: clip.sourceTitle ?? clip.title,
+                    sourceURL: clip.sourceURL, sourceKind: kind,
+                    chapters: imported)
+            }
+            // Chapter text unreadable: broad keys only, built from
+            // stored metadata (shape uses stored character counts).
+            var keys: [String] = []
+            if let sourceURL = clip.sourceURL, !sourceURL.isEmpty {
+                keys.append("book-source:\(sourceURL)")
+            }
+            let title = (clip.sourceTitle ?? clip.title)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            keys.append("book-shape:\(title)\u{1}\(kind.rawValue)\u{1}\(chapters.count)\u{1}\(clip.totalChapterCharacters)")
+            return keys
+        }
+        return textIdentityKeys(
+            text: clip.text.trimmingCharacters(in: .whitespacesAndNewlines),
+            sourceURL: clip.sourceURL)
+    }
     @ObservationIgnored private var chapterSearchCache: [String: (modified: Date, size: Int, text: String)] = [:]
     @ObservationIgnored private var chapterSearchCacheChars = 0
+    /// Deletion tombstones loaded from disk (see
+    /// `LibraryDeletionTombstone`). Reloaded when the file's stamp
+    /// changes so a second store instance cannot clobber or miss a
+    /// pending deletion.
+    @ObservationIgnored private var deletionTombstones: [LibraryDeletionTombstone] = []
+    @ObservationIgnored private var deletionTombstonesLoadFailed = false
+    @ObservationIgnored private var deletionTombstoneStamp: String?
+    /// Decoded fingerprint sidecars keyed by sidecar path, validated
+    /// against (size, mtime) so render-time downloaded checks do not
+    /// re-read/re-decode JSON per row.
+    @ObservationIgnored private var audioFingerprintCache: [String: (signature: String, record: SavedAudioFingerprint?, corrupt: Bool)] = [:]
+    /// Chapter text hashes keyed by `clipID|index`, validated against
+    /// the text file's (size, mtime): fingerprint validation must
+    /// not re-read and re-hash a whole chapter per render.
+    @ObservationIgnored private var chapterTextHashCache: [String: (signature: String, hash: String)] = [:]
+
+    private var deletionTombstonesURL: URL {
+        libraryRoot.appendingPathComponent(".deletion-tombstones.json")
+    }
 
     private var metadataURL: URL {
         libraryRoot.appendingPathComponent("clips.json")
@@ -417,10 +799,15 @@ final class LibraryStore {
         }
         load()
         loadCollections()
+        loadDeletionTombstones()
         if libraryRoot == AppDirectories.library && !loadFailed {
             // Prune off the main actor; the age floor protects caches
             // for clips created after this snapshot.
+            // Tombstoned clips are excluded from orphan pruning:
+            // their caches are deleted files-last by the tombstone
+            // finish, after AppState prunes queue/resume/annotations.
             let validIDs = Set(clips.map(\.id))
+                .union(deletionTombstones.map(\.clipID))
             // Never evict the cache of the session resume will
             // reopen, even under the total cache budget.
             let resumeIdentities = GenerationStorage.resumeProtectedIdentities(
@@ -566,6 +953,9 @@ final class LibraryStore {
                 return nil
             }
         }
+        // A collection default-narrator change revalidates every
+        // inheriting clip's saved audio.
+        chapterAudioRevision &+= 1
         return saved
     }
 
@@ -589,6 +979,7 @@ final class LibraryStore {
             _ = saveCollections()
             return false
         }
+        chapterAudioRevision &+= 1
         return true
     }
 
@@ -659,6 +1050,7 @@ final class LibraryStore {
         "reader-bookmarks.json", "reader-highlights.json",
         "reader-resume-state.json", "last-reader-text.txt",
         "speak-draft.json", "manifest.json",
+        "deletion-tombstones.json", ".deletion-tombstones.json",
     ]
 
     nonisolated static func isReservedFilename(_ filename: String) -> Bool {
@@ -668,6 +1060,8 @@ final class LibraryStore {
             || lower.hasSuffix(".state.json")
             || lower.hasSuffix(".schema.json")
             || lower.contains(".corrupt-")
+            || lower.hasSuffix(".audio-fingerprint.json")
+            || lower.hasSuffix(".fingerprint.json")
             || lower.hasPrefix(".")
     }
 
@@ -800,6 +1194,7 @@ final class LibraryStore {
             throw NSError(domain: "PocketVoice", code: 4,
                           userInfo: [NSLocalizedDescriptionKey: errorMessage ?? "Could not save clip metadata."])
         }
+        stampClipAudioFingerprint(clip: clip, audioURL: destination, text: text, voice: nil)
         return clip
     }
 
@@ -865,6 +1260,7 @@ final class LibraryStore {
             throw NSError(domain: "PocketVoice", code: 4,
                           userInfo: [NSLocalizedDescriptionKey: errorMessage ?? "Could not save clip metadata."])
         }
+        stampClipAudioFingerprint(clip: clip, audioURL: destination, text: text, voice: nil)
         return clip
     }
 
@@ -878,7 +1274,8 @@ final class LibraryStore {
         voice: VoiceProfile,
         sourceURL: String? = nil,
         sourceTitle: String? = nil,
-        author: String? = nil
+        author: String? = nil,
+        intentToken: Int? = nil
     ) -> (clip: LibraryClip, isNew: Bool)? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -920,6 +1317,17 @@ final class LibraryStore {
                 }
             }
             return (clips[index], false)
+        }
+
+        // HxI: an import that started before this text was deleted
+        // must not resurrect it. (An existing match above is a clip
+        // the user kept or explicitly re-added, so it still dedupes.)
+        if isImportTombstoned(
+            keys: Self.textIdentityKeys(text: trimmed, sourceURL: cleanSource),
+            intentToken: intentToken
+        ) {
+            errorMessage = Self.deletedImportError().localizedDescription
+            return nil
         }
 
         let id = UUID()
@@ -1061,7 +1469,8 @@ final class LibraryStore {
         chapters: [ImportedChapter],
         voice: VoiceProfile,
         sourcePDFURL: URL? = nil,
-        author: String? = nil
+        author: String? = nil,
+        intentToken: Int? = nil
     ) throws -> (clip: LibraryClip, isNew: Bool) {
         guard !chapters.isEmpty else {
             throw NSError(
@@ -1090,6 +1499,27 @@ final class LibraryStore {
         }) {
             return (existing, false)
         }
+
+        // The synchronous path shares the async path's HxI rules —
+        // it must not bypass them: a pre-delete import is refused,
+        // and a book already importing via addBookAsync cannot be
+        // inserted a second time before the leader commits.
+        let identityKeys = Self.bookIdentityKeys(
+            title: resolvedTitle, sourceURL: resolvedSource,
+            sourceKind: sourceKind, chapters: chapters)
+        if isImportTombstoned(keys: identityKeys, intentToken: intentToken) {
+            throw Self.deletedImportError()
+        }
+        let importKey = identityKeys[0]
+        guard !inFlightBookImportKeys.contains(importKey) else {
+            throw NSError(
+                domain: "PocketVoice", code: 23,
+                userInfo: [NSLocalizedDescriptionKey: "That book is already importing."]
+            )
+        }
+        inFlightBookImportKeys.insert(importKey)
+        bookImportOutcomes.removeValue(forKey: importKey)
+        defer { inFlightBookImportKeys.remove(importKey) }
 
         let id = UUID()
         let fm = FileManager.default
@@ -1163,8 +1593,10 @@ final class LibraryStore {
                     userInfo: [NSLocalizedDescriptionKey: errorMessage ?? "Couldn't save book metadata."]
                 )
             }
+            bookImportOutcomes[importKey] = id
             return (clip, true)
         } catch {
+            bookImportOutcomes[importKey] = .some(nil)
             try? fm.removeItem(at: tempDir)
             throw error
         }
@@ -1228,14 +1660,532 @@ final class LibraryStore {
         return clips.first(where: { $0.id == id })
     }
 
-    /// Returns the saved offline audio URL for a book chapter if it exists on disk.
-    func savedChapterAudioURL(clipID: UUID, chapterIndex: Int) -> URL? {
+
+    // MARK: - Saved-audio fingerprints
+
+    /// Narrator identity used for fingerprint validation when no
+    /// live voice profile is supplied: explicit clip voice, then
+    /// collection default narrator, then stored clip voice — the
+    /// same precedence `LibraryVoiceResolver` applies, expressed in
+    /// IDs/names because the store does not own the voice list.
+    func recordedNarratorIdentity(for clip: LibraryClip) -> (key: String, name: String?) {
+        func identity(voiceID: UUID?, presetID: String?, name: String?) -> (key: String, name: String?)? {
+            if let voiceID {
+                return (voiceID.uuidString, name)
+            }
+            if let presetID, !presetID.isEmpty {
+                let presetName = PresetVoices.all.first { $0.presetID == presetID }?.name
+                return (presetID, name ?? presetName)
+            }
+            if let name, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if let preset = PresetVoices.all.first(where: {
+                    $0.name.caseInsensitiveCompare(name) == .orderedSame
+                }), let presetID = preset.presetID {
+                    return (presetID, preset.name)
+                }
+                return ("name:\(name.lowercased())", name)
+            }
+            return nil
+        }
+        if clip.hasCustomVoice,
+           let custom = identity(voiceID: clip.voiceID, presetID: clip.voicePresetID, name: clip.voiceName) {
+            return custom
+        }
+        if let collectionID = clip.collectionID,
+           let collection = collections.first(where: { $0.id == collectionID }),
+           collection.preferredVoiceID != nil || collection.preferredVoicePresetID != nil,
+           let inherited = identity(
+               voiceID: collection.preferredVoiceID,
+               presetID: collection.preferredVoicePresetID,
+               name: collection.preferredVoiceName) {
+            return inherited
+        }
+        return identity(voiceID: clip.voiceID, presetID: clip.voicePresetID, name: clip.voiceName)
+            ?? ("unknown", nil)
+    }
+
+    private static func voiceIdentityMatches(
+        recordKey: String, recordName: String?,
+        expectedKey: String, expectedName: String?
+    ) -> Bool {
+        if recordKey == expectedKey { return true }
+        // Legacy/name-only identities match a live profile by name.
+        func nameComponent(key: String, name: String?) -> String? {
+            if key.hasPrefix("name:") { return String(key.dropFirst(5)) }
+            if key == "unknown" { return name?.lowercased() }
+            return nil
+        }
+        if let recordNameOnly = nameComponent(key: recordKey, name: recordName),
+           let expectedName, recordNameOnly == expectedName.lowercased() {
+            return true
+        }
+        if let expectedNameOnly = nameComponent(key: expectedKey, name: expectedName),
+           let recordName, expectedNameOnly == recordName.lowercased() {
+            return true
+        }
+        return false
+    }
+
+    private static func fileSignature(at url: URL) -> String? {
+        guard let values = try? url.resourceValues(
+            forKeys: [.fileSizeKey, .contentModificationDateKey]),
+              let size = values.fileSize else { return nil }
+        let modified = values.contentModificationDate?.timeIntervalSince1970 ?? 0
+        return "\(size):\(modified)"
+    }
+
+    /// Loads a fingerprint sidecar. `corrupt` covers undecodable and
+    /// future-schema sidecars: both are preserved untouched and the
+    /// audio counts as not downloaded, never legacy-adopted over.
+    private func loadAudioFingerprint(
+        at url: URL
+    ) -> (record: SavedAudioFingerprint?, corrupt: Bool) {
+        guard let signature = Self.fileSignature(at: url) else {
+            audioFingerprintCache.removeValue(forKey: url.path)
+            return (nil, false)
+        }
+        if let cached = audioFingerprintCache[url.path], cached.signature == signature {
+            return (cached.record, cached.corrupt)
+        }
+        var record: SavedAudioFingerprint?
+        var corrupt = false
+        if let data = try? Data(contentsOf: url) {
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            if let decoded = try? decoder.decode(SavedAudioFingerprint.self, from: data),
+               decoded.schemaVersion <= SavedAudioFingerprint.currentSchemaVersion {
+                record = decoded
+            } else {
+                corrupt = true
+            }
+        } else {
+            corrupt = true
+        }
+        if audioFingerprintCache.count > 2_000 {
+            audioFingerprintCache.removeAll()
+        }
+        audioFingerprintCache[url.path] = (signature, record, corrupt)
+        return (record, corrupt)
+    }
+
+    @discardableResult
+    private func writeAudioFingerprint(_ record: SavedAudioFingerprint, to url: URL) -> Bool {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys]
+        do {
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try encoder.encode(record).write(to: url, options: .atomic)
+        } catch {
+            // A missing sidecar self-heals by legacy adoption against
+            // the recorded narrator (metadata already committed), so
+            // a stamp failure must not fail the audio save itself.
+            NSLog("LibraryStore: could not write audio fingerprint %@: %@",
+                  url.lastPathComponent, error.localizedDescription)
+            return false
+        }
+        if let signature = Self.fileSignature(at: url) {
+            audioFingerprintCache[url.path] = (signature, record, false)
+        }
+        return true
+    }
+
+    private func fingerprintRecord(
+        clipID: UUID,
+        chapterIndex: Int?,
+        audioURL: URL,
+        text: String,
+        voice: VoiceProfile?,
+        recordedIdentity: (key: String, name: String?),
+        secondVoice: VoiceProfile?,
+        dialogue: Bool,
+        languageRaw: String?,
+        legacyAdopted: Bool
+    ) -> SavedAudioFingerprint {
+        SavedAudioFingerprint(
+            clipID: clipID,
+            chapterIndex: chapterIndex,
+            audioFilename: audioURL.lastPathComponent,
+            textHash: GenerationStorage.textHash(text),
+            voiceKey: voice.map { VoiceStore.favouriteKey(for: $0) } ?? recordedIdentity.key,
+            voiceName: voice?.name ?? recordedIdentity.name,
+            voiceFingerprint: voice.map { TTSEngine.voiceFingerprintKey(for: $0) },
+            secondVoiceKey: secondVoice.map { VoiceStore.favouriteKey(for: $0) },
+            dialogue: dialogue,
+            languageRaw: languageRaw,
+            audioByteCount: Self.fileSize(at: audioURL),
+            legacyAdopted: legacyAdopted
+        )
+    }
+
+    private func fingerprintMatches(
+        _ record: SavedAudioFingerprint,
+        clipID: UUID,
+        chapterIndex: Int?,
+        audioURL: URL,
+        expectedTextHash: String,
+        expectedVoiceKey: String,
+        expectedVoiceName: String?,
+        expectedVoiceFingerprint: String?,
+        expectedSecondVoice: VoiceProfile?,
+        expectedDialogue: Bool?,
+        expectedLanguageRaw: String?
+    ) -> Bool {
+        guard record.clipID == clipID,
+              record.chapterIndex == chapterIndex,
+              record.audioFilename == audioURL.lastPathComponent,
+              record.textHash == expectedTextHash,
+              Self.voiceIdentityMatches(
+                  recordKey: record.voiceKey, recordName: record.voiceName,
+                  expectedKey: expectedVoiceKey, expectedName: expectedVoiceName)
+        else { return false }
+        // Clone sample / designed recipe replaced under the same
+        // voice identity: the saved render is the old voice.
+        if let recordFingerprint = record.voiceFingerprint,
+           let expectedVoiceFingerprint,
+           recordFingerprint != expectedVoiceFingerprint {
+            return false
+        }
+        if let expectedDialogue {
+            guard record.dialogue == expectedDialogue else { return false }
+            if expectedDialogue, let expectedSecondVoice {
+                guard let recordSecond = record.secondVoiceKey,
+                      Self.voiceIdentityMatches(
+                          recordKey: recordSecond, recordName: nil,
+                          expectedKey: VoiceStore.favouriteKey(for: expectedSecondVoice),
+                          expectedName: expectedSecondVoice.name)
+                else { return false }
+            }
+        }
+        if let recordLanguage = record.languageRaw,
+           let expectedLanguageRaw,
+           recordLanguage != expectedLanguageRaw {
+            return false
+        }
+        if let byteCount = record.audioByteCount,
+           byteCount != Self.fileSize(at: audioURL) {
+            return false
+        }
+        return true
+    }
+
+    private func chapterTextHash(clipID: UUID, chapterIndex: Int) -> String? {
+        let url = AppDirectories.chapterTextURL(
+            clipID: clipID, index: chapterIndex, under: libraryRoot)
+        guard let signature = Self.fileSignature(at: url) else { return nil }
+        let key = "\(clipID.uuidString)|\(chapterIndex)"
+        if let cached = chapterTextHashCache[key], cached.signature == signature {
+            return cached.hash
+        }
+        guard let text = try? chapterText(clipID: clipID, chapterIndex: chapterIndex) else {
+            return nil
+        }
+        let hash = GenerationStorage.textHash(text)
+        if chapterTextHashCache.count > 2_000 {
+            chapterTextHashCache.removeAll()
+        }
+        chapterTextHashCache[key] = (signature, hash)
+        return hash
+    }
+
+    /// Validated saved audio for a non-book clip, or nil when the
+    /// file is missing/empty, a deletion is pending, or its
+    /// fingerprint does not match the current text/narrator.
+    /// Legacy audio (no sidecar) is adopted once against the
+    /// recorded narrator/text; it never validates for a different
+    /// explicitly-expected voice.
+    func validatedClipAudioURL(
+        for clip: LibraryClip,
+        expectedVoice: VoiceProfile? = nil,
+        expectedText: String? = nil,
+        expectedSecondVoice: VoiceProfile? = nil,
+        expectedDialogue: Bool? = nil,
+        expectedLanguageRaw: String? = nil
+    ) -> URL? {
         _ = chapterAudioRevision
-        let wav = AppDirectories.chapterAudioURL(clipID: clipID, index: chapterIndex, ext: "wav", under: libraryRoot)
-        if FileManager.default.fileExists(atPath: wav.path) { return wav }
-        let m4a = AppDirectories.chapterAudioURL(clipID: clipID, index: chapterIndex, ext: "m4a", under: libraryRoot)
-        if FileManager.default.fileExists(atPath: m4a.path) { return m4a }
-        return nil
+        guard let stored = self.clip(withID: clip.id), !stored.isBook, stored.isDownloaded,
+              !isDeletionPending(clipID: stored.id, kind: .clip),
+              !isDeletionPending(clipID: stored.id, kind: .download),
+              let audioURL = Self.containedFileURL(filename: stored.filename, under: libraryRoot),
+              Self.fileSize(at: audioURL) > 0
+        else { return nil }
+        let text = expectedText ?? stored.text
+        // External text that failed to hydrate cannot prove the
+        // audio matches the real text; do not serve it as current.
+        guard !(stored.hasExternalText && text.isEmpty) else { return nil }
+        let recorded = recordedNarratorIdentity(for: stored)
+        let expectedKey = expectedVoice.map { VoiceStore.favouriteKey(for: $0) } ?? recorded.key
+        let expectedName = expectedVoice?.name ?? recorded.name
+        let sidecarURL = AppDirectories.clipAudioFingerprintURL(
+            clipID: stored.id, under: libraryRoot)
+        let loaded = loadAudioFingerprint(at: sidecarURL)
+        if loaded.corrupt { return nil }
+        if let record = loaded.record {
+            return fingerprintMatches(
+                record, clipID: stored.id, chapterIndex: nil, audioURL: audioURL,
+                expectedTextHash: GenerationStorage.textHash(text),
+                expectedVoiceKey: expectedKey, expectedVoiceName: expectedName,
+                expectedVoiceFingerprint: expectedVoice.map { TTSEngine.voiceFingerprintKey(for: $0) },
+                expectedSecondVoice: expectedSecondVoice,
+                expectedDialogue: expectedDialogue,
+                expectedLanguageRaw: expectedLanguageRaw ?? stored.preferredLanguageRaw
+            ) ? audioURL : nil
+        }
+        // Legacy adoption: trust-on-first-use, but only for the
+        // recorded narrator. A different expected voice must
+        // regenerate rather than inherit unproven audio.
+        guard Self.voiceIdentityMatches(
+            recordKey: recorded.key, recordName: recorded.name,
+            expectedKey: expectedKey, expectedName: expectedName)
+        else { return nil }
+        let adopted = fingerprintRecord(
+            clipID: stored.id, chapterIndex: nil, audioURL: audioURL, text: text,
+            voice: expectedVoice, recordedIdentity: recorded,
+            secondVoice: expectedSecondVoice, dialogue: expectedDialogue ?? false,
+            languageRaw: expectedLanguageRaw ?? stored.preferredLanguageRaw,
+            legacyAdopted: true)
+        writeAudioFingerprint(adopted, to: sidecarURL)
+        return audioURL
+    }
+
+    func isClipAudioDownloaded(
+        _ clip: LibraryClip,
+        expectedVoice: VoiceProfile? = nil,
+        expectedText: String? = nil
+    ) -> Bool {
+        validatedClipAudioURL(
+            for: clip, expectedVoice: expectedVoice, expectedText: expectedText) != nil
+    }
+
+    /// Raw on-disk presence, ignoring fingerprint validity. Only
+    /// for delete/cleanup affordances: stale wrong-voice audio must
+    /// remain deletable even though it does not count downloaded.
+    func hasSavedAudioFiles(for clip: LibraryClip) -> Bool {
+        if deletionTombstone(clipID: clip.id, kind: .download) != nil
+            || deletionTombstone(clipID: clip.id, kind: .clip) != nil {
+            return true
+        }
+        guard let stored = self.clip(withID: clip.id) else { return false }
+        if stored.isBook {
+            let dir = AppDirectories.bookAudioDirectory(for: stored.id, under: libraryRoot)
+            let files = (try? FileManager.default.contentsOfDirectory(
+                at: dir, includingPropertiesForKeys: [.fileSizeKey])) ?? []
+            return files.contains {
+                ["wav", "m4a"].contains($0.pathExtension.lowercased())
+                    && Self.fileSize(at: $0) > 0
+            }
+        }
+        guard let audioURL = Self.containedFileURL(filename: stored.filename, under: libraryRoot)
+        else { return false }
+        return FileManager.default.fileExists(atPath: audioURL.path)
+    }
+
+    // MARK: - Deletion tombstones
+
+    private static func tombstoneStamp(at url: URL) -> String? {
+        fileSignature(at: url)
+    }
+
+    private func loadDeletionTombstones() {
+        let result: ResilientJSONStore.LoadResult<[LibraryDeletionTombstone]> =
+            ResilientJSONStore.load(from: deletionTombstonesURL, label: "pending deletions")
+        switch result {
+        case .missing:
+            deletionTombstones = []
+            deletionTombstonesLoadFailed = false
+        case .loaded(let decoded):
+            adoptLoadedTombstones(decoded)
+        case .recovered(let decoded, let notice):
+            adoptLoadedTombstones(decoded)
+            if !deletionTombstonesLoadFailed {
+                recoveryNotice = recoveryNotice ?? notice
+            }
+        case .failed:
+            // Fail closed for new deletions (a delete we cannot
+            // record cannot be made resurrection-proof); reads and
+            // playback continue, the file is preserved.
+            deletionTombstones = []
+            deletionTombstonesLoadFailed = true
+        }
+        deletionTombstoneStamp = Self.tombstoneStamp(at: deletionTombstonesURL)
+    }
+
+    private func adoptLoadedTombstones(_ decoded: [LibraryDeletionTombstone]) {
+        if decoded.contains(where: {
+            $0.schemaVersion > LibraryDeletionTombstone.currentSchemaVersion
+        }) {
+            deletionTombstones = []
+            deletionTombstonesLoadFailed = true
+            return
+        }
+        var seen: Set<String> = []
+        deletionTombstones = decoded.filter {
+            seen.insert("\($0.kind.rawValue):\($0.clipID.uuidString)").inserted
+        }
+        deletionTombstonesLoadFailed = false
+    }
+
+    private func reloadDeletionTombstonesIfChanged() {
+        guard Self.tombstoneStamp(at: deletionTombstonesURL) != deletionTombstoneStamp
+        else { return }
+        loadDeletionTombstones()
+    }
+
+    @discardableResult
+    private func persistDeletionTombstones() -> Bool {
+        guard !deletionTombstonesLoadFailed else { return false }
+        do {
+            try ResilientJSONStore.save(deletionTombstones, to: deletionTombstonesURL)
+        } catch {
+            NSLog("LibraryStore: could not persist deletion tombstones: %@",
+                  error.localizedDescription)
+            return false
+        }
+        deletionTombstoneStamp = Self.tombstoneStamp(at: deletionTombstonesURL)
+        return true
+    }
+
+    func deletionTombstone(
+        clipID: UUID, kind: LibraryDeletionTombstone.Kind
+    ) -> LibraryDeletionTombstone? {
+        reloadDeletionTombstonesIfChanged()
+        return deletionTombstones.first { $0.clipID == clipID && $0.kind == kind }
+    }
+
+    /// Whether a tombstone represents a committed deletion still
+    /// owed prune/file removal, as opposed to an aborted intent
+    /// (crash before the metadata commit) or a clip restored under
+    /// the same ID after deletion completed elsewhere.
+    func isDeletionPending(clipID: UUID, kind: LibraryDeletionTombstone.Kind) -> Bool {
+        guard let tombstone = deletionTombstone(clipID: clipID, kind: kind) else {
+            return false
+        }
+        switch kind {
+        case .clip:
+            // Metadata commit removes the clip; its absence is the
+            // commit proof even if the phase flip never landed.
+            return clip(withID: clipID) == nil
+        case .download:
+            guard let stored = clip(withID: clipID) else { return true }
+            if tombstone.phase == .committed { return true }
+            // Intent whose metadata flip (isDownloaded = false)
+            // landed before a crash is committed in effect.
+            return !stored.isDownloaded
+        }
+    }
+
+    /// Committed deletions owed prune + file removal. Aborted
+    /// intents and restored-clip tombstones are cleared here so
+    /// they cannot block saves or delete a restored clip later.
+    func pendingDeletions() -> [LibraryDeletionTombstone] {
+        reloadDeletionTombstonesIfChanged()
+        guard !deletionTombstonesLoadFailed else { return [] }
+        let pending = deletionTombstones.filter {
+            isDeletionPending(clipID: $0.clipID, kind: $0.kind)
+        }
+        if pending.count != deletionTombstones.count {
+            deletionTombstones = pending
+            // Best effort: if clearing aborted intents cannot
+            // persist, they are reclassified (and ignored) next
+            // time rather than acted on.
+            persistDeletionTombstones()
+            chapterAudioRevision &+= 1
+        }
+        return pending.sorted { $0.createdAt < $1.createdAt }
+    }
+
+    private func upsertDeletionTombstone(_ tombstone: LibraryDeletionTombstone) {
+        deletionTombstones.removeAll {
+            $0.clipID == tombstone.clipID && $0.kind == tombstone.kind
+        }
+        deletionTombstones.append(tombstone)
+    }
+
+    private func removeDeletionTombstone(
+        clipID: UUID, kind: LibraryDeletionTombstone.Kind
+    ) {
+        deletionTombstones.removeAll { $0.clipID == clipID && $0.kind == kind }
+    }
+
+    /// Returns the saved offline audio URL for a book chapter only
+    /// when a non-empty file exists AND its fingerprint matches the
+    /// chapter's current text and narrator (the recorded narrator,
+    /// or `expectedVoice` when the caller is about to play/queue
+    /// for a specific voice). Wrong-voice/stale-text audio, corrupt
+    /// or future-schema sidecars, empty files, and audio under a
+    /// pending deletion tombstone all count as not downloaded.
+    /// Legacy audio with no sidecar is adopted once against the
+    /// recorded narrator/text (see `SavedAudioFingerprint`).
+    func savedChapterAudioURL(
+        clipID: UUID,
+        chapterIndex: Int,
+        expectedVoice: VoiceProfile? = nil,
+        expectedText: String? = nil,
+        expectedSecondVoice: VoiceProfile? = nil,
+        expectedDialogue: Bool? = nil,
+        expectedLanguageRaw: String? = nil
+    ) -> URL? {
+        _ = chapterAudioRevision
+        guard let stored = clip(withID: clipID),
+              stored.chapters?.contains(where: { $0.index == chapterIndex }) == true,
+              !isDeletionPending(clipID: clipID, kind: .clip),
+              !isDeletionPending(clipID: clipID, kind: .download)
+        else { return nil }
+        let candidates = ["wav", "m4a"].map {
+            AppDirectories.chapterAudioURL(
+                clipID: clipID, index: chapterIndex, ext: $0, under: libraryRoot)
+        }.filter { Self.fileSize(at: $0) > 0 }
+        guard !candidates.isEmpty else { return nil }
+        let expectedTextHash: String?
+        if let expectedText {
+            expectedTextHash = GenerationStorage.textHash(expectedText)
+        } else {
+            expectedTextHash = chapterTextHash(clipID: clipID, chapterIndex: chapterIndex)
+        }
+        // Without readable chapter text the audio cannot be proven
+        // current; never serve it as downloaded.
+        guard let expectedTextHash else { return nil }
+        let recorded = recordedNarratorIdentity(for: stored)
+        let expectedKey = expectedVoice.map { VoiceStore.favouriteKey(for: $0) } ?? recorded.key
+        let expectedName = expectedVoice?.name ?? recorded.name
+        let sidecarURL = AppDirectories.chapterAudioFingerprintURL(
+            clipID: clipID, index: chapterIndex, under: libraryRoot)
+        let loaded = loadAudioFingerprint(at: sidecarURL)
+        if loaded.corrupt { return nil }
+        if let record = loaded.record {
+            return candidates.first {
+                fingerprintMatches(
+                    record, clipID: clipID, chapterIndex: chapterIndex, audioURL: $0,
+                    expectedTextHash: expectedTextHash,
+                    expectedVoiceKey: expectedKey, expectedVoiceName: expectedName,
+                    expectedVoiceFingerprint: expectedVoice.map {
+                        TTSEngine.voiceFingerprintKey(for: $0)
+                    },
+                    expectedSecondVoice: expectedSecondVoice,
+                    expectedDialogue: expectedDialogue,
+                    expectedLanguageRaw: expectedLanguageRaw ?? stored.preferredLanguageRaw)
+            }
+        }
+        // Legacy adoption, recorded narrator only.
+        guard Self.voiceIdentityMatches(
+            recordKey: recorded.key, recordName: recorded.name,
+            expectedKey: expectedKey, expectedName: expectedName)
+        else { return nil }
+        guard let audioURL = candidates.first else { return nil }
+        let text = expectedText
+            ?? (try? chapterText(clipID: clipID, chapterIndex: chapterIndex))
+        if let text {
+            let adopted = fingerprintRecord(
+                clipID: clipID, chapterIndex: chapterIndex, audioURL: audioURL,
+                text: text, voice: expectedVoice, recordedIdentity: recorded,
+                secondVoice: expectedSecondVoice,
+                dialogue: expectedDialogue ?? false,
+                languageRaw: expectedLanguageRaw ?? stored.preferredLanguageRaw,
+                legacyAdopted: true)
+            writeAudioFingerprint(adopted, to: sidecarURL)
+        }
+        return audioURL
     }
 
     func queueableChapters(
@@ -1251,10 +2201,13 @@ final class LibraryStore {
 
     func missingOfflineChapters(
         for clip: LibraryClip,
-        skipFrontMatter: Bool? = nil
+        skipFrontMatter: Bool? = nil,
+        expectedVoice: VoiceProfile? = nil
     ) -> [BookChapter] {
         queueableChapters(for: clip, skipFrontMatter: skipFrontMatter).filter {
-            savedChapterAudioURL(clipID: clip.id, chapterIndex: $0.index) == nil
+            savedChapterAudioURL(
+                clipID: clip.id, chapterIndex: $0.index,
+                expectedVoice: expectedVoice) == nil
         }
     }
 
@@ -1291,8 +2244,19 @@ final class LibraryStore {
         let dir = AppDirectories.bookChaptersDirectory(for: clipID, under: libraryRoot)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let url = AppDirectories.chapterTextURL(clipID: clipID, index: chapterIndex, under: libraryRoot)
+        let previousText = try? chapterText(clipID: clipID, chapterIndex: chapterIndex)
         try Data(text.utf8).write(to: url, options: .atomic)
         chapterSearchCache.removeValue(forKey: "\(clipID.uuidString)|\(chapterIndex)")
+        if let previousText, previousText != text {
+            // Text changed (edit / re-OCR): saved audio, timings and
+            // the generation checkpoint for the old text must not be
+            // served or resumed as if they were the new text. Same
+            // invalidation updateText applies to non-book clips.
+            removeChapterAudio(clipID: clipID, chapterIndex: chapterIndex)
+            GenerationCheckpointStore().remove(
+                identity: GenerationStorage.checkpointIdentity(
+                    clipID: clipID, chapterIndex: chapterIndex, text: previousText))
+        }
         if var chapters = clips[idx].chapters,
            let position = chapters.firstIndex(where: { $0.index == chapterIndex }) {
             chapters[position].characterCount = text.count
@@ -1380,15 +2344,96 @@ final class LibraryStore {
         }
     }
 
-    /// Saves offline audio for one book chapter under `books/<clipID>/audio/<index>.wav`.
-    @discardableResult
-    func saveChapterAudio(wavFileURL: URL, clipID: UUID, chapterIndex: Int) throws -> URL {
-        guard clip(withID: clipID)?.chapters?.contains(where: { $0.index == chapterIndex }) == true else {
+
+    /// Shared save gate for chapter audio: the chapter must still
+    /// exist, no deletion tombstone may be pending (a save racing a
+    /// delete must not resurrect audio the tombstone finish is
+    /// about to remove), and audio generated for a text snapshot
+    /// must still match the stored chapter text.
+    private func guardChapterSaveAllowed(
+        clipID: UUID, chapterIndex: Int, expectedText: String?
+    ) throws -> LibraryClip {
+        guard let stored = clip(withID: clipID),
+              stored.chapters?.contains(where: { $0.index == chapterIndex }) == true,
+              !isDeletionPending(clipID: clipID, kind: .clip),
+              !isDeletionPending(clipID: clipID, kind: .download)
+        else {
             throw NSError(
                 domain: "PocketVoice", code: 24,
-                userInfo: [NSLocalizedDescriptionKey: "That book chapter no longer exists."]
-            )
+                userInfo: [NSLocalizedDescriptionKey: "That book chapter no longer exists."])
         }
+        if let expectedText,
+           (try? chapterText(clipID: clipID, chapterIndex: chapterIndex)) != expectedText {
+            throw NSError(
+                domain: "PocketVoice", code: 25,
+                userInfo: [NSLocalizedDescriptionKey: "That chapter's text changed while audio was generating, so the audio was not saved."])
+        }
+        return stored
+    }
+
+    private func stampChapterAudioFingerprint(
+        clipID: UUID,
+        chapterIndex: Int,
+        audioURL: URL,
+        voice: VoiceProfile?,
+        expectedText: String?,
+        secondVoice: VoiceProfile?,
+        dialogue: Bool,
+        languageRaw: String?
+    ) {
+        guard let stored = clip(withID: clipID),
+              let text = expectedText
+                ?? (try? chapterText(clipID: clipID, chapterIndex: chapterIndex))
+        else { return }
+        let record = fingerprintRecord(
+            clipID: clipID, chapterIndex: chapterIndex, audioURL: audioURL,
+            text: text, voice: voice,
+            recordedIdentity: recordedNarratorIdentity(for: stored),
+            secondVoice: secondVoice, dialogue: dialogue,
+            languageRaw: languageRaw ?? stored.preferredLanguageRaw,
+            legacyAdopted: false)
+        writeAudioFingerprint(
+            record,
+            to: AppDirectories.chapterAudioFingerprintURL(
+                clipID: clipID, index: chapterIndex, under: libraryRoot))
+    }
+
+    private func stampClipAudioFingerprint(
+        clip: LibraryClip,
+        audioURL: URL,
+        text: String,
+        voice: VoiceProfile?,
+        secondVoice: VoiceProfile? = nil,
+        dialogue: Bool = false,
+        languageRaw: String? = nil
+    ) {
+        let record = fingerprintRecord(
+            clipID: clip.id, chapterIndex: nil, audioURL: audioURL,
+            text: text, voice: voice,
+            recordedIdentity: recordedNarratorIdentity(for: clip),
+            secondVoice: secondVoice, dialogue: dialogue,
+            languageRaw: languageRaw ?? clip.preferredLanguageRaw,
+            legacyAdopted: false)
+        writeAudioFingerprint(
+            record,
+            to: AppDirectories.clipAudioFingerprintURL(
+                clipID: clip.id, under: libraryRoot))
+    }
+
+    /// Saves offline audio for one book chapter under `books/<clipID>/audio/<index>.wav`.
+    @discardableResult
+    func saveChapterAudio(
+        wavFileURL: URL,
+        clipID: UUID,
+        chapterIndex: Int,
+        voice: VoiceProfile? = nil,
+        expectedText: String? = nil,
+        secondVoice: VoiceProfile? = nil,
+        dialogue: Bool = false,
+        languageRaw: String? = nil
+    ) throws -> URL {
+        _ = try guardChapterSaveAllowed(
+            clipID: clipID, chapterIndex: chapterIndex, expectedText: expectedText)
         let dir = AppDirectories.bookAudioDirectory(for: clipID, under: libraryRoot)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let dest = AppDirectories.chapterAudioURL(clipID: clipID, index: chapterIndex, under: libraryRoot)
@@ -1400,6 +2445,15 @@ final class LibraryStore {
         } else {
             try FileManager.default.moveItem(at: staging, to: dest)
         }
+        // A stale M4A sibling from an earlier save must not shadow
+        // or outlive the WAV just committed.
+        try? FileManager.default.removeItem(
+            at: AppDirectories.chapterAudioURL(
+                clipID: clipID, index: chapterIndex, ext: "m4a", under: libraryRoot))
+        stampChapterAudioFingerprint(
+            clipID: clipID, chapterIndex: chapterIndex, audioURL: dest,
+            voice: voice, expectedText: expectedText,
+            secondVoice: secondVoice, dialogue: dialogue, languageRaw: languageRaw)
         refreshBookAudioBytes(for: clipID)
         recomputeDownloadedBytes()
         return dest
@@ -1413,14 +2467,15 @@ final class LibraryStore {
         clipID: UUID,
         chapterIndex: Int,
         disclosureVoiceName: String? = nil,
-        paragraphTimings: [ParagraphTiming]? = nil
+        paragraphTimings: [ParagraphTiming]? = nil,
+        voice: VoiceProfile? = nil,
+        expectedText: String? = nil,
+        secondVoice: VoiceProfile? = nil,
+        dialogue: Bool = false,
+        languageRaw: String? = nil
     ) async throws -> URL {
-        guard clip(withID: clipID)?.chapters?.contains(where: { $0.index == chapterIndex }) == true else {
-            throw NSError(
-                domain: "PocketVoice", code: 24,
-                userInfo: [NSLocalizedDescriptionKey: "That book chapter no longer exists."]
-            )
-        }
+        _ = try guardChapterSaveAllowed(
+            clipID: clipID, chapterIndex: chapterIndex, expectedText: expectedText)
         let dir = AppDirectories.bookAudioDirectory(for: clipID, under: libraryRoot)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let m4aDest = AppDirectories.chapterAudioURL(clipID: clipID, index: chapterIndex, ext: "m4a", under: libraryRoot)
@@ -1441,13 +2496,15 @@ final class LibraryStore {
                     userInfo: [NSLocalizedDescriptionKey: "Chapter M4A export produced an empty file."]
                 )
             }
-            // Deleted during export: do not resurrect its audio folder.
-            guard clip(withID: clipID)?.chapters?.contains(where: { $0.index == chapterIndex }) == true else {
+            // Deleted/edited during export: do not resurrect its
+            // audio folder or stamp audio for superseded text.
+            do {
+                _ = try guardChapterSaveAllowed(
+                    clipID: clipID, chapterIndex: chapterIndex,
+                    expectedText: expectedText)
+            } catch {
                 try? FileManager.default.removeItem(at: staging)
-                throw NSError(
-                    domain: "PocketVoice", code: 24,
-                    userInfo: [NSLocalizedDescriptionKey: "That book chapter no longer exists."]
-                )
+                throw error
             }
             if FileManager.default.fileExists(atPath: m4aDest.path) {
                 _ = try FileManager.default.replaceItemAt(m4aDest, withItemAt: staging)
@@ -1455,6 +2512,11 @@ final class LibraryStore {
                 try FileManager.default.moveItem(at: staging, to: m4aDest)
             }
             try? FileManager.default.removeItem(at: wavDest)
+            stampChapterAudioFingerprint(
+                clipID: clipID, chapterIndex: chapterIndex, audioURL: m4aDest,
+                voice: voice, expectedText: expectedText,
+                secondVoice: secondVoice, dialogue: dialogue,
+                languageRaw: languageRaw)
             if let paragraphTimings {
                 saveChapterTimings(paragraphTimings, clipID: clipID, chapterIndex: chapterIndex)
             }
@@ -1463,7 +2525,18 @@ final class LibraryStore {
             return m4aDest
         } catch {
             try? FileManager.default.removeItem(at: staging)
-            let fallback = try saveChapterAudio(wavFileURL: wavFileURL, clipID: clipID, chapterIndex: chapterIndex)
+            // Deletion/text-change guards are terminal, not an AAC
+            // failure: falling back to WAV would resurrect audio
+            // the guard just refused.
+            if (error as NSError).domain == "PocketVoice",
+               [24, 25].contains((error as NSError).code) {
+                throw error
+            }
+            let fallback = try saveChapterAudio(
+                wavFileURL: wavFileURL, clipID: clipID, chapterIndex: chapterIndex,
+                voice: voice, expectedText: expectedText,
+                secondVoice: secondVoice, dialogue: dialogue,
+                languageRaw: languageRaw)
             if let paragraphTimings {
                 saveChapterTimings(paragraphTimings, clipID: clipID, chapterIndex: chapterIndex)
             }
@@ -1496,6 +2569,11 @@ final class LibraryStore {
         try? FileManager.default.removeItem(
             at: AppDirectories.chapterTimingsURL(clipID: clipID, index: chapterIndex, under: libraryRoot)
         )
+        let sidecar = AppDirectories.chapterAudioFingerprintURL(
+            clipID: clipID, index: chapterIndex, under: libraryRoot)
+        try? FileManager.default.removeItem(at: sidecar)
+        audioFingerprintCache.removeValue(forKey: sidecar.path)
+        chapterAudioRevision &+= 1
         refreshBookAudioBytes(for: clipID)
         recomputeDownloadedBytes()
     }
@@ -1524,11 +2602,17 @@ final class LibraryStore {
     }
 
     /// Returns downloaded offline chapters in reading order (`.m4a` preferred, `.wav` fallback).
-    func downloadedChapterAudio(for clip: LibraryClip) -> [(chapter: BookChapter, url: URL)] {
+    func downloadedChapterAudio(
+        for clip: LibraryClip,
+        expectedVoice: VoiceProfile? = nil
+    ) -> [(chapter: BookChapter, url: URL)] {
         _ = chapterAudioRevision
-        guard let chapters = clip.chapters, !chapters.isEmpty else { return [] }
+        guard let stored = self.clip(withID: clip.id),
+              let chapters = stored.chapters, !chapters.isEmpty else { return [] }
         return chapters.compactMap { chapter in
-            guard let audioURL = savedChapterAudioURL(clipID: clip.id, chapterIndex: chapter.index) else {
+            guard let audioURL = savedChapterAudioURL(
+                clipID: stored.id, chapterIndex: chapter.index,
+                expectedVoice: expectedVoice) else {
                 return nil
             }
             return (chapter: chapter, url: audioURL)
@@ -1540,12 +2624,23 @@ final class LibraryStore {
         clipID: UUID,
         disclosureVoiceName: String? = nil
     ) async -> (converted: Int, savedBytes: Int64) {
-        guard clip(withID: clipID) != nil else { return (0, 0) }
-        let wavChapters = wavChapterAudioURLs(for: clipID)
+        guard clip(withID: clipID) != nil,
+              !isDeletionPending(clipID: clipID, kind: .clip),
+              !isDeletionPending(clipID: clipID, kind: .download)
+        else { return (0, 0) }
+        // Only fingerprint-validated (or legacy-adopted) chapters
+        // compress: converting wrong-voice/stale WAV and restamping
+        // it would launder it into a trusted download.
+        let wavChapters = wavChapterAudioURLs(for: clipID).filter {
+            savedChapterAudioURL(clipID: clipID, chapterIndex: $0.chapterIndex) == $0.url
+        }
         guard !wavChapters.isEmpty else { return (0, 0) }
         var converted = 0
         var savedBytes: Int64 = 0
         for item in wavChapters {
+            let priorRecord = loadAudioFingerprint(
+                at: AppDirectories.chapterAudioFingerprintURL(
+                    clipID: clipID, index: item.chapterIndex, under: libraryRoot)).record
             let before = Self.fileSize(at: item.url)
             let dest = AppDirectories.chapterAudioURL(clipID: clipID, index: item.chapterIndex, ext: "m4a", under: libraryRoot)
             let staging = item.url.deletingLastPathComponent()
@@ -1567,6 +2662,22 @@ final class LibraryStore {
                     try FileManager.default.moveItem(at: staging, to: dest)
                 }
                 try? FileManager.default.removeItem(at: item.url)
+                // Restamp for the converted file, preserving the
+                // validated record's text/voice identity.
+                if var record = priorRecord {
+                    record.audioFilename = dest.lastPathComponent
+                    record.audioByteCount = Self.fileSize(at: dest)
+                    writeAudioFingerprint(
+                        record,
+                        to: AppDirectories.chapterAudioFingerprintURL(
+                            clipID: clipID, index: item.chapterIndex,
+                            under: libraryRoot))
+                } else {
+                    stampChapterAudioFingerprint(
+                        clipID: clipID, chapterIndex: item.chapterIndex,
+                        audioURL: dest, voice: nil, expectedText: nil,
+                        secondVoice: nil, dialogue: false, languageRaw: nil)
+                }
                 converted += 1
                 savedBytes += max(0, before - after)
             } catch {
@@ -1586,7 +2697,10 @@ final class LibraryStore {
         wavFileURL: URL,
         voice: VoiceProfile,
         paragraphTimings: [ParagraphTiming]? = nil,
-        expectedText: String? = nil
+        expectedText: String? = nil,
+        secondVoice: VoiceProfile? = nil,
+        dialogue: Bool = false,
+        languageRaw: String? = nil
     ) async throws -> LibraryClip? {
         // Serialize attaches per clip: concurrent attaches must not
         // last-writer-win with the loser's metadata surviving.
@@ -1594,7 +2708,9 @@ final class LibraryStore {
             try Task.checkCancellation()
             try await Task.sleep(nanoseconds: 50_000_000)
         }
-        guard let current = clips.first(where: { $0.id == clipID }) else {
+        guard let current = clips.first(where: { $0.id == clipID }),
+              !isDeletionPending(clipID: clipID, kind: .clip),
+              !isDeletionPending(clipID: clipID, kind: .download) else {
             return nil
         }
         // Audio generated for pre-edit text must not attach to edited
@@ -1639,7 +2755,9 @@ final class LibraryStore {
         }.value
 
         guard let idx = clips.firstIndex(where: { $0.id == clipID }),
-              clips[idx].text == pinnedText else {
+              clips[idx].text == pinnedText,
+              !isDeletionPending(clipID: clipID, kind: .clip),
+              !isDeletionPending(clipID: clipID, kind: .download) else {
             try? FileManager.default.removeItem(at: staging)
             return nil
         }
@@ -1671,70 +2789,285 @@ final class LibraryStore {
            prevURL.standardizedFileURL != destination.standardizedFileURL {
             Self.removeContainedFile(filename: oldFilename, under: libraryRoot)
         }
+        stampClipAudioFingerprint(
+            clip: clips[idx], audioURL: destination, text: pinnedText,
+            voice: voice, secondVoice: secondVoice, dialogue: dialogue,
+            languageRaw: languageRaw)
+        chapterAudioRevision &+= 1
         LiveReaderDiskStore().removeAll(clipID: clipID)
         return clips[idx]
+    }
+
+    // MARK: - Phased deletion (commit-first, prune, files last)
+
+    /// Phase 1 of clip deletion: record the tombstone, then commit
+    /// the metadata removal. No files are deleted here. The caller
+    /// (AppState) must prune playback/queue/resume/annotations and
+    /// only then call `finishDeletion`, so generation is cancelled
+    /// before its files/checkpoints disappear and cannot recreate
+    /// them. Returns nil when nothing was committed (unknown clip,
+    /// tombstone could not be recorded, or metadata save rolled
+    /// back) — in that case playback/queue must remain untouched.
+    @discardableResult
+    func beginDeleteClip(_ clip: LibraryClip) -> LibraryDeletionTombstone? {
+        guard let index = clips.firstIndex(where: { $0.id == clip.id }) else {
+            return nil
+        }
+        reloadDeletionTombstonesIfChanged()
+        guard !deletionTombstonesLoadFailed else {
+            errorMessage = "That item could not be deleted safely because pending deletions could not be read, so nothing was changed."
+            return nil
+        }
+        let stored = clips[index]
+        var tombstone = deletionTombstones.first {
+            $0.clipID == stored.id && $0.kind == .clip
+        } ?? LibraryDeletionTombstone(
+            clipID: stored.id, kind: .clip, phase: .intent,
+            isBook: stored.isBook, audioFilename: stored.filename,
+            coverFilename: stored.coverFilename,
+            documentIDs: [
+                ReaderBookmarkStore.documentID(for: stored),
+                ReaderBookmarkStore.legacyDocumentID(for: stored),
+            ])
+        tombstone.phase = .intent
+        tombstone.updatedAt = Date()
+        upsertDeletionTombstone(tombstone)
+        guard persistDeletionTombstones() else {
+            removeDeletionTombstone(clipID: stored.id, kind: .clip)
+            errorMessage = "That item could not be deleted safely, so nothing was changed."
+            return nil
+        }
+        let removed = clips.remove(at: index)
+        guard save() else {
+            clips.insert(removed, at: min(index, clips.count))
+            removeDeletionTombstone(clipID: stored.id, kind: .clip)
+            // If clearing the intent cannot persist, recovery sees
+            // intent + clip present and treats it as aborted.
+            persistDeletionTombstones()
+            return nil
+        }
+        recordImportTombstones(for: removed)
+        tombstone.phase = .committed
+        tombstone.updatedAt = Date()
+        upsertDeletionTombstone(tombstone)
+        // Best effort: intent + clip absent already classifies as
+        // committed on recovery, so a failed phase flip cannot
+        // resurrect the clip.
+        persistDeletionTombstones()
+        fileSizes.removeValue(forKey: removed.id)
+        bookAudioBytes.removeValue(forKey: removed.id)
+        unreadableExternalTextIDs.remove(removed.id)
+        lastChapterProgressSaveAt.removeValue(forKey: removed.id)
+        chapterSearchCache = chapterSearchCache.filter {
+            !$0.key.hasPrefix("\(removed.id.uuidString)|")
+        }
+        chapterAudioRevision &+= 1
+        recomputeDownloadedBytes()
+        return tombstone
+    }
+
+    /// Phase 1 of download deletion: record the tombstone, then
+    /// commit `isDownloaded = false` (books included, as the commit
+    /// marker). No audio files are deleted here; the caller prunes
+    /// playback/queue first, then calls `finishDeletion`. While
+    /// the tombstone is pending the audio does not count as
+    /// downloaded and saves for the clip are refused, so a failed
+    /// or crashed cleanup cannot resurrect the download.
+    @discardableResult
+    func beginDeleteDownload(_ clip: LibraryClip) -> LibraryDeletionTombstone? {
+        guard let stored = clips.first(where: { $0.id == clip.id }) else { return nil }
+        reloadDeletionTombstonesIfChanged()
+        guard !deletionTombstonesLoadFailed else {
+            errorMessage = "That download could not be deleted safely because pending deletions could not be read, so nothing was changed."
+            return nil
+        }
+        if let existing = deletionTombstones.first(where: {
+            $0.clipID == stored.id && $0.kind == .download
+        }), isDeletionPending(clipID: stored.id, kind: .download) {
+            return existing
+        }
+        var tombstone = LibraryDeletionTombstone(
+            clipID: stored.id, kind: .download, phase: .intent,
+            isBook: stored.isBook, audioFilename: stored.filename,
+            coverFilename: nil, documentIDs: [])
+        upsertDeletionTombstone(tombstone)
+        guard persistDeletionTombstones() else {
+            removeDeletionTombstone(clipID: stored.id, kind: .download)
+            errorMessage = "That download could not be deleted safely, so nothing was changed."
+            return nil
+        }
+        let committed = update(stored.id) { clip in
+            clip.isDownloaded = false
+            if !clip.isBook {
+                clip.lastPosition = 0
+                clip.paragraphTimings = nil
+            }
+        }
+        guard committed else {
+            removeDeletionTombstone(clipID: stored.id, kind: .download)
+            persistDeletionTombstones()
+            return nil
+        }
+        tombstone.phase = .committed
+        tombstone.updatedAt = Date()
+        upsertDeletionTombstone(tombstone)
+        persistDeletionTombstones()
+        chapterAudioRevision &+= 1
+        recomputeDownloadedBytes()
+        return tombstone
+    }
+
+    /// Final phase: delete files/checkpoints/caches and verify
+    /// each is gone, clearing the tombstone only when everything
+    /// is removed. Callers must prune queue/playback/resume/
+    /// annotations BEFORE this (files last); on failure the
+    /// tombstone remains and `pendingDeletions()` retries it on
+    /// next launch/foreground/delete/enqueue. Returns true when
+    /// no cleanup remains owed for this tombstone.
+    @discardableResult
+    func finishDeletion(_ tombstone: LibraryDeletionTombstone) -> Bool {
+        reloadDeletionTombstonesIfChanged()
+        guard deletionTombstones.contains(where: {
+            $0.clipID == tombstone.clipID && $0.kind == tombstone.kind
+        }) else {
+            return true
+        }
+        // A clip present under this ID after a clip deletion is a
+        // restored/re-imported clip, not the deleted one: never
+        // delete its files from a stale tombstone.
+        if tombstone.kind == .clip, clip(withID: tombstone.clipID) != nil {
+            removeDeletionTombstone(clipID: tombstone.clipID, kind: .clip)
+            persistDeletionTombstones()
+            return true
+        }
+        let fm = FileManager.default
+        var leftovers: [String] = []
+        func removeAndVerify(_ url: URL?) {
+            guard let url else { return }
+            try? fm.removeItem(at: url)
+            if fm.fileExists(atPath: url.path) {
+                leftovers.append(url.path)
+            }
+        }
+        let isRealLibrary = libraryRoot == AppDirectories.library
+        switch tombstone.kind {
+        case .clip:
+            if let filename = tombstone.audioFilename {
+                removeAndVerify(
+                    Self.containedFileURL(filename: filename, under: libraryRoot))
+            }
+            removeAndVerify(AppDirectories.clipAudioFingerprintURL(
+                clipID: tombstone.clipID, under: libraryRoot))
+            removeAndVerify(AppDirectories.clipTextURL(
+                for: tombstone.clipID, under: libraryRoot))
+            removeAndVerify(Self.pendingSidecarURL(
+                clipID: tombstone.clipID, libraryRoot: libraryRoot))
+            removeAndVerify(AppDirectories.bookDirectory(
+                for: tombstone.clipID, under: libraryRoot))
+            if let cover = tombstone.coverFilename {
+                if !CoverArt.deleteCover(filename: cover, under: libraryRoot) {
+                    leftovers.append("cover:\(cover)")
+                }
+            }
+            // Cache stores are global (keyed by clip UUID), so clean
+            // them regardless of library root; only reader-resume is
+            // real-library state. Guarding all three silently left
+            // caches behind for non-real roots and reported success.
+            if !GenerationCheckpointStore().removeAll(clipID: tombstone.clipID) {
+                leftovers.append("generation-checkpoints")
+            }
+            if !LiveReaderDiskStore().removeAll(clipID: tombstone.clipID) {
+                leftovers.append("live-reader-cache")
+            }
+            if isRealLibrary, !ReaderResumeStore().clearBook(tombstone.clipID) {
+                leftovers.append("reader-resume")
+            }
+        case .download:
+            if tombstone.isBook {
+                removeAndVerify(AppDirectories.bookAudioDirectory(
+                    for: tombstone.clipID, under: libraryRoot))
+            } else {
+                if let filename = tombstone.audioFilename {
+                    removeAndVerify(
+                        Self.containedFileURL(filename: filename, under: libraryRoot))
+                }
+                removeAndVerify(AppDirectories.clipAudioFingerprintURL(
+                    clipID: tombstone.clipID, under: libraryRoot))
+            }
+            if !GenerationCheckpointStore().removeAll(clipID: tombstone.clipID) {
+                leftovers.append("generation-checkpoints")
+            }
+            // Live-reader sentences must go too: otherwise a
+            // finishing reader session could promote them back
+            // into the download the user just deleted.
+            if !LiveReaderDiskStore().removeAll(clipID: tombstone.clipID) {
+                leftovers.append("live-reader-cache")
+            }
+        }
+        fileSizes.removeValue(forKey: tombstone.clipID)
+        bookAudioBytes.removeValue(forKey: tombstone.clipID)
+        chapterAudioRevision &+= 1
+        recomputeDownloadedBytes()
+        guard leftovers.isEmpty else {
+            NSLog("LibraryStore.finishDeletion: %d item(s) could not be removed for clip %@ (%@)",
+                  leftovers.count, tombstone.clipID.uuidString,
+                  tombstone.kind.rawValue)
+            errorMessage = tombstone.kind == .clip
+                ? "That item was deleted, but some of its files could not be removed yet. Cleanup will retry automatically."
+                : "That download was deleted, but some of its files could not be removed yet. Cleanup will retry automatically."
+            return false
+        }
+        removeDeletionTombstone(clipID: tombstone.clipID, kind: tombstone.kind)
+        guard persistDeletionTombstones() else {
+            // Files are gone but the tombstone could not be
+            // cleared; retry is idempotent and will clear it.
+            errorMessage = "Deletion cleanup will retry automatically."
+            return false
+        }
+        return true
+    }
+
+    /// Retries file removal for every pending tombstone. The
+    /// caller must already have pruned queue/playback/resume/
+    /// annotations for these clips (AppState does); store-only
+    /// callers with no queue to prune may call this directly.
+    @discardableResult
+    func finishPendingDeletionsAfterPrune() -> Bool {
+        var allFinished = true
+        for tombstone in pendingDeletions() {
+            if !finishDeletion(tombstone) {
+                allFinished = false
+            }
+        }
+        return allFinished
     }
 
     /// Deletes the clip and its audio file entirely. Acts only on
     /// stored state: deleting a clip the store does not hold (e.g.
     /// while metadata is preserved after a corrupt load) must not
-    /// delete files from a stale passed-in value.
+    /// delete files from a stale passed-in value. Store-only
+    /// convenience (begin + finish); AppState uses the phased API
+    /// so queue/playback pruning happens before file deletion.
+    /// Returns true once the metadata delete committed, even when
+    /// file cleanup is tombstoned for retry.
     @discardableResult
     func delete(_ clip: LibraryClip) -> Bool {
-        guard let index = clips.firstIndex(where: { $0.id == clip.id }) else {
-            return false
-        }
-        let removed = clips.remove(at: index)
-        guard save() else {
-            clips.insert(removed, at: min(index, clips.count))
-            return false
-        }
-        Self.removeContainedFile(filename: removed.filename, under: libraryRoot)
-        try? FileManager.default.removeItem(at: AppDirectories.clipTextURL(for: removed.id, under: libraryRoot))
-        try? FileManager.default.removeItem(at: AppDirectories.bookDirectory(for: removed.id, under: libraryRoot))
-        GenerationCheckpointStore().removeAll(clipID: removed.id)
-        LiveReaderDiskStore().removeAll(clipID: removed.id)
-        if libraryRoot == AppDirectories.library {
-            ReaderResumeStore().clearBook(removed.id)
-        }
-        CoverArt.deleteCover(filename: removed.coverFilename, under: libraryRoot)
-        fileSizes.removeValue(forKey: removed.id)
-        bookAudioBytes.removeValue(forKey: removed.id)
-        if removed.isBook {
-            chapterAudioRevision &+= 1
-        }
-        unreadableExternalTextIDs.remove(removed.id)
-        lastChapterProgressSaveAt.removeValue(forKey: removed.id)
-        chapterSearchCache = chapterSearchCache.filter { !$0.key.hasPrefix("\(removed.id.uuidString)|") }
-        recomputeDownloadedBytes()
+        guard let tombstone = beginDeleteClip(clip) else { return false }
+        finishDeletion(tombstone)
         return true
     }
 
-    /// Deletes only the downloaded audio, keeping the clip (and its text)
-    /// in the library so it can be regenerated for offline listening later.
-    /// Returns false when nothing was deleted (unknown clip, or the
-    /// metadata update rolled back) so callers do not stop playback
-    /// or cancel queue jobs for a download that still exists.
+    /// Deletes only the downloaded audio, keeping the clip (and its
+    /// text) in the library so it can be regenerated later.
+    /// Store-only convenience (begin + finish); AppState uses the
+    /// phased API. Returns true once the download deletion
+    /// committed (audio no longer counts/serves as downloaded),
+    /// even when file cleanup is tombstoned for retry; false when
+    /// nothing was committed.
     @discardableResult
     func deleteDownload(_ clip: LibraryClip) -> Bool {
-        guard let stored = clips.first(where: { $0.id == clip.id }) else { return false }
-        if stored.isBook {
-            try? FileManager.default.removeItem(
-                at: AppDirectories.bookAudioDirectory(for: stored.id, under: libraryRoot)
-            )
-            GenerationCheckpointStore().removeAll(clipID: stored.id)
-            LiveReaderDiskStore().removeAll(clipID: stored.id)
-            bookAudioBytes.removeValue(forKey: stored.id)
-            chapterAudioRevision &+= 1
-            recomputeDownloadedBytes()
-            return true
-        }
-        let ok = update(stored.id) { $0.isDownloaded = false; $0.lastPosition = 0; $0.paragraphTimings = nil }
-        guard ok else { return false }
-        Self.removeContainedFile(filename: stored.filename, under: libraryRoot)
-        GenerationCheckpointStore().removeAll(clipID: stored.id)
-        fileSizes.removeValue(forKey: stored.id)
-        recomputeDownloadedBytes()
+        guard let tombstone = beginDeleteDownload(clip) else { return false }
+        finishDeletion(tombstone)
         return true
     }
 
@@ -1748,7 +3081,8 @@ final class LibraryStore {
         chapters: [ImportedChapter],
         voice: VoiceProfile,
         sourcePDFURL: URL? = nil,
-        author: String? = nil
+        author: String? = nil,
+        intentToken: Int? = nil
     ) async throws -> (clip: LibraryClip, isNew: Bool) {
         let nonEmpty = chapters.filter {
             !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || $0.needsOCR
@@ -1771,12 +3105,10 @@ final class LibraryStore {
         // In-flight registry: two simultaneous imports of the same book
         // must not both pass dedupe before either inserts. The check
         // and insert below are synchronous on the main actor.
-        let importKey = GenerationStorage.textHash(
-            [resolvedTitle ?? "", resolvedSource ?? "", sourceKind.rawValue]
-                .joined(separator: "\u{1}")
-                + nonEmpty.map { "\($0.title)\u{1}\($0.text.count)\u{1}\(GenerationStorage.textHash($0.text))" }
-                    .joined(separator: "\u{2}")
-        )
+        let identityKeys = Self.bookIdentityKeys(
+            title: resolvedTitle, sourceURL: resolvedSource,
+            sourceKind: sourceKind, chapters: nonEmpty)
+        let importKey = identityKeys[0]
         if inFlightBookImportKeys.contains(importKey) {
             while inFlightBookImportKeys.contains(importKey) {
                 try Task.checkCancellation()
@@ -1799,7 +3131,7 @@ final class LibraryStore {
             return try await addBookAsync(
                 title: title, sourceURL: sourceURL, sourceKind: sourceKind,
                 chapters: chapters, voice: voice, sourcePDFURL: sourcePDFURL,
-                author: author
+                author: author, intentToken: intentToken
             )
         }
         inFlightBookImportKeys.insert(importKey)
@@ -1819,6 +3151,15 @@ final class LibraryStore {
         }) {
             bookImportOutcomes[importKey] = existing.id
             return (existing, false)
+        }
+
+        // HxI tombstone: extraction started before the user deleted
+        // this book, so committing now would resurrect it. Outcome
+        // is failure (not the deleted clip) so a waiter re-evaluates
+        // with its own intent token.
+        if isImportTombstoned(keys: identityKeys, intentToken: intentToken) {
+            bookImportOutcomes[importKey] = .some(nil)
+            throw Self.deletedImportError()
         }
 
         let clipID = UUID()
@@ -1848,6 +3189,10 @@ final class LibraryStore {
         let fm = FileManager.default
         let finalDir = AppDirectories.bookDirectory(for: clipID, under: libraryRoot)
         do {
+            // Delete may have landed while chapters staged off-main.
+            if isImportTombstoned(keys: identityKeys, intentToken: intentToken) {
+                throw Self.deletedImportError()
+            }
             if fm.fileExists(atPath: finalDir.path) {
                 try fm.removeItem(at: finalDir)
             }
@@ -1910,13 +3255,18 @@ final class LibraryStore {
         wavFileURL: URL,
         voice: VoiceProfile? = nil,
         paragraphTimings: [ParagraphTiming]? = nil,
-        expectedText: String? = nil
+        expectedText: String? = nil,
+        secondVoice: VoiceProfile? = nil,
+        dialogue: Bool = false,
+        languageRaw: String? = nil
     ) async throws -> Bool {
         while inFlightAttachClipIDs.contains(clip.id) {
             try Task.checkCancellation()
             try await Task.sleep(nanoseconds: 50_000_000)
         }
-        guard let current = clips.first(where: { $0.id == clip.id }) else {
+        guard let current = clips.first(where: { $0.id == clip.id }),
+              !isDeletionPending(clipID: clip.id, kind: .clip),
+              !isDeletionPending(clipID: clip.id, kind: .download) else {
             return false
         }
         let pinnedText = expectedText ?? current.text
@@ -1960,7 +3310,9 @@ final class LibraryStore {
         }.value
 
         guard let stillPresent = clips.first(where: { $0.id == current.id }),
-              stillPresent.text == pinnedText else {
+              stillPresent.text == pinnedText,
+              !isDeletionPending(clipID: clip.id, kind: .clip),
+              !isDeletionPending(clipID: clip.id, kind: .download) else {
             try? FileManager.default.removeItem(at: staging)
             return false
         }
@@ -1984,6 +3336,7 @@ final class LibraryStore {
                     $0.voiceName = voice.name
                     $0.voiceID = voice.isCloned ? voice.id : nil
                     $0.voicePresetID = voice.presetID
+                    $0.hasCustomVoice = true
                 }
             }
             guard saved else {
@@ -2007,6 +3360,13 @@ final class LibraryStore {
                prevURL.standardizedFileURL != destination.standardizedFileURL {
                 Self.removeContainedFile(filename: oldFilename, under: root)
             }
+            if let updated = self.clip(withID: stillPresent.id) {
+                stampClipAudioFingerprint(
+                    clip: updated, audioURL: destination, text: pinnedText,
+                    voice: voice, secondVoice: secondVoice, dialogue: dialogue,
+                    languageRaw: languageRaw)
+            }
+            chapterAudioRevision &+= 1
             recomputeDownloadedBytes()
             GenerationCheckpointStore().removeAll(clipID: stillPresent.id)
             return true
@@ -2019,8 +3379,17 @@ final class LibraryStore {
     /// Stores regenerated audio for a clip whose download was deleted.
     /// Returns false if the clip was removed while regenerating.
     @discardableResult
-    func restoreDownload(_ clip: LibraryClip, wavFileURL: URL) throws -> Bool {
-        guard let current = clips.first(where: { $0.id == clip.id }) else {
+    func restoreDownload(
+        _ clip: LibraryClip,
+        wavFileURL: URL,
+        voice: VoiceProfile? = nil,
+        expectedText: String? = nil,
+        languageRaw: String? = nil
+    ) throws -> Bool {
+        guard let current = clips.first(where: { $0.id == clip.id }),
+              expectedText == nil || current.text == expectedText,
+              !isDeletionPending(clipID: clip.id, kind: .clip),
+              !isDeletionPending(clipID: clip.id, kind: .download) else {
             return false
         }
         let filename = "\(current.id.uuidString).wav"
@@ -2057,6 +3426,12 @@ final class LibraryStore {
                 $0.filename = filename
                 $0.isDownloaded = true
                 $0.durationSeconds = duration
+                if let voice {
+                    $0.voiceName = voice.name
+                    $0.voiceID = voice.isCloned ? voice.id : nil
+                    $0.voicePresetID = voice.presetID
+                    $0.hasCustomVoice = true
+                }
             }
             guard saved else {
                 Self.rollbackCommittedFile(destination: destination, backup: backup)
@@ -2075,6 +3450,13 @@ final class LibraryStore {
                prevURL.standardizedFileURL != destination.standardizedFileURL {
                 Self.removeContainedFile(filename: oldFilename, under: libraryRoot)
             }
+            if let updated = self.clip(withID: current.id) {
+                stampClipAudioFingerprint(
+                    clip: updated, audioURL: destination,
+                    text: expectedText ?? current.text,
+                    voice: voice, languageRaw: languageRaw)
+            }
+            chapterAudioRevision &+= 1
             recomputeDownloadedBytes()
             GenerationCheckpointStore().removeAll(clipID: current.id)
             return true
@@ -2122,7 +3504,13 @@ final class LibraryStore {
         guard let current = clips.first(where: { $0.id == clip.id }),
               current.isDownloaded,
               current.filename.lowercased().hasSuffix(".wav"),
+              // Only validated audio converts: restamping stale
+              // wrong-voice WAV as M4A would launder it.
+              validatedClipAudioURL(for: current) != nil,
               let source = Self.containedFileURL(filename: current.filename, under: libraryRoot) else { return }
+        let priorRecord = loadAudioFingerprint(
+            at: AppDirectories.clipAudioFingerprintURL(
+                clipID: current.id, under: libraryRoot)).record
         let originalFilename = current.filename
         guard FileManager.default.fileExists(atPath: source.path) else { return }
         let newName = "\(current.id.uuidString).m4a"
@@ -2166,6 +3554,19 @@ final class LibraryStore {
                               userInfo: [NSLocalizedDescriptionKey: errorMessage ?? "Could not save M4A metadata."])
             }
             Self.removeContainedFile(filename: originalFilename, under: libraryRoot)
+            if var record = priorRecord {
+                record.audioFilename = newName
+                record.audioByteCount = Self.fileSize(at: destination)
+                writeAudioFingerprint(
+                    record,
+                    to: AppDirectories.clipAudioFingerprintURL(
+                        clipID: current.id, under: libraryRoot))
+            } else if let updated = self.clip(withID: current.id) {
+                stampClipAudioFingerprint(
+                    clip: updated, audioURL: destination,
+                    text: updated.text, voice: nil)
+            }
+            chapterAudioRevision &+= 1
             recomputeDownloadedBytes()
         } catch {
             try? FileManager.default.removeItem(at: staging)
@@ -2243,7 +3644,10 @@ final class LibraryStore {
         if existing.text == trimmed {
             return true
         }
-        let staleAudioFilename = existing.isDownloaded ? existing.filename : nil
+        // Any saved audio file is for the old text, downloaded flag
+        // or not; its fingerprint would (correctly) never validate
+        // again, so remove file + sidecar rather than orphan them.
+        let staleAudioFilename: String? = existing.filename
         let ok = update(clipID) { clip in
             clip.text = trimmed
             if clip.isDownloaded {
@@ -2261,7 +3665,12 @@ final class LibraryStore {
         }
         if ok, let staleAudioFilename {
             Self.removeContainedFile(filename: staleAudioFilename, under: libraryRoot)
+            let sidecar = AppDirectories.clipAudioFingerprintURL(
+                clipID: clipID, under: libraryRoot)
+            try? FileManager.default.removeItem(at: sidecar)
+            audioFingerprintCache.removeValue(forKey: sidecar.path)
             fileSizes.removeValue(forKey: clipID)
+            chapterAudioRevision &+= 1
             recomputeDownloadedBytes()
         }
         return ok
@@ -2273,6 +3682,20 @@ final class LibraryStore {
         let previous = clips[index]
         mutate(&clips[index])
         if save() {
+            // Narrator/text/download-state changes invalidate
+            // fingerprint-validated stats cached by views.
+            let current = clips[index]
+            if current.voiceID != previous.voiceID
+                || current.voicePresetID != previous.voicePresetID
+                || current.voiceName != previous.voiceName
+                || current.hasCustomVoice != previous.hasCustomVoice
+                || current.collectionID != previous.collectionID
+                || current.preferredLanguageRaw != previous.preferredLanguageRaw
+                || current.text != previous.text
+                || current.isDownloaded != previous.isDownloaded
+                || current.filename != previous.filename {
+                chapterAudioRevision &+= 1
+            }
             return true
         }
         if let currentIndex = clips.firstIndex(where: { $0.id == id }) {

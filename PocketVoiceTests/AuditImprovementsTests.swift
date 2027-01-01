@@ -160,16 +160,24 @@ final class AuditImprovementsTests: XCTestCase {
         _ = try store.saveChapterAudio(wavFileURL: dummyWAV, clipID: book.id, chapterIndex: 0)
 
         let backedUp = try ICloudBookSync.backupBooks(from: localLib, to: remoteSync)
-        XCTAssertEqual(backedUp, 3) // 2 chapter .txt + 1 chapter .wav
+        // 2 chapter .txt + 1 chapter .wav + its fingerprint sidecar,
+        // which must travel with the audio it describes.
+        XCTAssertEqual(backedUp, 4)
 
         // Wipe local books folder and restore from remoteSync
         try FileManager.default.removeItem(at: localLib.appendingPathComponent("books", isDirectory: true))
         XCTAssertNil(try? store.chapterText(clipID: book.id, chapterIndex: 0))
 
         let restored = try ICloudBookSync.restoreBooks(from: remoteSync, to: localLib)
-        XCTAssertEqual(restored, 3)
+        XCTAssertEqual(restored, 4)
         XCTAssertEqual(try store.chapterText(clipID: book.id, chapterIndex: 0), "Chapter one text for iCloud sync.")
         XCTAssertEqual(try store.chapterText(clipID: book.id, chapterIndex: 1), "Chapter two text for iCloud sync.")
+        // Pin the sidecar itself BEFORE savedChapterAudioURL: that call
+        // legacy-adopts (and re-stamps) audio with no sidecar, so it
+        // cannot detect a backup/restore that drops the fingerprint.
+        XCTAssertTrue(FileManager.default.fileExists(atPath:
+            AppDirectories.chapterAudioFingerprintURL(
+                clipID: book.id, index: 0, under: localLib).path))
         XCTAssertNotNil(store.savedChapterAudioURL(clipID: book.id, chapterIndex: 0))
     }
 
@@ -402,14 +410,17 @@ final class AuditImprovementsTests: XCTestCase {
         XCTAssertEqual(emptyRes.added, 0)
         XCTAssertNotNil(emptyRes.error)
 
-        let downloadedClip = LibraryClip(
-            id: UUID(),
-            text: "Already generated audio clip.",
-            voiceName: "Alba",
-            filename: "done.wav",
-            createdAt: Date(),
-            isDownloaded: true
-        )
+        // Downloaded counts only for a stored clip whose saved file's
+        // fingerprint matches text+voice; a synthetic isDownloaded flag
+        // no longer counts, so seed a real fingerprint-stamped clip.
+        let doneWAV = dir.appendingPathComponent("done.wav")
+        try makeMinimalPCM16WAV(sampleCount: 2400).write(to: doneWAV)
+        let downloadedClip = try appState.libraryStore.add(
+            wavFileURL: doneWAV,
+            text: "Already generated audio clip. \(UUID().uuidString)",
+            voiceName: PresetVoices.defaultVoice.name,
+            voicePresetID: PresetVoices.defaultVoice.presetID)
+        defer { appState.deleteClip(downloadedClip) }
         let doneRes = appState.enqueueClipDownload(downloadedClip)
         XCTAssertEqual(doneRes.added, 0)
         XCTAssertNil(doneRes.error)
@@ -1592,10 +1603,13 @@ final class AuditImprovementsTests: XCTestCase {
     @MainActor
     func testBundledVoicePreviewsResolveAndSkipActivePlaybackSafeWhenIdle() {
         let appState = AppState()
-        // 22 commercially usable presets: 19 original + estelle/giovanni/lola.
-        XCTAssertEqual(PresetVoices.all.count, 22)
+        // 30 permanent presets: 22 upstream (19 original +
+        // estelle/giovanni/lola) + 8 designed voices bundled like
+        // default voices, no generate/save step.
+        XCTAssertEqual(PresetVoices.all.count, 30)
+        XCTAssertEqual(PresetVoices.upstream.count, 22)
         let ids = Set(PresetVoices.all.compactMap(\.presetID))
-        XCTAssertEqual(ids.count, 22, "Preset IDs must be unique")
+        XCTAssertEqual(ids.count, 30, "Preset IDs must be unique")
         XCTAssertTrue(ids.isDisjoint(with: PresetVoices.excludedIDs),
                       "Non-commercial / unstated-licence voices must never ship")
         for id in ids {
@@ -1604,13 +1618,11 @@ final class AuditImprovementsTests: XCTestCase {
                           "Preset \(id) has no clear commercial licence: \(licence ?? "missing")")
         }
         XCTAssertTrue(PresetVoices.bundledPreviewIDs.isSubset(of: ids))
-        // Preview debt is pinned exactly (Area 6 P2-2/P2-3): a new preset
-        // without a bundled preview fails here instead of silently
-        // joining the debt. Shrink this set as previews are rendered
-        // (codemagic generate-voice-previews now renders all 22).
-        XCTAssertEqual(ids.subtracting(PresetVoices.bundledPreviewIDs),
-                       ["estelle", "giovanni", "lola"],
-                       "Bundled-preview debt changed: render previews or update this pin deliberately")
+        // Every preset has a bundled preview (estelle/giovanni/lola
+        // embedded like the designed voices): a new preset without
+        // one fails here instead of synthesising on first tap.
+        XCTAssertEqual(ids.subtracting(PresetVoices.bundledPreviewIDs), [],
+                       "Preset without a bundled preview: render and bundle it")
         for voice in PresetVoices.all where PresetVoices.bundledPreviewIDs.contains(voice.presetID ?? "") {
             let url = PresetVoices.bundledPreviewURL(for: voice)
             XCTAssertNotNil(url, "Missing bundled preview for preset voice \(voice.name)")
@@ -2120,5 +2132,140 @@ final class AuditImprovementsTests: XCTestCase {
         XCTAssertEqual(DailyGoalLogic.fraction(todayMinutes: 15, goalMinutes: 0), 1)
         XCTAssertEqual(DailyGoalLogic.fraction(todayMinutes: .nan, goalMinutes: 30), 0)
         XCTAssertEqual(DailyGoalLogic.fraction(todayMinutes: 15, goalMinutes: 30), 0.5)
+    }
+
+    // MARK: - Preview restore coordinator + duplicate voice names
+
+    func testPreviewKeyClassificationCoversEveryPreviewSurface() {
+        for key in [
+            "voice-preview-alba-en", "voice-preview-quick-\(UUID().uuidString)",
+            "designed-audition-rowan", "studio-preview-a", "studio-preview-b",
+            "pronunciation-preview-\(UUID().uuidString)",
+            "phrase-\(UUID().uuidString)", "onboarding-voice-alba",
+            "onboarding-sample-alba", "clone-preview", "clone-ready-test",
+        ] {
+            XCTAssertTrue(AudioPlayer.isPreviewKey(key), key)
+        }
+        for key in [UUID().uuidString, "speak-preview", "live-reader"] {
+            XCTAssertFalse(AudioPlayer.isPreviewKey(key), key)
+        }
+        XCTAssertFalse(AudioPlayer.isPreviewKey(nil))
+    }
+
+    @MainActor
+    func testPreviewRestoresInterruptedClipQueueAndRate() throws {
+        let dir = try makeTempDir(prefix: "PreviewRestore")
+        func wav(_ name: String) throws -> URL {
+            let url = dir.appendingPathComponent(name)
+            try VoiceAudioProcessor.encodeWAV(
+                samples: [Float](repeating: 0.05, count: 24_000 * 3),
+                sampleRate: 24_000
+            ).write(to: url)
+            return url
+        }
+        let clipURL = try wav("clip.wav")
+        let queuedURL = try wav("queued.wav")
+        let previewURL = try wav("preview.wav")
+        let clipKey = UUID().uuidString
+        let queuedKey = UUID().uuidString
+
+        AudioOwnership.shared.resetForTesting()
+        let player = AudioPlayer()
+        var willStartCount = 0
+        var didEndRestoredClip: Bool?
+        player.onPreviewWillStart = { willStartCount += 1 }
+        player.onPreviewDidEnd = { didEndRestoredClip = $0 }
+        defer {
+            player.stop(supersedingPreview: true)
+            AudioOwnership.shared.resetForTesting()
+        }
+
+        player.play(url: clipURL, key: clipKey, title: "Clip", preferredRate: 1.5)
+        XCTAssertEqual(player.playingKey, clipKey)
+        XCTAssertTrue(player.isPlaying)
+        XCTAssertTrue(player.enqueue(
+            AudioPlayer.QueueItem(url: queuedURL, key: queuedKey, title: "Queued")))
+
+        // Preview must not clear the queue or stop the clip session.
+        player.play(url: previewURL, key: "voice-preview-test", title: "Preview")
+        XCTAssertTrue(player.isPreviewActive)
+        XCTAssertEqual(player.playingKey, "voice-preview-test")
+        XCTAssertEqual(player.queue.map(\.key), [queuedKey])
+        XCTAssertEqual(AudioOwnership.shared.activeOwner, .preview)
+        XCTAssertEqual(willStartCount, 1)
+
+        // A second preview replaces the first without re-snapshotting.
+        player.play(url: previewURL, key: "studio-preview-a", title: "Preview 2")
+        XCTAssertEqual(willStartCount, 1)
+        XCTAssertEqual(player.queue.map(\.key), [queuedKey])
+
+        // Remote next during preview ends it and restores, never
+        // advancing the clip queue or reaching the reader.
+        XCTAssertTrue(player.handlePreviewRemote(.nextTrack))
+        XCTAssertFalse(player.isPreviewActive)
+        XCTAssertEqual(didEndRestoredClip, true)
+        XCTAssertEqual(player.playingKey, clipKey)
+        XCTAssertTrue(player.isPlaying, "clip was playing before preview")
+        XCTAssertEqual(player.queue.map(\.key), [queuedKey])
+        XCTAssertEqual(player.playbackRate, 1.5, accuracy: 0.001)
+        XCTAssertEqual(AudioOwnership.shared.activeOwner, .audioPlayer)
+
+        // Paused clip restores paused.
+        player.pause()
+        player.play(url: previewURL, key: "phrase-test", title: "Phrase")
+        XCTAssertTrue(player.isPreviewActive)
+        player.stop()
+        XCTAssertEqual(player.playingKey, clipKey)
+        XCTAssertFalse(player.isPlaying)
+        XCTAssertEqual(player.queue.map(\.key), [queuedKey])
+
+        // A deliberate non-preview play supersedes the snapshot:
+        // stopping afterwards must not resurrect the old clip.
+        var discarded = false
+        player.onPreviewDiscarded = { discarded = true }
+        player.play(url: previewURL, key: "voice-preview-test", title: "Preview")
+        player.play(url: queuedURL, key: queuedKey, title: "Queued")
+        XCTAssertTrue(discarded)
+        XCTAssertFalse(player.isPreviewActive)
+        XCTAssertEqual(player.playingKey, queuedKey)
+        player.stop()
+        XCTAssertNil(player.playingKey)
+    }
+
+    @MainActor
+    func testDuplicateVoiceNamesAreDisambiguated() throws {
+        let dir = try makeTempDir(prefix: "DuplicateVoiceNames")
+        let store = VoiceStore(voicesDirectory: dir)
+        func clone(_ name: String) -> VoiceProfile {
+            VoiceProfile(
+                id: UUID(), name: name, kind: .cloned, presetID: nil,
+                referenceFilename: "ref.wav", voiceDataFilename: "voice.bin",
+                createdAt: Date())
+        }
+        // Preset collision, exact duplicate, and folded duplicate.
+        store.add(clone(PresetVoices.defaultVoice.name))
+        store.add(clone("My Voice"))
+        store.add(clone("my  voice"))
+        store.add(clone("MY VOICE 2"))
+        XCTAssertEqual(
+            store.clonedVoices.map(\.name),
+            ["\(PresetVoices.defaultVoice.name) 2", "My Voice",
+             "my  voice 2", "MY VOICE 2 2"])
+        // Rename into a collision suffixes; renaming to own name is stable.
+        let mine = try XCTUnwrap(store.clonedVoices.first { $0.name == "My Voice" })
+        store.rename(mine, to: PresetVoices.defaultVoice.name)
+        XCTAssertEqual(
+            store.clonedVoices.first { $0.id == mine.id }?.name,
+            "\(PresetVoices.defaultVoice.name) 3")
+        let renamed = try XCTUnwrap(store.clonedVoices.first { $0.id == mine.id })
+        XCTAssertEqual(
+            store.uniqueVoiceName(renamed.name, excludingID: mine.id),
+            renamed.name)
+        // Static core: suffix skips taken variants.
+        XCTAssertEqual(
+            VoiceStore.uniqueVoiceName(
+                "Alba", takenFoldedNames: ["alba", "alba 2", "alba 3"]),
+            "Alba 4")
+        XCTAssertEqual(VoiceStore.foldedVoiceName("  ÁLBÀ   Voice "), "alba voice")
     }
 }

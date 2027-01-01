@@ -44,7 +44,10 @@ struct PendingExternalImport: Codable, Equatable, Identifiable {
     var title: String?
     var sourceURL: String?
 
-    var dedupeKey: String { (url ?? "") + "\u{1}" + (text ?? "") }
+    var dedupeKey: String {
+        (url ?? "") + "\u{1}" + (text ?? "") + "\u{1}"
+            + (title ?? "") + "\u{1}" + (sourceURL ?? "")
+    }
     var host: String? {
         (url ?? sourceURL).flatMap { URL(string: $0)?.host }
     }
@@ -177,31 +180,6 @@ final class ImportCoordinator {
         url: String?, text: String?, title: String?, sourceURL: String?,
         onTerminal: (() -> Void)? = nil
     ) -> Bool {
-        // Single confirmation gate (104x108 reconciliation): the
-        // app-level alert in PR #108 already confirmed this exact
-        // payload, so execute now instead of staging a second
-        // confirmation. One-shot and short-lived; anything else
-        // stages below as before.
-        if ExternalImportConfirmationGate.consume(url: url, text: text) {
-            if let url, text == nil {
-                extractURL(url, shared: false, onTerminal: onTerminal)
-            } else if let text {
-                let accepted = accept(
-                    ImportedText(
-                        title: title, text: text,
-                        sourceURL: sourceURL.flatMap { URL(string: $0) }
-                    ),
-                    shared: true
-                ) != nil
-                if !accepted {
-                    errorMessage = "Couldn't save that shared text to Library."
-                }
-                onTerminal?()
-            } else {
-                onTerminal?()
-            }
-            return true
-        }
         let cleanText = text.map {
             String($0.prefix(ArticleExtractor.maxArticleCharacters))
         }
@@ -209,6 +187,59 @@ final class ImportCoordinator {
             in: .whitespacesAndNewlines).isEmpty ?? true)
         let cleanURL = url.flatMap {
             ClipboardSharePayload.sanitizedStoredURLString($0)
+        }
+        // Single confirmation gate (104x108 reconciliation): the
+        // app-level alert in PR #108 already confirmed this exact
+        // payload (url, text, title and sourceURL), so execute now
+        // instead of staging a second confirmation. One-shot and
+        // short-lived; anything else stages below as before.
+        if ExternalImportConfirmationGate.consume(
+            url: url, text: text, title: title, sourceURL: sourceURL) {
+            // The same share may already be staged (queue + legacy
+            // keys + clipboard arrivals): executing the confirmed
+            // copy must remove the staged duplicate, or the user is
+            // asked to confirm/import it a second time.
+            let duplicateKey = PendingExternalImport(
+                id: UUID(), createdAt: Date(),
+                url: hasText ? nil : cleanURL,
+                text: hasText ? cleanText : nil,
+                title: title.map { String($0.prefix(500)) },
+                sourceURL: ClipboardSharePayload.sanitizedStoredURLString(sourceURL)
+            ).dedupeKey
+            let duplicates = pendingExternalImports.filter {
+                $0.dedupeKey == duplicateKey
+            }
+            if !duplicates.isEmpty {
+                pendingExternalImports.removeAll {
+                    $0.dedupeKey == duplicateKey
+                }
+                persistPendingExternal()
+                for duplicate in duplicates {
+                    pendingTerminalCallbacks.removeValue(
+                        forKey: duplicate.id)?()
+                }
+            }
+            if let url, text == nil {
+                extractURL(url, shared: false, onTerminal: onTerminal)
+            } else if let text {
+                Task { @MainActor [weak self] in
+                    guard let self else { onTerminal?(); return }
+                    let accepted = await accept(
+                        ImportedText(
+                            title: title, text: text,
+                            sourceURL: sourceURL.flatMap { URL(string: $0) }
+                        ),
+                        shared: true
+                    ) != nil
+                    if !accepted {
+                        errorMessage = "Couldn't save that shared text to Library."
+                    }
+                    onTerminal?()
+                }
+            } else {
+                onTerminal?()
+            }
+            return true
         }
         guard hasText || cleanURL != nil else {
             onTerminal?()
@@ -257,18 +288,21 @@ final class ImportCoordinator {
         if let url = item.url {
             extractURL(url, shared: false, onTerminal: onTerminal)
         } else if let text = item.text {
-            let accepted = accept(
-                ImportedText(
-                    title: item.title,
-                    text: text,
-                    sourceURL: item.sourceURL.flatMap { URL(string: $0) }
-                ),
-                shared: true
-            ) != nil
-            if !accepted {
-                errorMessage = "Couldn't save that shared text to Library."
+            Task { @MainActor [weak self] in
+                guard let self else { onTerminal?(); return }
+                let accepted = await accept(
+                    ImportedText(
+                        title: item.title,
+                        text: text,
+                        sourceURL: item.sourceURL.flatMap { URL(string: $0) }
+                    ),
+                    shared: true
+                ) != nil
+                if !accepted {
+                    errorMessage = "Couldn't save that shared text to Library."
+                }
+                onTerminal?()
             }
-            onTerminal?()
         } else {
             onTerminal?()
         }
@@ -533,7 +567,9 @@ final class ImportCoordinator {
                 retryAction = nil
                 errorMessage = "No readable text was found in those subtitles."
             } else {
-                accept(ImportedText(text: parsed.text, warnings: parsed.warnings))
+                Task { @MainActor [weak self] in
+                    _ = await self?.accept(ImportedText(text: parsed.text, warnings: parsed.warnings))
+                }
             }
         } else if ArticleExtractor.looksLikeSingleURL(pasted) {
             extractURL(pasted, shared: false)
@@ -545,7 +581,9 @@ final class ImportCoordinator {
             if wasTruncated {
                 warnings.append("Pasted text was shortened to \(ArticleExtractor.maxArticleCharacters.formatted()) characters.")
             }
-            accept(ImportedText(text: finalText, warnings: warnings))
+            Task { @MainActor [weak self] in
+                _ = await self?.accept(ImportedText(text: finalText, warnings: warnings))
+            }
         }
     }
 
@@ -578,6 +616,7 @@ final class ImportCoordinator {
             activeImportID = importID
             isImportingDocument = true
             progressMessage = "Importing \(picked.lastPathComponent)…"
+            let intentToken = appState?.libraryStore.importIntentToken()
             importTask = Task { @MainActor [weak self] in
                 var handedOff = false
                 defer {
@@ -694,7 +733,7 @@ final class ImportCoordinator {
                     case .emptySubtitles:
                         self.errorMessage = "No readable text was found in that subtitle file."
                     case .imported(let imported):
-                        self.accept(imported)
+                        _ = await self.accept(imported, intentToken: intentToken)
                     }
                 } catch is CancellationError {
                     return
@@ -712,6 +751,7 @@ final class ImportCoordinator {
 
     func importDocument(_ picked: URL, accessed: Bool) {
         importTask?.cancel()
+        let intentToken = appState?.libraryStore.importIntentToken()
         let importID = UUID()
         activeImportID = importID
         isImportingDocument = true
@@ -739,7 +779,7 @@ final class ImportCoordinator {
                 let isEPUBFile = DocumentImporter.isEPUB(picked) || sniffed == .epub
                 let isPDFFile = ext == "pdf" || sniffed == .pdf
 
-                try await performDocumentImport(picked: picked, ext: ext, sniffed: sniffed, importID: importID)
+                try await performDocumentImport(picked: picked, ext: ext, sniffed: sniffed, importID: importID, intentToken: intentToken)
             } catch is CancellationError {
                 return
             } catch {
@@ -753,7 +793,7 @@ final class ImportCoordinator {
     /// EPUB/PDF/text dispatch extracted from importDocument's Task
     /// closure: the combined closure exceeded the type-checker
     /// budget (CI ImportCoordinator.swift:752).
-    private func performDocumentImport(picked: URL, ext: String, sniffed: DocumentImporter.SniffedKind, importID: UUID) async throws {
+    private func performDocumentImport(picked: URL, ext: String, sniffed: DocumentImporter.SniffedKind, importID: UUID, intentToken: Int?) async throws {
         let isEPUBFile = DocumentImporter.isEPUB(picked) || sniffed == .epub
         let isPDFFile = ext == "pdf" || sniffed == .pdf
             if isEPUBFile {
@@ -767,7 +807,7 @@ final class ImportCoordinator {
                 book.coverImageData = meta.coverImageData
                 try Task.checkCancellation()
                 guard activeImportID == importID else { return }
-                acceptBook(book)
+                _ = await acceptBook(book, intentToken: intentToken)
             } else if isPDFFile {
                 let book = try await AdvancedImporter.extractPDFBook(from: picked) { [weak self] done, total in
                     // Throttle: one MainActor task per page flooded
@@ -780,7 +820,7 @@ final class ImportCoordinator {
                 }
                 try Task.checkCancellation()
                 guard activeImportID == importID else { return }
-                acceptBook(book)
+                _ = await acceptBook(book, intentToken: intentToken)
             } else {
                 let imported: ImportedText
                 if ext == "docx" || sniffed == .docx {
@@ -794,7 +834,7 @@ final class ImportCoordinator {
                 }
                 try Task.checkCancellation()
                 guard activeImportID == importID else { return }
-                accept(imported)
+                _ = await accept(imported, intentToken: intentToken)
             }
     }
 
@@ -874,6 +914,7 @@ final class ImportCoordinator {
 
         let extractID = UUID()
         activeExtractID = extractID
+        let intentToken = appState?.libraryStore.importIntentToken()
         isExtracting = true
         progressMessage = "Extracting article…"
 
@@ -893,7 +934,7 @@ final class ImportCoordinator {
                 let article = try await ArticleExtractor.extract(from: trimmed)
                 try Task.checkCancellation()
                 guard let self, self.activeExtractID == extractID else { return }
-                self.accept(article.importedText, shared: shared)
+                _ = await self.accept(article.importedText, shared: shared, intentToken: intentToken)
             } catch is CancellationError {
                 // Defer releases the share payload so the inbox guard cannot wedge.
                 return
@@ -939,7 +980,10 @@ final class ImportCoordinator {
     }
 
     @discardableResult
-    func accept(_ imported: ImportedText, shared: Bool = false, openReader: Bool = true) -> (clip: LibraryClip, isNew: Bool)? {
+    func accept(
+        _ imported: ImportedText, shared: Bool = false, openReader: Bool = true,
+        intentToken: Int? = nil
+    ) async -> (clip: LibraryClip, isNew: Bool)? {
         guard let appState else { return nil }
         cancelExtraction()
         var imported = imported
@@ -976,7 +1020,7 @@ final class ImportCoordinator {
                 author: safeTrimmed.author,
                 coverImageData: safeTrimmed.coverImageData
             )
-            return acceptBook(book, openReader: openReader)
+            return await acceptBook(book, openReader: openReader, intentToken: intentToken)
         }
         let capped = imported.capped(at: ArticleExtractor.maxArticleCharacters)
         guard let result = appState.libraryStore.addOrFindText(
@@ -984,7 +1028,8 @@ final class ImportCoordinator {
             voice: appState.selectedVoice,
             sourceURL: capped.sourceURL?.absoluteString,
             sourceTitle: capped.title,
-            author: capped.author
+            author: capped.author,
+            intentToken: intentToken
         ) else {
             errorMessage = "Couldn't save that item to Library."
             return nil
@@ -1012,7 +1057,9 @@ final class ImportCoordinator {
         if openReader {
             let clipToOpen = result.clip
             runOrDeferForOnboarding { [weak self] in
-                guard let self, let appState = self.appState else { return }
+                guard let self, let appState = self.appState,
+                      appState.libraryStore.clip(withID: clipToOpen.id) != nil
+                else { return }
                 // Dismiss any active import sheet before opening the reader cover.
                 if self.hasAnyPresentation {
                     self.dismissAllPresentations()
@@ -1029,7 +1076,9 @@ final class ImportCoordinator {
     }
 
     @discardableResult
-    func acceptBook(_ book: ImportedBook, openReader: Bool = true) -> (clip: LibraryClip, isNew: Bool)? {
+    func acceptBook(
+        _ book: ImportedBook, openReader: Bool = true, intentToken: Int? = nil
+    ) async -> (clip: LibraryClip, isNew: Bool)? {
         guard let appState else { return nil }
         cancelExtraction()
 
@@ -1038,7 +1087,7 @@ final class ImportCoordinator {
            let sole = book.chapters.first,
            !sole.needsOCR,
            sole.text.count <= Self.maxCharacters {
-            return accept(
+            return await accept(
                 ImportedText(
                     title: book.title,
                     text: sole.text,
@@ -1047,12 +1096,18 @@ final class ImportCoordinator {
                     author: book.author,
                     coverImageData: book.coverImageData
                 ),
-                openReader: openReader
+                openReader: openReader,
+                intentToken: intentToken
             )
         }
 
         do {
-            let result = try appState.libraryStore.addBook(
+            // Production commits go through addBookAsync: the sync
+            // addBook bypassed the in-flight registry and the HxI
+            // delete tombstone, so a book deleted during extraction
+            // resurrected on commit and concurrent duplicates could
+            // both insert.
+            let result = try await appState.libraryStore.addBookAsync(
                 title: book.title.map { String($0.prefix(500)) },
                 sourceURL: book.sourceURL.flatMap {
                     NetworkSecurity.sanitizedStoredURL($0)?.absoluteString
@@ -1061,7 +1116,8 @@ final class ImportCoordinator {
                 chapters: book.chapters,
                 voice: appState.selectedVoice,
                 sourcePDFURL: book.sourcePDFURL,
-                author: book.author
+                author: book.author,
+                intentToken: intentToken
             )
             appState.libraryStore.applyCoverMetadata(
                 clipID: result.clip.id,
@@ -1082,7 +1138,9 @@ final class ImportCoordinator {
             if openReader {
                 let clipToOpen = result.clip
                 runOrDeferForOnboarding { [weak self] in
-                    guard let self, let appState = self.appState else { return }
+                    guard let self, let appState = self.appState,
+                      appState.libraryStore.clip(withID: clipToOpen.id) != nil
+                else { return }
                     if self.hasAnyPresentation {
                         self.dismissAllPresentations()
                         Task { @MainActor [weak appState] in

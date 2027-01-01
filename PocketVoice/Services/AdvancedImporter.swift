@@ -93,7 +93,20 @@ enum AdvancedImporter {
             throw ImportError.unreadable("not a valid .docx file")
         }
         var warnings: [String] = []
-        var text = String(docxText(fromXML: xml)
+        // True list numbering (word/numbering.xml) and style-linked
+        // numbering (word/styles.xml): without these every list was
+        // flattened to bullets and numbered steps lost their order.
+        let numbering = ZipReader.entry(
+                named: "word/numbering.xml", in: data,
+                maxOutputBytes: maxDocumentBytes)
+            .flatMap { String(data: $0, encoding: .utf8) }
+            .map { docxNumbering(fromXML: $0) } ?? DOCXNumbering()
+        let styles = ZipReader.entry(
+                named: "word/styles.xml", in: data,
+                maxOutputBytes: maxDocumentBytes)
+            .flatMap { String(data: $0, encoding: .utf8) }
+            .map { docxStyles(fromXML: $0) } ?? [:]
+        var text = String(docxText(fromXML: xml, numbering: numbering, styles: styles)
             .prefix(ArticleExtractor.maxArticleCharacters))
         if let footnotesData = ZipReader.entry(
                 named: "word/footnotes.xml",
@@ -112,19 +125,59 @@ enum AdvancedImporter {
                 )
             }
         }
+        // Comments (word/comments.xml) were silently dropped.
+        // Include them labelled, with author and the anchored text
+        // they refer to, like footnotes.
+        if let commentsData = ZipReader.entry(
+                named: "word/comments.xml", in: data,
+                maxOutputBytes: maxDocumentBytes),
+           let commentsXML = String(data: commentsData, encoding: .utf8) {
+            let comments = docxComments(
+                fromXML: commentsXML, documentXML: xml,
+                numbering: numbering, styles: styles)
+            if !comments.isEmpty,
+               text.count < ArticleExtractor.maxArticleCharacters {
+                let section = comments.enumerated().map { index, comment in
+                    var line = "\(index + 1). "
+                    if let author = comment.author, !author.isEmpty {
+                        line += "\(author): "
+                    }
+                    if let anchor = comment.anchor, !anchor.isEmpty {
+                        line += "on \u{201C}\(anchor)\u{201D} — "
+                    }
+                    return line + comment.body
+                }.joined(separator: "\n")
+                text = text.isEmpty ? section : text + "\n\nComments:\n" + section
+                warnings.append(
+                    "Included \(comments.count) comment\(comments.count == 1 ? "" : "s") at the end of the imported text."
+                )
+            }
+        }
         // Headers/footers/endnotes were silently dropped; include
-        // them labelled (bounded, same total cap).
-        for (part, label) in [
+        // them labelled (bounded, same total cap). Multi-section
+        // documents carry header1...headerN / footer1...footerN
+        // (first/even/default variants); identical repeats across
+        // sections are included once.
+        var seenPartTexts = Set<String>()
+        var partLabels: [(part: String, label: String)] = [
             ("word/endnotes.xml", "Endnotes"),
-            ("word/header1.xml", "Header"),
-            ("word/footer1.xml", "Footer"),
-        ] {
+        ]
+        for index in 1...9 {
+            partLabels.append(("word/header\(index).xml",
+                               index == 1 ? "Header" : "Header \(index)"))
+            partLabels.append(("word/footer\(index).xml",
+                               index == 1 ? "Footer" : "Footer \(index)"))
+        }
+        for (part, label) in partLabels {
             if let partData = ZipReader.entry(
                     named: part, in: data, maxOutputBytes: maxDocumentBytes),
                let partXML = String(data: partData, encoding: .utf8) {
-                let partText = docxText(fromXML: partXML)
+                let partText = docxText(
+                    fromXML: partXML, numbering: numbering, styles: styles)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
-                if !partText.isEmpty, text.count < ArticleExtractor.maxArticleCharacters {
+                if !partText.isEmpty,
+                   seenPartTexts.insert(partText).inserted,
+                   text.count < ArticleExtractor.maxArticleCharacters {
                     text += "\n\n\(label):\n" + partText
                     warnings.append("Included the document \(label.lowercased()) at the end.")
                 }
@@ -140,8 +193,246 @@ enum AdvancedImporter {
     /// and table rows keep single line breaks (bullets for lists,
     /// tabs between table cells) so their structure survives into
     /// the spoken text.
-    static func docxText(fromXML xml: String) -> String {
-        joinBlocks(docxBlocks(fromXML: xml))
+    static func docxText(
+        fromXML xml: String,
+        numbering: DOCXNumbering = DOCXNumbering(),
+        styles: [String: DOCXStyle] = [:]
+    ) -> String {
+        joinBlocks(docxBlocks(fromXML: xml, numbering: numbering, styles: styles))
+    }
+
+    struct DOCXComment: Equatable {
+        var author: String?
+        var body: String
+        var anchor: String?
+    }
+
+    /// Comments in document order with author and anchored text
+    /// (`w:commentRangeStart`...`w:commentRangeEnd` in the body).
+    static func docxComments(
+        fromXML xml: String, documentXML: String,
+        numbering: DOCXNumbering = DOCXNumbering(),
+        styles: [String: DOCXStyle] = [:]
+    ) -> [DOCXComment] {
+        let cleaned = strippingAlternateContentFallback(xml)
+        guard let regex = try? NSRegularExpression(
+            pattern: #"<w:comment\b([^>]*)>([\s\S]*?)</w:comment>"#
+        ) else { return [] }
+        var anchors: [String: String] = [:]
+        if let anchorRegex = try? NSRegularExpression(
+            pattern: #"<w:commentRangeStart\b[^>]*w:id="([^"]*)"[^>]*/>([\s\S]*?)<w:commentRangeEnd\b[^>]*w:id="\1"[^>]*/>"#
+        ) {
+            let nsRange = NSRange(documentXML.startIndex..., in: documentXML)
+            for match in anchorRegex.matches(in: documentXML, range: nsRange) {
+                guard let idRange = Range(match.range(at: 1), in: documentXML),
+                      let bodyRange = Range(match.range(at: 2), in: documentXML)
+                else { continue }
+                let anchored = docxText(
+                    fromXML: String(documentXML[bodyRange]),
+                    numbering: numbering, styles: styles)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !anchored.isEmpty {
+                    anchors[String(documentXML[idRange])] =
+                        String(anchored.prefix(200))
+                }
+            }
+        }
+        var comments: [DOCXComment] = []
+        let nsRange = NSRange(cleaned.startIndex..., in: cleaned)
+        for match in regex.matches(in: cleaned, range: nsRange) {
+            guard let attrsRange = Range(match.range(at: 1), in: cleaned),
+                  let bodyRange = Range(match.range(at: 2), in: cleaned)
+            else { continue }
+            let attrs = String(cleaned[attrsRange])
+            let body = joinBlocks(docxBlocks(
+                fromXML: String(cleaned[bodyRange]),
+                numbering: numbering, styles: styles))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !body.isEmpty else { continue }
+            let id = attributeValue(named: "w:id", in: attrs)
+            comments.append(DOCXComment(
+                author: attributeValue(named: "w:author", in: attrs),
+                body: body.replacingOccurrences(of: "\n\n", with: "\n"),
+                anchor: id.flatMap { anchors[$0] }
+            ))
+        }
+        return comments
+    }
+
+    // MARK: - DOCX numbering & styles
+
+    struct DOCXNumberingLevel: Equatable {
+        var format: String = "bullet"
+        var start: Int = 1
+        var text: String = ""
+        /// Level after which this level restarts; nil = default
+        /// (any higher level), 0 = never restart.
+        var restart: Int? = nil
+    }
+
+    struct DOCXNumbering: Equatable {
+        var abstractLevels: [Int: [Int: DOCXNumberingLevel]] = [:]
+        var abstractIDByNumID: [Int: Int] = [:]
+        var startOverrides: [Int: [Int: Int]] = [:]
+
+        func level(numID: Int, level: Int) -> DOCXNumberingLevel? {
+            guard let abstractID = abstractIDByNumID[numID] else { return nil }
+            return abstractLevels[abstractID]?[level]
+        }
+        func start(numID: Int, level: Int) -> Int {
+            startOverrides[numID]?[level]
+                ?? self.level(numID: numID, level: level)?.start ?? 1
+        }
+    }
+
+    struct DOCXStyle: Equatable {
+        var basedOn: String? = nil
+        var numID: Int? = nil
+        var level: Int? = nil
+    }
+
+    static func docxNumbering(fromXML xml: String) -> DOCXNumbering {
+        var numbering = DOCXNumbering()
+        func blocks(_ pattern: String, in text: String) -> [(attrs: String, body: String)] {
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+            let range = NSRange(text.startIndex..., in: text)
+            return regex.matches(in: text, range: range).compactMap { match in
+                guard let a = Range(match.range(at: 1), in: text),
+                      let b = Range(match.range(at: 2), in: text) else { return nil }
+                return (String(text[a]), String(text[b]))
+            }
+        }
+        func childValue(_ name: String, in body: String) -> String? {
+            guard let regex = try? NSRegularExpression(
+                pattern: "<w:\(name)\\b[^>]*>") else { return nil }
+            let range = NSRange(body.startIndex..., in: body)
+            guard let match = regex.firstMatch(in: body, range: range),
+                  let tagRange = Range(match.range, in: body) else { return nil }
+            return attributeValue(named: "w:val", in: String(body[tagRange]))
+        }
+        for abstract in blocks(#"<w:abstractNum\b([^>]*)>([\s\S]*?)</w:abstractNum>"#, in: xml) {
+            guard let idText = attributeValue(named: "w:abstractNumId", in: abstract.attrs),
+                  let abstractID = Int(idText) else { continue }
+            var levels: [Int: DOCXNumberingLevel] = [:]
+            for lvl in blocks(#"<w:lvl\b([^>]*)>([\s\S]*?)</w:lvl>"#, in: abstract.body) {
+                guard let ilvlText = attributeValue(named: "w:ilvl", in: lvl.attrs),
+                      let ilvl = Int(ilvlText), (0...8).contains(ilvl) else { continue }
+                levels[ilvl] = DOCXNumberingLevel(
+                    format: childValue("numFmt", in: lvl.body) ?? "bullet",
+                    start: childValue("start", in: lvl.body).flatMap(Int.init) ?? 1,
+                    text: childValue("lvlText", in: lvl.body) ?? "",
+                    restart: childValue("lvlRestart", in: lvl.body).flatMap(Int.init)
+                )
+            }
+            numbering.abstractLevels[abstractID] = levels
+        }
+        // <w:num> after abstractNum definitions; lvlOverride inside.
+        for num in blocks(#"<w:num\b([^>]*)>([\s\S]*?)</w:num>"#, in: xml) {
+            guard let idText = attributeValue(named: "w:numId", in: num.attrs),
+                  let numID = Int(idText),
+                  let abstractText = childValue("abstractNumId", in: num.body),
+                  let abstractID = Int(abstractText) else { continue }
+            numbering.abstractIDByNumID[numID] = abstractID
+            var overrides: [Int: Int] = [:]
+            for override in blocks(#"<w:lvlOverride\b([^>]*)>([\s\S]*?)</w:lvlOverride>"#, in: num.body) {
+                guard let ilvlText = attributeValue(named: "w:ilvl", in: override.attrs),
+                      let ilvl = Int(ilvlText),
+                      let startText = childValue("startOverride", in: override.body),
+                      let start = Int(startText) else { continue }
+                overrides[ilvl] = start
+            }
+            if !overrides.isEmpty { numbering.startOverrides[numID] = overrides }
+        }
+        return numbering
+    }
+
+    static func docxStyles(fromXML xml: String) -> [String: DOCXStyle] {
+        var styles: [String: DOCXStyle] = [:]
+        guard let regex = try? NSRegularExpression(
+            pattern: #"<w:style\b([^>]*)>([\s\S]*?)</w:style>"#
+        ) else { return styles }
+        let range = NSRange(xml.startIndex..., in: xml)
+        for match in regex.matches(in: xml, range: range) {
+            guard let attrsRange = Range(match.range(at: 1), in: xml),
+                  let bodyRange = Range(match.range(at: 2), in: xml),
+                  let styleID = attributeValue(
+                    named: "w:styleId", in: String(xml[attrsRange]))
+            else { continue }
+            let body = String(xml[bodyRange])
+            var style = DOCXStyle()
+            if let basedOn = try? NSRegularExpression(pattern: #"<w:basedOn\b[^>]*>"#),
+               let m = basedOn.firstMatch(
+                in: body, range: NSRange(body.startIndex..., in: body)),
+               let r = Range(m.range, in: body) {
+                style.basedOn = attributeValue(named: "w:val", in: String(body[r]))
+            }
+            if let numPr = try? NSRegularExpression(
+                pattern: #"<w:numPr>([\s\S]*?)</w:numPr>"#),
+               let m = numPr.firstMatch(
+                in: body, range: NSRange(body.startIndex..., in: body)),
+               let r = Range(m.range(at: 1), in: body) {
+                let inner = String(body[r])
+                for (name, assign) in [("ilvl", 0), ("numId", 1)] {
+                    if let tag = try? NSRegularExpression(
+                        pattern: "<w:\(name)\\b[^>]*>"),
+                       let tm = tag.firstMatch(
+                        in: inner, range: NSRange(inner.startIndex..., in: inner)),
+                       let tr = Range(tm.range, in: inner),
+                       let value = attributeValue(
+                        named: "w:val", in: String(inner[tr])).flatMap(Int.init) {
+                        if assign == 0 { style.level = value } else { style.numID = value }
+                    }
+                }
+            }
+            styles[styleID] = style
+        }
+        return styles
+    }
+
+    /// Formats one counter value in a Word number format.
+    static func docxNumber(_ value: Int, format: String) -> String {
+        switch format {
+        case "decimalZero":
+            return value >= 0 && value < 10 ? "0\(value)" : "\(value)"
+        case "lowerLetter", "upperLetter":
+            var result = ""
+            var remaining = max(1, value)
+            while remaining > 0 {
+                remaining -= 1
+                let scalar = UnicodeScalar(
+                    (format == "lowerLetter" ? 97 : 65) + remaining % 26)!
+                result = String(scalar) + result
+                remaining /= 26
+            }
+            return result
+        case "lowerRoman", "upperRoman":
+            let table: [(Int, String)] = [
+                (1000, "m"), (900, "cm"), (500, "d"), (400, "cd"),
+                (100, "c"), (90, "xc"), (50, "l"), (40, "xl"),
+                (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i"),
+            ]
+            var result = ""
+            var remaining = max(1, value)
+            for (amount, glyph) in table {
+                while remaining >= amount {
+                    result += glyph
+                    remaining -= amount
+                }
+            }
+            return format == "upperRoman" ? result.uppercased() : result
+        case "ordinal":
+            let suffix: String
+            switch (value % 100, value % 10) {
+            case (11, _), (12, _), (13, _): suffix = "th"
+            case (_, 1): suffix = "st"
+            case (_, 2): suffix = "nd"
+            case (_, 3): suffix = "rd"
+            default: suffix = "th"
+            }
+            return "\(value)\(suffix)"
+        default:
+            return "\(value)"
+        }
     }
 
     /// Footnote bodies in document order, skipping the separator /
@@ -213,7 +504,11 @@ enum AdvancedImporter {
         var text = ""
         var isListItem = false
         var listLevel = 0
+        var hasExplicitLevel = false
+        var numID: Int? = nil
+        var styleID: String? = nil
         var inProperties = false
+        var inNumberingProperties = false
         var isHidden = false
     }
 
@@ -221,7 +516,11 @@ enum AdvancedImporter {
     /// `</w:p>` chunks (the previous approach) cannot represent
     /// tables or lists, so tags are walked in document order with
     /// explicit paragraph / table state.
-    private static func docxBlocks(fromXML xml: String) -> [DOCXBlock] {
+    private static func docxBlocks(
+        fromXML xml: String,
+        numbering: DOCXNumbering = DOCXNumbering(),
+        styles: [String: DOCXStyle] = [:]
+    ) -> [DOCXBlock] {
         let cleaned = strippingAlternateContentFallback(xml)
         // Quote-aware tag scan: `>` inside an attribute value or a
         // CDATA section must not end the tag early.
@@ -238,19 +537,88 @@ enum AdvancedImporter {
         var inRunProperties = false
         var totalCharacters = 0
 
+        var listCounters: [Int: [Int: Int]] = [:]
+
+        /// Resolves the list marker for a paragraph, advancing the
+        /// counter for its numbering instance. Direct numPr wins,
+        /// then the paragraph style (and its basedOn chain).
+        /// numId 0 in OOXML means "no numbering" and suppresses a
+        /// style-inherited list.
+        func listMarker(for paragraph: DOCXParagraphContext) -> String? {
+            var numID = paragraph.numID
+            var level = paragraph.listLevel
+            if numID == nil, var styleID = paragraph.styleID {
+                var seen = Set<String>()
+                while let style = styles[styleID], seen.insert(styleID).inserted {
+                    if let styleNumID = style.numID {
+                        numID = styleNumID
+                        if !paragraph.hasExplicitLevel, let styleLevel = style.level {
+                            level = styleLevel
+                        }
+                        break
+                    }
+                    guard let basedOn = style.basedOn else { break }
+                    styleID = basedOn
+                }
+            }
+            guard paragraph.isListItem || numID != nil else { return nil }
+            level = min(8, max(0, level))
+            guard let numID, numID != 0,
+                  let definition = numbering.level(numID: numID, level: level)
+            else {
+                // No numbering definition (legacy/hand-written
+                // numPr): keep the previous bullet rendering, unless
+                // numId 0 explicitly removed numbering.
+                return numID == 0 ? nil : "•"
+            }
+            if definition.format == "bullet" {
+                let glyph = definition.text.trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+                return glyph.isEmpty || glyph.contains("%") ? "•" : glyph
+            }
+            if definition.format == "none" { return nil }
+            var counters = listCounters[numID] ?? [:]
+            let current = counters[level].map { $0 + 1 }
+                ?? numbering.start(numID: numID, level: level)
+            counters[level] = current
+            // Deeper levels restart after this level advances,
+            // unless their lvlRestart says never (0) or only after
+            // a level deeper than this one.
+            for deeper in (level + 1)...8 where counters[deeper] != nil {
+                let restart = numbering.level(numID: numID, level: deeper)?.restart
+                if restart == nil || (restart ?? 0) > 0 && (restart ?? 0) <= level + 1 {
+                    counters.removeValue(forKey: deeper)
+                }
+            }
+            listCounters[numID] = counters
+            let template = definition.text.isEmpty ? "%\(level + 1)." : definition.text
+            var marker = template
+            for ancestor in 0...level {
+                let value = counters[ancestor]
+                    ?? numbering.start(numID: numID, level: ancestor)
+                let format = numbering.level(numID: numID, level: ancestor)?.format
+                    ?? definition.format
+                marker = marker.replacingOccurrences(
+                    of: "%\(ancestor + 1)",
+                    with: docxNumber(value, format: format))
+            }
+            return marker
+        }
+
         func finishParagraph() {
             guard let paragraph = paragraphStack.popLast() else { return }
             if paragraph.isHidden { return }
             let text = paragraph.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            let wasListItem = paragraph.isListItem
             let level = paragraph.listLevel
             guard !text.isEmpty else { return }
+            let marker = listMarker(for: paragraph)
             if !tables.isEmpty, tables[tables.count - 1].currentCellParagraphs != nil {
+                let cellText = marker.map { "\($0) \(text)" } ?? text
                 tables[tables.count - 1].currentCellParagraphs =
-                    (tables[tables.count - 1].currentCellParagraphs ?? []) + [text]
-            } else if wasListItem {
+                    (tables[tables.count - 1].currentCellParagraphs ?? []) + [cellText]
+            } else if let marker {
                 let indent = String(repeating: "  ", count: min(level, 4))
-                blocks.append(DOCXBlock(kind: .listItem, text: "\(indent)• \(text)"))
+                blocks.append(DOCXBlock(kind: .listItem, text: "\(indent)\(marker) \(text)"))
             } else {
                 blocks.append(DOCXBlock(kind: .paragraph, text: text))
             }
@@ -352,14 +720,30 @@ enum AdvancedImporter {
                         !isClosing && !isSelfClosing
                 }
             case "w:numPr":
-                if !isClosing, paragraphStack.last?.inProperties == true {
-                    paragraphStack[paragraphStack.count - 1].isListItem = true
+                if paragraphStack.last?.inProperties == true, !paragraphStack.isEmpty {
+                    paragraphStack[paragraphStack.count - 1]
+                        .inNumberingProperties = !isClosing && !isSelfClosing
+                    if !isClosing {
+                        paragraphStack[paragraphStack.count - 1].isListItem = true
+                    }
                 }
             case "w:ilvl":
-                if !isClosing, paragraphStack.last?.inProperties == true,
+                if !isClosing, paragraphStack.last?.inNumberingProperties == true,
                    let value = attributeValue(named: "w:val", in: tag),
                    let level = Int(value) {
                     paragraphStack[paragraphStack.count - 1].listLevel = max(0, level)
+                    paragraphStack[paragraphStack.count - 1].hasExplicitLevel = true
+                }
+            case "w:numId":
+                if !isClosing, paragraphStack.last?.inNumberingProperties == true,
+                   let value = attributeValue(named: "w:val", in: tag),
+                   let numID = Int(value) {
+                    paragraphStack[paragraphStack.count - 1].numID = numID
+                }
+            case "w:pStyle":
+                if !isClosing, paragraphStack.last?.inProperties == true,
+                   let value = attributeValue(named: "w:val", in: tag) {
+                    paragraphStack[paragraphStack.count - 1].styleID = value
                 }
             case "w:r":
                 if isClosing || !isSelfClosing {

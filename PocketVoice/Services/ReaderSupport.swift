@@ -659,12 +659,22 @@ final class ReaderBookmarkStore {
         return added
     }
 
-    /// Removes every bookmark for a document (clip deletion cleanup).
-    func removeAll(documentID: String) {
-        guard bookmarksByDocument[documentID] != nil else { return }
+    /// Removes every bookmark for a document (clip deletion
+    /// cleanup). Returns false when the prune could not be
+    /// persisted — including a corrupt/future file that could not
+    /// be loaded, where absence in memory proves nothing — so
+    /// delete callers keep their tombstone and retry.
+    @discardableResult
+    func removeAll(documentID: String) -> Bool {
+        guard !loadFailed else { return false }
+        guard bookmarksByDocument[documentID] != nil else { return true }
         let previous = bookmarksByDocument
         bookmarksByDocument[documentID] = nil
-        if !backing.save() { bookmarksByDocument = previous }
+        if !backing.save() {
+            bookmarksByDocument = previous
+            return false
+        }
+        return true
     }
 
     /// Moves annotations from a legacy hash key to the clip-UUID key.
@@ -881,12 +891,20 @@ final class ReaderHighlightStore {
         }
     }
 
-    /// Removes every highlight for a document (clip deletion cleanup).
-    func removeAll(documentID: String) {
-        guard highlightsByDocument[documentID] != nil else { return }
+    /// Removes every highlight for a document (clip deletion
+    /// cleanup). Returns false when the prune could not be
+    /// persisted (see bookmark `removeAll`).
+    @discardableResult
+    func removeAll(documentID: String) -> Bool {
+        guard !loadFailed else { return false }
+        guard highlightsByDocument[documentID] != nil else { return true }
         let previous = highlightsByDocument
         highlightsByDocument[documentID] = nil
-        if !backing.save() { highlightsByDocument = previous }
+        if !backing.save() {
+            highlightsByDocument = previous
+            return false
+        }
+        return true
     }
 
     /// Moves annotations from a legacy hash key to the clip-UUID key.

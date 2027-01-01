@@ -89,7 +89,6 @@ struct LiveReaderView: View {
     @State private var snapBackTarget: (sentenceIndex: Int, elapsedSeconds: Double)?
     @State private var snapBackTask: Task<Void, Never>?
     @State private var quickVoiceRememberForBook = true
-    @State private var quickVoicePreviewPlayer: AVAudioPlayer?
     @State private var quickVoicePreviewFileURL: URL?
     @State private var quickVoicePreviewTask: Task<Void, Never>?
     @State private var quickVoicePreviewToken = 0
@@ -234,12 +233,35 @@ struct LiveReaderView: View {
             return highlight.sentenceIndex
         })
     }
+    /// Settings the session is actually using (live changes win
+    /// over the open-time snapshot).
+    private var effectiveReaderSettings: LiveReaderSettings {
+        reader.settings ?? settings
+    }
+
+    /// Saved audio only plays offline when its fingerprint matches
+    /// this session's voice/text/language; wrong-voice or
+    /// stale-text audio falls through to live generation in the
+    /// chosen voice instead of silently playing the old render.
     private var offlineAudioURL: URL? {
+        let session = effectiveReaderSettings
         if isBookMode, let bookClipID {
-            return appState.libraryStore.savedChapterAudioURL(clipID: bookClipID, chapterIndex: currentChapterIndex)
+            return appState.libraryStore.savedChapterAudioURL(
+                clipID: bookClipID, chapterIndex: currentChapterIndex,
+                expectedVoice: session.voice,
+                expectedText: activeChapterText,
+                expectedSecondVoice: session.secondVoice,
+                expectedDialogue: session.dialogue,
+                expectedLanguageRaw: appState.engine.language.rawValue)
         }
         if let clip = matchingOfflineClip {
-            return appState.libraryStore.url(for: clip)
+            return appState.libraryStore.validatedClipAudioURL(
+                for: clip,
+                expectedVoice: session.voice,
+                expectedText: text,
+                expectedSecondVoice: session.secondVoice,
+                expectedDialogue: session.dialogue,
+                expectedLanguageRaw: appState.engine.language.rawValue)
         }
         return nil
     }
@@ -269,10 +291,20 @@ struct LiveReaderView: View {
             reader.persistResumeState()
             chromeTask?.cancel()
             chromeTask = nil
-            lazyOCRTask?.cancel()
-            lazyOCRTask = nil
-            chapterGapTask?.cancel()
-            chapterGapTask = nil
+            // Minimising during a pending chapter advance (chapter
+            // gap / lazy OCR) must not cancel it: the pending state
+            // lives on the player, the gap/OCR task keeps running,
+            // and the next chapter starts (or loads paused, if the
+            // user paused) while minimised. Cancelling here stranded
+            // the reader at the finished chapter's end. A manual
+            // OCR jump with no pending advance still cancels, and
+            // reopening re-runs it via handleAppear's recovery.
+            if reader.pendingChapterAdvance == nil {
+                lazyOCRTask?.cancel()
+                lazyOCRTask = nil
+                chapterGapTask?.cancel()
+                chapterGapTask = nil
+            }
             bookmarkUndoTask?.cancel()
             bookmarkUndoTask = nil
             snapBackTask?.cancel()
@@ -538,16 +570,31 @@ struct LiveReaderView: View {
     }
 
     private var matchingOfflineClip: LibraryClip? {
+        let session = effectiveReaderSettings
         guard let clip = appState.libraryStore.clip(withID: bookClipID),
               !clip.isBook,
-              clip.isDownloaded else { return nil }
+              appState.libraryStore.validatedClipAudioURL(
+                  for: clip,
+                  expectedVoice: session.voice,
+                  expectedText: text,
+                  expectedSecondVoice: session.secondVoice,
+                  expectedDialogue: session.dialogue,
+                  expectedLanguageRaw: appState.engine.language.rawValue) != nil
+        else { return nil }
         return clip
     }
 
     private var matchingSavedChapterAudioURL: URL? {
+        let session = effectiveReaderSettings
         guard let clipID = bookClipID,
               let chapterIndex = reader.chapterContext?.chapterIndex else { return nil }
-        return appState.libraryStore.savedChapterAudioURL(clipID: clipID, chapterIndex: chapterIndex)
+        return appState.libraryStore.savedChapterAudioURL(
+            clipID: clipID, chapterIndex: chapterIndex,
+            expectedVoice: session.voice,
+            expectedText: reader.sessionText.isEmpty ? activeChapterText : reader.sessionText,
+            expectedSecondVoice: session.secondVoice,
+            expectedDialogue: session.dialogue,
+            expectedLanguageRaw: appState.engine.language.rawValue)
     }
 
     private var liveAudioModeView: some View {
@@ -1519,6 +1566,42 @@ struct LiveReaderView: View {
             reader.onChapterFinished = { [self] in
                 advanceToNextChapter(autoplay: true)
             }
+            // Recovery: a pending chapter advance whose gap/OCR
+            // task died with a previous view (minimise before this
+            // state existed on the player, or task cancellation)
+            // resumes here instead of stranding at the finished
+            // chapter's end. Autoplay reflects any explicit pause
+            // tapped during the wait.
+            if let pending = reader.pendingChapterAdvance,
+               pending.clipID == bookClipID,
+               bookChapters.indices.contains(pending.toChapterIndex),
+               reader.chapterContext?.chapterIndex != pending.toChapterIndex {
+                currentChapterIndex = pending.fromChapterIndex
+                loadAndStartBookChapter(
+                    pending.toChapterIndex,
+                    resumeSentence: 0,
+                    autoplay: pending.autoplay)
+                let readerRef = reader
+                reader.onRemoteNextChapter = { [self] autoplay in
+                    let idx = readerRef.chapterContext?.chapterIndex ?? currentChapterIndex
+                    if idx + 1 < bookChapters.count {
+                        loadAndStartBookChapter(idx + 1, autoplay: autoplay)
+                    }
+                }
+                reader.onRemotePreviousChapter = { [self] autoplay in
+                    let idx = readerRef.chapterContext?.chapterIndex ?? currentChapterIndex
+                    if idx > 0 {
+                        loadAndStartBookChapter(idx - 1, autoplay: autoplay)
+                    }
+                }
+                reader.nowPlayingArtwork = bookClip.flatMap { CoverArt.image(for: $0) }
+                reader.nowPlayingAuthor = bookClip?.author
+                appState.player.readerRemoteHandler = { action in
+                    readerRef.handleRemoteCommand(action)
+                }
+                appState.markResumeAppeared()
+                return
+            }
             let targetIndex = min(max(0, initialChapterIndex ?? currentChapterIndex), bookChapters.count - 1)
             let hadExistingSession = !reader.sentences.isEmpty && !reader.isFinished
                 && reader.chapterContext?.clipID == bookClipID
@@ -1590,7 +1673,7 @@ struct LiveReaderView: View {
         let isNewSession = reader.sentences.isEmpty || reader.isFinished
             || reader.sessionText != text
         if isNewSession {
-            appState.player.stop()
+            appState.player.stop(supersedingPreview: true)
             appState.liveStream.stop()
             // Fresh session (incl. relaunch after force-close):
             // restore the exact last played sentence/offset and
@@ -1669,8 +1752,10 @@ struct LiveReaderView: View {
     /// reader entirely (Add custom voice), where playback must not
     /// restart in the background.
     private func endVoicePreview(resumeReader: Bool) {
-        if appState.isReaderVoicePreviewActive
-            || appState.player.playingKey?.hasPrefix("voice-preview-") == true {
+        // Stop only an actual preview: if a clip superseded it, the
+        // flag alone must not stop that clip. Stopping the preview
+        // restores the interrupted owner via the coordinator.
+        if AudioPlayer.isPreviewKey(appState.player.playingKey) {
             appState.player.stop()
         }
         appState.isReaderVoicePreviewActive = false
@@ -1728,13 +1813,22 @@ struct LiveReaderView: View {
                 try? await Task.sleep(nanoseconds: UInt64(chapterGap * 1_000_000_000))
                 guard !Task.isCancelled else { return }
                 chapterGapTask = nil
-                // Explicit user action during the gap (resume/seek
-                // back into this chapter) wins over auto-advance.
-                guard !reader.isPlaybackRequested, !reader.isPlaying else { return }
-                loadAndStartBookChapter(nextIndex, resumeSentence: 0, autoplay: autoplay)
+                // The pending advance is the authority: an explicit
+                // pause during the gap loads the next chapter
+                // paused; a seek back into this chapter cleared the
+                // pending state and wins over auto-advance. (The old
+                // `!isPlaybackRequested` guard inverted this: pause
+                // was ignored because intent was already cleared,
+                // and resume during the gap cancelled the advance.)
+                guard let pending = reader.pendingChapterAdvance,
+                      pending.toChapterIndex == nextIndex else { return }
+                loadAndStartBookChapter(
+                    nextIndex, resumeSentence: 0, autoplay: pending.autoplay)
             }
         } else {
-            loadAndStartBookChapter(nextIndex, resumeSentence: 0, autoplay: autoplay)
+            loadAndStartBookChapter(
+                nextIndex, resumeSentence: 0,
+                autoplay: reader.pendingChapterAdvance?.autoplay ?? autoplay)
         }
     }
 
@@ -1745,6 +1839,13 @@ struct LiveReaderView: View {
         onlyIfNewSession: Bool = false
     ) {
         guard let bookClipID, bookChapters.indices.contains(index) else { return }
+        // A manual jump to a different chapter supersedes a pending
+        // advance; loading the pending target consumes it in
+        // startChapterSession/reader.start.
+        if let pending = reader.pendingChapterAdvance,
+           pending.toChapterIndex != index {
+            reader.clearPendingChapterAdvance()
+        }
         chapterGapTask?.cancel()
         chapterGapTask = nil
         lazyOCRTask?.cancel()
@@ -1791,8 +1892,14 @@ struct LiveReaderView: View {
                             // autoplay captured when the jump began;
                             // a natural chapter finish (no intent
                             // change) still auto-advances.
-                            autoplay: autoplay && (reader.isPlaybackRequested
-                                || reader.playIntentVersion == intentVersionAtStart),
+                            // Pending advance (chapter finish) is
+                            // authoritative when present; otherwise
+                            // the intent-version comparison covers
+                            // manual OCR jumps.
+                            autoplay: reader.pendingChapterAdvance.map {
+                                $0.toChapterIndex == index && $0.autoplay
+                            } ?? (autoplay && (reader.isPlaybackRequested
+                                || reader.playIntentVersion == intentVersionAtStart)),
                             onlyIfNewSession: onlyIfNewSession
                         )
                     } catch is CancellationError {
@@ -1800,6 +1907,13 @@ struct LiveReaderView: View {
                     } catch {
                         if pendingChapterJump?.chapter == index {
                             pendingChapterJump = nil
+                        }
+                        // A failed OCR advance must not leave the
+                        // reader buffering forever on a pending
+                        // state nothing will consume.
+                        if reader.pendingChapterAdvance?.toChapterIndex == index {
+                            reader.clearPendingChapterAdvance()
+                            if reader.isPlaybackRequested { reader.pause() }
                         }
                         lazyOCRError = "Couldn't recognise scanned pages: \(error.localizedDescription)"
                     }
@@ -1812,6 +1926,10 @@ struct LiveReaderView: View {
         guard !loadedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             if pendingChapterJump?.chapter == index {
                 pendingChapterJump = nil
+            }
+            if reader.pendingChapterAdvance?.toChapterIndex == index {
+                reader.clearPendingChapterAdvance()
+                if reader.isPlaybackRequested { reader.pause() }
             }
             lazyOCRError = "Chapter \(index + 1) has no readable text."
             return
@@ -1860,7 +1978,7 @@ struct LiveReaderView: View {
         }
 
         if isNewSession {
-            appState.player.stop()
+            appState.player.stop(supersedingPreview: true)
             appState.liveStream.stop()
             // Reopening the book (not an internal chapter advance,
             // which passes onlyIfNewSession: false and must keep
@@ -1965,7 +2083,8 @@ struct LiveReaderView: View {
                                         Label("Generate offline audio (\(missing) ch)", systemImage: "arrow.down.circle")
                                     }
                                 }
-                            } else if !clip.isDownloaded {
+                            } else if !appState.libraryStore.isClipAudioDownloaded(
+                                clip, expectedVoice: effectiveReaderSettings.voice) {
                                 Button {
                                     let r = appState.enqueueClipDownload(clip)
                                     offlineNotice = r.error ?? (r.added > 0 ? "Queued for offline audio." : "Already queued for offline audio.")
@@ -3769,6 +3888,20 @@ struct LiveReaderView: View {
         // Adding an existing word replaces its spoken form (store
         // behaviour), so the changed word is the same either way.
         appState.pronunciationStore.add(word: word, spoken: spoken)
+        // Verify the stored state (as Settings does): a failed
+        // save rolls the entry back, and regenerating sentences
+        // for a pronunciation that was never stored would churn
+        // audio for nothing. On rollback keep the fields so the
+        // user can retry, and do not invalidate anything.
+        let stored = appState.pronunciationStore.entries.contains {
+            $0.word.caseInsensitiveCompare(word) == .orderedSame
+                && $0.spoken == spoken
+        }
+        guard stored else {
+            pronunciationNotice = "Couldn't save \u{201C}\(word)\u{201D}. Your entry is still here — try again."
+            AccessibilityAnnouncer.announce(pronunciationNotice ?? "")
+            return
+        }
         let wasOffline = reader.isOfflinePlayback
         let affected = reader.invalidateUnplayedSentences(containingWords: [word])
         if wasOffline && !reader.isOfflinePlayback {
@@ -3784,6 +3917,16 @@ struct LiveReaderView: View {
 
     private func deletePronunciation(_ entry: PronunciationEntry) {
         appState.pronunciationStore.delete(entry)
+        // Verify the stored state (as Settings does): if the
+        // delete rolled back, the entry is still stored, so
+        // regenerating sentences would churn audio for a
+        // pronunciation that still applies. Report and keep the
+        // current audio untouched.
+        guard !appState.pronunciationStore.entries.contains(where: { $0.id == entry.id }) else {
+            pronunciationNotice = "Couldn't remove \u{201C}\(entry.word)\u{201D}. It is still saved — try again."
+            AccessibilityAnnouncer.announce(pronunciationNotice ?? "")
+            return
+        }
         let wasOffline = reader.isOfflinePlayback
         let affected = reader.invalidateUnplayedSentences(containingWords: [entry.word])
         if wasOffline && !reader.isOfflinePlayback {
@@ -4080,13 +4223,19 @@ struct LiveReaderView: View {
 
     private func playQuickVoicePreview(url: URL, voiceID: UUID, token: Int) {
         do {
-            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio)
-            try AVAudioSession.sharedInstance().setActive(true)
-            let player = try AVAudioPlayer(contentsOf: url)
-            player.play()
-            quickVoicePreviewPlayer = player
+            // Through AudioPlayer's preview coordinator, not a
+            // private AVAudioPlayer: ownership, Now Playing, remote
+            // commands, and restore of the interrupted reader/clip
+            // all route through the one preview path.
+            let key = "voice-preview-quick-\(voiceID.uuidString)"
+            appState.player.play(url: url, key: key, title: "Voice preview")
+            guard appState.player.playingKey == key,
+                  appState.player.isPlaying else {
+                throw NSError(domain: "PocketVoice.QuickPreview", code: 1,
+                              userInfo: [NSLocalizedDescriptionKey: "Preview could not start."])
+            }
             previewingVoiceID = voiceID
-            let duration = max(0.5, player.duration)
+            let duration = max(0.5, appState.player.duration)
             quickVoicePreviewTask?.cancel()
             quickVoicePreviewTask = Task { @MainActor in
                 try? await Task.sleep(nanoseconds: UInt64((duration + 0.15) * 1_000_000_000))
@@ -4109,8 +4258,11 @@ struct LiveReaderView: View {
         quickVoicePreviewToken += 1
         quickVoicePreviewTask?.cancel()
         quickVoicePreviewTask = nil
-        quickVoicePreviewPlayer?.stop()
-        quickVoicePreviewPlayer = nil
+        if let previewingVoiceID,
+           appState.player.playingKey
+               == "voice-preview-quick-\(previewingVoiceID.uuidString)" {
+            appState.player.stop()
+        }
         previewingVoiceID = nil
         if let quickVoicePreviewFileURL {
             try? FileManager.default.removeItem(at: quickVoicePreviewFileURL)
@@ -4350,7 +4502,11 @@ struct LiveReaderView: View {
 
                 ForEach(bookChapters) { ch in
                     let isCurrent = ch.index == currentChapterIndex
-                    let isSaved = bookClip.flatMap { appState.libraryStore.savedChapterAudioURL(clipID: $0.id, chapterIndex: ch.index) } != nil
+                    let isSaved = bookClip.flatMap {
+                        appState.libraryStore.savedChapterAudioURL(
+                            clipID: $0.id, chapterIndex: ch.index,
+                            expectedVoice: effectiveReaderSettings.voice)
+                    } != nil
                     let isQueued = bookClip.map { appState.offlineQueue.hasActiveJob(forClipID: $0.id, chapterIndex: ch.index) } ?? false
                     HStack(spacing: 8) {
                         Button {
@@ -4423,7 +4579,7 @@ struct LiveReaderView: View {
                                     .controlSize(.mini)
                                     .tint(accent)
                                     .frame(width: 34, height: 34)
-                                    .accessibilityLabel("Queued chapter \(ch.index + 1)")
+                                    .accessibilityLabel("Chapter \(ch.index + 1) queued. \(appState.offlineQueueWaitingReason)")
                             } else if isSaved {
                                 Image(systemName: "arrow.down.circle.fill")
                                     .font(.body)

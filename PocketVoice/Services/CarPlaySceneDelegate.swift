@@ -118,7 +118,7 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
                 if let chapters = clip.chapters, !chapters.isEmpty {
                     let currentCh = min(max(0, clip.currentChapterIndex ?? 0), chapters.count - 1) + 1
                     detail = "Book · Ch \(currentCh) of \(chapters.count)"
-                } else if clip.isDownloaded {
+                } else if appState?.libraryStore.isClipAudioDownloaded(clip) == true {
                     let durationText = PocketFormatters.time(clip.durationSeconds ?? 0)
                     detail = "\(clip.voiceName) · \(durationText)"
                 } else {

@@ -179,7 +179,16 @@ final class LiveStreamPlayer {
         updateNowPlayingInfo()
     }
 
+    /// Preview-end restore for a paused stream: reclaim ownership
+    /// and republish Now Playing without resuming.
+    func refreshNowPlayingForRestore() {
+        guard isActive else { return }
+        AudioOwnership.shared.claim(.liveStream)
+        updateNowPlayingInfo()
+    }
+
     func resume() {
+        guard AudioOwnership.shared.activeOwner != .preview else { return }
         guard isActive, isPaused else { return }
         do {
             let session = AVAudioSession.sharedInstance()

@@ -447,20 +447,45 @@ enum ExternalImportConfirmationGate {
     private static var confirmed: [String: Date] = [:]
     static let timeToLive: TimeInterval = 120
 
-    private static func key(url: String?, text: String?) -> String? {
-        if let url = url?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !url.isEmpty {
-            return "url\u{1}" + url
+    /// Exact-payload identity: url AND text AND title AND sourceURL.
+    /// Title/sourceURL are attacker-controlled metadata that gets
+    /// saved and shown; keying only on url-or-text let a payload
+    /// with the same body but different title/source inherit a
+    /// confirmation the user gave for different metadata. Fields
+    /// are normalised the way staging normalises them (trimmed,
+    /// title capped, URLs sanitised) so mark/consume of the same
+    /// payload still match. Nil and empty stay distinct.
+    private static func key(
+        url: String?, text: String?, title: String?, sourceURL: String?
+    ) -> String? {
+        func field(_ value: String?) -> String {
+            guard let value else { return "\u{2}" }
+            return "\u{3}" + value
         }
-        if let text = text?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !text.isEmpty {
-            return "text\u{1}" + text
+        let cleanURL = ClipboardSharePayload.sanitizedStoredURLString(url)
+            ?? url?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanText = text?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasURL = !(cleanURL?.isEmpty ?? true)
+        let hasText = !(cleanText?.isEmpty ?? true)
+        guard hasURL || hasText else { return nil }
+        let cleanTitle = title.map {
+            String($0.trimmingCharacters(in: .whitespacesAndNewlines).prefix(500))
         }
-        return nil
+        let cleanSource = ClipboardSharePayload.sanitizedStoredURLString(sourceURL)
+            ?? sourceURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return [field(cleanURL), field(cleanText),
+                field(cleanTitle), field(cleanSource)]
+            .joined(separator: "\u{1}")
     }
 
-    static func markConfirmed(url: String?, text: String?, now: Date = Date()) {
-        guard let confirmationKey = key(url: url, text: text) else { return }
+    static func markConfirmed(
+        url: String?, text: String?,
+        title: String? = nil, sourceURL: String? = nil,
+        now: Date = Date()
+    ) {
+        guard let confirmationKey = key(
+            url: url, text: text, title: title, sourceURL: sourceURL)
+        else { return }
         lock.lock()
         defer { lock.unlock() }
         confirmed = confirmed.filter { $0.value > now }
@@ -473,8 +498,14 @@ enum ExternalImportConfirmationGate {
     }
 
     /// True exactly once per mark, and only before expiry.
-    static func consume(url: String?, text: String?, now: Date = Date()) -> Bool {
-        guard let confirmationKey = key(url: url, text: text) else { return false }
+    static func consume(
+        url: String?, text: String?,
+        title: String? = nil, sourceURL: String? = nil,
+        now: Date = Date()
+    ) -> Bool {
+        guard let confirmationKey = key(
+            url: url, text: text, title: title, sourceURL: sourceURL)
+        else { return false }
         lock.lock()
         defer { lock.unlock() }
         guard let expiry = confirmed.removeValue(forKey: confirmationKey) else {

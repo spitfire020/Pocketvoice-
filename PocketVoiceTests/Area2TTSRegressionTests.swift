@@ -1,4 +1,5 @@
 import AVFoundation
+import UIKit
 import XCTest
 @testable import PocketVoice
 
@@ -643,6 +644,7 @@ final class Area2TTSRegressionTests: XCTestCase {
     @MainActor
     func testBackgroundCPUModeIsRefcountedAcrossOwners() async {
         let engine = TTSEngine()
+        engine.applicationStateForBackgroundCPUMode = { .background }
         XCTAssertFalse(engine.isBackgroundCPUMode)
         await engine.acquireBackgroundCPUMode(owner: "live-reader-refill")
         await engine.acquireBackgroundCPUMode(owner: "offline-queue")
@@ -658,6 +660,15 @@ final class Area2TTSRegressionTests: XCTestCase {
         await engine.releaseBackgroundCPUMode(owner: "live-reader-refill")
         XCTAssertFalse(engine.isBackgroundCPUMode)
         await engine.releaseBackgroundCPUMode(owner: "live-reader-refill")
+        XCTAssertFalse(engine.isBackgroundCPUMode)
+
+        // Inactive is not background: a refill acquire is refused
+        // and records no hold (transient interruption gate).
+        engine.applicationStateForBackgroundCPUMode = { .inactive }
+        let refused = await engine.acquireBackgroundCPUMode(
+            owner: "live-reader-refill")
+        XCTAssertFalse(refused)
+        XCTAssertFalse(engine.backgroundCPUModeIsHeld(by: "live-reader-refill"))
         XCTAssertFalse(engine.isBackgroundCPUMode)
     }
 
@@ -902,5 +913,250 @@ final class Area2TTSRegressionTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: keptTimings.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: dropped.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: droppedTimings.path))
+    }
+}
+
+// MARK: - Matrix fix batch 2 (queue / background)
+
+@MainActor
+final class MatrixFix2QueueTests: XCTestCase {
+
+    private func makeTempDir(_ prefix: String) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        return dir
+    }
+
+    private func makeQueue(in dir: URL) -> OfflineGenerationQueue {
+        OfflineGenerationQueue(
+            queueURL: dir.appendingPathComponent("generation-queue.json"))
+    }
+
+    // markRunning itself refuses a job still in backoff.
+    func testMatrixFix2MarkRunningRespectsBackoff() throws {
+        let dir = try makeTempDir("MatrixBackoff")
+        let queue = makeQueue(in: dir)
+        XCTAssertTrue(queue.enqueue(
+            clipID: UUID(), chapterIndex: nil, title: "A",
+            voice: PresetVoices.defaultVoice))
+        let id = try XCTUnwrap(queue.jobs.first?.id)
+        queue.markFailedOrRetry(id, error: "transient", retryable: true,
+                                backoffSeconds: 600)
+        XCTAssertEqual(queue.jobs.first?.status, .pending)
+        XCTAssertFalse(queue.markRunning(id),
+                       "backoff job must not run early via a stale caller")
+        XCTAssertEqual(queue.jobs.first?.status, .pending)
+        XCTAssertEqual(queue.jobs.first?.attempts, 0)
+        // Once the backoff instant has passed it may run.
+        XCTAssertTrue(queue.markRunning(
+            id, now: Date().addingTimeInterval(601)))
+    }
+
+    // preserveAttempt (text-edit yield) never terminally fails, even
+    // at/over the attempt cap.
+    func testMatrixFix2PreserveAttemptNeverTerminallyFails() throws {
+        let dir = try makeTempDir("MatrixPreserve")
+        let url = dir.appendingPathComponent("generation-queue.json")
+        let job = GenerationQueueJob(
+            id: UUID(), clipID: UUID(), chapterIndex: 0, title: "Ch",
+            voicePresetID: "alba", voiceID: nil, voiceName: "Alba",
+            languageRaw: nil, status: .pending,
+            attempts: GenerationQueuePolicy.maxAttempts)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode([job]).write(to: url)
+        let queue = OfflineGenerationQueue(queueURL: url)
+        XCTAssertTrue(queue.markRunning(job.id))
+        queue.markFailedOrRetry(
+            job.id, error: "Text kept changing while generating; will retry shortly.",
+            retryable: true, preserveAttempt: true, backoffSeconds: 60)
+        XCTAssertEqual(queue.jobs.first?.status, .pending,
+                       "text-edit yield must not terminally fail the job")
+        XCTAssertNotNil(queue.jobs.first?.nextAttemptAt)
+    }
+
+    // First pause reason wins; later pauses never overwrite it.
+    func testMatrixFix2PauseAllNeverOverwritesReason() throws {
+        let dir = try makeTempDir("MatrixPauseReason")
+        let queue = makeQueue(in: dir)
+        XCTAssertTrue(queue.enqueue(
+            clipID: UUID(), chapterIndex: nil, title: "A",
+            voice: PresetVoices.defaultVoice))
+        queue.pauseAll(reason: "Download the French pack in Settings first, then Resume.")
+        queue.pauseAll(reason: "Speech model keeps failing on-device.")
+        queue.pauseAll()
+        XCTAssertTrue(queue.isPaused)
+        XCTAssertEqual(queue.pauseReason,
+                       "Download the French pack in Settings first, then Resume.")
+        queue.resumeAll()
+        XCTAssertNil(queue.pauseReason)
+    }
+
+    // A future-envelope queue file is preserved, never recovered
+    // over from .bak or overwritten by enqueue.
+    func testMatrixFix2FutureEnvelopeQueuePreserved() throws {
+        let dir = try makeTempDir("MatrixFutureQueue")
+        let url = dir.appendingPathComponent("generation-queue.json")
+        let envelope = Data(#"{"schemaVersion":99,"jobs":[]}"#.utf8)
+        try envelope.write(to: url)
+        let bakJob = GenerationQueueJob(
+            id: UUID(), clipID: UUID(), chapterIndex: 0, title: "Old",
+            voicePresetID: "alba", voiceID: nil, voiceName: "Alba",
+            languageRaw: nil, status: .pending)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode([bakJob]).write(
+            to: URL(fileURLWithPath: url.path + ".bak"))
+
+        let queue = OfflineGenerationQueue(queueURL: url)
+        XCTAssertTrue(queue.jobs.isEmpty,
+                      "older .bak must not be recovered over a future envelope")
+        XCTAssertFalse(queue.enqueue(
+            clipID: UUID(), chapterIndex: nil, title: "New",
+            voice: PresetVoices.defaultVoice))
+        XCTAssertEqual(try Data(contentsOf: url), envelope,
+                       "future envelope must be preserved byte-for-byte")
+    }
+
+    // Inactive pauses generation; only background may refill. The
+    // foreground queue drain likewise starts only while active.
+    func testMatrixFix2InactiveIsNotBackgroundRefill() {
+        XCTAssertFalse(BackgroundSynthesisPolicy.canStartBackgroundRefill(
+            appState: .inactive))
+        XCTAssertFalse(BackgroundSynthesisPolicy.canStartBackgroundRefill(
+            appState: .active))
+        XCTAssertTrue(BackgroundSynthesisPolicy.canStartBackgroundRefill(
+            appState: .background))
+        XCTAssertFalse(BackgroundSynthesisPolicy.shouldRefillInBackground(
+            bufferedAheadSeconds: 0, wantsPlayback: true,
+            thermalState: .nominal, lowPowerMode: false,
+            appIsBackground: false))
+        XCTAssertTrue(GenerationQueuePolicy.canStartForegroundDrain(
+            appIsActive: true))
+        XCTAssertFalse(GenerationQueuePolicy.canStartForegroundDrain(
+            appIsActive: false))
+    }
+
+    /// Pending offline jobs explain why they are waiting instead
+    /// of a bare "Queued": paused (with its reason), thermal,
+    /// voice-model preparation/failure, live reading owning the
+    /// model, retry backoff, and Low Power Mode slowing (never
+    /// blocking) generation. Pause wins over every other reason
+    /// because it is the only state needing a Resume tap.
+    func testOfflineQueueWaitingReasonMessages() {
+        func reason(
+            isPaused: Bool = false,
+            pauseReason: String? = nil,
+            pendingCount: Int = 3,
+            hasRunningJob: Bool = false,
+            modelState: GenerationQueuePolicy.WaitingModelState = .ready,
+            modelPhaseText: String = "",
+            isModelCached: Bool = true,
+            thermalState: ProcessInfo.ThermalState = .nominal,
+            lowPowerMode: Bool = false,
+            isForegroundBusy: Bool = false,
+            nextBackoffDate: Date? = nil
+        ) -> String {
+            GenerationQueuePolicy.waitingReason(
+                isPaused: isPaused, pauseReason: pauseReason,
+                pendingCount: pendingCount, hasRunningJob: hasRunningJob,
+                modelState: modelState, modelPhaseText: modelPhaseText,
+                isModelCached: isModelCached, thermalState: thermalState,
+                lowPowerMode: lowPowerMode,
+                isForegroundBusy: isForegroundBusy,
+                nextBackoffDate: nextBackoffDate,
+                now: Date(timeIntervalSince1970: 1_000))
+        }
+
+        XCTAssertEqual(
+            reason(isPaused: true, pauseReason: "Device too warm."),
+            "Waiting — queue paused: Device too warm.")
+        XCTAssertEqual(
+            reason(isPaused: true),
+            "Waiting — queue paused. Tap Resume to continue.")
+        // Pause outranks thermal + low power: Resume is the action.
+        XCTAssertTrue(reason(
+            isPaused: true, thermalState: .critical, lowPowerMode: true
+        ).contains("queue paused"))
+        XCTAssertTrue(reason(thermalState: .critical).contains("too warm"))
+        XCTAssertTrue(reason(thermalState: .serious).contains("device is warm"))
+        XCTAssertTrue(reason(modelState: .failed("Model files missing."))
+            .contains("voice model problem: Model files missing."))
+        XCTAssertTrue(reason(
+            modelState: .preparing,
+            modelPhaseText: "Downloading voice model… 42%")
+            .contains("Downloading voice model… 42%"))
+        XCTAssertTrue(reason(modelState: .loading)
+            .contains("loading voice model"))
+        XCTAssertTrue(reason(modelState: .notPrepared, isModelCached: false)
+            .contains("needs to download"))
+        XCTAssertTrue(reason(isForegroundBusy: true)
+            .contains("live reading is using the voice model"))
+        XCTAssertTrue(reason(
+            nextBackoffDate: Date(timeIntervalSince1970: 1_060))
+            .contains("retrying soon"))
+        XCTAssertTrue(reason(lowPowerMode: true)
+            .contains("Low Power Mode is on"))
+        XCTAssertTrue(reason(hasRunningJob: true, lowPowerMode: true)
+            .contains("Queued behind the chapter generating now"))
+        XCTAssertTrue(reason(hasRunningJob: true, lowPowerMode: true)
+            .contains("Low Power Mode"))
+        XCTAssertEqual(reason(), "Waiting to start…")
+        XCTAssertEqual(reason(pendingCount: 0, hasRunningJob: true),
+                       "Generating now…")
+        XCTAssertEqual(reason(pendingCount: 0), "")
+    }
+
+    /// Concurrent acquire/release are serialised FIFO: no stranded
+    /// CPU mode with zero owners, no GPU swap-back under a holder,
+    /// and a second acquire during the first swap reports the mode
+    /// it will actually get.
+    @MainActor
+    func testBackgroundCPUModeConcurrentAcquireReleaseSerialised() async {
+        let engine = TTSEngine()
+        engine.applicationStateForBackgroundCPUMode = { .background }
+        // Two owners acquire concurrently; both must observe CPU on.
+        async let first = engine.acquireBackgroundCPUMode(owner: "live-reader-refill")
+        async let second = engine.acquireBackgroundCPUMode(owner: "offline-queue")
+        let results = await [first, second]
+        XCTAssertEqual(results, [true, true])
+        XCTAssertTrue(engine.isBackgroundCPUMode)
+        XCTAssertTrue(engine.backgroundCPUModeIsHeld(by: "live-reader-refill"))
+        XCTAssertTrue(engine.backgroundCPUModeIsHeld(by: "offline-queue"))
+
+        // Release one concurrently with a third acquire: mode stays
+        // on throughout for the remaining holders.
+        async let release: Void = engine.releaseBackgroundCPUMode(owner: "offline-queue")
+        async let third = engine.acquireBackgroundCPUMode(owner: "legacy")
+        _ = await release
+        let thirdResult = await third
+        XCTAssertTrue(thirdResult)
+        XCTAssertTrue(engine.isBackgroundCPUMode)
+        XCTAssertFalse(engine.backgroundCPUModeIsHeld(by: "offline-queue"))
+
+        // Release all concurrently: final state is off, no owners.
+        async let r1: Void = engine.releaseBackgroundCPUMode(owner: "live-reader-refill")
+        async let r2: Void = engine.releaseBackgroundCPUMode(owner: "legacy")
+        _ = await [r1, r2]
+        XCTAssertFalse(engine.isBackgroundCPUMode,
+                       "last release swaps back; CPU mode never stranded ownerless")
+        XCTAssertFalse(engine.backgroundCPUModeIsHeld(by: "live-reader-refill"))
+        XCTAssertFalse(engine.backgroundCPUModeIsHeld(by: "legacy"))
+        XCTAssertEqual(engine.backgroundCPUModeOperationsInFlight, 0)
+
+        // Acquire racing its own release: whichever order the two
+        // operations enqueue in, owners and mode must agree at the
+        // end (never CPU on with no owner, never a hold with the
+        // GPU manager swapped back under it).
+        async let acq = engine.acquireBackgroundCPUMode(owner: "offline-queue")
+        async let rel: Void = engine.releaseBackgroundCPUMode(owner: "offline-queue")
+        _ = await acq
+        _ = await rel
+        XCTAssertEqual(engine.isBackgroundCPUMode,
+                       engine.backgroundCPUModeIsHeld(by: "offline-queue"))
+        await engine.releaseBackgroundCPUMode(owner: "offline-queue")
+        XCTAssertFalse(engine.isBackgroundCPUMode)
     }
 }

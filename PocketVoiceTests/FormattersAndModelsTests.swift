@@ -1316,6 +1316,45 @@ final class DesignedVoicesTests: XCTestCase {
         XCTAssertNil(CloneSafety.designedVariantWAV(from: Data(), recipe: up))
     }
 
+    func testDesignedVoicesArePermanentBundledPresets() {
+        // Like the default voices: in PresetVoices.all, selectable
+        // directly, bundled preview, no clone files, no save step.
+        let designed = PresetVoices.all.filter { $0.isDesigned }
+        XCTAssertEqual(designed.count, 8)
+        for voice in designed {
+            XCTAssertEqual(voice.kind, .preset, voice.name)
+            XCTAssertFalse(voice.isCloned, voice.name)
+            XCTAssertTrue(voice.usesCloneConditioning, voice.name)
+            XCTAssertNil(voice.referenceFilename, voice.name)
+            XCTAssertNil(voice.voiceDataFilename, voice.name)
+            let presetID = try? XCTUnwrap(voice.presetID)
+            XCTAssertTrue(presetID?.hasPrefix("designed-") ?? false, voice.name)
+            XCTAssertTrue(
+                PresetVoices.bundledPreviewIDs.contains(presetID ?? ""),
+                "Designed voice \(voice.name) must ship a bundled preview")
+            XCTAssertNotNil(
+                PresetVoices.bundledPreviewURL(for: voice),
+                "Missing bundled preview/reference for \(voice.name)")
+            XCTAssertNotNil(
+                PresetVoices.bundledDesignedReferenceURL(for: voice),
+                "Missing bundled reference for \(voice.name)")
+            XCTAssertEqual(
+                PresetVoices.licences[presetID ?? ""],
+                voice.designedRecipe?.licence, voice.name)
+        }
+        // Deterministic identity across rebuilds/launches.
+        XCTAssertEqual(
+            DesignedVoices.presetProfiles.map(\.id),
+            DesignedVoices.presetProfiles.map(\.id))
+        XCTAssertEqual(
+            Set(DesignedVoices.presetProfiles.map(\.id)).count, 8)
+        // Fingerprint is recipe-stable, not per-launch UUID based.
+        let a = TTSEngine.voiceFingerprintKey(for: designed[0])
+        let b = TTSEngine.voiceFingerprintKey(
+            for: DesignedVoices.presetProfiles[0])
+        XCTAssertEqual(a, b)
+    }
+
     func testSynthesisCacheKeyIncludesRecipe() {
         let recipe = DesignedVoices.all[0]
         let id = UUID()

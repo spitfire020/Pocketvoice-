@@ -67,6 +67,12 @@ struct VoiceProfile: Identifiable, Codable, Equatable, Hashable {
 
     var isCloned: Bool { kind == .cloned }
     var isDesigned: Bool { designedRecipe != nil }
+    /// Designed voices ship as permanent presets (like the default
+    /// voices) but their conditioning comes from a bundled reference
+    /// recording, so synthesis routes them through the clone-data
+    /// path internally. No audition/generate/save step exists in
+    /// the app; selecting one is exactly like selecting Alba.
+    var usesCloneConditioning: Bool { isCloned || designedRecipe != nil }
     var toneDescription: String {
         if let designedRecipe { return "Designed · \(designedRecipe.character)" }
         return isCloned ? "Custom clone" : PresetVoices.tone(for: self)
@@ -93,7 +99,11 @@ struct VoiceProfile: Identifiable, Codable, Equatable, Hashable {
 /// `daan`, `juergen`, and `rafael`, whose recording licence Kyutai does
 /// not state. Full per-voice licence manifest: `docs/VOICE_LICENCES.md`.
 enum PresetVoices {
-    static let all: [VoiceProfile] = [
+    /// Every permanent narrator: the 22 upstream Pocket TTS presets
+    /// plus the 8 designed voices, bundled like default voices.
+    static let all: [VoiceProfile] = upstream + DesignedVoices.presetProfiles
+
+    static let upstream: [VoiceProfile] = [
         .preset(id: "alba", name: "Alba"),
         .preset(id: "anna", name: "Anna"),
         .preset(id: "azelma", name: "Azelma"),
@@ -143,6 +153,14 @@ enum PresetVoices {
         "peter_yearsley": ("Deep · Lively reader", "Deep"),
         "stuart_bell": ("Steady · Unhurried reader", "Steady"),
         "vera": ("Balanced · Brisk", "Brisk"),
+        "designed-warm-storyteller": ("Designed · Warm Storyteller", "Warm"),
+        "designed-calm-historian": ("Designed · Calm Historian", "Calm"),
+        "designed-deep-documentarian": ("Designed · Deep Documentarian", "Deep"),
+        "designed-bright-companion": ("Designed · Bright Companion", "Bright"),
+        "designed-serene-guide": ("Designed · Serene Guide", "Serene"),
+        "designed-bold-adventurer": ("Designed · Bold Adventurer", "Bold"),
+        "designed-gentle-poet": ("Designed · Gentle Poet", "Gentle"),
+        "designed-youthful-spark": ("Designed · Youthful Spark", "Youthful"),
     ]
 
     static func tone(for voice: VoiceProfile) -> String {
@@ -170,19 +188,36 @@ enum PresetVoices {
         "marius": "CC0", "mary": "CC BY 4.0", "michael": "CC BY 4.0",
         "paul": "CC BY 4.0", "peter_yearsley": "CC0", "stuart_bell": "CC0",
         "vera": "CC BY 4.0",
+        // Designed voices inherit their seed recording's licence.
+        "designed-warm-storyteller": "CC0",
+        "designed-calm-historian": "CC BY 4.0",
+        "designed-deep-documentarian": "CC BY 4.0",
+        "designed-bright-companion": "CC BY 4.0",
+        "designed-serene-guide": "CC BY 4.0",
+        "designed-bold-adventurer": "CC0",
+        "designed-gentle-poet": "CC BY 4.0",
+        "designed-youthful-spark": "CC BY 4.0",
     ]
 
     /// Upstream pack voices deliberately excluded: non-commercial or
     /// licence not stated by Kyutai. Never add these to `all`.
     static let excludedIDs: Set<String> = ["cosette", "jean", "daan", "juergen", "rafael"]
 
-    /// Presets with a pre-rendered preview in `VoicePreviews/`. The rest
-    /// synthesise their preview on first tap (VoicePickerGrid fallback)
-    /// until bundled previews are rendered for them.
+    /// Every preset ships a pre-rendered preview: upstream voices as
+    /// `VoicePreviews/` files (estelle/giovanni/lola embedded in the
+    /// binary like the designed voices), so no preview is ever
+    /// synthesised on first tap.
     static let bundledPreviewIDs: Set<String> = [
         "alba", "anna", "azelma", "bill_boerst", "caro_davy", "charles",
-        "eponine", "eve", "fantine", "george", "jane", "javert", "marius",
+        "eponine", "estelle", "eve", "fantine", "george", "giovanni",
+        "jane", "javert", "lola", "marius",
         "mary", "michael", "paul", "peter_yearsley", "stuart_bell", "vera",
+        // Designed voices: preview doubles as the bundled reference
+        // recording the engine conditions on — no in-app generation.
+        "designed-warm-storyteller", "designed-calm-historian",
+        "designed-deep-documentarian", "designed-bright-companion",
+        "designed-serene-guide", "designed-bold-adventurer",
+        "designed-gentle-poet", "designed-youthful-spark",
     ]
 
     static let previewSentence = "Hello! This is how I sound reading your text aloud."
@@ -190,15 +225,36 @@ enum PresetVoices {
     /// Looks up a pre-rendered AAC voice preview shipped inside `VoicePreviews/` in the app bundle.
     static func bundledPreviewURL(for voice: VoiceProfile, bundle: Bundle = .main) -> URL? {
         guard !voice.isCloned, let id = voice.presetID, !id.isEmpty else { return nil }
+        // Designed presets ship their recording embedded in the
+        // binary (DesignedVoicePreviews); upstream presets ship
+        // preview files in VoicePreviews/.
+        // Route by embedded presence, not recipe: Estelle/Giovanni/
+        // Lola ship embedded like the designed voices but have no
+        // recipe, and no VoicePreviews/ file exists for them.
+        if DesignedVoicePreviews.base64ByPresetID[id] != nil {
+            return DesignedVoicePreviews.url(forPresetID: id)
+        }
         return bundle.url(forResource: "preview_\(id)", withExtension: "m4a", subdirectory: "VoicePreviews")
+    }
+
+    /// Bundled reference recording for a designed preset voice.
+    /// Same shipped file as its preview; the engine encodes it once
+    /// internally and caches the conditioning like a default voice.
+    static func bundledDesignedReferenceURL(
+        for voice: VoiceProfile, bundle: Bundle = .main
+    ) -> URL? {
+        guard voice.designedRecipe != nil else { return nil }
+        return bundledPreviewURL(for: voice, bundle: bundle)
     }
 
     static var defaultVoice: VoiceProfile { all[0] }
 }
 
-/// A designed voice recipe: a licensed preset seed speaks a fixed passage,
-/// the reference is pitch/tempo/EQ transformed on-device, then encoded
-/// through the normal clone pipeline ("design once, clone forever").
+/// A designed voice recipe: a licensed preset seed spoke a fixed passage,
+/// the reference was pitch/tempo/EQ transformed at design time and the
+/// result ships in the bundle as a permanent preset voice. The app
+/// never generates or saves designed voices; it only encodes the
+/// bundled reference internally, exactly like loading a default voice.
 /// Pocket TTS conditioning frames are content-entangled and FluidAudio
 /// exposes no supported embedding/KV blending API, so DSP-variant recipes
 /// are the safe shipped route; true prompt blending stays R&D.
@@ -269,6 +325,46 @@ enum DesignedVoices {
         "seemed to hold its breath. She opened the old book, smiled at the " +
         "first familiar line, and began to read aloud."
     static let auditionSentence = "Hello. I am your new narrator, ready to read your next book aloud."
+
+    /// Permanent preset profiles, selectable exactly like the
+    /// upstream default voices. Deterministic IDs keep selection,
+    /// favourites, tunings and cached conditioning stable across
+    /// launches; there is no generate/save step and nothing is
+    /// written to the user's voice store.
+    static var presetProfiles: [VoiceProfile] {
+        all.map { recipe in
+            VoiceProfile(
+                id: deterministicID(for: recipe.id),
+                name: recipe.name,
+                kind: .preset,
+                presetID: "designed-\(recipe.id)",
+                referenceFilename: nil,
+                voiceDataFilename: nil,
+                createdAt: Date(timeIntervalSince1970: 0),
+                designedRecipe: recipe)
+        }
+    }
+
+    static func deterministicID(for recipeID: String) -> UUID {
+        // FNV-1a over a namespaced string, expanded to 16 bytes.
+        var bytes: [UInt8] = []
+        var hash: UInt64 = 14695981039346656037
+        for byte in "pocketreader-designed-\(recipeID)".utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1099511628211
+        }
+        for i in 0..<16 {
+            hash ^= UInt64(i &+ 1) &* 0x9E3779B97F4A7C15
+            hash &*= 1099511628211
+            bytes.append(UInt8(truncatingIfNeeded: hash >> 32))
+        }
+        bytes[6] = (bytes[6] & 0x0F) | 0x50
+        bytes[8] = (bytes[8] & 0x3F) | 0x80
+        return UUID(uuid: (bytes[0], bytes[1], bytes[2], bytes[3],
+                           bytes[4], bytes[5], bytes[6], bytes[7],
+                           bytes[8], bytes[9], bytes[10], bytes[11],
+                           bytes[12], bytes[13], bytes[14], bytes[15]))
+    }
 
     static let all: [DesignedVoiceRecipe] = [
         .init(id: "warm-storyteller", name: "Rowan", character: "Warm Storyteller",
@@ -792,6 +888,21 @@ enum AppDirectories {
     static func chapterTimingsURL(clipID: UUID, index: Int, under libraryRoot: URL = library) -> URL {
         bookAudioDirectory(for: clipID, under: libraryRoot)
             .appendingPathComponent("\(index).timings.json")
+    }
+
+    /// Fingerprint sidecar for one saved chapter audio file. Lives
+    /// beside the audio (`<index>.fingerprint.json`) so book backup /
+    /// restore copies it with the chapter it describes.
+    static func chapterAudioFingerprintURL(clipID: UUID, index: Int, under libraryRoot: URL = library) -> URL {
+        bookAudioDirectory(for: clipID, under: libraryRoot)
+            .appendingPathComponent("\(index).fingerprint.json")
+    }
+
+    /// Fingerprint sidecar for a non-book clip's saved audio. Keyed by
+    /// clip UUID (not audio filename) so WAV->M4A conversion, which
+    /// renames the audio, does not orphan the fingerprint.
+    static func clipAudioFingerprintURL(clipID: UUID, under libraryRoot: URL = library) -> URL {
+        libraryRoot.appendingPathComponent("\(clipID.uuidString).audio-fingerprint.json")
     }
 
     static func bookSourcePDFURL(for clipID: UUID, under libraryRoot: URL = library) -> URL {

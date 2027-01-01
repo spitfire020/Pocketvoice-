@@ -69,6 +69,19 @@ check("TEST_RUNNER_POCKETVOICE_HEADLESS_CODEC_SKIP" in codemagic,
       "codemagic sets the headless-codec quarantine env var")
 for voice in ["estelle", "giovanni", "lola"]:
     check(f'"{voice}"' in codemagic, f"voice-preview generator renders {voice} (22 presets)")
+    # Their previews ship embedded in the binary (like the designed
+    # voices) so no preset synthesises a preview on first tap.
+    embedded = read("PocketVoice/DesignedVoicePreviews.swift")
+    models = read("PocketVoice/Models.swift")
+    check(f'"{voice}": "' in embedded,
+          f"{voice} preview embedded in DesignedVoicePreviews")
+    check(f'"{voice}"' in models.split("bundledPreviewIDs")[1].split("]")[0],
+          f"{voice} listed in bundledPreviewIDs")
+# Embedded previews must actually resolve: bundledPreviewURL routes
+# by embedded presence, not designedRecipe (estelle/giovanni/lola
+# have no recipe and no VoicePreviews/ file).
+check("DesignedVoicePreviews.base64ByPresetID[id] != nil" in models,
+      "bundledPreviewURL routes embedded previews by presence")
 
 # .gitignore covers CI outputs + signing material (P2-10).
 for entry in ["build-tests/", "build-screenshots/", "Payload/", "screenshots/",
@@ -168,6 +181,19 @@ self_shadow = re.findall(
     swift_sources)
 check(not self_shadow,
       f"no self-shadowing let/var calling same-named method {self_shadow}")
+
+# Parameter shadowing (PR #115 CI, Stores validatedClipAudioURL /
+# hasSavedAudioFiles): a parameter named like the method it calls
+# (`for clip: LibraryClip` + bare `clip(withID: clip.id)`) shadows
+# that method and breaks compilation ("cannot call value of
+# non-function type"). Qualify with self. (`self.clip(withID:)`).
+# Lowercase-only so type constructors (ImportedText(title:
+# ImportedText.…)) stay legal.
+param_shadow = re.findall(
+    r"(?<![\w.])([a-z_]\w*)\s*\(\s*\w+\s*:\s*\1\s*\.",
+    swift_sources)
+check(not param_shadow,
+      f"no parameter-shadowed bare method call, use self. {param_shadow}")
 
 # Type-checker budget (CI 2026-12-31): LibraryView:840, AboutView:129
 # and ImportCoordinator:752 were single huge expressions the compiler

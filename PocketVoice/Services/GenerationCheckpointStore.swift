@@ -491,13 +491,22 @@ final class GenerationCheckpointStore: @unchecked Sendable {
         try? fileManager.removeItem(at: directory(for: identity))
     }
 
-    func removeAll(clipID: UUID) {
+    /// Returns true only when no cache directory for the clip
+    /// remains (a missing root counts as clean); delete callers
+    /// keep their tombstone and retry on false.
+    @discardableResult
+    func removeAll(clipID: UUID) -> Bool {
         Self.manifestLock.lock()
         defer { Self.manifestLock.unlock() }
         let prefix = clipID.uuidString
-        guard let items = try? fileManager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return }
+        guard fileManager.fileExists(atPath: root.path) else { return true }
+        guard let items = try? fileManager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return false }
         for item in items where item.lastPathComponent == prefix || item.lastPathComponent.hasPrefix(prefix + "-ch") {
             try? fileManager.removeItem(at: item)
+        }
+        let remaining = (try? fileManager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
+        return !remaining.contains {
+            $0.lastPathComponent == prefix || $0.lastPathComponent.hasPrefix(prefix + "-ch")
         }
     }
 
@@ -803,13 +812,22 @@ final class LiveReaderDiskStore: @unchecked Sendable {
         try? fileManager.removeItem(at: directory(for: identity))
     }
 
-    func removeAll(clipID: UUID) {
+    /// Returns true only when no cache directory for the clip
+    /// remains (a missing root counts as clean); delete callers
+    /// keep their tombstone and retry on false.
+    @discardableResult
+    func removeAll(clipID: UUID) -> Bool {
         Self.manifestLock.lock()
         defer { Self.manifestLock.unlock() }
         let prefix = clipID.uuidString
-        guard let items = try? fileManager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return }
+        guard fileManager.fileExists(atPath: root.path) else { return true }
+        guard let items = try? fileManager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return false }
         for item in items where item.lastPathComponent == prefix || item.lastPathComponent.hasPrefix(prefix + "-ch") {
             try? fileManager.removeItem(at: item)
+        }
+        let remaining = (try? fileManager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
+        return !remaining.contains {
+            $0.lastPathComponent == prefix || $0.lastPathComponent.hasPrefix(prefix + "-ch")
         }
     }
 

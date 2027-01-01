@@ -133,6 +133,26 @@ final class TTSEngine {
     /// finishing must not swap the GPU manager back under the other
     /// owner's in-flight background generation.
     @ObservationIgnored private var backgroundCPUModeOwners = BackgroundCPUModeOwners()
+    /// FIFO chain serialising every CPU-mode acquire/release.
+    /// Main-actor isolation does not prevent re-entrancy at the
+    /// swap's suspension points: without this chain, a release
+    /// landing during another owner's acquire saw CPU mode still
+    /// off and returned, stranding CPU mode with zero owners; an
+    /// acquire landing during a release saw CPU mode still on and
+    /// returned true, then the release swapped the GPU manager
+    /// back under background generation; and a second acquire
+    /// during the first swap returned false for a mode that was
+    /// about to turn on. Each operation now runs to completion
+    /// (hold bookkeeping + manager swap) before the next starts,
+    /// so owners and `isBackgroundCPUMode` can never disagree.
+    @ObservationIgnored private var backgroundCPUModeTail: Task<Void, Never>?
+    /// Number of queued/running CPU-mode operations (tests).
+    @ObservationIgnored private(set) var backgroundCPUModeOperationsInFlight = 0
+    /// Injectable for tests: the inactive-refill gate must not
+    /// depend on the test host's live application state.
+    @ObservationIgnored var applicationStateForBackgroundCPUMode: () -> UIApplication.State = {
+        UIApplication.shared.applicationState
+    }
 
     @ObservationIgnored private var manager: PocketTtsManager?
     @ObservationIgnored private var prepareTask: Task<Void, Never>?
@@ -357,6 +377,53 @@ final class TTSEngine {
     /// false — the caller must not submit inference in background).
     @discardableResult
     func acquireBackgroundCPUMode(owner: String) async -> Bool {
+        await enqueueBackgroundCPUModeOperation {
+            await self.performAcquireBackgroundCPUMode(owner: owner)
+        }
+    }
+
+    func releaseBackgroundCPUMode(owner: String) async {
+        _ = await enqueueBackgroundCPUModeOperation {
+            await self.performReleaseBackgroundCPUMode(owner: owner)
+            return true
+        }
+    }
+
+    /// Runs `operation` after every previously queued CPU-mode
+    /// operation completes. The chain itself is never cancelled by
+    /// a caller's cancellation: abandoning a queued release would
+    /// pin CPU mode, and abandoning a queued acquire after its
+    /// hold was recorded would strand it ownerless.
+    private func enqueueBackgroundCPUModeOperation(
+        _ operation: @escaping @MainActor () async -> Bool
+    ) async -> Bool {
+        backgroundCPUModeOperationsInFlight += 1
+        defer { backgroundCPUModeOperationsInFlight -= 1 }
+        let previous = backgroundCPUModeTail
+        let task = Task { @MainActor in
+            await previous?.value
+            return await operation()
+        }
+        backgroundCPUModeTail = Task { _ = await task.value }
+        return await task.value
+    }
+
+    @discardableResult
+    private func performAcquireBackgroundCPUMode(owner: String) async -> Bool {
+        #if canImport(UIKit)
+        // Inactive is not background: the live-reader refill must
+        // not swap to the CPU-only manager during a transient
+        // interruption. Generation stays paused (ensureInference
+        // Allowed) and saved audio keeps playing; the refill may
+        // start once the app is actually backgrounded. The offline
+        // queue's BGProcessingTask hold is unaffected.
+        if owner.contains("refill"),
+           !BackgroundSynthesisPolicy.canStartBackgroundRefill(
+               appState: applicationStateForBackgroundCPUMode()),
+           applicationStateForBackgroundCPUMode() == .inactive {
+            return false
+        }
+        #endif
         let isFirstHold = backgroundCPUModeOwners.acquire(owner: owner)
         guard isFirstHold, !isBackgroundCPUMode else {
             return isBackgroundCPUMode
@@ -371,7 +438,7 @@ final class TTSEngine {
     /// Releases only this owner's hold; swaps back to the fast
     /// manager only when the last hold overall is dropped. A
     /// release without a matching acquire is a no-op.
-    func releaseBackgroundCPUMode(owner: String) async {
+    private func performReleaseBackgroundCPUMode(owner: String) async {
         guard backgroundCPUModeOwners.holds(owner: owner) else { return }
         let wasLastHold = backgroundCPUModeOwners.release(owner: owner)
         guard wasLastHold, isBackgroundCPUMode else { return }
@@ -1034,6 +1101,11 @@ final class TTSEngine {
     /// must not serve stale cached audio). A designed recipe is
     /// included even if the profile also carries a preset id.
     nonisolated static func voiceFingerprintKey(for voice: VoiceProfile) -> String {
+        // Permanent designed presets: identity is the bundled
+        // recipe, stable across launches and devices.
+        if !voice.isCloned, let recipe = voice.designedRecipe {
+            return "\(voice.presetID ?? "designed-\(recipe.id)")|\(cloneCacheVersion)|\(recipe.cacheKey)"
+        }
         if voice.isCloned || voice.designedRecipe != nil {
             let parts = [voice.voiceDataFilename, voice.referenceFilename].compactMap { name -> String? in
                 guard let name, !name.isEmpty else { return nil }
@@ -1087,7 +1159,7 @@ final class TTSEngine {
         language: SpeechLanguage = .english,
         compatibilityComputeUnits: Bool = false
     ) -> URL {
-        let temperature = effectiveTemperature(for: expressiveness, language: language, isCloned: voice.isCloned)
+        let temperature = effectiveTemperature(for: expressiveness, language: language, isCloned: voice.usesCloneConditioning)
         let tempTag = String(format: "%.2f", temperature)
         let voiceKey = voiceFingerprintKey(for: voice)
         let langPrefix = language == .english ? "" : "\(language.rawValue)|"
@@ -1407,8 +1479,15 @@ final class TTSEngine {
                 return loaded
             }
         }
-        if let refName = voice.referenceFilename {
-            let refURL = AppDirectories.voices.appendingPathComponent(refName)
+        // Reference source: the user's clone sample, or — for a
+        // permanent designed preset — the recording shipped in the
+        // app bundle. Encoding it once here is internal loading,
+        // like a default voice; the user never generates/saves it.
+        let bundledRefURL = voice.referenceFilename == nil
+            ? PresetVoices.bundledDesignedReferenceURL(for: voice) : nil
+        if let refName = voice.referenceFilename ?? bundledRefURL?.lastPathComponent {
+            let refURL = bundledRefURL
+                ?? AppDirectories.voices.appendingPathComponent(refName)
             if FileManager.default.fileExists(atPath: refURL.path) {
                 let tempURL = FileManager.default.temporaryDirectory
                     .appendingPathComponent("clone-reenc-\(UUID().uuidString).wav")
@@ -1590,7 +1669,7 @@ final class TTSEngine {
         let manager = try await requireManager()
         try Task.checkCancellation()
         let effectiveExp = expressivenessOverride ?? expressiveness
-        let temperature = Self.effectiveTemperature(for: effectiveExp, language: language, isCloned: voice.isCloned)
+        let temperature = Self.effectiveTemperature(for: effectiveExp, language: language, isCloned: voice.usesCloneConditioning)
         activeOperations += 1
         idleUnloadTask?.cancel()
         defer {
@@ -1600,8 +1679,8 @@ final class TTSEngine {
             }
         }
         let timeoutSeconds = min(180.0, max(45.0, Double(trimmed.count) / 4.0 + 30.0))
-        switch voice.kind {
-        case .preset:
+        switch voice.usesCloneConditioning {
+        case false:
             let presetID = voice.presetID ?? PresetVoices.defaultVoice.presetID ?? "alba"
             // Recheck at submission: requireManager may have awaited
             // a prepare that crossed into inactive/background.
@@ -1612,7 +1691,7 @@ final class TTSEngine {
             ) {
                 try await manager.synthesize(text: trimmed, voice: presetID, temperature: temperature)
             }
-        case .cloned:
+        case true:
             let voiceData = try await resolveClonedVoiceData(for: voice, using: manager)
             try ensureInferenceAllowed()
             let wav = try await runInferenceWithTimeout(
@@ -1928,7 +2007,7 @@ final class TTSEngine {
         // describes the audio actually produced (see final cache save).
         var paragraphVoiceKeys: [Int: String] = Dictionary(
             uniqueKeysWithValues: manifest.chunks.map { ($0.index, $0.voiceKey) })
-        var clonedVoiceNameUsed: String? = initialVoice.isCloned ? initialVoice.name : nil
+        var clonedVoiceNameUsed: String? = initialVoice.usesCloneConditioning ? initialVoice.name : nil
         var clonedVoiceCache: [UUID: PocketTtsVoiceData] = [:]
         for index in resumeIndex..<paragraphs.count {
             try Task.checkCancellation()
@@ -1949,7 +2028,7 @@ final class TTSEngine {
                 }
             }
             let paragraphVoice = voiceProvider?() ?? voice
-            if paragraphVoice.isCloned {
+            if paragraphVoice.usesCloneConditioning {
                 clonedVoiceNameUsed = paragraphVoice.name
             }
             if GenerationStorage.voiceKey(for: paragraphVoice) != GenerationStorage.voiceKey(for: initialVoice) {
@@ -1959,10 +2038,10 @@ final class TTSEngine {
             let paragraphTemp = Self.effectiveTemperature(
                 for: activeExpressiveness,
                 language: activeLanguage,
-                isCloned: paragraphVoice.isCloned
+                isCloned: paragraphVoice.usesCloneConditioning
             )
             let paragraphClonedData: PocketTtsVoiceData?
-            if paragraphVoice.isCloned {
+            if paragraphVoice.usesCloneConditioning {
                 if let cached = clonedVoiceCache[paragraphVoice.id] {
                     paragraphClonedData = cached
                 } else {
@@ -2202,8 +2281,8 @@ final class TTSEngine {
                         var samples: [Float] = []
                         do {
                             let stream: AsyncThrowingStream<PocketTtsSynthesizer.AudioFrame, Error>
-                            switch voice.kind {
-                            case .preset:
+                            switch voice.usesCloneConditioning {
+                            case false:
                                 let presetID = voice.presetID ?? PresetVoices.defaultVoice.presetID ?? "alba"
                                 try self.ensureInferenceAllowed()
                                 stream = try await manager.synthesizeStreaming(
@@ -2212,7 +2291,7 @@ final class TTSEngine {
                                     temperature: temperature,
                                     maxTokensPerChunk: PocketTtsConstants.preferredTokensPerChunk
                                 )
-                            case .cloned:
+                            case true:
                                 let voiceData: PocketTtsVoiceData
                                 if let resolvedClonedVoiceData {
                                     voiceData = resolvedClonedVoiceData

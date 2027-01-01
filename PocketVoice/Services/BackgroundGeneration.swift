@@ -3,6 +3,38 @@ import Observation
 import UIKit
 import UserNotifications
 
+/// Truthful notification-permission state for Settings/onboarding.
+/// The system prompt can only be shown from `.notDetermined`;
+/// `.denied` can only be changed in iOS Settings, so UI must offer
+/// that route instead of a dead "Notify me" button. Provisional and
+/// ephemeral authorisation do deliver notifications and count as on.
+enum NotificationPermissionState: Equatable {
+    case notDetermined
+    case enabled
+    case denied
+
+    init(_ status: UNAuthorizationStatus) {
+        switch status {
+        case .authorized, .provisional, .ephemeral:
+            self = .enabled
+        case .denied:
+            self = .denied
+        case .notDetermined:
+            self = .notDetermined
+        @unknown default:
+            self = .notDetermined
+        }
+    }
+
+    var settingsValue: String {
+        switch self {
+        case .enabled: return "On"
+        case .denied: return "Off"
+        case .notDetermined: return "Not set"
+        }
+    }
+}
+
 /// Keeps speech generation alive briefly after backgrounding using
 /// `UIApplication.shared.beginBackgroundTask` (iOS grants ~30s+, enough to
 /// finish in-flight sentences or short clips; very long articles resume on
@@ -123,6 +155,23 @@ final class BackgroundGeneration {
     /// Explicit ask (onboarding): only prompts when undetermined.
     func requestNotificationPermission() {
         requestNotificationPermissionIfNeeded()
+    }
+
+    func notificationPermissionState() async -> NotificationPermissionState {
+        let settings = await UNUserNotificationCenter.current()
+            .notificationSettings()
+        return NotificationPermissionState(settings.authorizationStatus)
+    }
+
+    /// Prompts only from `.notDetermined` and returns the actual
+    /// resulting state (never an optimistic "enabled").
+    func requestNotificationPermissionAndReport() async -> NotificationPermissionState {
+        let center = UNUserNotificationCenter.current()
+        let before = await center.notificationSettings().authorizationStatus
+        if before == .notDetermined {
+            _ = try? await center.requestAuthorization(options: [.alert, .sound])
+        }
+        return await notificationPermissionState()
     }
 
     private func postCompletionNotificationIfBackgrounded(title: String, success: Bool) {
@@ -419,13 +468,25 @@ enum BackgroundSynthesisPolicy {
         }
     }
 
+    /// Inactive is not background: a transient interruption (call,
+    /// Control Centre, app-switcher peek) must only pause GPU
+    /// generation, never swap to the CPU-only manager for a refill
+    /// that foreground return a second later would swap straight
+    /// back. Refill starts only once actually backgrounded.
+    static func canStartBackgroundRefill(
+        appState: UIApplication.State
+    ) -> Bool {
+        appState == .background
+    }
+
     static func shouldRefillInBackground(
         bufferedAheadSeconds: Double,
         wantsPlayback: Bool,
         thermalState: ProcessInfo.ThermalState,
-        lowPowerMode: Bool
+        lowPowerMode: Bool,
+        appIsBackground: Bool = true
     ) -> Bool {
-        guard wantsPlayback,
+        guard appIsBackground, wantsPlayback,
               let watermark = refillWatermarkSeconds(
                   thermalState: thermalState, lowPowerMode: lowPowerMode)
         else { return false }
@@ -597,6 +658,107 @@ enum GenerationQueuePolicy {
 
     static func shouldScheduleBackgroundTask(pendingCount: Int, isModelCached: Bool) -> Bool {
         pendingCount > 0 && isModelCached
+    }
+
+    /// The foreground drain may only start while the app is active.
+    /// Inactive/background starts would submit GPU-eligible work the
+    /// system denies (or race the BGProcessingTask drain, which is
+    /// the only background entry and acquires CPU mode first).
+    static func canStartForegroundDrain(appIsActive: Bool) -> Bool {
+        appIsActive
+    }
+
+    /// Voice-model readiness as the queue UI needs it, decoupled
+    /// from TTSEngine so the waiting-reason wording is unit-testable.
+    enum WaitingModelState: Equatable {
+        case ready
+        case preparing
+        case loading
+        case notPrepared
+        case failed(String)
+    }
+
+    /// Why pending offline jobs are not generating yet, in plain
+    /// language. Pending rows used to say only "Queued" and the
+    /// banner only "Waiting…", which hid the actual blocker: a
+    /// paused queue (user / circuit breaker / thermal / storage),
+    /// a voice model still downloading or failed, a warm device,
+    /// live reading owning the model, retry backoff, or Low Power
+    /// Mode slowing generation to save battery. Priority follows
+    /// the action/conflict matrix: an explicit pause (the only
+    /// state needing a Resume tap) wins, then model failure, then
+    /// thermal, then model preparation, then foreground work.
+    /// Low Power Mode never blocks the foreground drain, so it is
+    /// reported as slowing generation, never as the blocker.
+    static func waitingReason(
+        isPaused: Bool,
+        pauseReason: String?,
+        pendingCount: Int,
+        hasRunningJob: Bool,
+        modelState: WaitingModelState,
+        modelPhaseText: String = "",
+        isModelCached: Bool = true,
+        thermalState: ProcessInfo.ThermalState,
+        lowPowerMode: Bool,
+        isForegroundBusy: Bool,
+        nextBackoffDate: Date?,
+        now: Date = Date()
+    ) -> String {
+        if isPaused {
+            if let pauseReason, !pauseReason.isEmpty {
+                return "Waiting — queue paused: \(pauseReason)"
+            }
+            return "Waiting — queue paused. Tap Resume to continue."
+        }
+        if pendingCount <= 0 {
+            return hasRunningJob ? "Generating now…" : ""
+        }
+        if case .failed(let message) = modelState, !message.isEmpty {
+            return "Waiting — voice model problem: \(message)"
+        }
+        switch thermalState {
+        case .critical:
+            return "Waiting — device too warm. Generation resumes when it cools down."
+        case .serious:
+            return "Waiting — device is warm, so generation is slowed and background generation is paused until it cools down."
+        case .nominal, .fair:
+            break
+        @unknown default:
+            break
+        }
+        switch modelState {
+        case .preparing:
+            let phase = modelPhaseText.isEmpty
+                ? "Preparing voice model…" : modelPhaseText
+            return "Waiting — voice model: \(phase)"
+        case .loading:
+            return "Waiting — loading voice model…"
+        case .notPrepared where !isModelCached:
+            return "Waiting — voice model needs to download before generation can start."
+        case .ready, .notPrepared, .failed(_):
+            break
+        }
+        if isForegroundBusy {
+            return "Waiting — live reading is using the voice model; the queue resumes when it finishes."
+        }
+        if let nextBackoffDate, nextBackoffDate > now {
+            return "Waiting — retrying soon after a temporary failure."
+        }
+        let slowedNote: String? = lowPowerMode
+            ? "Low Power Mode is on, so generation is slowed to save battery."
+            : (thermalState == .fair
+                ? "Device is warm, so generation is slowed."
+                : nil)
+        if hasRunningJob {
+            if let slowedNote {
+                return "Queued behind the chapter generating now. \(slowedNote)"
+            }
+            return "Queued behind the chapter generating now."
+        }
+        if let slowedNote {
+            return "Waiting to start — \(slowedNote)"
+        }
+        return "Waiting to start…"
     }
 }
 
@@ -842,12 +1004,19 @@ final class OfflineGenerationQueue {
     /// deleted/paused while the drain was switching language, or
     /// the transition rolled back on a save failure).
     @discardableResult
-    func markRunning(_ id: UUID) -> Bool {
+    func markRunning(_ id: UUID, now: Date = Date()) -> Bool {
         var transitioned = false
         let persisted = performMutation {
             guard !isPaused, runningJob == nil,
                   let idx = jobs.firstIndex(where: { $0.id == id }),
-                  jobs[idx].status == .pending else { return }
+                  jobs[idx].status == .pending,
+                  // Backoff is enforced here too, not only by
+                  // nextPendingJob(respectBackoff:): a stale caller
+                  // holding a job ID must not run a job whose retry
+                  // time has not arrived (tight-loop / hammering a
+                  // failing model or edited text).
+                  (jobs[idx].nextAttemptAt ?? .distantPast) <= now
+            else { return }
             jobs[idx].status = .running
             jobs[idx].attempts = min(jobs[idx].attempts + 1, GenerationQueuePolicy.maxAttempts + 1)
             jobs[idx].lastError = nil
@@ -935,7 +1104,12 @@ final class OfflineGenerationQueue {
             // the caller supplied none. Attempts at/over the cap
             // fail terminally either way (no resurrection past
             // maxAttempts without explicit retry/re-enqueue).
-            let willRetry = retryable && jobs[idx].attempts < GenerationQueuePolicy.maxAttempts
+            // preserveAttempt (text-edit yield and friends) means the
+            // failure is not the job's fault: it must never terminally
+            // fail, even when attempts already sit at/over the cap
+            // (markRunning can push attempts to maxAttempts + 1).
+            let willRetry = retryable
+                && (preserveAttempt || jobs[idx].attempts < GenerationQueuePolicy.maxAttempts)
             if willRetry {
                 jobs[idx].status = .pending
                 let effectiveBackoff = wasRunning ? safeBackoff : max(safeBackoff, 10)
@@ -957,15 +1131,21 @@ final class OfflineGenerationQueue {
 
     func pauseAll(reason: String? = nil) {
         performMutation {
+            // First pause wins: a later pause (user tap, a stale
+            // drain's error handler, backgrounding) must not
+            // overwrite the recorded reason — the breaker/language
+            // reason is what tells the user what to fix before
+            // Resume can succeed. Resume/retry clears it.
+            let effectiveReason = (isPaused ? pauseReason : nil) ?? reason
             isPaused = true
-            pauseReason = reason
+            pauseReason = effectiveReason
             let now = Date()
             for idx in jobs.indices where jobs[idx].status == .pending || jobs[idx].status == .running {
                 if jobs[idx].status == .running && jobs[idx].attempts > 0 {
                     jobs[idx].attempts -= 1
                 }
                 jobs[idx].status = .paused
-                if let reason { jobs[idx].lastError = reason }
+                if let effectiveReason { jobs[idx].lastError = effectiveReason }
                 jobs[idx].nextAttemptAt = nil
                 jobs[idx].updatedAt = now
             }
@@ -1026,7 +1206,11 @@ final class OfflineGenerationQueue {
         performMutation { jobs.removeAll { $0.status == .completed } }
     }
 
-    func removeJobs(forClipID clipID: UUID) {
+    /// Returns false when the removal could not be persisted (and
+    /// was rolled back): delete callers must keep their tombstone
+    /// and retry rather than believe the jobs are gone.
+    @discardableResult
+    func removeJobs(forClipID clipID: UUID) -> Bool {
         performMutation { jobs.removeAll { $0.clipID == clipID } }
     }
 
@@ -1067,7 +1251,8 @@ final class OfflineGenerationQueue {
         return ok ? removed : 0
     }
 
-    func removeJob(id: UUID) {
+    @discardableResult
+    func removeJob(id: UUID) -> Bool {
         performMutation { jobs.removeAll { $0.id == id } }
     }
 
@@ -1194,8 +1379,29 @@ final class OfflineGenerationQueue {
         return true
     }
 
+    /// A queue file whose payload is a JSON object (envelope) rather
+    /// than the legacy bare job array was written by a newer build
+    /// (or is not a queue at all): peek and refuse, never recover an
+    /// older .bak over it and then overwrite it on the next save.
+    static func isFutureEnvelopePayload(_ data: Data) -> Bool {
+        guard let object = try? JSONSerialization.jsonObject(with: data),
+              let envelope = object as? [String: Any] else { return false }
+        if let version = envelope["schemaVersion"] as? Int {
+            return version > schemaVersion
+        }
+        // Any object payload is not the legacy array format; treat
+        // it as a future envelope and preserve it untouched.
+        return true
+    }
+
     private func load() {
         let fm = FileManager.default
+        if let primaryData = try? Data(contentsOf: queueURL),
+           Self.isFutureEnvelopePayload(primaryData) {
+            loadFailed = true
+            lastRecoveryNotice = "Saved offline queue was written by a newer version; existing queue files were preserved."
+            return
+        }
         // Unknown future schema: preserve everything, never recover an
         // older .bak over it or overwrite it from this build.
         if let schemaData = try? Data(contentsOf: schemaURL) {
