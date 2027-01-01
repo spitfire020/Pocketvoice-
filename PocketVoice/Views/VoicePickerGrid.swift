@@ -232,6 +232,7 @@ struct VoicePickerGrid: View {
                 }
             }
         }
+        .keyboardDoneToolbar()
         .onDisappear { stopPreview() }
         .onChange(of: appState.selectedTab) { _, _ in stopPreview() }
         .onChange(of: externalSearchVisible) { _, visible in
