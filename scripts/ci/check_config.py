@@ -244,10 +244,17 @@ check("libraryPresentations<Content: View>(accent: Color," in library
 # after failure or publish. NSURL-cached fileSize accepted truncated
 # cached WAVs rewritten in place at the same URL.
 audio_processing = read("PocketVoice/Services/AudioProcessing.swift")
-check('appendingPathComponent("staging.mp4")' in audio_processing
-      and "fileType: .mp4" in audio_processing
-      and 'appendingPathComponent("staging.m4a")' not in audio_processing
-      and "fileType: .m4a" not in audio_processing,
+# Scope to exportM4B: exportM4A legitimately stages "staging.m4a"
+# (single-clip AAC export, no chapters); the MPEG-4 staging rule is
+# only about the M4B writer dropping the chapterList association.
+m4b_start = audio_processing.find("static func exportM4B(")
+m4b_end = audio_processing.find("// MARK: - M4B chapter atom injection")
+m4b_body = audio_processing[m4b_start:m4b_end] if 0 <= m4b_start < m4b_end else ""
+check(bool(m4b_body)
+      and 'appendingPathComponent("staging.mp4")' in m4b_body
+      and "fileType: .mp4" in m4b_body
+      and 'appendingPathComponent("staging.m4a")' not in m4b_body
+      and "fileType: .m4a" not in m4b_body,
       "M4B staging writer is MPEG-4 audio-only (chapters atom-injected)")
 check("if writer.status == .writing { writer.cancelWriting() }" in audio_processing,
       "M4B cleanup cancels only a live writer (no double-remove)")
