@@ -160,16 +160,24 @@ final class AuditImprovementsTests: XCTestCase {
         _ = try store.saveChapterAudio(wavFileURL: dummyWAV, clipID: book.id, chapterIndex: 0)
 
         let backedUp = try ICloudBookSync.backupBooks(from: localLib, to: remoteSync)
-        XCTAssertEqual(backedUp, 3) // 2 chapter .txt + 1 chapter .wav
+        // 2 chapter .txt + 1 chapter .wav + its fingerprint sidecar,
+        // which must travel with the audio it describes.
+        XCTAssertEqual(backedUp, 4)
 
         // Wipe local books folder and restore from remoteSync
         try FileManager.default.removeItem(at: localLib.appendingPathComponent("books", isDirectory: true))
         XCTAssertNil(try? store.chapterText(clipID: book.id, chapterIndex: 0))
 
         let restored = try ICloudBookSync.restoreBooks(from: remoteSync, to: localLib)
-        XCTAssertEqual(restored, 3)
+        XCTAssertEqual(restored, 4)
         XCTAssertEqual(try store.chapterText(clipID: book.id, chapterIndex: 0), "Chapter one text for iCloud sync.")
         XCTAssertEqual(try store.chapterText(clipID: book.id, chapterIndex: 1), "Chapter two text for iCloud sync.")
+        // Pin the sidecar itself BEFORE savedChapterAudioURL: that call
+        // legacy-adopts (and re-stamps) audio with no sidecar, so it
+        // cannot detect a backup/restore that drops the fingerprint.
+        XCTAssertTrue(FileManager.default.fileExists(atPath:
+            AppDirectories.chapterAudioFingerprintURL(
+                clipID: book.id, index: 0, under: localLib).path))
         XCTAssertNotNil(store.savedChapterAudioURL(clipID: book.id, chapterIndex: 0))
     }
 
@@ -402,14 +410,17 @@ final class AuditImprovementsTests: XCTestCase {
         XCTAssertEqual(emptyRes.added, 0)
         XCTAssertNotNil(emptyRes.error)
 
-        let downloadedClip = LibraryClip(
-            id: UUID(),
-            text: "Already generated audio clip.",
-            voiceName: "Alba",
-            filename: "done.wav",
-            createdAt: Date(),
-            isDownloaded: true
-        )
+        // Downloaded counts only for a stored clip whose saved file's
+        // fingerprint matches text+voice; a synthetic isDownloaded flag
+        // no longer counts, so seed a real fingerprint-stamped clip.
+        let doneWAV = dir.appendingPathComponent("done.wav")
+        try makeMinimalPCM16WAV(sampleCount: 2400).write(to: doneWAV)
+        let downloadedClip = try appState.libraryStore.add(
+            wavFileURL: doneWAV,
+            text: "Already generated audio clip. \(UUID().uuidString)",
+            voiceName: PresetVoices.defaultVoice.name,
+            voicePresetID: PresetVoices.defaultVoice.presetID)
+        defer { appState.deleteClip(downloadedClip) }
         let doneRes = appState.enqueueClipDownload(downloadedClip)
         XCTAssertEqual(doneRes.added, 0)
         XCTAssertNil(doneRes.error)

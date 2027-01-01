@@ -2714,6 +2714,12 @@ final class AppState {
         if clip.isBook {
             return enqueueBookDownload(clip)
         }
+        // Empty-text first: truthful reason even for a clip that is
+        // not (or no longer) in the library.
+        let trimmed = clip.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return (0, "This item does not have text to generate audio from.")
+        }
         processPendingDeletions()
         guard libraryStore.clip(withID: clip.id) != nil,
               !libraryStore.isDeletionPending(clipID: clip.id, kind: .clip),
@@ -2727,10 +2733,6 @@ final class AppState {
         // matches this text and the voice jobs would use.
         guard !libraryStore.isClipAudioDownloaded(clip, expectedVoice: resolved.voice) else {
             return (0, nil)
-        }
-        let trimmed = clip.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            return (0, "This item does not have text to generate audio from.")
         }
         if let freeBytes = TTSEngine.freeStorageBytes() {
             let requiredBytes = GenerationStorage.estimatedRequiredBytes(characterCount: clip.text.count)

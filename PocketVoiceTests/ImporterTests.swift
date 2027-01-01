@@ -651,7 +651,7 @@ final class ImporterTests: XCTestCase {
     }
 
     @MainActor
-    func testImportCoordinatorPastedSubtitlesAndPlainTextSaveDirectlyToLibrary() {
+    func testImportCoordinatorPastedSubtitlesAndPlainTextSaveDirectlyToLibrary() async {
         // Save/restore: never leak onboarding state (Area 6 P1-1).
         let previousOnboarding = UserDefaults.standard.object(forKey: "hasSeenOnboarding")
         defer {
@@ -674,7 +674,15 @@ final class ImporterTests: XCTestCase {
         Second subtitle line
         """
         appState.importCoordinator.importPastedString(srt)
-        let saved = appState.libraryStore.clips.first { $0.text.contains(marker) }
+        // accept() is async since the tombstone change; the direct save
+        // lands on a later MainActor turn, so wait for the clip.
+        var saved = appState.libraryStore.clips.first { $0.text.contains(marker) }
+        var attempts = 0
+        while saved == nil, attempts < 100 {
+            await Task.yield()
+            attempts += 1
+            saved = appState.libraryStore.clips.first { $0.text.contains(marker) }
+        }
         XCTAssertNotNil(saved)
         XCTAssertEqual(appState.selectedTab, .library)
         XCTAssertFalse(saved?.text.contains("00:00:01") ?? true)

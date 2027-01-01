@@ -2969,16 +2969,18 @@ final class LibraryStore {
                     leftovers.append("cover:\(cover)")
                 }
             }
-            if isRealLibrary {
-                if !GenerationCheckpointStore().removeAll(clipID: tombstone.clipID) {
-                    leftovers.append("generation-checkpoints")
-                }
-                if !LiveReaderDiskStore().removeAll(clipID: tombstone.clipID) {
-                    leftovers.append("live-reader-cache")
-                }
-                if !ReaderResumeStore().clearBook(tombstone.clipID) {
-                    leftovers.append("reader-resume")
-                }
+            // Cache stores are global (keyed by clip UUID), so clean
+            // them regardless of library root; only reader-resume is
+            // real-library state. Guarding all three silently left
+            // caches behind for non-real roots and reported success.
+            if !GenerationCheckpointStore().removeAll(clipID: tombstone.clipID) {
+                leftovers.append("generation-checkpoints")
+            }
+            if !LiveReaderDiskStore().removeAll(clipID: tombstone.clipID) {
+                leftovers.append("live-reader-cache")
+            }
+            if isRealLibrary, !ReaderResumeStore().clearBook(tombstone.clipID) {
+                leftovers.append("reader-resume")
             }
         case .download:
             if tombstone.isBook {
@@ -2992,16 +2994,14 @@ final class LibraryStore {
                 removeAndVerify(AppDirectories.clipAudioFingerprintURL(
                     clipID: tombstone.clipID, under: libraryRoot))
             }
-            if isRealLibrary {
-                if !GenerationCheckpointStore().removeAll(clipID: tombstone.clipID) {
-                    leftovers.append("generation-checkpoints")
-                }
-                // Live-reader sentences must go too: otherwise a
-                // finishing reader session could promote them back
-                // into the download the user just deleted.
-                if !LiveReaderDiskStore().removeAll(clipID: tombstone.clipID) {
-                    leftovers.append("live-reader-cache")
-                }
+            if !GenerationCheckpointStore().removeAll(clipID: tombstone.clipID) {
+                leftovers.append("generation-checkpoints")
+            }
+            // Live-reader sentences must go too: otherwise a
+            // finishing reader session could promote them back
+            // into the download the user just deleted.
+            if !LiveReaderDiskStore().removeAll(clipID: tombstone.clipID) {
+                leftovers.append("live-reader-cache")
             }
         }
         fileSizes.removeValue(forKey: tombstone.clipID)
