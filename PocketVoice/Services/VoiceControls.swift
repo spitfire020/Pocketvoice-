@@ -228,17 +228,34 @@ enum VoiceAudioProcessor {
             return nil
         }
         let frameCount = pcmRange.count / (2 * channels)
-        var samples: [Float] = []
-        samples.reserveCapacity(frameCount)
-        for frame in 0..<frameCount {
-            // Mix all channels down; left-only decoding silently lost the
-            // right channel of stereo controlled/reader input.
-            var sum: Float = 0
-            for channel in 0..<channels {
-                let index = pcmRange.lowerBound + (frame * channels + channel) * 2
-                sum += Float(Int16(bitPattern: readUInt16(data, at: index))) / 32_767
+        // Pointer loop over the validated PCM range: the previous
+        // per-sample Data subscripting (bounds + bridging checks
+        // per byte) ran on every sentence decode. Arithmetic is
+        // identical, sample for sample: little-endian Int16,
+        // / 32_767, channels summed in order then divided — mono
+        // reader WAVs (the hot path) included.
+        var samples = [Float](repeating: 0, count: frameCount)
+        let channelCount = channels
+        let pcmStart = pcmRange.lowerBound
+        data.withUnsafeBytes { raw in
+            samples.withUnsafeMutableBufferPointer { out in
+                guard let outBase = out.baseAddress else { return }
+                for frame in 0..<frameCount {
+                    // Mix all channels down; left-only decoding
+                    // silently lost the right channel of stereo
+                    // controlled/reader input.
+                    var sum: Float = 0
+                    let frameStart = pcmStart + frame * channelCount * 2
+                    for channel in 0..<channelCount {
+                        let bits = raw.loadUnaligned(
+                            fromByteOffset: frameStart + channel * 2,
+                            as: UInt16.self)
+                        sum += Float(Int16(bitPattern: UInt16(littleEndian: bits)))
+                            / 32_767
+                    }
+                    outBase[frame] = sum / Float(channelCount)
+                }
             }
-            samples.append(sum / Float(channels))
         }
         return (samples, sampleRate)
     }
@@ -280,12 +297,21 @@ enum VoiceAudioProcessor {
         data.append(Data("data".utf8))
         append32(dataSize)
         var pcm = [UInt8](repeating: 0, count: dataBytes)
-        for i in 0..<samples.count {
-            let sample = samples[i]
-            let scaled = sample.isFinite ? max(-1, min(1, sample * gain)) : 0
-            let value = UInt16(bitPattern: Int16(scaled * 32_767))
-            pcm[i * 2] = UInt8(value & 0xFF)
-            pcm[i * 2 + 1] = UInt8(value >> 8)
+        // Pointer loop, byte-identical output: same gain, clamp,
+        // truncation toward zero, and little-endian byte order.
+        samples.withUnsafeBufferPointer { source in
+            pcm.withUnsafeMutableBufferPointer { out in
+                guard let sourceBase = source.baseAddress,
+                      let outBase = out.baseAddress else { return }
+                for i in 0..<source.count {
+                    let sample = sourceBase[i]
+                    let scaled = sample.isFinite
+                        ? max(-1, min(1, sample * gain)) : 0
+                    let value = UInt16(bitPattern: Int16(scaled * 32_767))
+                    outBase[i * 2] = UInt8(value & 0xFF)
+                    outBase[i * 2 + 1] = UInt8(value >> 8)
+                }
+            }
         }
         data.append(contentsOf: pcm)
         return data

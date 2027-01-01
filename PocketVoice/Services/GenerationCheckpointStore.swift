@@ -37,9 +37,9 @@ struct GenerationCheckpointManifest: Codable, Equatable, Sendable {
 
     /// Highest contiguous completed prefix starting at chunk 0.
     var completedPrefixCount: Int {
-        let byIndex = Dictionary(chunks.map { ($0.index, $0) }, uniquingKeysWith: { _, latest in latest })
+        let indices = Set(chunks.map(\.index))
         var count = 0
-        while byIndex[count] != nil { count += 1 }
+        while indices.contains(count) { count += 1 }
         return count
     }
 }
@@ -75,8 +75,37 @@ enum GenerationStorage {
     }
 
     static func textHash(_ text: String) -> String {
-        let digest = SHA256.hash(data: Data(text.utf8))
-        return digest.map { String(format: "%02x", $0) }.joined()
+        // Hash the UTF-8 bytes in place instead of copying the
+        // whole string into a Data first (session text can be a
+        // full chapter). Digest is byte-identical.
+        var hasher = SHA256()
+        var contiguous = text
+        contiguous.withUTF8 { buffer in
+            hasher.update(bufferPointer: UnsafeRawBufferPointer(buffer))
+        }
+        return hasher.finalize()
+            .map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Backup of a file about to be replaced, for rollback if the
+    /// manifest commit fails. A hard link is O(1) instead of
+    /// copying multi-MB chunk/sentence audio under the manifest
+    /// lock, with crash semantics identical to the copy: the
+    /// destination path still holds the old audio until the
+    /// atomic replace, the backup path holds the same old inode
+    /// afterwards, and rollback moves it back. (Rename-to-backup
+    /// was rejected: a crash between renaming the destination
+    /// away and moving the staging file in would lose the
+    /// previously committed, already-ready audio.) Falls back to
+    /// a copy if linking is unavailable.
+    static func makeBackup(
+        of destination: URL, at backup: URL, fileManager: FileManager
+    ) throws {
+        do {
+            try fileManager.linkItem(at: destination, to: backup)
+        } catch {
+            try fileManager.copyItem(at: destination, to: backup)
+        }
     }
 
     static func contentHash(of data: Data) -> String {
@@ -180,8 +209,10 @@ enum GenerationStorage {
     /// before replacement so the failure stays diagnosable.
     static func manifestReplacementAllowed(at url: URL, identity: String) -> Bool {
         guard FileManager.default.fileExists(atPath: url.path) else { return true }
-        if let data = try? Data(contentsOf: url),
-           let header = try? JSONDecoder().decode(ManifestHeader.self, from: data) {
+        // One read serves both the header check and the quarantine
+        // copy below (previously the file was read twice).
+        guard let data = try? Data(contentsOf: url) else { return true }
+        if let header = try? JSONDecoder().decode(ManifestHeader.self, from: data) {
             // Missing version = pre-versioning legacy manifest for
             // this identity: replaceable (quarantine path below is
             // for undecodable headers). Only a *newer* version or a
@@ -192,7 +223,6 @@ enum GenerationStorage {
         }
         // Quarantine beside the cache directory (not inside it):
         // prepare() deletes the directory right after this returns.
-        guard let data = try? Data(contentsOf: url) else { return true }
         let parent = url.deletingLastPathComponent().deletingLastPathComponent()
         let prefix = "\(sanitizedIdentity(identity)).manifest.corrupt-"
         let existing = ((try? FileManager.default.contentsOfDirectory(
@@ -366,8 +396,8 @@ final class GenerationCheckpointStore: @unchecked Sendable {
         ) else { throw CocoaError(.fileWriteUnknown) }
         remove(identity: identity)
         let dir = directory(for: identity)
-        try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
-        AppDirectories.excludeFromBackup(dir)
+        try EnsuredDirectories.shared.ensure(
+            dir, excludeFromBackup: true, fileManager: fileManager)
         let manifest = GenerationCheckpointManifest(
             identity: identity,
             textHash: textHash,
@@ -398,7 +428,8 @@ final class GenerationCheckpointStore: @unchecked Sendable {
             }
         }
         let dir = directory(for: identity)
-        try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+        try EnsuredDirectories.shared.ensure(
+            dir, excludeFromBackup: false, fileManager: fileManager)
         let filename = String(format: "%04d.f32", index)
         let destination = dir.appendingPathComponent(filename)
         let staging = dir.appendingPathComponent(".\(filename).\(UUID().uuidString).tmp")
@@ -471,7 +502,8 @@ final class GenerationCheckpointStore: @unchecked Sendable {
         let backup = dir.appendingPathComponent(".\(filename).\(UUID().uuidString).bak.tmp")
         let hadDestination = fileManager.fileExists(atPath: destination.path)
         if hadDestination {
-            try fileManager.copyItem(at: destination, to: backup)
+            try GenerationStorage.makeBackup(
+                of: destination, at: backup, fileManager: fileManager)
         }
         defer { try? fileManager.removeItem(at: backup) }
         if hadDestination {
@@ -487,9 +519,7 @@ final class GenerationCheckpointStore: @unchecked Sendable {
             filename: filename,
             contentHash: GenerationStorage.contentHash(ofFloats: samples)
         )
-        manifest.chunks.removeAll { $0.index == index }
-        manifest.chunks.append(record)
-        manifest.chunks.sort { $0.index < $1.index }
+        Self.insertChunkRecord(record, into: &manifest)
         do {
             try writeManifest(manifest)
         } catch {
@@ -551,7 +581,39 @@ final class GenerationCheckpointStore: @unchecked Sendable {
         ) else {
             return false
         }
-        return manifest.completedPrefixCount > 0 && manifest.completedPrefixCount < chunkTotal
+        let completed = manifest.completedPrefixCount
+        return completed > 0 && completed < chunkTotal
+    }
+
+    /// Replaces any record for `record.index` and inserts the new
+    /// record in index order. The manifest is maintained sorted,
+    /// so this is a binary search + insert instead of a full sort
+    /// on every chunk save; an unsorted (foreign/corrupt) manifest
+    /// falls back to the previous append+sort. Final array is
+    /// identical either way.
+    private static func insertChunkRecord(
+        _ record: GenerationChunkRecord,
+        into manifest: inout GenerationCheckpointManifest
+    ) {
+        manifest.chunks.removeAll { $0.index == record.index }
+        let isSorted = zip(manifest.chunks, manifest.chunks.dropFirst())
+            .allSatisfy { pair in pair.0.index <= pair.1.index }
+        guard isSorted else {
+            manifest.chunks.append(record)
+            manifest.chunks.sort { $0.index < $1.index }
+            return
+        }
+        var low = 0
+        var high = manifest.chunks.count
+        while low < high {
+            let mid = (low + high) / 2
+            if manifest.chunks[mid].index <= record.index {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        manifest.chunks.insert(record, at: low)
     }
 
     private func loadManifestIgnoringValidation(identity: String) -> GenerationCheckpointManifest? {
@@ -575,8 +637,8 @@ final class GenerationCheckpointStore: @unchecked Sendable {
     }
 
     private func ensureRoot() {
-        try? fileManager.createDirectory(at: root, withIntermediateDirectories: true)
-        AppDirectories.excludeFromBackup(root)
+        EnsuredDirectories.shared.ensureBestEffort(
+            root, excludeFromBackup: true, fileManager: fileManager)
     }
 
     private func fileSize(at url: URL) -> Int64? {
@@ -637,8 +699,8 @@ final class LiveReaderDiskStore: @unchecked Sendable {
         ) else { throw CocoaError(.fileWriteUnknown) }
         remove(identity: identity)
         let dir = directory(for: identity)
-        try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
-        AppDirectories.excludeFromBackup(dir)
+        try EnsuredDirectories.shared.ensure(
+            dir, excludeFromBackup: true, fileManager: fileManager)
         let manifest = LiveReaderManifest(
             identity: identity,
             textHash: textHash,
@@ -741,7 +803,17 @@ final class LiveReaderDiskStore: @unchecked Sendable {
         // that prepared/wiped the same identity. A missing/corrupt/
         // future/foreign manifest is never fabricated or adopted here;
         // prepare() owns quarantine (corrupt) and refusal (future).
-        func validatedManifest() throws -> LiveReaderManifest {
+        // The manifest is decoded once, before the WAV write. The
+        // post-write commit reuses that decode only if the
+        // manifest file's stat signature (inode/size/mtime/ctime)
+        // is unchanged, proving no other writer touched it in
+        // between; any change forces a fresh decode+validation,
+        // exactly as the previous second decode did. This removes
+        // one full JSON decode of a manifest that grows with
+        // every sentence (O(N^2) decode work per chapter).
+        func validatedManifest() throws
+            -> (manifest: LiveReaderManifest, signature: FileStatSignature?) {
+            let signature = FileStatSignature.of(manifestURL(for: identity))
             guard let manifest = loadManifestIgnoringValidation(identity: identity) else {
                 throw CocoaError(.fileReadCorruptFile)
             }
@@ -757,11 +829,12 @@ final class LiveReaderDiskStore: @unchecked Sendable {
             if let expectedFingerprint, manifest.settingsFingerprint != expectedFingerprint {
                 throw CocoaError(.fileWriteUnknown)
             }
-            return manifest
+            return (manifest: manifest, signature: signature)
         }
         Self.manifestLock.lock()
+        let prevalidated: (manifest: LiveReaderManifest, signature: FileStatSignature?)
         do {
-            _ = try validatedManifest()
+            prevalidated = try validatedManifest()
         } catch {
             Self.manifestLock.unlock()
             throw error
@@ -769,7 +842,8 @@ final class LiveReaderDiskStore: @unchecked Sendable {
         Self.manifestLock.unlock()
 
         let dir = directory(for: identity)
-        try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+        try EnsuredDirectories.shared.ensure(
+            dir, excludeFromBackup: false, fileManager: fileManager)
         let filename = "sentence-\(index).wav"
         let destination = dir.appendingPathComponent(filename)
         let staging = dir.appendingPathComponent(".\(filename).\(UUID().uuidString).tmp")
@@ -779,14 +853,21 @@ final class LiveReaderDiskStore: @unchecked Sendable {
 
         Self.manifestLock.lock()
         defer { Self.manifestLock.unlock() }
-        var manifest = try validatedManifest()
+        var manifest: LiveReaderManifest
+        if let signature = prevalidated.signature,
+           FileStatSignature.of(manifestURL(for: identity)) == signature {
+            manifest = prevalidated.manifest
+        } else {
+            manifest = try validatedManifest().manifest
+        }
         // Keep the previous sentence until the manifest commits; the
         // rollback below restores this backup on manifest-write failure
         // so the on-disk record never points at un-committed audio.
         let backup = dir.appendingPathComponent(".\(filename).\(UUID().uuidString).bak.tmp")
         let hadDestination = fileManager.fileExists(atPath: destination.path)
         if hadDestination {
-            try fileManager.copyItem(at: destination, to: backup)
+            try GenerationStorage.makeBackup(
+                of: destination, at: backup, fileManager: fileManager)
         }
         defer { try? fileManager.removeItem(at: backup) }
         if hadDestination {
@@ -802,9 +883,7 @@ final class LiveReaderDiskStore: @unchecked Sendable {
             filename: filename,
             contentHash: GenerationStorage.contentHash(of: wavData)
         )
-        manifest.sentences.removeAll { $0.index == index }
-        manifest.sentences.append(record)
-        manifest.sentences.sort { $0.index < $1.index }
+        Self.insertSentenceRecord(record, into: &manifest)
         do {
             try writeManifest(manifest)
         } catch {
@@ -827,19 +906,69 @@ final class LiveReaderDiskStore: @unchecked Sendable {
         defer { Self.manifestLock.unlock() }
         guard var manifest = loadManifestIgnoringValidation(identity: identity),
               manifest.identity == identity, manifest.version == 1 else { return }
+        guard manifest.settingsFingerprint != fingerprint else {
+            // Already current: preserve the LRU mtime bump the
+            // rewrite used to cause, without re-encoding and
+            // rewriting the whole manifest.
+            touchManifest(at: manifestURL(for: identity))
+            return
+        }
         manifest.settingsFingerprint = fingerprint
         try? writeManifest(manifest)
     }
 
     func removeSentence(identity: String, index: Int) {
+        removeSentences(identity: identity, indexes: [index])
+    }
+
+    /// Batched sentence invalidation: one manifest decode and one
+    /// manifest write for the whole set, instead of a
+    /// decode+sort+encode+atomic-write per sentence when a
+    /// voice/settings change invalidates every unplayed sentence
+    /// (O(N^2) manifest IO per chapter). Optionally updates the
+    /// settings fingerprint in the same commit, so the
+    /// invalidate-then-restamp flow is also a single write.
+    ///
+    /// Final state is identical to looping `removeSentence` (plus
+    /// `updateSettingsFingerprint`): the same files are deleted,
+    /// the same records removed, the same fingerprint stored. A
+    /// crash mid-batch leaves the manifest listing sentences
+    /// whose files are already gone, which `loadValidManifest`
+    /// filters out — the same state a crash mid-loop left. A
+    /// missing/corrupt/foreign manifest still only loses the
+    /// sentence files, exactly as the loop behaved. When nothing
+    /// actually changes, the manifest is touched (LRU mtime)
+    /// instead of rewritten with identical content.
+    func removeSentences(
+        identity: String,
+        indexes: [Int],
+        settingsFingerprint: String? = nil
+    ) {
+        guard !indexes.isEmpty || settingsFingerprint != nil else { return }
+        let perfToken = PerfSignpost.begin(.manifestRemove, count: indexes.count)
+        defer { PerfSignpost.end(perfToken) }
         Self.manifestLock.lock()
         defer { Self.manifestLock.unlock() }
-        let file = sentenceURL(identity: identity, index: index)
-        try? fileManager.removeItem(at: file)
+        let uniqueIndexes = Set(indexes)
+        for index in uniqueIndexes {
+            try? fileManager.removeItem(
+                at: sentenceURL(identity: identity, index: index))
+        }
         guard var manifest = loadManifestIgnoringValidation(identity: identity),
               manifest.identity == identity, manifest.version == 1 else { return }
-        manifest.sentences.removeAll { $0.index == index }
-        try? writeManifest(manifest)
+        let countBefore = manifest.sentences.count
+        manifest.sentences.removeAll { uniqueIndexes.contains($0.index) }
+        var changed = manifest.sentences.count != countBefore
+        if let settingsFingerprint,
+           manifest.settingsFingerprint != settingsFingerprint {
+            manifest.settingsFingerprint = settingsFingerprint
+            changed = true
+        }
+        if changed {
+            try? writeManifest(manifest)
+        } else {
+            touchManifest(at: manifestURL(for: identity))
+        }
     }
 
     func remove(identity: String) {
@@ -1080,6 +1209,33 @@ final class LiveReaderDiskStore: @unchecked Sendable {
         return bytes
     }
 
+    /// Sentence-record counterpart of
+    /// `GenerationCheckpointStore.insertChunkRecord`.
+    private static func insertSentenceRecord(
+        _ record: LiveReaderSentenceRecord,
+        into manifest: inout LiveReaderManifest
+    ) {
+        manifest.sentences.removeAll { $0.index == record.index }
+        let isSorted = zip(manifest.sentences, manifest.sentences.dropFirst())
+            .allSatisfy { pair in pair.0.index <= pair.1.index }
+        guard isSorted else {
+            manifest.sentences.append(record)
+            manifest.sentences.sort { $0.index < $1.index }
+            return
+        }
+        var low = 0
+        var high = manifest.sentences.count
+        while low < high {
+            let mid = (low + high) / 2
+            if manifest.sentences[mid].index <= record.index {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        manifest.sentences.insert(record, at: low)
+    }
+
     private func loadManifestIgnoringValidation(identity: String) -> LiveReaderManifest? {
         let url = manifestURL(for: identity)
         guard let data = try? Data(contentsOf: url) else { return nil }
@@ -1100,8 +1256,8 @@ final class LiveReaderDiskStore: @unchecked Sendable {
     }
 
     private func ensureRoot() {
-        try? fileManager.createDirectory(at: root, withIntermediateDirectories: true)
-        AppDirectories.excludeFromBackup(root)
+        EnsuredDirectories.shared.ensureBestEffort(
+            root, excludeFromBackup: true, fileManager: fileManager)
     }
 
     private func fileSize(at url: URL) -> Int64? {

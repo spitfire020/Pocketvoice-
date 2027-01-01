@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import FluidAudio
 import Observation
@@ -85,6 +86,575 @@ enum ModelPackLogic {
         // the downloader surfaces a real out-of-space error.
         guard let freeBytes else { return true }
         return freeBytes >= requiredFreeBytes(approximateMB: approximateMB)
+    }
+}
+
+/// Cheap identity of a file's current on-disk state, used to validate
+/// memoised content fingerprints without re-reading the file.
+///
+/// Size+mtime alone are NOT enough: an external replacement can keep
+/// both (same-size rewrite with the mtime restored), and serving a
+/// stale fingerprint would replay audio generated from the old voice
+/// sample / pronunciation file. The signature therefore also carries
+/// the device+inode (atomic replacement creates a new inode) and the
+/// inode change time (ctime) at nanosecond resolution. ctime is
+/// updated by the kernel on every content or metadata write —
+/// including the write that restores mtime — and cannot be set from
+/// user space, so a same-size/same-mtime replacement still changes
+/// the signature and forces a full re-hash. One `stat` replaces
+/// reading and SHA-256-ing up to 8 MB (voice files) or 4 MB
+/// (pronunciation/tunings) on the main actor per sentence.
+struct FileStatSignature: Equatable, Sendable {
+    var device: Int64
+    var inode: UInt64
+    var size: Int64
+    var modifiedSeconds: Int64
+    var modifiedNanoseconds: Int64
+    var changedSeconds: Int64
+    var changedNanoseconds: Int64
+
+    static func of(_ url: URL) -> FileStatSignature? {
+        var info = stat()
+        let fd = Darwin.open(url.path, O_RDONLY); guard fd >= 0 else { return nil }; defer { Darwin.close(fd) }; guard Darwin.fstat(fd, &info) == 0 else { return nil }
+        return FileStatSignature(
+            device: Int64(info.st_dev),
+            inode: info.st_ino,
+            size: Int64(info.st_size),
+            modifiedSeconds: Int64(info.st_mtimespec.tv_sec),
+            modifiedNanoseconds: Int64(info.st_mtimespec.tv_nsec),
+            changedSeconds: Int64(info.st_ctimespec.tv_sec),
+            changedNanoseconds: Int64(info.st_ctimespec.tv_nsec))
+    }
+}
+
+/// Decoded state of `pronunciations.json` for the scoped settings
+/// tag. The undecodable case carries the whole-file hash the tag
+/// falls back to, computed from the same single read that failed to
+/// decode (the previous code read the file twice: once to decode,
+/// once to hash).
+enum PronunciationFileState {
+    case absentOrEmpty
+    case decoded([PronunciationEntry])
+    case undecodable(hash: String)
+}
+
+/// Decoded state of `voice_tunings.json`; see `PronunciationFileState`.
+enum TuningFileState {
+    case absentOrEmpty
+    case decoded([String: VoiceStudioTuning])
+    case undecodable(hash: String)
+}
+
+/// Process-lifetime memo for file-content fingerprints and decoded
+/// settings files, validated by `FileStatSignature` on every use.
+///
+/// Parity argument: a memoised value is served only when the file's
+/// device/inode/size/mtime/ctime are all identical to when the value
+/// was computed, and a computed value is stored only if the
+/// signature is unchanged after computing it (a file replaced
+/// mid-read is never memoised). Any app-owned or external write —
+/// including same-size/same-mtime replacement — changes ctime (or
+/// the inode) and forces recomputation, so every returned string is
+/// byte-identical to the un-memoised computation. Callers that know
+/// they just wrote a file may also invalidate explicitly via
+/// `TTSEngine.invalidateFileFingerprintMemo(for:)`; that is
+/// belt-and-braces, not load-bearing.
+final class FileFingerprintMemo: @unchecked Sendable {
+    static let shared = FileFingerprintMemo()
+
+    private enum Entry {
+        case string(String)
+        case optionalString(String?)
+        case pronunciations(PronunciationFileState)
+        case tunings(TuningFileState)
+    }
+
+    private let lock = NSLock()
+    private var entries: [String: (signature: FileStatSignature, entry: Entry)] = [:]
+    private var wholeWordRegexes: [String: NSRegularExpression?] = [:]
+
+    private func cachedEntry(key: String, signature: FileStatSignature) -> Entry? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let stored = entries[key], stored.signature == signature else {
+            return nil
+        }
+        return stored.entry
+    }
+
+    private func store(key: String, signature: FileStatSignature, entry: Entry) {
+        lock.lock()
+        // Bounded: a handful of voice/settings files is the working
+        // set; clearing wholesale on overflow keeps this simple and
+        // can only cost a recomputation, never a different result.
+        if entries.count >= 256 { entries.removeAll() }
+        entries[key] = (signature: signature, entry: entry)
+        lock.unlock()
+    }
+
+    /// Memoised string fingerprint of the file at `url`. `purpose`
+    /// distinguishes the different string formats callers derive
+    /// from the same file. Missing/unstat-able files are never
+    /// memoised; `compute` runs exactly as before for them.
+    func stringValue(
+        for url: URL, purpose: String, compute: () -> String
+    ) -> String {
+        guard let signature = FileStatSignature.of(url) else { return compute() }
+        let key = purpose + "|" + url.standardizedFileURL.path
+        if let entry = cachedEntry(key: key, signature: signature),
+           case .string(let value) = entry {
+            return value
+        }
+        let computed = compute()
+        if FileStatSignature.of(url) == signature {
+            store(key: key, signature: signature, entry: .string(computed))
+        }
+        return computed
+    }
+
+    /// Optional variant for the spoken-settings tag, where an
+    /// absent/empty file contributes no part at all.
+    func optionalStringValue(
+        for url: URL, purpose: String, compute: () -> String?
+    ) -> String? {
+        guard let signature = FileStatSignature.of(url) else { return compute() }
+        let key = purpose + "|" + url.standardizedFileURL.path
+        if let entry = cachedEntry(key: key, signature: signature),
+           case .optionalString(let value) = entry {
+            return value
+        }
+        let computed = compute()
+        if FileStatSignature.of(url) == signature {
+            store(key: key, signature: signature, entry: .optionalString(computed))
+        }
+        return computed
+    }
+
+    func pronunciationState(at url: URL) -> PronunciationFileState {
+        let key = "pronunciationsState|" + url.standardizedFileURL.path
+        if let signature = FileStatSignature.of(url),
+           let entry = cachedEntry(key: key, signature: signature),
+           case .pronunciations(let state) = entry {
+            return state
+        }
+        let signatureBefore = FileStatSignature.of(url)
+        let state: PronunciationFileState
+        if let data = try? Data(contentsOf: url), !data.isEmpty {
+            if let decoded = try? JSONDecoder().decode(
+                [PronunciationEntry].self, from: data) {
+                state = .decoded(decoded)
+            } else {
+                let hash = SHA256.hash(data: data).prefix(8)
+                    .map { String(format: "%02x", $0) }.joined()
+                state = .undecodable(hash: hash)
+            }
+        } else {
+            state = .absentOrEmpty
+        }
+        if let signatureBefore, FileStatSignature.of(url) == signatureBefore {
+            store(key: key, signature: signatureBefore, entry: .pronunciations(state))
+        }
+        return state
+    }
+
+    func tuningState(at url: URL) -> TuningFileState {
+        let key = "tuningsState|" + url.standardizedFileURL.path
+        if let signature = FileStatSignature.of(url),
+           let entry = cachedEntry(key: key, signature: signature),
+           case .tunings(let state) = entry {
+            return state
+        }
+        let signatureBefore = FileStatSignature.of(url)
+        let state: TuningFileState
+        if let data = try? Data(contentsOf: url), !data.isEmpty {
+            if let decoded = try? JSONDecoder().decode(
+                [String: VoiceStudioTuning].self, from: data) {
+                state = .decoded(decoded)
+            } else {
+                let hash = SHA256.hash(data: data).prefix(8)
+                    .map { String(format: "%02x", $0) }.joined()
+                state = .undecodable(hash: hash)
+            }
+        } else {
+            state = .absentOrEmpty
+        }
+        if let signatureBefore, FileStatSignature.of(url) == signatureBefore {
+            store(key: key, signature: signatureBefore, entry: .tunings(state))
+        }
+        return state
+    }
+
+    /// Compiled whole-word regex for a pronunciation entry word,
+    /// memoised by the trimmed word. Compilation failure is cached
+    /// too (as nil) so the caller's substring fallback is taken
+    /// exactly as before, without recompiling per sentence.
+    /// `NSRegularExpression` matching is thread-safe.
+    func wholeWordRegex(for word: String) -> NSRegularExpression? {
+        lock.lock()
+        if let cached = wholeWordRegexes[word] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+        let pattern = "(?<![\\p{L}\\p{N}])"
+            + NSRegularExpression.escapedPattern(for: word)
+            + "(?![\\p{L}\\p{N}])"
+        let regex = try? NSRegularExpression(
+            pattern: pattern, options: [.caseInsensitive])
+        lock.lock()
+        if wholeWordRegexes.count >= 512 { wholeWordRegexes.removeAll() }
+        wholeWordRegexes[word] = .some(regex)
+        lock.unlock()
+        return regex
+    }
+
+    func invalidate(for url: URL) {
+        let suffix = "|" + url.standardizedFileURL.path
+        lock.lock()
+        entries = entries.filter { !$0.key.hasSuffix(suffix) }
+        lock.unlock()
+    }
+
+    func invalidateAll() {
+        lock.lock()
+        entries.removeAll()
+        lock.unlock()
+    }
+}
+
+/// Directories already created (and, where required, excluded from
+/// backup) in this process. Cache-URL construction and every store
+/// used to run `createDirectory` + `excludeFromBackup` per sentence;
+/// now a single existence `stat` confirms the directory is still
+/// there and the create/exclude pair runs once per directory per
+/// process. If the directory was deleted (Clear Cache, external
+/// removal) the existence check fails and it is recreated and
+/// re-excluded exactly as before.
+final class EnsuredDirectories: @unchecked Sendable {
+    static let shared = EnsuredDirectories()
+
+    private let lock = NSLock()
+    /// Path -> whether backup exclusion has been applied.
+    private var ensured: [String: Bool] = [:]
+
+    func ensure(
+        _ directory: URL, excludeFromBackup: Bool,
+        fileManager: FileManager = .default
+    ) throws {
+        let path = directory.standardizedFileURL.path
+        lock.lock()
+        let exclusionApplied = ensured[path]
+        lock.unlock()
+        if let exclusionApplied,
+           exclusionApplied || !excludeFromBackup,
+           fileManager.fileExists(atPath: path) {
+            return
+        }
+        try fileManager.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        if excludeFromBackup {
+            AppDirectories.excludeFromBackup(directory)
+        }
+        lock.lock()
+        ensured[path] = (ensured[path] ?? false) || excludeFromBackup
+        lock.unlock()
+    }
+
+    /// Best-effort variant preserving the previous `try? create`
+    /// call sites: creation failure is swallowed, backup exclusion
+    /// is still attempted, and the directory is only remembered if
+    /// it exists afterwards (otherwise the next call retries, as
+    /// the un-memoised code did).
+    func ensureBestEffort(
+        _ directory: URL, excludeFromBackup: Bool,
+        fileManager: FileManager = .default
+    ) {
+        let path = directory.standardizedFileURL.path
+        lock.lock()
+        let exclusionApplied = ensured[path]
+        lock.unlock()
+        if let exclusionApplied,
+           exclusionApplied || !excludeFromBackup,
+           fileManager.fileExists(atPath: path) {
+            return
+        }
+        try? fileManager.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        if excludeFromBackup {
+            AppDirectories.excludeFromBackup(directory)
+        }
+        if fileManager.fileExists(atPath: path) {
+            lock.lock()
+            ensured[path] = (ensured[path] ?? false) || excludeFromBackup
+            lock.unlock()
+        }
+    }
+
+    func invalidate(_ directory: URL) {
+        lock.lock()
+        ensured.removeValue(forKey: directory.standardizedFileURL.path)
+        lock.unlock()
+    }
+}
+
+
+/// In-memory index of the durable synthesis cache (WAV path ->
+/// size including timings sidecar, last-used date), so storing a
+/// sentence no longer lists+stats every cached WAV to decide
+/// whether pruning is needed. Previously `pruneSynthesisCache`
+/// scanned the whole directory after every stored sentence:
+/// O(entries) per sentence, O(entries^2) per session at the
+/// 500 MB cap (~2,000 sentence WAVs).
+///
+/// Behaviour preserved:
+/// - The cap, protected-file exclusion, newest-entry-kept rule and
+///   LRU (oldest last-used first) eviction order are unchanged.
+///   Entry sizes/dates are the same values the full scan computed
+///   (WAV size + timings sidecar size; WAV modification date,
+///   touched on cache hits).
+/// - Eviction still happens synchronously inside the store call,
+///   before it returns, so ready-after-durable and the store's
+///   return value are unchanged. With the index, the synchronous
+///   work is O(evicted files), so no detached prune (and none of
+///   its staleness races) is needed.
+/// - A full reconcile scan (the previous prune implementation,
+///   including orphan-timings cleanup) runs on the first store of
+///   the process, after Clear Cache, after any unexpected state,
+///   and every 128 stores, bounding drift from changes made
+///   outside this index (external deletion/addition) to at most
+///   128 stores. Under-cap stores between reconciles skip the
+///   scan entirely; orphan timings sidecars are then cleaned at
+///   the next reconcile instead of after every sentence (a
+///   same-key re-render still overwrites/removes its own sidecar
+///   in the store paths, so stale timings are never inherited).
+/// - Exact modification-date ties evict in path order; the scan
+///   previously used directory-listing order for ties, which is
+///   filesystem-dependent and not a stable contract.
+final class SynthesisCacheIndex: @unchecked Sendable {
+    static let shared = SynthesisCacheIndex()
+
+    private struct Entry {
+        var size: Int64
+        var date: Date
+    }
+
+    private let lock = NSLock()
+    /// Nil means unknown: reconcile with a full scan before use.
+    private var entries: [String: Entry]?
+    private var totalBytes: Int64 = 0
+    private var storesSinceReconcile = 0
+    private static let reconcileEveryStores = 128
+
+    func invalidate() {
+        lock.lock()
+        entries = nil
+        totalBytes = 0
+        storesSinceReconcile = 0
+        lock.unlock()
+    }
+
+    /// A cache file was removed outside a store (corrupt-entry
+    /// cleanup). Drop it from the index if tracked.
+    func noteRemoved(cacheURL: URL) {
+        lock.lock()
+        if var current = entries,
+           let removed = current.removeValue(
+               forKey: cacheURL.standardizedFileURL.path) {
+            entries = current
+            totalBytes -= removed.size
+        }
+        lock.unlock()
+    }
+
+    /// A cache hit touched the file's modification date (LRU).
+    /// Files the index did not know (legacy-adopted, externally
+    /// added) are learned here so the tracked total stays honest.
+    func noteTouched(cacheURL: URL, date: Date) {
+        lock.lock()
+        if var current = entries {
+            let path = cacheURL.standardizedFileURL.path
+            if var entry = current[path] {
+                entry.date = date
+                current[path] = entry
+                entries = current
+            } else if let learned = Self.entry(for: cacheURL) {
+                current[path] = Entry(size: learned.size, date: date)
+                entries = current
+                totalBytes += learned.size
+            }
+        }
+        lock.unlock()
+    }
+
+    /// Records a just-stored file and prunes to `maxBytes` if the
+    /// tracked total exceeds it. `cacheURL` may live outside
+    /// `directory` (preview stores); pruning `directory` still
+    /// happens exactly as the previous unconditional prune did.
+    func noteStored(
+        cacheURL: URL,
+        directory: URL,
+        maxBytes: Int64,
+        protectedURLs: Set<URL>
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        let inDirectory = cacheURL.deletingLastPathComponent()
+            .standardizedFileURL.path == directory.standardizedFileURL.path
+        guard var current = entries else {
+            reconcileLocked(
+                directory: directory, maxBytes: maxBytes,
+                protectedURLs: protectedURLs)
+            return
+        }
+        storesSinceReconcile += 1
+        if storesSinceReconcile >= Self.reconcileEveryStores {
+            reconcileLocked(
+                directory: directory, maxBytes: maxBytes,
+                protectedURLs: protectedURLs)
+            return
+        }
+        if inDirectory {
+            guard let entry = Self.entry(for: cacheURL) else {
+                // The file we just stored cannot be stat-ed: trust
+                // nothing, reconcile from disk.
+                reconcileLocked(
+                    directory: directory, maxBytes: maxBytes,
+                    protectedURLs: protectedURLs)
+                return
+            }
+            let path = cacheURL.standardizedFileURL.path
+            if let previous = current[path] {
+                totalBytes -= previous.size
+            }
+            current[path] = entry
+            totalBytes += entry.size
+            entries = current
+        }
+        if totalBytes > maxBytes {
+            evictLocked(
+                maxBytes: maxBytes, protectedURLs: protectedURLs)
+        }
+    }
+
+    /// Full scan + orphan cleanup + eviction, rebuilding the
+    /// index from what remains. This is the previous
+    /// `pruneSynthesisCache` body, unchanged in its decisions.
+    func reconcile(
+        directory: URL, maxBytes: Int64, protectedURLs: Set<URL>
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        reconcileLocked(
+            directory: directory, maxBytes: maxBytes,
+            protectedURLs: protectedURLs)
+    }
+
+    private func reconcileLocked(
+        directory: URL, maxBytes: Int64, protectedURLs: Set<URL>
+    ) {
+        storesSinceReconcile = 0
+        guard let items = try? FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey]
+        ) else {
+            entries = nil
+            totalBytes = 0
+            return
+        }
+        var scanned: [(url: URL, size: Int64, date: Date)] = items
+            .filter { $0.pathExtension.lowercased() == "wav" }
+            .map { url in
+                let vals = try? url.resourceValues(
+                    forKeys: [.fileSizeKey, .contentModificationDateKey])
+                let timingsSize = TTSEngine.fileSize(
+                    at: TTSEngine.timingsCacheURL(for: url))
+                return (url: url,
+                        size: Int64(vals?.fileSize ?? 0) + timingsSize,
+                        date: vals?.contentModificationDate ?? .distantPast)
+            }
+        // Orphan timings sidecars (WAV evicted/cleared by another
+        // path) are dead weight and must not outlive their audio;
+        // a later same-key render would otherwise inherit timings
+        // that do not describe it.
+        let wavPaths = Set(scanned.map { $0.url.standardizedFileURL.path })
+        for item in items where item.lastPathComponent.hasSuffix(".timings.json") {
+            let wavPath = item.deletingPathExtension().deletingPathExtension()
+                .appendingPathExtension("wav").standardizedFileURL.path
+            if !wavPaths.contains(wavPath) {
+                try? FileManager.default.removeItem(at: item)
+            }
+        }
+        var total = scanned.reduce(0) { $0 + $1.size }
+        if total > maxBytes {
+            scanned.sort { $0.date < $1.date }
+            let protectedPaths = Set(
+                protectedURLs.map { $0.standardizedFileURL.path })
+            let newestPath = scanned.last?.url.standardizedFileURL.path
+            var remaining: [(url: URL, size: Int64, date: Date)] = []
+            remaining.reserveCapacity(scanned.count)
+            for entry in scanned {
+                let path = entry.url.standardizedFileURL.path
+                if total > maxBytes,
+                   !protectedPaths.contains(path), path != newestPath {
+                    try? FileManager.default.removeItem(at: entry.url)
+                    try? FileManager.default.removeItem(
+                        at: TTSEngine.timingsCacheURL(for: entry.url))
+                    total -= entry.size
+                } else {
+                    remaining.append(entry)
+                }
+            }
+            scanned = remaining
+        }
+        var rebuilt: [String: Entry] = [:]
+        rebuilt.reserveCapacity(scanned.count)
+        for entry in scanned {
+            rebuilt[entry.url.standardizedFileURL.path] = Entry(
+                size: entry.size, date: entry.date)
+        }
+        entries = rebuilt
+        totalBytes = total
+    }
+
+    /// Evicts from the in-memory index only: no directory listing,
+    /// no per-entry stat. Same rules as the scan: oldest first,
+    /// protected and newest never evicted, stop at the cap.
+    private func evictLocked(maxBytes: Int64, protectedURLs: Set<URL>) {
+        guard var current = entries, totalBytes > maxBytes else { return }
+        let sorted = current.sorted { lhs, rhs in
+            if lhs.value.date != rhs.value.date {
+                return lhs.value.date < rhs.value.date
+            }
+            return lhs.key < rhs.key
+        }
+        let protectedPaths = Set(
+            protectedURLs.map { $0.standardizedFileURL.path })
+        let newestPath = sorted.last?.key
+        for (path, entry) in sorted {
+            guard totalBytes > maxBytes else { break }
+            guard !protectedPaths.contains(path), path != newestPath else {
+                continue
+            }
+            let url = URL(fileURLWithPath: path)
+            try? FileManager.default.removeItem(at: url)
+            try? FileManager.default.removeItem(
+                at: TTSEngine.timingsCacheURL(for: url))
+            current.removeValue(forKey: path)
+            totalBytes -= entry.size
+        }
+        entries = current
+    }
+
+    private static func entry(for cacheURL: URL) -> Entry? {
+        let attrs = try? FileManager.default.attributesOfItem(
+            atPath: cacheURL.path)
+        guard let size = (attrs?[.size] as? NSNumber)?.int64Value else {
+            return nil
+        }
+        let timingsSize = TTSEngine.fileSize(
+            at: TTSEngine.timingsCacheURL(for: cacheURL))
+        let date = (attrs?[.modificationDate] as? Date) ?? .distantPast
+        return Entry(size: size + timingsSize, date: date)
     }
 }
 
@@ -192,7 +762,12 @@ final class TTSEngine {
     private(set) var language: SpeechLanguage
     private(set) var downloadedLanguages: Set<SpeechLanguage> = []
     var expressiveness: Expressiveness {
-        didSet { UserDefaults.standard.set(expressiveness.rawValue, forKey: Self.expressivenessDefaultsKey) }
+        didSet {
+            UserDefaults.standard.set(expressiveness.rawValue, forKey: Self.expressivenessDefaultsKey)
+            // Saved-audio fingerprint tag includes expressiveness;
+            // invalidate memoised library validation results.
+            GenerationSettingsEpoch.bump()
+        }
     }
     private(set) var useCompatibilityComputeUnits: Bool
     private(set) var isBackgroundCPUMode = false
@@ -360,6 +935,7 @@ final class TTSEngine {
         // Commit persisted state only after a successful drain.
         useCompatibilityComputeUnits = enabled
         UserDefaults.standard.set(enabled, forKey: Self.compatDefaultsKey)
+        GenerationSettingsEpoch.bump()
         isSwitchingModel = true
         defer { isSwitchingModel = false }
         manager = nil
@@ -393,6 +969,7 @@ final class TTSEngine {
         }
         precision = newPrecision
         UserDefaults.standard.set(newPrecision.rawValue, forKey: Self.precisionDefaultsKey)
+        GenerationSettingsEpoch.bump()
         isSwitchingModel = true
         defer { isSwitchingModel = false }
         manager = nil
@@ -586,6 +1163,8 @@ final class TTSEngine {
     /// marker plus a plausible pack size/file count; incomplete packs go
     /// through ensureModels again (repair/redownload) in prepare().
     private static func isModelPackComplete(for precision: ModelPrecision, language: SpeechLanguage) -> Bool {
+        let perfToken = PerfSignpost.begin(.packScan)
+        defer { PerfSignpost.end(perfToken) }
         guard isModelCached(for: precision, language: language),
               let rootPath = UserDefaults.standard.string(forKey: cacheRootKey(for: precision, language: language))
         else { return false }
@@ -641,6 +1220,7 @@ final class TTSEngine {
         }
         language = newLanguage
         UserDefaults.standard.set(newLanguage.rawValue, forKey: SpeechLanguage.defaultsKey)
+        GenerationSettingsEpoch.bump()
         isSwitchingModel = true
         defer { isSwitchingModel = false }
         manager = nil
@@ -662,6 +1242,8 @@ final class TTSEngine {
     /// or to repair a corrupt pack (next prepare() redownloads it).
     /// English may be deleted too; the resident manager is drained first.
     func deleteLanguage(_ target: SpeechLanguage) async {
+        let perfToken = PerfSignpost.begin(.packDelete)
+        defer { PerfSignpost.end(perfToken) }
         let key = Self.cacheRootKey(for: precision, language: target)
         let storedPath = UserDefaults.standard.string(forKey: key)
         if language == target, target != .english {
@@ -779,6 +1361,8 @@ final class TTSEngine {
     /// Downloads (first launch) and loads the active Pocket TTS language model.
     /// Safe to call repeatedly; concurrent calls await the same in-flight task.
     func prepare() async {
+        let perfToken = PerfSignpost.begin(.packPrepare)
+        defer { PerfSignpost.end(perfToken) }
         // Wait out a model switch/delete that has drained
         // inference and is swapping managers or deleting a pack,
         // instead of creating a second manager/download beside it.
@@ -1060,6 +1644,26 @@ final class TTSEngine {
                 try? FileManager.default.removeItem(at: item)
             }
         }
+        // The in-memory index and ensured-directory memo must not
+        // describe directories that were just emptied/removed.
+        if directories.contains(where: {
+            $0.standardizedFileURL.path
+                == synthesisCacheDirectory.standardizedFileURL.path
+        }) {
+            SynthesisCacheIndex.shared.invalidate()
+        }
+        for dir in directories {
+            EnsuredDirectories.shared.invalidate(dir)
+        }
+    }
+
+    /// Explicit invalidation for app-owned writes to a fingerprinted
+    /// file (voice sample/data, pronunciations, tunings). Signature
+    /// validation already detects every write, including
+    /// same-size/same-mtime replacement; this is belt-and-braces for
+    /// writers that know they just replaced the file.
+    nonisolated static func invalidateFileFingerprintMemo(for url: URL) {
+        FileFingerprintMemo.shared.invalidate(for: url)
     }
 
     /// LRU eviction to `maxCacheBytes`: least-recently-used first
@@ -1073,6 +1677,18 @@ final class TTSEngine {
         maxBytes: Int64,
         excluding protectedURLs: Set<URL> = []
     ) {
+        // The durable cache directory is index-tracked: a direct
+        // prune call reconciles the index with a full scan (same
+        // eviction decisions as below) so later stores can skip
+        // scanning. Other directories (tests, previews) keep the
+        // standalone scan.
+        if directory.standardizedFileURL.path
+            == synthesisCacheDirectory.standardizedFileURL.path {
+            SynthesisCacheIndex.shared.reconcile(
+                directory: directory, maxBytes: maxBytes,
+                protectedURLs: protectedURLs)
+            return
+        }
         guard let items = try? FileManager.default.contentsOfDirectory(
             at: directory, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey]
         ) else { return }
@@ -1111,10 +1727,17 @@ final class TTSEngine {
         }
     }
 
-    nonisolated private static func pruneSynthesisCacheIfNeeded(excluding protectedURLs: Set<URL> = []) {
-        pruneSynthesisCache(
-            in: synthesisCacheDirectory, maxBytes: maxCacheBytes,
-            excluding: protectedURLs)
+    /// Records a stored cache file in the index and prunes to the
+    /// cap if needed, without scanning the whole cache directory
+    /// per sentence (see `SynthesisCacheIndex`).
+    nonisolated private static func noteStoredInSynthesisCache(
+        cacheURL: URL, excluding protectedURLs: Set<URL> = []
+    ) {
+        SynthesisCacheIndex.shared.noteStored(
+            cacheURL: cacheURL,
+            directory: synthesisCacheDirectory,
+            maxBytes: maxCacheBytes,
+            protectedURLs: protectedURLs.union([cacheURL]))
     }
 
     /// Returns true when a valid cached WAV exists at `cacheURL`,
@@ -1128,9 +1751,9 @@ final class TTSEngine {
             let legacy = legacySynthesisCacheDirectory
                 .appendingPathComponent(cacheURL.lastPathComponent)
             if fm.fileExists(atPath: legacy.path), isValidCachedWAV(at: legacy) {
-                try? fm.createDirectory(
-                    at: cacheURL.deletingLastPathComponent(),
-                    withIntermediateDirectories: true)
+                EnsuredDirectories.shared.ensureBestEffort(
+                    cacheURL.deletingLastPathComponent(),
+                    excludeFromBackup: false)
                 if (try? fm.moveItem(at: legacy, to: cacheURL)) == nil {
                     try? fm.copyItem(at: legacy, to: cacheURL)
                 }
@@ -1144,10 +1767,20 @@ final class TTSEngine {
         guard isValidCachedWAV(at: cacheURL) else {
             try? fm.removeItem(at: cacheURL)
             try? fm.removeItem(at: timingsCacheURL(for: cacheURL))
+            if cacheURL.deletingLastPathComponent().standardizedFileURL.path
+                == synthesisCacheDirectory.standardizedFileURL.path {
+                SynthesisCacheIndex.shared.noteRemoved(cacheURL: cacheURL)
+            }
             return false
         }
+        let touchedAt = Date()
         try? fm.setAttributes(
-            [.modificationDate: Date()], ofItemAtPath: cacheURL.path)
+            [.modificationDate: touchedAt], ofItemAtPath: cacheURL.path)
+        if cacheURL.deletingLastPathComponent().standardizedFileURL.path
+            == synthesisCacheDirectory.standardizedFileURL.path {
+            SynthesisCacheIndex.shared.noteTouched(
+                cacheURL: cacheURL, date: touchedAt)
+        }
         return true
     }
 
@@ -1171,8 +1804,7 @@ final class TTSEngine {
         }
         let dir = cacheURL.deletingLastPathComponent()
         do {
-            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-            AppDirectories.excludeFromBackup(dir)
+            try EnsuredDirectories.shared.ensure(dir, excludeFromBackup: true)
             let stagingURL = dir.appendingPathComponent(".\(UUID().uuidString).tmp")
             defer { try? fm.removeItem(at: stagingURL) }
             try fm.copyItem(at: sourceURL, to: stagingURL)
@@ -1190,8 +1822,8 @@ final class TTSEngine {
                 // describing a different render.
                 try? fm.removeItem(at: timingsCacheURL(for: cacheURL))
             }
-            pruneSynthesisCacheIfNeeded(
-                excluding: protectedURLs.union([cacheURL]))
+            noteStoredInSynthesisCache(
+                cacheURL: cacheURL, excluding: protectedURLs)
             return fm.fileExists(atPath: cacheURL.path)
         } catch {
             return false
@@ -1210,8 +1842,7 @@ final class TTSEngine {
         let fm = FileManager.default
         let dir = cacheURL.deletingLastPathComponent()
         do {
-            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-            AppDirectories.excludeFromBackup(dir)
+            try EnsuredDirectories.shared.ensure(dir, excludeFromBackup: true)
             let stagingURL = dir.appendingPathComponent(".\(UUID().uuidString).tmp")
             defer { try? fm.removeItem(at: stagingURL) }
             try wavData.write(to: stagingURL, options: .atomic)
@@ -1222,8 +1853,8 @@ final class TTSEngine {
                 try fm.moveItem(at: stagingURL, to: cacheURL)
             }
             try? fm.removeItem(at: timingsCacheURL(for: cacheURL))
-            pruneSynthesisCacheIfNeeded(
-                excluding: protectedURLs.union([cacheURL]))
+            noteStoredInSynthesisCache(
+                cacheURL: cacheURL, excluding: protectedURLs)
             return fm.fileExists(atPath: cacheURL.path)
         } catch {
             return false
@@ -1239,8 +1870,7 @@ final class TTSEngine {
         let digest = SHA256.hash(data: Data(material.utf8))
         let hex = digest.map { String(format: "%02x", $0) }.joined()
         let dir = synthesisCacheDirectory
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        AppDirectories.excludeFromBackup(dir)
+        EnsuredDirectories.shared.ensureBestEffort(dir, excludeFromBackup: true)
         return dir.appendingPathComponent("\(hex).wav")
     }
 
@@ -1263,16 +1893,26 @@ final class TTSEngine {
             let parts = [voice.voiceDataFilename, voice.referenceFilename].compactMap { name -> String? in
                 guard let name, !name.isEmpty else { return nil }
                 let fileURL = AppDirectories.voices.appendingPathComponent(name)
-                let vals = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-                let size = vals?.fileSize ?? 0
-                if size > 0, size <= 8_000_000,
-                   let data = try? Data(contentsOf: fileURL) {
-                    let digest = SHA256.hash(data: data)
-                    let hex = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
-                    return "\(name):\(size):\(hex)"
+                // Memoised by stat signature (inode/size/mtime/ctime):
+                // re-reading+hashing up to 2x8 MB per sentence on the
+                // main actor was P0-1. The computed string is
+                // byte-identical; any replacement, including
+                // same-size/same-mtime, changes ctime/inode and
+                // forces a re-hash.
+                return FileFingerprintMemo.shared.stringValue(
+                    for: fileURL, purpose: "voiceFingerprintPart:\(name)"
+                ) {
+                    let vals = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+                    let size = vals?.fileSize ?? 0
+                    if size > 0, size <= 8_000_000,
+                       let data = try? Data(contentsOf: fileURL) {
+                        let digest = SHA256.hash(data: data)
+                        let hex = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+                        return "\(name):\(size):\(hex)"
+                    }
+                    let mtime = Int(vals?.contentModificationDate?.timeIntervalSince1970 ?? 0)
+                    return "\(name):\(size):\(mtime)"
                 }
-                let mtime = Int(vals?.contentModificationDate?.timeIntervalSince1970 ?? 0)
-                return "\(name):\(size):\(mtime)"
             }
             return "\(voice.id.uuidString)|\(cloneCacheVersion)|\(voice.designedRecipe?.cacheKey ?? "")|\(parts.joined(separator: ","))"
         }
@@ -1335,12 +1975,11 @@ final class TTSEngine {
             let w = word.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !w.isEmpty else { return false }
             // Whole-word, case-insensitive, matching how
-            // PronunciationStore.apply replaces whole words.
-            let pattern = "(?<![\\p{L}\\p{N}])"
-                + NSRegularExpression.escapedPattern(for: w)
-                + "(?![\\p{L}\\p{N}])"
-            guard let regex = try? NSRegularExpression(
-                pattern: pattern, options: [.caseInsensitive]) else {
+            // PronunciationStore.apply replaces whole words. The
+            // compiled regex is memoised by word; matching itself
+            // is unchanged.
+            guard let regex = FileFingerprintMemo.shared
+                .wholeWordRegex(for: w) else {
                 return text.localizedCaseInsensitiveContains(w)
             }
             return regex.firstMatch(
@@ -1352,35 +1991,31 @@ final class TTSEngine {
                 .map { "\($0.word.lowercased())=\($0.spoken)" }
                 .sorted().joined(separator: ",")
         }
-        func fileHash(_ url: URL) -> String {
-            guard let data = try? Data(contentsOf: url), !data.isEmpty
-            else { return "absent" }
-            return SHA256.hash(data: data).prefix(8)
-                .map { String(format: "%02x", $0) }.joined()
-        }
         var parts = [generationSettingsTag(defaults: defaults)
             .components(separatedBy: "|spoken").first ?? ""]
-        if let data = try? Data(contentsOf: pronunciationsURL), !data.isEmpty {
-            if let entries = try? JSONDecoder().decode(
-                [PronunciationEntry].self, from: data) {
-                parts.append("pron[\(relevant(entries))]")
-            } else {
-                parts.append("pronFile=\(fileHash(pronunciationsURL))")
-            }
-        } else {
+        // Decoded settings files are memoised by stat signature:
+        // previously both JSON files were read+decoded (and, when
+        // undecodable, read again to hash) on every validation.
+        // Parts produced are byte-identical for a stable file.
+        switch FileFingerprintMemo.shared
+            .pronunciationState(at: pronunciationsURL) {
+        case .absentOrEmpty:
             parts.append("pron[]")
+        case .decoded(let entries):
+            parts.append("pron[\(relevant(entries))]")
+        case .undecodable(let hash):
+            parts.append("pronFile=\(hash)")
         }
-        var tunings: [String: VoiceStudioTuning] = [:]
-        var tuningsDecodable = true
-        if let data = try? Data(contentsOf: tuningsURL), !data.isEmpty {
-            if let decoded = try? JSONDecoder().decode(
-                [String: VoiceStudioTuning].self, from: data) {
-                tunings = decoded
-            } else {
-                tuningsDecodable = false
+        switch FileFingerprintMemo.shared.tuningState(at: tuningsURL) {
+        case .absentOrEmpty:
+            for key in Set(voiceKeys).sorted() {
+                let tuning = VoiceStudioTuning()
+                parts.append(
+                    "voice[\(key):pace=\(tuning.pace)"
+                    + ":style=\(tuning.stylePresetRaw)"
+                    + ":pron=\(relevant(tuning.pronunciations))]")
             }
-        }
-        if tuningsDecodable {
+        case .decoded(let tunings):
             for key in Set(voiceKeys).sorted() {
                 let tuning = tunings[key] ?? VoiceStudioTuning()
                 parts.append(
@@ -1388,21 +2023,26 @@ final class TTSEngine {
                     + ":style=\(tuning.stylePresetRaw)"
                     + ":pron=\(relevant(tuning.pronunciations))]")
             }
-        } else {
-            parts.append("tuningsFile=\(fileHash(tuningsURL))")
+        case .undecodable(let hash):
+            parts.append("tuningsFile=\(hash)")
         }
         return scopedSettingsTagPrefix + parts.joined(separator: "|")
     }
 
     nonisolated static func spokenTextSettingsTag() -> String {
         func tag(_ url: URL) -> String? {
-            guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
-            if data.count <= 4_000_000 {
-                let digest = SHA256.hash(data: data)
-                return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+            // Memoised by stat signature; identical tag strings.
+            FileFingerprintMemo.shared.optionalStringValue(
+                for: url, purpose: "spokenTextSettingsTag"
+            ) {
+                guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
+                if data.count <= 4_000_000 {
+                    let digest = SHA256.hash(data: data)
+                    return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+                }
+                let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+                return "\(vals?.fileSize ?? 0):\(Int(vals?.contentModificationDate?.timeIntervalSince1970 ?? 0))"
             }
-            let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-            return "\(vals?.fileSize ?? 0):\(Int(vals?.contentModificationDate?.timeIntervalSince1970 ?? 0))"
         }
         var parts: [String] = []
         if let pron = tag(AppDirectories.documents.appendingPathComponent("pronunciations.json")) {
@@ -1438,8 +2078,7 @@ final class TTSEngine {
         let digest = SHA256.hash(data: Data("\(modelVersionTag)|\(langPrefix)\(precision.rawValue)|compat=\(compatibilityComputeUnits)|pause=\(prosody.paragraphGapSeconds)|\(expressiveness.rawValue)|t\(tempTag)|\(normalized ? "n1" : "n0")\(pronTag)|\(voiceKey)|\(text)".utf8))
         let hex = digest.map { String(format: "%02x", $0) }.joined()
         let dir = synthesisCacheDirectory
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        AppDirectories.excludeFromBackup(dir)
+        EnsuredDirectories.shared.ensureBestEffort(dir, excludeFromBackup: true)
         return dir.appendingPathComponent("\(hex).wav")
     }
 
@@ -1496,7 +2135,7 @@ final class TTSEngine {
         return false
     }
 
-    nonisolated private static func timingsCacheURL(for wavCacheURL: URL) -> URL {
+    nonisolated static func timingsCacheURL(for wavCacheURL: URL) -> URL {
         wavCacheURL.deletingPathExtension().appendingPathExtension("timings.json")
     }
 
@@ -1513,7 +2152,7 @@ final class TTSEngine {
         try? data.write(to: url, options: .atomic)
     }
 
-    nonisolated private static func fileSize(at url: URL) -> Int64 {
+    nonisolated static func fileSize(at url: URL) -> Int64 {
         // Never url.resourceValues here: NSURL caches resource values
         // on the URL instance, so a file rewritten/truncated in place
         // at the same URL keeps reporting its old size. That made
@@ -1694,15 +2333,21 @@ final class TTSEngine {
         }
         for name in [voice.referenceFilename, voice.voiceDataFilename].compactMap({ $0 }) {
             let fileURL = voicesDir.appendingPathComponent(name)
-            let vals = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-            let size = vals?.fileSize ?? 0
-            if size > 0, size <= 8_000_000, let data = try? Data(contentsOf: fileURL) {
-                let digest = SHA256.hash(data: data)
-                parts.append(digest.prefix(8).map { String(format: "%02x", $0) }.joined())
-            } else {
+            // Memoised by stat signature; identical parts (see
+            // voiceFingerprintKey). This ran per cloned-voice
+            // resolution, re-hashing the sample every sentence.
+            parts.append(FileFingerprintMemo.shared.stringValue(
+                for: fileURL, purpose: "cachedVoiceDataPart:\(name)"
+            ) {
+                let vals = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+                let size = vals?.fileSize ?? 0
+                if size > 0, size <= 8_000_000, let data = try? Data(contentsOf: fileURL) {
+                    let digest = SHA256.hash(data: data)
+                    return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+                }
                 let mtime = Int(vals?.contentModificationDate?.timeIntervalSince1970 ?? 0)
-                parts.append("\(name):\(size):\(mtime)")
-            }
+                return "\(name):\(size):\(mtime)"
+            })
         }
         let digest = SHA256.hash(data: Data(parts.joined(separator: "|").utf8))
         let hex = digest.prefix(12).map { String(format: "%02x", $0) }.joined()
@@ -1780,6 +2425,7 @@ final class TTSEngine {
                 try? await Task.detached(priority: .utility) {
                     try manager.saveClonedVoice(fresh, to: versionedURL)
                 }.value
+                Self.invalidateFileFingerprintMemo(for: versionedURL)
                 return fresh
             }
         }
@@ -1826,6 +2472,8 @@ final class TTSEngine {
         voice: VoiceProfile,
         expressiveness: Expressiveness
     ) -> String {
+        let perfToken = PerfSignpost.begin(.cacheKeyFingerprint)
+        defer { PerfSignpost.end(perfToken) }
         let cacheKey = Self.synthesisCacheURL(
             text: "",
             voice: voice,
@@ -1836,12 +2484,20 @@ final class TTSEngine {
             compatibilityComputeUnits: useCompatibilityComputeUnits
         ).lastPathComponent
         func fileTag(_ url: URL) -> String {
-            guard let data = try? Data(contentsOf: url), data.count <= 4_000_000 else {
-                let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-                return "\(vals?.fileSize ?? 0):\(Int(vals?.contentModificationDate?.timeIntervalSince1970 ?? 0))"
+            // Memoised by stat signature; identical tags. This
+            // re-read+hashed both settings files per fingerprint
+            // on top of the spoken-settings tag inside the cache
+            // key above.
+            FileFingerprintMemo.shared.stringValue(
+                for: url, purpose: "generationFingerprintFileTag"
+            ) {
+                guard let data = try? Data(contentsOf: url), data.count <= 4_000_000 else {
+                    let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+                    return "\(vals?.fileSize ?? 0):\(Int(vals?.contentModificationDate?.timeIntervalSince1970 ?? 0))"
+                }
+                let digest = SHA256.hash(data: data)
+                return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
             }
-            let digest = SHA256.hash(data: data)
-            return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
         }
         let pronunciationTag = fileTag(
             AppDirectories.documents.appendingPathComponent("pronunciations.json"))
@@ -1893,6 +2549,8 @@ final class TTSEngine {
     ) async throws -> Data {
         let trimmed = prepareSpokenText(text, normalize: normalizeText, voice: voice)
         guard !trimmed.isEmpty else { throw EngineError.emptyText }
+        let perfToken = PerfSignpost.begin(.ttsSentence, count: trimmed.utf8.count)
+        defer { PerfSignpost.end(perfToken) }
         let baseCacheURL = Self.synthesisCacheURL(
             text: trimmed,
             voice: voice,
@@ -1904,10 +2562,23 @@ final class TTSEngine {
         )
         let cacheURL = Self.synthesisCacheURL(
             forKeyMaterial: "short-v1|\(baseCacheURL.lastPathComponent)")
-        if Self.adoptAndValidateCachedWAV(at: cacheURL),
-           let cached = try? Data(contentsOf: cacheURL), !cached.isEmpty {
+        // Whole-WAV cache read off the main actor (P0-3), awaited
+        // before returning: same hit/miss decision, same bytes.
+        // The key above is computed from the same snapshot as the
+        // previous synchronous read, and detached IO is not
+        // cancelled by caller cancellation, matching the
+        // synchronous section running to completion once started.
+        let cached: Data? = await Task.detached(priority: .userInitiated) {
+            guard Self.adoptAndValidateCachedWAV(at: cacheURL),
+                  let data = try? Data(contentsOf: cacheURL),
+                  !data.isEmpty else { return nil }
+            return data
+        }.value
+        if let cached {
+            PerfSignpost.event(.cacheHit, count: cached.count)
             return cached
         }
+        PerfSignpost.event(.cacheMiss)
         let spokenTagBefore = Self.spokenTextSettingsTag()
         let voiceKeyBefore = Self.voiceFingerprintKey(for: voice)
         let wav = try await withInferenceGate {
@@ -1939,8 +2610,20 @@ final class TTSEngine {
             )
             let actualCacheURL = Self.synthesisCacheURL(
                 forKeyMaterial: "short-v1|\(actualBaseURL.lastPathComponent)")
-            if !Self.storeInSynthesisCache(
-                wavData: wav, cacheURL: actualCacheURL, excluding: activeTempURLs) {
+            // Store+prune off the main actor but still awaited
+            // before returning, so generated audio is durable
+            // before this call completes, exactly as with the
+            // synchronous store. The key is computed on the main
+            // actor from current settings, as above.
+            let protectedURLs = activeTempURLs
+            let storeToken = PerfSignpost.begin(.cacheStore, count: wav.count)
+            let stored = await Task.detached(priority: .userInitiated) {
+                Self.storeInSynthesisCache(
+                    wavData: wav, cacheURL: actualCacheURL,
+                    excluding: protectedURLs)
+            }.value
+            PerfSignpost.end(storeToken)
+            if !stored {
                 Self.logError("Could not save generated audio to the durable cache; it will regenerate next time.")
             }
         } else {
@@ -2023,6 +2706,10 @@ final class TTSEngine {
         } else {
             try? FileManager.default.removeItem(at: cacheURL)
             try? FileManager.default.removeItem(at: Self.timingsCacheURL(for: cacheURL))
+            if cacheURL.deletingLastPathComponent().standardizedFileURL.path
+                == Self.synthesisCacheDirectory.standardizedFileURL.path {
+                SynthesisCacheIndex.shared.noteRemoved(cacheURL: cacheURL)
+            }
             return nil
         }
     }
@@ -2878,6 +3565,7 @@ final class TTSEngine {
         try await Task.detached(priority: .userInitiated) {
             try manager.saveClonedVoice(voiceData, to: voiceDataURL)
         }.value
+        Self.invalidateFileFingerprintMemo(for: voiceDataURL)
     }
 
     enum EngineError: LocalizedError {

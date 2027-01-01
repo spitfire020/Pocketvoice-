@@ -1115,6 +1115,7 @@ struct AboutView: View {
                     ForEach(ReaderProsodyPreset.selectableCases) { preset in
                         Button {
                             ReaderProsodySettings.settings(for: preset).save()
+                            GenerationSettingsEpoch.bump()
                             prosodyVersion += 1
                         } label: {
                             if currentProsody.preset == preset {

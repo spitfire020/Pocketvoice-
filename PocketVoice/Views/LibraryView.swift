@@ -89,6 +89,8 @@ struct LibraryView: View {
     @State private var bookmarkStore = ReaderBookmarkStore()
     @State private var highlightStore = ReaderHighlightStore()
     @State private var noteHits: [NoteSearchHit] = []
+    @State private var noteSearchTask: Task<Void, Never>?
+    @State private var lastNoteSearchClipCount = -1
     @State private var chapterSearchHits: [ChapterSearchHit] = []
     @State private var isSearchingChapters = false
     @State private var chapterSearchTask: Task<Void, Never>?
@@ -142,7 +144,29 @@ struct LibraryView: View {
     @State private var notesSharePayload: NotesSharePayload?
     @AppStorage(OfflineGenerationQueue.skipFrontMatterDefaultsKey) private var skipFrontMatter = true
 
+    /// Filtered/sorted library for the current body pass, memoised
+    /// by store revision + filter/sort/search/collection inputs.
+    /// Download-progress ticks re-render the body without touching
+    /// any of those inputs, so they no longer re-filter, re-sort
+    /// and re-validate the whole library. Reference box in @State
+    /// so filling it during body does not invalidate the view.
+    private final class VisibleClipsCache {
+        var key: String?
+        var clips: [LibraryClip] = []
+    }
+    @State private var visibleClipsCache = VisibleClipsCache()
+
     private var visibleClips: [LibraryClip] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let store = appState.libraryStore
+        let cacheKey = "\(store.clipsRevision)|\(store.chapterAudioRevision)|\(store.validationEpoch)|\(filter.rawValue)|\(sortOrder.rawValue)|\(selectedCollectionID?.uuidString ?? "")|\(skipFrontMatter)|\(UserDefaults.standard.string(forKey: SpeechLanguage.defaultsKey) ?? "")|\(query)"
+        if visibleClipsCache.key == cacheKey {
+            return visibleClipsCache.clips
+        }
+        // Compute-on-miss only; cache hits emit nothing.
+        let perfToken = PerfSignpost.begin(
+            .librarySearch, count: store.clips.count)
+        defer { PerfSignpost.end(perfToken) }
         var clips = appState.libraryStore.clips
         if let selectedCollectionID {
             clips = clips.filter { $0.collectionID == selectedCollectionID }
@@ -163,7 +187,6 @@ struct LibraryView: View {
             clips = clips.filter(\.isClipFinished)
         case .favourites: clips = clips.filter(\.isFavourite)
         }
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !query.isEmpty {
             clips = clips.filter { Self.matchesMetadataSearch($0, query: query) }
         }
@@ -173,6 +196,8 @@ struct LibraryView: View {
         case .title: clips.sort { $0.displayTitle.localizedCaseInsensitiveCompare($1.displayTitle) == .orderedAscending }
         case .longest: clips.sort { ($0.durationSeconds ?? 0) > ($1.durationSeconds ?? 0) }
         }
+        visibleClipsCache.key = cacheKey
+        visibleClipsCache.clips = clips
         return clips
     }
 
@@ -207,7 +232,7 @@ struct LibraryView: View {
         // Narrator identity is part of the key: changing the
         // recorded/collection voice revalidates saved audio.
         let narrator = appState.libraryStore.recordedNarratorIdentity(for: clip).key
-        let key = "\(appState.libraryStore.chapterAudioRevision)|\(clip.isDownloaded)|\(skipFrontMatter)|\(clip.filename)|\(narrator)|\(clip.preferredLanguageRaw ?? "")"
+        let key = "\(appState.libraryStore.chapterAudioRevision)|\(appState.libraryStore.validationEpoch)|\(clip.isDownloaded)|\(skipFrontMatter)|\(clip.filename)|\(narrator)|\(clip.preferredLanguageRaw ?? "")|\(UserDefaults.standard.string(forKey: SpeechLanguage.defaultsKey) ?? "")"
         if let hit = offlineFileCache.entries[clip.id], hit.key == key {
             return (hit.ready, hit.bytes)
         }
@@ -246,17 +271,14 @@ struct LibraryView: View {
         return isDownloaded
     }
 
+    /// Offline readiness through the memoised `offlineFileInfo`
+    /// (identical result: for books it is the same chapter-stats
+    /// formula, for clips the same fingerprint-validated existence
+    /// check). Filter, grid/accessibility labels and Studio rows
+    /// previously bypassed the cache and re-validated — full-text
+    /// hash, settings tag, audio content hash — per row per render.
     private func isClipOfflineReady(_ clip: LibraryClip) -> Bool {
-        guard clip.isBook else {
-            return appState.libraryStore.hasDownloadedClipAudioForExistence(clip)
-        }
-        let stats = chapterAudioStats(for: clip, skipFrontMatter: skipFrontMatter)
-        return Self.isOfflineReady(
-            isBook: true,
-            isDownloaded: clip.isDownloaded,
-            relevantChapters: stats.relevant,
-            missingChapters: stats.missing,
-            savedChapters: stats.saved)
+        offlineFileInfo(for: clip).ready
     }
 
     /// Per-book offline-chapter tallies. Computing these stats every
@@ -298,7 +320,7 @@ struct LibraryView: View {
             fingerprint.combine(chapter.characterCount)
         }
         let narrator = appState.libraryStore.recordedNarratorIdentity(for: clip).key
-        let key = "\(appState.libraryStore.chapterAudioRevision)|\(skipFM)|\(fingerprint.finalize())|\(narrator)|\(clip.preferredLanguageRaw ?? "")"
+        let key = "\(appState.libraryStore.chapterAudioRevision)|\(appState.libraryStore.validationEpoch)|\(skipFM)|\(fingerprint.finalize())|\(narrator)|\(clip.preferredLanguageRaw ?? "")|\(UserDefaults.standard.string(forKey: SpeechLanguage.defaultsKey) ?? "")"
         if let hit = chapterStatsCache.entries[clip.id], hit.key == key {
             return hit.stats
         }
@@ -693,19 +715,23 @@ struct LibraryView: View {
                 consumePendingFilter()
                 bookmarkStore = ReaderBookmarkStore()
                 highlightStore = ReaderHighlightStore()
-                noteHits = computeNoteSearchHits()
+                refreshNoteHits()
             }
             .onChange(of: searchText) { _, _ in
                 cancelBodySearches()
-                noteHits = computeNoteSearchHits()
+                scheduleNoteSearch()
             }
             .onChange(of: appState.selectedTab) { _, tab in
                 // Keep-alive tab: onDisappear does not fire on switch.
                 if tab != .library { cancelBodySearches() }
             }
-            .onChange(of: appState.libraryStore.clips.map { "\($0.id.uuidString)|\($0.title ?? "")|\($0.sourceTitle ?? "")" }) { _, _ in
+            .onChange(of: appState.libraryStore.clipsRevision) { _, _ in
                 guard !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-                noteHits = computeNoteSearchHits()
+                // Revision also moves for progress/favourite edits
+                // that cannot change note hits; only a clip-set
+                // change or a displayed hit's title/book change can.
+                guard noteSearchNeedsRefresh() else { return }
+                refreshNoteHits()
             }
             .onDisappear {
                 cancelBodySearches()
@@ -720,7 +746,7 @@ struct LibraryView: View {
                     hasSavedDraft = SpeakDraftStore().load() != nil
                     bookmarkStore = ReaderBookmarkStore()
                     highlightStore = ReaderHighlightStore()
-                    noteHits = computeNoteSearchHits()
+                    refreshNoteHits()
                 }
             }
             .navigationTitle("Library")
@@ -3112,6 +3138,37 @@ struct LibraryView: View {
             return
         } catch {
             errorMessage = "Couldn't regenerate this clip: \(error.localizedDescription)"
+        }
+    }
+
+    /// Debounced note search: rapid keystrokes coalesce into one
+    /// bookmark/highlight scan 200 ms after typing pauses. Final
+    /// hits are identical to computing on every keystroke.
+    private func scheduleNoteSearch() {
+        noteSearchTask?.cancel()
+        noteSearchTask = Task {
+            try? await Task.sleep(for: .milliseconds(200))
+            guard !Task.isCancelled else { return }
+            refreshNoteHits()
+        }
+    }
+
+    private func refreshNoteHits() {
+        noteSearchTask?.cancel()
+        noteSearchTask = nil
+        noteHits = computeNoteSearchHits()
+        lastNoteSearchClipCount = appState.libraryStore.clips.count
+    }
+
+    private func noteSearchNeedsRefresh() -> Bool {
+        if appState.libraryStore.clips.count != lastNoteSearchClipCount {
+            return true
+        }
+        return noteHits.contains { hit in
+            guard let clip = appState.libraryStore.clip(withID: hit.clipID) else {
+                return true
+            }
+            return clip.displayTitle != hit.clipTitle || clip.isBook != hit.isBook
         }
     }
 
