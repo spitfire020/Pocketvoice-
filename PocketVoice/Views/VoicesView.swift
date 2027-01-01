@@ -644,7 +644,9 @@ struct VoicesView: View {
             try await appState.engine.cloneVoice(
                 referenceURL: referenceDestination, savingTo: voiceDataDestination)
             let voice = VoiceProfile(
-                id: id, name: recipe.name, kind: .cloned, presetID: nil,
+                id: id,
+                name: appState.voiceStore.uniqueVoiceName(recipe.name),
+                kind: .cloned, presetID: nil,
                 referenceFilename: referenceFilename,
                 voiceDataFilename: voiceDataFilename,
                 createdAt: Date(), designedRecipe: recipe)
@@ -667,7 +669,10 @@ struct VoicesView: View {
                     designedError = "\(recipe.name) saved, but its cached voice data could not be copied: \(error.localizedDescription)"
                 }
             }
-            appState.select(voice)
+            // Select the stored voice (its name may have been
+            // disambiguated), never a stale local copy.
+            appState.select(
+                appState.voiceStore.clonedVoices.first(where: { $0.id == id }) ?? voice)
         } catch {
             try? FileManager.default.removeItem(at: referenceDestination)
             try? FileManager.default.removeItem(at: voiceDataDestination)
@@ -1132,8 +1137,12 @@ private struct VoiceStudioSheet: View {
     }
 
     private func commitNameIfChanged(notifyParent: Bool = true) {
-        let trimmed = nameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard voice.isCloned, !trimmed.isEmpty, trimmed != voice.name else { return }
+        let draft = nameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard voice.isCloned, !draft.isEmpty, draft != voice.name else { return }
+        // Disambiguate duplicates up front so verification compares
+        // the exact stored name and the field shows it afterwards.
+        let trimmed = appState.voiceStore.uniqueVoiceName(
+            draft, excludingID: voice.id)
         appState.voiceStore.rename(voice, to: trimmed)
         guard let updated = appState.voiceStore.clonedVoices.first(where: { $0.id == voice.id }),
               updated.name == trimmed else {
@@ -1141,6 +1150,7 @@ private struct VoiceStudioSheet: View {
             nameDraft = voice.name
             return
         }
+        nameDraft = updated.name
         if notifyParent {
             onVoiceUpdated(updated)
         }
@@ -1197,12 +1207,16 @@ private struct VoiceStudioSheet: View {
             if rateBeforePreview == nil {
                 rateBeforePreview = appState.player.playbackRate
             }
-            appState.player.playbackRate = targetTuning.pace
+            // preferredRate, not a direct rate set: the preview
+            // coordinator snapshots the interrupted clip's rate
+            // before applying the preview rate, so preview-end
+            // (including natural finish) restores the clip's rate.
             appState.player.play(
                 url: url,
                 key: "studio-preview-\(isA ? "a" : "b")",
                 title: target.name,
-                subtitle: "Voice Studio preview"
+                subtitle: "Voice Studio preview",
+                preferredRate: targetTuning.pace
             )
         } catch is CancellationError {
             return

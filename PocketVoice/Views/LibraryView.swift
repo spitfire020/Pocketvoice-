@@ -201,7 +201,10 @@ struct LibraryView: View {
     @State private var offlineFileCache = OfflineFileCache()
 
     private func offlineFileInfo(for clip: LibraryClip) -> (ready: Bool, bytes: Int64) {
-        let key = "\(appState.libraryStore.chapterAudioRevision)|\(clip.isDownloaded)|\(skipFrontMatter)|\(clip.filename)"
+        // Narrator identity is part of the key: changing the
+        // recorded/collection voice revalidates saved audio.
+        let narrator = appState.libraryStore.recordedNarratorIdentity(for: clip).key
+        let key = "\(appState.libraryStore.chapterAudioRevision)|\(clip.isDownloaded)|\(skipFrontMatter)|\(clip.filename)|\(narrator)|\(clip.preferredLanguageRaw ?? "")"
         if let hit = offlineFileCache.entries[clip.id], hit.key == key {
             return (hit.ready, hit.bytes)
         }
@@ -214,7 +217,9 @@ struct LibraryView: View {
             : nil
         let ready = Self.isOfflineReady(
             isBook: clip.isBook,
-            isDownloaded: clip.isDownloaded,
+            // Fingerprint-validated, not the stored flag: stale
+            // wrong-voice/text audio is not offline-ready.
+            isDownloaded: appState.libraryStore.isClipAudioDownloaded(clip),
             relevantChapters: stats?.relevant ?? 0,
             missingChapters: stats?.missing ?? 0,
             savedChapters: stats?.saved ?? 0)
@@ -239,7 +244,9 @@ struct LibraryView: View {
     }
 
     private func isClipOfflineReady(_ clip: LibraryClip) -> Bool {
-        guard clip.isBook else { return clip.isDownloaded }
+        guard clip.isBook else {
+            return appState.libraryStore.isClipAudioDownloaded(clip)
+        }
         let stats = chapterAudioStats(for: clip, skipFrontMatter: skipFrontMatter)
         return Self.isOfflineReady(
             isBook: true,
@@ -274,11 +281,12 @@ struct LibraryView: View {
             return ChapterAudioStats(missing: 0, saved: 0, relevant: 0, missingCharacterCount: 0)
         }
         guard clip.isBook, let chapters = clip.chapters, !chapters.isEmpty else {
+            let downloaded = appState.libraryStore.isClipAudioDownloaded(clip)
             return ChapterAudioStats(
-                missing: clip.isDownloaded ? 0 : 1,
-                saved: clip.isDownloaded ? 1 : 0,
+                missing: downloaded ? 0 : 1,
+                saved: downloaded ? 1 : 0,
                 relevant: 1,
-                missingCharacterCount: clip.isDownloaded ? 0 : clip.text.count)
+                missingCharacterCount: downloaded ? 0 : clip.text.count)
         }
         var fingerprint = Hasher()
         for chapter in chapters {
@@ -286,7 +294,8 @@ struct LibraryView: View {
             fingerprint.combine(chapter.needsOCR)
             fingerprint.combine(chapter.characterCount)
         }
-        let key = "\(appState.libraryStore.chapterAudioRevision)|\(skipFM)|\(fingerprint.finalize())"
+        let narrator = appState.libraryStore.recordedNarratorIdentity(for: clip).key
+        let key = "\(appState.libraryStore.chapterAudioRevision)|\(skipFM)|\(fingerprint.finalize())|\(narrator)|\(clip.preferredLanguageRaw ?? "")"
         if let hit = chapterStatsCache.entries[clip.id], hit.key == key {
             return hit.stats
         }
@@ -836,8 +845,13 @@ struct LibraryView: View {
                         // checked directly on disk (all chapters, not
                         // only queueable ones) so a stale stats cache
                         // cannot mask a failed delete.
+                        // Validated audio, not the stored flag: a
+                        // committed tombstone already stops the
+                        // audio counting/serving as downloaded even
+                        // while file cleanup retries.
                         let stillDownloaded = appState.libraryStore
-                            .clip(withID: clipDownloadToDelete.id)?.isDownloaded == true
+                            .clip(withID: clipDownloadToDelete.id)
+                            .map { appState.libraryStore.isClipAudioDownloaded($0) } == true
                         let savedChaptersRemain = clipDownloadToDelete.isBook
                             && (clipDownloadToDelete.chapters ?? []).contains {
                                 appState.libraryStore.savedChapterAudioURL(
@@ -2128,7 +2142,7 @@ struct LibraryView: View {
                     let frac = fraction(of: clip)
                     let shortDur = clip.durationSeconds.flatMap { d in
                         d >= 60 ? "\(Int((d / 60).rounded()))m" : (d > 0 ? "\(Int(d.rounded()))s" : nil)
-                    } ?? (clip.isDownloaded ? "Audio" : "Read")
+                    } ?? (appState.libraryStore.isClipAudioDownloaded(clip) ? "Audio" : "Read")
                     let chapterLabel = bookChapterProgressLabel(for: clip)
                     ZStack(alignment: .topTrailing) {
                         Button { openClip(clip) } label: {
@@ -2381,7 +2395,10 @@ struct LibraryView: View {
         let progressText: String? = clip.isCompleted
             ? "Completed"
             : (ringProgress > 0.02 ? "\(Int((ringProgress * 100).rounded()))%" : nil)
-        let offlineTag: String? = clip.isDownloaded ? "Offline" : nil
+        // Fingerprint-validated offline readiness (cached), not
+        // the stored download flag.
+        let offlineReady = offlineFileInfo(for: clip).ready
+        let offlineTag: String? = offlineReady ? "Offline" : nil
         let isDownloadingThis = downloadProgress?.clipID == clip.id
         let isQueuedThis = appState.offlineQueue.hasActiveJob(forClipID: clip.id)
         let meta = [sourceLabel, readOrDur, offlineTag, progressText].compactMap { $0 }.joined(separator: " · ")
@@ -2415,7 +2432,7 @@ struct LibraryView: View {
                                 .lineLimit(2)
                         }
                         HStack(spacing: 4) {
-                            if clip.isDownloaded {
+                            if offlineReady {
                                 Circle()
                                     .fill(Theme.success(for: colorScheme))
                                     .frame(width: 5.5, height: 5.5)
@@ -2438,7 +2455,7 @@ struct LibraryView: View {
             .buttonStyle(.plain)
             .disabled(busy)
 
-            if !clip.isBook && !clip.isDownloaded {
+            if !clip.isBook && !offlineReady {
                 if isDownloadingThis || isQueuedThis {
                     ProgressView()
                         .controlSize(.mini)
@@ -2655,7 +2672,9 @@ struct LibraryView: View {
         var queueable = targets
         var skippedNoConsumer = 0
         if appState.player.playingKey != nil && !appState.hasLiveReaderSession {
-            queueable = targets.filter { !$0.isBook && $0.isDownloaded }
+            queueable = targets.filter {
+                !$0.isBook && appState.libraryStore.isClipAudioDownloaded($0)
+            }
             skippedNoConsumer = targets.count - queueable.count
         }
         var added = 0
@@ -2702,11 +2721,14 @@ struct LibraryView: View {
             }
             .disabled(isBusy)
         }
-        if clip.isDownloaded {
-            // Verify the file at menu-build time; isDownloaded alone can
-            // be stale if the file was removed outside the app.
-            if FileManager.default.fileExists(atPath: url.path) {
-                ShareLink(item: url) {
+        if !clip.isBook,
+           let validatedURL = appState.libraryStore.validatedClipAudioURL(for: clip) {
+            // Fingerprint-validated at menu-build time; the stored
+            // flag alone can be stale (missing file, wrong voice,
+            // edited text), and stale audio must not be shared or
+            // exported as the current download.
+            if FileManager.default.fileExists(atPath: validatedURL.path) {
+                ShareLink(item: validatedURL) {
                     Label("Share audio", systemImage: "square.and.arrow.up")
                 }
                 .disabled(isBusy)
@@ -2940,7 +2962,7 @@ struct LibraryView: View {
         // and may have isDownloaded == false with chapters on disk;
         // the delete action must still be reachable whenever any
         // chapter is saved.
-        if clip.isDownloaded
+        if appState.libraryStore.hasSavedAudioFiles(for: clip)
             || (clip.isBook
                 && chapterAudioStats(for: clip, skipFrontMatter: skipFrontMatter).saved > 0) {
             Button(role: .destructive) {
@@ -3017,7 +3039,10 @@ struct LibraryView: View {
                     try? FileManager.default.removeItem(at: synthesis.url)
                 }
             }
-            let restored = try await appState.libraryStore.restoreDownloadAsync(clip, wavFileURL: synthesis.url)
+            let restored = try await appState.libraryStore.restoreDownloadAsync(
+                clip, wavFileURL: synthesis.url,
+                voice: resolved.voice, expectedText: clip.text,
+                languageRaw: clip.preferredLanguageRaw ?? appState.engine.language.rawValue)
             if restored {
                 appState.engine.discardCheckpoint(identity: checkpointID)
             }

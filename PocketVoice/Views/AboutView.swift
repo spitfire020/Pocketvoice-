@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct AboutView: View {
     @Environment(AppState.self) private var appState
@@ -15,6 +16,8 @@ struct AboutView: View {
     @State private var newSpoken = ""
     @State private var showAddPronunciation = false
     @State private var showSafariSettings = false
+    @State private var showNotificationSettings = false
+    @State private var notificationState: NotificationPermissionState?
     @State private var showPronunciationSettings = false
     @State private var showICloudSettings = false
     @State private var showDiagnostics = false
@@ -132,6 +135,7 @@ struct AboutView: View {
             .onAppear {
                 autoCopySharedText = Self.readAutoCopyPreference()
                 Task { await refreshStorage() }
+                Task { await refreshNotificationState() }
             }
             .task {
                 let container = await Task.detached(priority: .utility) {
@@ -150,6 +154,7 @@ struct AboutView: View {
                 if tab == .about {
                     autoCopySharedText = Self.readAutoCopyPreference()
                     Task { await refreshStorage() }
+                    Task { await refreshNotificationState() }
                 } else {
                     // Keep-alive tab: stop pronunciation preview on leave.
                     previewGeneration += 1
@@ -1224,6 +1229,14 @@ struct AboutView: View {
                 }
                 Divider().overlay(Theme.hairline)
                 settingsDisclosureRow(
+                    title: "Notifications",
+                    value: notificationState?.settingsValue ?? "Checking…",
+                    isExpanded: $showNotificationSettings
+                ) {
+                    notificationsExpandedContent
+                }
+                Divider().overlay(Theme.hairline)
+                settingsDisclosureRow(
                     title: "iCloud backup",
                     value: iCloudValue,
                     isExpanded: $showICloudSettings
@@ -1301,6 +1314,60 @@ struct AboutView: View {
     }
 
     // MARK: - Expanded Row Contents
+
+    /// S12: Settings notifications row. Shows the real system
+    /// authorisation state; the prompt is only offered from
+    /// not-determined, and a denial routes to iOS Settings (the
+    /// only place it can be reversed) instead of re-asking into a
+    /// silent no-op.
+    private var notificationsExpandedContent: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Pocket Reader notifies you when long speech finishes generating in the background and when a share is ready to import.")
+                .font(.caption2)
+                .foregroundStyle(Theme.textSecondary)
+            switch notificationState {
+            case .enabled:
+                Label("Notifications are on.", systemImage: "bell.badge")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Theme.textPrimary)
+                Button("Manage in iOS Settings") { openSystemSettings() }
+                    .font(.caption.weight(.semibold))
+                    .frame(minHeight: Theme.minTouchTarget)
+            case .denied:
+                Label("Notifications are off for Pocket Reader.", systemImage: "bell.slash")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Theme.textPrimary)
+                Button("Turn on in iOS Settings") { openSystemSettings() }
+                    .font(.caption.weight(.semibold))
+                    .frame(minHeight: Theme.minTouchTarget)
+            case .notDetermined:
+                Button("Allow notifications") {
+                    Task {
+                        notificationState = await BackgroundGeneration.shared
+                            .requestNotificationPermissionAndReport()
+                    }
+                }
+                .font(.caption.weight(.semibold))
+                .frame(minHeight: Theme.minTouchTarget)
+            case nil:
+                Label("Checking notification permission…", systemImage: "bell")
+                    .font(.caption2)
+                    .foregroundStyle(Theme.textSecondary)
+            }
+        }
+        .task { await refreshNotificationState() }
+    }
+
+    private func refreshNotificationState() async {
+        notificationState = await BackgroundGeneration.shared
+            .notificationPermissionState()
+    }
+
+    private func openSystemSettings() {
+        guard let url = URL(string: UIApplication.openSettingsURLString)
+        else { return }
+        UIApplication.shared.open(url)
+    }
 
     private var safariShareExpandedContent: some View {
         let accent = Theme.adaptiveAccent(for: colorScheme)

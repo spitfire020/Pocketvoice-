@@ -1160,8 +1160,10 @@ final class MatrixFix2StorageTests: XCTestCase {
                        "Edited chapter text.")
     }
 
-    // Book deleteDownload verifies removal and reports partial
-    // failure instead of claiming the download is gone.
+    // Book deleteDownload commits logically (tombstone) even when
+    // file removal partially fails: the audio immediately stops
+    // counting as downloaded, and cleanup retries to completion
+    // once the obstruction is gone — no resurrection, no orphans.
     func testMatrixFix2BookDeleteDownloadReportsPartialRemoval() throws {
         let dir = try makeTempDir("MatrixDeleteDownload")
         let (store, clip) = try makeBookStore(in: dir)
@@ -1176,13 +1178,24 @@ final class MatrixFix2StorageTests: XCTestCase {
         let removed = store.deleteDownload(clip)
         let stillExists = FileManager.default.fileExists(atPath: audioFile.path)
         let message = store.errorMessage
+        let countsDownloaded = store.savedChapterAudioURL(
+            clipID: clip.id, chapterIndex: 0) != nil
+        let pending = store.pendingDeletions()
         try FileManager.default.setAttributes(
             [.posixPermissions: 0o755], ofItemAtPath: audioDir.path)
 
-        XCTAssertFalse(removed, "partial removal must not report success")
-        XCTAssertTrue(stillExists)
-        XCTAssertNotNil(message)
+        XCTAssertTrue(removed, "download deletion committed via tombstone")
+        XCTAssertTrue(stillExists, "obstructed file remains for retry")
+        XCTAssertFalse(countsDownloaded,
+                       "tombstoned audio must not count as downloaded")
+        XCTAssertEqual(pending.count, 1, "cleanup owed via tombstone")
+        XCTAssertNotNil(message, "pending cleanup must be surfaced")
         XCTAssertNotNil(store.clip(withID: clip.id), "clip itself is kept")
+
+        XCTAssertTrue(store.finishPendingDeletionsAfterPrune(),
+                      "retry completes cleanup")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: audioFile.path))
+        XCTAssertTrue(store.pendingDeletions().isEmpty)
     }
 
     // delete() commits metadata but surfaces leftover files instead
@@ -1197,11 +1210,444 @@ final class MatrixFix2StorageTests: XCTestCase {
 
         let deleted = store.delete(clip)
         let message = store.errorMessage
+        let pending = store.pendingDeletions()
         try FileManager.default.setAttributes(
             [.posixPermissions: 0o755], ofItemAtPath: chaptersDir.path)
 
         XCTAssertTrue(deleted, "metadata commit stands")
         XCTAssertNil(store.clip(withID: clip.id))
         XCTAssertNotNil(message, "leftover files must be surfaced")
+        XCTAssertEqual(pending.count, 1, "leftover cleanup is tombstoned")
+
+        XCTAssertTrue(store.finishPendingDeletionsAfterPrune())
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: AppDirectories.bookDirectory(for: clip.id, under: dir).path))
+        XCTAssertTrue(store.pendingDeletions().isEmpty)
+    }
+}
+
+// MARK: - Matrix exceptions C: saved-audio fingerprints + deletion tombstones
+
+@MainActor
+final class MatrixExcCSavedAudioAndDeleteTests: XCTestCase {
+
+    private func makeTempDir(_ prefix: String) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        return dir
+    }
+
+    private var alba: VoiceProfile { PresetVoices.all[0] }
+    private var anna: VoiceProfile { PresetVoices.all[1] }
+
+    private func makeBook(in dir: URL, voice: VoiceProfile? = nil) throws -> (LibraryStore, LibraryClip) {
+        let store = LibraryStore(libraryRoot: dir)
+        let (clip, _) = try store.addBook(
+            title: "Fingerprint Book", sourceKind: .epub,
+            chapters: [
+                ImportedChapter(title: "One", text: "Chapter one text for fingerprinting."),
+                ImportedChapter(title: "Two", text: "Chapter two text for fingerprinting."),
+            ],
+            voice: voice ?? alba)
+        return (store, clip)
+    }
+
+    private func dummyAudio(in dir: URL, bytes: Int = 2_048) throws -> URL {
+        let url = dir.appendingPathComponent("dummy-\(UUID().uuidString).wav")
+        try Data(repeating: 0x2A, count: bytes).write(to: url)
+        return url
+    }
+
+    // Saved chapter audio is stamped and validates only for its
+    // voice/text; wrong voice counts missing, stale text serves nil.
+    func testChapterFingerprintWrongVoiceAndStaleText() throws {
+        let dir = try makeTempDir("ExcCChapterFP")
+        let (store, clip) = try makeBook(in: dir)
+        let text = try store.chapterText(clipID: clip.id, chapterIndex: 0)
+        _ = try store.saveChapterAudio(
+            wavFileURL: try dummyAudio(in: dir), clipID: clip.id, chapterIndex: 0,
+            voice: alba, expectedText: text, languageRaw: "en")
+
+        let sidecar = AppDirectories.chapterAudioFingerprintURL(
+            clipID: clip.id, index: 0, under: dir)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let record = try decoder.decode(
+            SavedAudioFingerprint.self, from: Data(contentsOf: sidecar))
+        XCTAssertEqual(record.voiceKey, "alba")
+        XCTAssertEqual(record.textHash, GenerationStorage.textHash(text))
+        XCTAssertFalse(record.legacyAdopted)
+
+        XCTAssertNotNil(store.savedChapterAudioURL(
+            clipID: clip.id, chapterIndex: 0, expectedVoice: alba))
+        XCTAssertNil(store.savedChapterAudioURL(
+            clipID: clip.id, chapterIndex: 0, expectedVoice: anna),
+            "wrong-voice audio must not count as downloaded")
+        XCTAssertEqual(
+            store.missingOfflineChapters(
+                for: clip, skipFrontMatter: false, expectedVoice: anna).count, 2)
+        XCTAssertEqual(
+            store.missingOfflineChapters(
+                for: clip, skipFrontMatter: false, expectedVoice: alba).count, 1)
+
+        // Text changed outside saveChapterText (crash/external edit):
+        // fingerprint mismatch must stop serving the old render.
+        let textURL = AppDirectories.chapterTextURL(
+            clipID: clip.id, index: 0, under: dir)
+        try Data("Edited chapter text, different length.".utf8).write(to: textURL)
+        XCTAssertNil(store.savedChapterAudioURL(clipID: clip.id, chapterIndex: 0),
+                     "stale-text audio must not be served")
+    }
+
+    // Legacy chapter audio (no sidecar) adopts once against the
+    // recorded narrator, never validates for another voice first,
+    // and invalidates when the narrator later changes.
+    func testLegacyChapterAdoption() throws {
+        let dir = try makeTempDir("ExcCLegacyChapter")
+        let (store, clip) = try makeBook(in: dir)
+        let audioURL = AppDirectories.chapterAudioURL(
+            clipID: clip.id, index: 0, ext: "m4a", under: dir)
+        try FileManager.default.createDirectory(
+            at: audioURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(repeating: 0x11, count: 1_024).write(to: audioURL)
+        let sidecar = AppDirectories.chapterAudioFingerprintURL(
+            clipID: clip.id, index: 0, under: dir)
+
+        XCTAssertNil(store.savedChapterAudioURL(
+            clipID: clip.id, chapterIndex: 0, expectedVoice: anna),
+            "legacy audio must not validate for a non-recorded voice")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sidecar.path),
+                       "failed strict check must not adopt")
+
+        XCTAssertNotNil(store.savedChapterAudioURL(clipID: clip.id, chapterIndex: 0))
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let record = try decoder.decode(
+            SavedAudioFingerprint.self, from: Data(contentsOf: sidecar))
+        XCTAssertTrue(record.legacyAdopted)
+        XCTAssertEqual(record.voiceKey, "alba")
+
+        store.setPreferredVoice(clipID: clip.id, voice: anna)
+        XCTAssertNil(store.savedChapterAudioURL(clipID: clip.id, chapterIndex: 0),
+                     "narrator change invalidates adopted audio")
+    }
+
+    // Corrupt / future-schema sidecars: not downloaded, preserved.
+    func testCorruptAndFutureSidecarPreserved() throws {
+        let dir = try makeTempDir("ExcCCorruptSidecar")
+        let (store, clip) = try makeBook(in: dir)
+        let text = try store.chapterText(clipID: clip.id, chapterIndex: 0)
+        _ = try store.saveChapterAudio(
+            wavFileURL: try dummyAudio(in: dir), clipID: clip.id, chapterIndex: 0,
+            voice: alba, expectedText: text)
+        let sidecar = AppDirectories.chapterAudioFingerprintURL(
+            clipID: clip.id, index: 0, under: dir)
+
+        let corrupt = Data("{not-json".utf8)
+        try corrupt.write(to: sidecar)
+        XCTAssertNil(store.savedChapterAudioURL(clipID: clip.id, chapterIndex: 0))
+        XCTAssertEqual(try Data(contentsOf: sidecar), corrupt,
+                       "corrupt sidecar must not be adopted over")
+
+        let future = Data("""
+        {"schemaVersion":99,"clipID":"\(clip.id.uuidString)","chapterIndex":0,\
+        "audioFilename":"0.wav","textHash":"x","voiceKey":"alba"}
+        """.utf8)
+        try future.write(to: sidecar)
+        XCTAssertNil(store.savedChapterAudioURL(clipID: clip.id, chapterIndex: 0))
+        XCTAssertEqual(try Data(contentsOf: sidecar), future,
+                       "future sidecar must be preserved")
+    }
+
+    // Empty/truncated/replaced audio does not count downloaded.
+    func testEmptyAndResizedAudioNotDownloaded() throws {
+        let dir = try makeTempDir("ExcCEmptyAudio")
+        let (store, clip) = try makeBook(in: dir)
+        let audioURL = AppDirectories.chapterAudioURL(
+            clipID: clip.id, index: 0, ext: "wav", under: dir)
+        try FileManager.default.createDirectory(
+            at: audioURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data().write(to: audioURL)
+        XCTAssertNil(store.savedChapterAudioURL(clipID: clip.id, chapterIndex: 0),
+                     "empty file is not a download")
+
+        let text = try store.chapterText(clipID: clip.id, chapterIndex: 0)
+        let saved = try store.saveChapterAudio(
+            wavFileURL: try dummyAudio(in: dir), clipID: clip.id, chapterIndex: 0,
+            voice: alba, expectedText: text)
+        XCTAssertNotNil(store.savedChapterAudioURL(clipID: clip.id, chapterIndex: 0))
+        let handle = try FileHandle(forWritingTo: saved)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data([0x00]))
+        try handle.close()
+        XCTAssertNil(store.savedChapterAudioURL(clipID: clip.id, chapterIndex: 0),
+                     "size-changed audio must not validate")
+    }
+
+    // Clip audio: restore stamps the generating voice; narrator
+    // change invalidates; text edit removes audio + sidecar.
+    func testClipFingerprintLifecycle() throws {
+        let dir = try makeTempDir("ExcCClipFP")
+        let store = LibraryStore(libraryRoot: dir)
+        let added = try XCTUnwrap(store.addOrFindText(
+            text: "A clip worth fingerprinting.", voice: alba)?.clip)
+        XCTAssertTrue(try store.restoreDownload(
+            added, wavFileURL: try dummyAudio(in: dir),
+            voice: anna, expectedText: added.text))
+        let stored = try XCTUnwrap(store.clip(withID: added.id))
+        XCTAssertTrue(store.isClipAudioDownloaded(stored, expectedVoice: anna))
+        XCTAssertFalse(store.isClipAudioDownloaded(stored, expectedVoice: alba))
+        let sidecar = AppDirectories.clipAudioFingerprintURL(
+            clipID: added.id, under: dir)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sidecar.path))
+
+        store.setPreferredVoice(clipID: added.id, voice: alba)
+        let changed = try XCTUnwrap(store.clip(withID: added.id))
+        XCTAssertFalse(store.isClipAudioDownloaded(changed),
+                       "recorded narrator change invalidates clip audio")
+        XCTAssertTrue(store.hasSavedAudioFiles(for: changed),
+                      "stale audio remains deletable")
+
+        XCTAssertTrue(store.updateText(clipID: added.id, text: "Edited clip text."))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sidecar.path),
+                       "text edit removes fingerprint sidecar")
+        XCTAssertFalse(store.hasSavedAudioFiles(
+            for: try XCTUnwrap(store.clip(withID: added.id))))
+    }
+
+    // Collection default narrator is the recorded identity for
+    // inheriting books; changing it revalidates saved chapters.
+    func testCollectionNarratorFingerprint() throws {
+        let dir = try makeTempDir("ExcCCollectionFP")
+        let (store, clip) = try makeBook(in: dir)
+        let collection = try XCTUnwrap(store.saveCollection(
+            name: "Shelf", icon: "folder.fill", rawDomains: "",
+            preferredVoicePresetID: "anna", preferredVoiceName: "Anna"))
+        store.setCollection(collection.id, for: clip)
+        let text = try store.chapterText(clipID: clip.id, chapterIndex: 0)
+        _ = try store.saveChapterAudio(
+            wavFileURL: try dummyAudio(in: dir), clipID: clip.id, chapterIndex: 0,
+            voice: anna, expectedText: text)
+        XCTAssertNotNil(store.savedChapterAudioURL(clipID: clip.id, chapterIndex: 0),
+                        "collection narrator audio counts downloaded")
+
+        _ = store.saveCollection(
+            id: collection.id, name: "Shelf", icon: "folder.fill", rawDomains: "",
+            preferredVoicePresetID: "alba", preferredVoiceName: "Alba")
+        XCTAssertNil(store.savedChapterAudioURL(clipID: clip.id, chapterIndex: 0),
+                     "collection narrator change invalidates saved audio")
+    }
+
+    // Phased clip delete: metadata commits first, files remain
+    // until finish (files last), tombstone clears after verify.
+    func testPhasedDeleteFilesLast() throws {
+        let dir = try makeTempDir("ExcCPhasedDelete")
+        let (store, clip) = try makeBook(in: dir)
+        let text = try store.chapterText(clipID: clip.id, chapterIndex: 0)
+        _ = try store.saveChapterAudio(
+            wavFileURL: try dummyAudio(in: dir), clipID: clip.id, chapterIndex: 0,
+            voice: alba, expectedText: text)
+        let bookDir = AppDirectories.bookDirectory(for: clip.id, under: dir)
+
+        let tombstone = try XCTUnwrap(store.beginDeleteClip(clip))
+        XCTAssertNil(store.clip(withID: clip.id), "metadata committed first")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: bookDir.path),
+                      "files are deleted last, after prune")
+        XCTAssertEqual(store.pendingDeletions().count, 1)
+
+        XCTAssertTrue(store.finishDeletion(tombstone))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: bookDir.path))
+        XCTAssertTrue(store.pendingDeletions().isEmpty)
+
+        let relaunched = LibraryStore(libraryRoot: dir)
+        XCTAssertTrue(relaunched.pendingDeletions().isEmpty)
+        XCTAssertNil(relaunched.clip(withID: clip.id))
+    }
+
+    // Download tombstone blocks saves (no resurrection) until
+    // cleanup finishes; explicit re-save works afterwards.
+    func testDownloadTombstoneBlocksResurrection() throws {
+        let dir = try makeTempDir("ExcCTombstoneBlock")
+        let (store, clip) = try makeBook(in: dir)
+        let text = try store.chapterText(clipID: clip.id, chapterIndex: 0)
+        _ = try store.saveChapterAudio(
+            wavFileURL: try dummyAudio(in: dir), clipID: clip.id, chapterIndex: 0,
+            voice: alba, expectedText: text)
+
+        let tombstone = try XCTUnwrap(store.beginDeleteDownload(clip))
+        XCTAssertNil(store.savedChapterAudioURL(clipID: clip.id, chapterIndex: 0),
+                     "tombstoned audio does not count downloaded")
+        XCTAssertThrowsError(try store.saveChapterAudio(
+            wavFileURL: try dummyAudio(in: dir), clipID: clip.id, chapterIndex: 0,
+            voice: alba, expectedText: text),
+            "save racing a pending deletion must be refused")
+
+        XCTAssertTrue(store.finishDeletion(tombstone))
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: AppDirectories.bookAudioDirectory(for: clip.id, under: dir).path))
+        _ = try store.saveChapterAudio(
+            wavFileURL: try dummyAudio(in: dir), clipID: clip.id, chapterIndex: 0,
+            voice: alba, expectedText: text)
+        XCTAssertNotNil(store.savedChapterAudioURL(clipID: clip.id, chapterIndex: 0),
+                        "explicit re-download after cleanup works")
+    }
+
+    // Crash between download commit and cleanup: a fresh store
+    // sees the tombstone, audio stays uncounted, retry finishes.
+    func testDownloadTombstoneRecoveryAcrossStores() throws {
+        let dir = try makeTempDir("ExcCTombstoneRecovery")
+        let (store, clip) = try makeBook(in: dir)
+        let text = try store.chapterText(clipID: clip.id, chapterIndex: 0)
+        _ = try store.saveChapterAudio(
+            wavFileURL: try dummyAudio(in: dir), clipID: clip.id, chapterIndex: 0,
+            voice: alba, expectedText: text)
+        _ = try XCTUnwrap(store.beginDeleteDownload(clip))
+
+        let relaunched = LibraryStore(libraryRoot: dir)
+        XCTAssertEqual(relaunched.pendingDeletions().count, 1)
+        XCTAssertNil(relaunched.savedChapterAudioURL(
+            clipID: clip.id, chapterIndex: 0))
+        XCTAssertTrue(relaunched.finishPendingDeletionsAfterPrune())
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: AppDirectories.bookAudioDirectory(for: clip.id, under: dir).path))
+        XCTAssertTrue(relaunched.pendingDeletions().isEmpty)
+        XCTAssertNotNil(relaunched.clip(withID: clip.id), "book text kept")
+    }
+
+    // Crash before the metadata commit (intent + clip present):
+    // recovery aborts the tombstone and deletes nothing.
+    func testAbortedDeleteIntentRecovery() throws {
+        let dir = try makeTempDir("ExcCAbortedIntent")
+        let (store, clip) = try makeBook(in: dir)
+        let text = try store.chapterText(clipID: clip.id, chapterIndex: 0)
+        _ = try store.saveChapterAudio(
+            wavFileURL: try dummyAudio(in: dir), clipID: clip.id, chapterIndex: 0,
+            voice: alba, expectedText: text)
+
+        let intent = LibraryDeletionTombstone(
+            clipID: clip.id, kind: .clip, phase: .intent, isBook: true,
+            audioFilename: clip.filename)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode([intent]).write(
+            to: dir.appendingPathComponent(".deletion-tombstones.json"))
+
+        let relaunched = LibraryStore(libraryRoot: dir)
+        XCTAssertTrue(relaunched.pendingDeletions().isEmpty,
+                      "intent with clip present is aborted, not completed")
+        XCTAssertNotNil(relaunched.clip(withID: clip.id))
+        XCTAssertNotNil(relaunched.savedChapterAudioURL(
+            clipID: clip.id, chapterIndex: 0),
+            "aborted delete must not remove downloaded audio")
+    }
+
+    // Tolerant decoding: minimal/old sidecar + tombstone JSON.
+    func testFingerprintAndTombstoneTolerantDecode() throws {
+        let clipID = UUID()
+        let fingerprintJSON = Data("""
+        {"clipID":"\(clipID.uuidString)","audioFilename":"0.wav",\
+        "textHash":"abc","voiceKey":"alba"}
+        """.utf8)
+        let fingerprint = try JSONDecoder().decode(
+            SavedAudioFingerprint.self, from: fingerprintJSON)
+        XCTAssertEqual(fingerprint.schemaVersion, 1)
+        XCTAssertFalse(fingerprint.dialogue)
+        XCTAssertFalse(fingerprint.legacyAdopted)
+        XCTAssertNil(fingerprint.audioByteCount)
+
+        let tombstoneJSON = Data("""
+        {"clipID":"\(clipID.uuidString)","kind":"download"}
+        """.utf8)
+        let tombstone = try JSONDecoder().decode(
+            LibraryDeletionTombstone.self, from: tombstoneJSON)
+        XCTAssertEqual(tombstone.phase, .intent)
+        XCTAssertFalse(tombstone.isBook)
+        XCTAssertTrue(tombstone.documentIDs.isEmpty)
+    }
+
+    // HxI tombstone: an import that started before the delete must
+    // not resurrect the book on commit (async or sync path); an
+    // import started after the delete is an explicit re-import.
+    @MainActor
+    func testImportAfterDeleteTombstoneBookAsyncAndSync() async throws {
+        let dir = try makeTempDir("HxITombstoneBook")
+        let store = LibraryStore(libraryRoot: dir)
+        let chapters = [ImportedChapter(title: "One", text: "Chapter one body.")]
+        let added = try store.addBook(
+            title: "Doomed Book", sourceURL: "https://example.com/doomed",
+            sourceKind: .epub, chapters: chapters,
+            voice: PresetVoices.defaultVoice)
+        // Extraction of the same book began before the delete.
+        let staleToken = store.importIntentToken()
+        XCTAssertTrue(store.delete(added.clip))
+        XCTAssertTrue(store.clips.isEmpty)
+
+        do {
+            _ = try await store.addBookAsync(
+                title: "Doomed Book", sourceURL: "https://example.com/doomed",
+                sourceKind: .epub, chapters: chapters,
+                voice: PresetVoices.defaultVoice, intentToken: staleToken)
+            XCTFail("pre-delete async import resurrected the deleted book")
+        } catch {
+            XCTAssertEqual((error as NSError).code, 22)
+        }
+        XCTAssertThrowsError(try store.addBook(
+            title: "Doomed Book", sourceURL: "https://example.com/doomed",
+            sourceKind: .epub, chapters: chapters,
+            voice: PresetVoices.defaultVoice, intentToken: staleToken))
+        XCTAssertTrue(store.clips.isEmpty)
+
+        // Explicit re-import after the delete succeeds.
+        let readded = try await store.addBookAsync(
+            title: "Doomed Book", sourceURL: "https://example.com/doomed",
+            sourceKind: .epub, chapters: chapters,
+            voice: PresetVoices.defaultVoice,
+            intentToken: store.importIntentToken())
+        XCTAssertTrue(readded.isNew)
+        XCTAssertEqual(store.clips.count, 1)
+    }
+
+    @MainActor
+    func testImportAfterDeleteTombstoneText() throws {
+        let dir = try makeTempDir("HxITombstoneText")
+        let store = LibraryStore(libraryRoot: dir)
+        let added = try XCTUnwrap(store.addOrFindText(
+            text: "Shared body to delete.",
+            voice: PresetVoices.defaultVoice,
+            sourceURL: "https://example.com/story")?.clip)
+        let staleToken = store.importIntentToken()
+        XCTAssertTrue(store.delete(added))
+        XCTAssertNil(store.addOrFindText(
+            text: "Shared body to delete.",
+            voice: PresetVoices.defaultVoice,
+            sourceURL: "https://example.com/story",
+            intentToken: staleToken))
+        XCTAssertTrue(store.clips.isEmpty)
+        XCTAssertNotNil(store.addOrFindText(
+            text: "Shared body to delete.",
+            voice: PresetVoices.defaultVoice,
+            sourceURL: "https://example.com/story",
+            intentToken: store.importIntentToken()))
+    }
+
+    // A different book imported with a pre-delete token is not
+    // blocked by another book's tombstone.
+    @MainActor
+    func testTombstoneDoesNotBlockDifferentBook() async throws {
+        let dir = try makeTempDir("HxITombstoneOther")
+        let store = LibraryStore(libraryRoot: dir)
+        let added = try store.addBook(
+            title: "Deleted Book", sourceKind: .epub,
+            chapters: [ImportedChapter(title: "One", text: "Alpha body.")],
+            voice: PresetVoices.defaultVoice)
+        let token = store.importIntentToken()
+        XCTAssertTrue(store.delete(added.clip))
+        let other = try await store.addBookAsync(
+            title: "Other Book", sourceKind: .epub,
+            chapters: [ImportedChapter(title: "One", text: "Beta body.")],
+            voice: PresetVoices.defaultVoice, intentToken: token)
+        XCTAssertTrue(other.isNew)
     }
 }

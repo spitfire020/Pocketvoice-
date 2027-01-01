@@ -126,6 +126,52 @@ final class LiveReaderPlayer {
     @ObservationIgnored var onRemotePreviousChapter: ((Bool) -> Void)?
     @ObservationIgnored var onChapterFinished: (() -> Void)?
 
+    /// A chapter finished and the next chapter is being loaded
+    /// (chapter-gap sleep and/or lazy OCR). This state lives on the
+    /// player, not the view: minimising dismisses the view (which
+    /// cancels its gap/OCR tasks), so view-owned state stranded the
+    /// reader at the end of the finished chapter with play intent
+    /// already cleared. While pending, play intent is preserved
+    /// exactly like buffering: an explicit pause flips `autoplay`
+    /// off (the next chapter still loads, paused), resume flips it
+    /// back on, and toggle/remote pause can never fall through to
+    /// replaying the finished chapter's last sentence.
+    struct PendingChapterAdvance: Equatable {
+        var clipID: UUID
+        var fromChapterIndex: Int
+        var toChapterIndex: Int
+        var autoplay: Bool
+    }
+    private(set) var pendingChapterAdvance: PendingChapterAdvance?
+    var isAwaitingChapterAdvance: Bool { pendingChapterAdvance != nil }
+
+    /// Records the pending advance and preserves play intent across
+    /// the gap/OCR wait. Returns false when there is no next chapter
+    /// (caller then finishes normally).
+    @discardableResult
+    func beginPendingChapterAdvance() -> Bool {
+        guard let ctx = chapterContext,
+              ctx.chapterIndex + 1 < ctx.chapterCount else { return false }
+        pendingChapterAdvance = PendingChapterAdvance(
+            clipID: ctx.clipID,
+            fromChapterIndex: ctx.chapterIndex,
+            toChapterIndex: ctx.chapterIndex + 1,
+            autoplay: wantsPlayback)
+        isPlaying = false
+        // Buffering, not paused/finished (I2): intent survives the
+        // chapter gap and OCR load, Now Playing stays playing, and
+        // the pause affordance remains available to cancel autoplay.
+        isBuffering = wantsPlayback
+        isFinished = false
+        return true
+    }
+
+    /// The next chapter's session is starting (or the advance was
+    /// superseded): the pending state has been consumed.
+    func clearPendingChapterAdvance() {
+        pendingChapterAdvance = nil
+    }
+
     func setChapterContext(_ context: ChapterContext?) {
         chapterContext = context
     }
@@ -215,12 +261,15 @@ final class LiveReaderPlayer {
     enum PlaybackState: Equatable { case playing, buffering, paused, finished }
     var playbackState: PlaybackState {
         if isFinished { return .finished }
+        if pendingChapterAdvance != nil {
+            return wantsPlayback ? .buffering : .paused
+        }
         if isBuffering && wantsPlayback { return .buffering }
         return wantsPlayback ? .playing : .paused
     }
     /// True when the transport should offer Pause (playing or
     /// buffering toward playing), false only for a real pause.
-    var showsPauseAffordance: Bool { wantsPlayback && !isFinished }
+    var showsPauseAffordance: Bool { wantsPlayback && (!isFinished || pendingChapterAdvance != nil) }
     /// Generation intent is separate from play intent: pausing
     /// playback never pauses generation. Only stop/cancelGeneration
     /// (or finishing) clears this.
@@ -394,6 +443,36 @@ final class LiveReaderPlayer {
     @ObservationIgnored private var didAnnounceAllGenerated = false
     @ObservationIgnored private var settingsVersion = 0
     @ObservationIgnored private var sentenceVersions: [Int: Int] = [:]
+    /// Snapshot of generation inputs that live outside
+    /// `LiveReaderSettings`: speech language plus the
+    /// pronunciation/voice-tunings tag. Captured when a session
+    /// starts and refreshed only by reconciliation (below), so
+    /// every ready sentence was generated under one consistent
+    /// snapshot. An external edit (Settings/Voices pronunciation,
+    /// per-voice pronunciation, language switch) made while the
+    /// reader is minimised previously applied only to sentences
+    /// generated after it, while ready lookahead kept the old
+    /// pronunciation/language indefinitely.
+    struct GenerationInputSnapshot: Equatable {
+        var languageRaw: String
+        var spokenTextTag: String
+    }
+    @ObservationIgnored private var generationInputSnapshot: GenerationInputSnapshot?
+    /// Test seam: overrides the live snapshot source so external
+    /// pronunciation/language changes can be simulated without
+    /// touching the real stores/files.
+    @ObservationIgnored var generationInputSnapshotOverrideForTesting: GenerationInputSnapshot?
+    private func currentGenerationInputSnapshot() -> GenerationInputSnapshot {
+        if let generationInputSnapshotOverrideForTesting {
+            return generationInputSnapshotOverrideForTesting
+        }
+        return GenerationInputSnapshot(
+            languageRaw: engine?.language.rawValue ?? "unknown",
+            spokenTextTag: TTSEngine.spokenTextSettingsTag())
+    }
+    var generationInputSnapshotForTesting: GenerationInputSnapshot? {
+        generationInputSnapshot
+    }
     @ObservationIgnored private var generationTask: Task<Void, Never>?
     @ObservationIgnored private var generationID = 0
     @ObservationIgnored private var generatingIndex: Int?
@@ -409,6 +488,12 @@ final class LiveReaderPlayer {
     /// start cannot acquire twice.
     @ObservationIgnored private var holdsBackgroundCPUMode = false
     @ObservationIgnored private var backgroundRefillSwapInFlight = false
+    /// Bumped whenever refill ownership is superseded (stop,
+    /// foreground resume, new session). An acquire that completes
+    /// after its generation was superseded releases its hold
+    /// instead of pinning CPU mode for a dead session.
+    @ObservationIgnored private var backgroundRefillGeneration = 0
+    var holdsBackgroundCPUModeForTesting: Bool { holdsBackgroundCPUMode }
     static let backgroundCPUModeOwner = "live-reader-refill"
 
     @ObservationIgnored private let sampleRate: Double = 24_000
@@ -700,13 +785,18 @@ final class LiveReaderPlayer {
         autoplay: Bool = true
     ) {
         let preservedChapter = chapterContext
-        stop(deactivateSession: false)
+        stop(deactivateSession: false, releaseBackgroundCPUHold: false)
         suppressResumePersist = true
         defer { suppressResumePersist = false }
         chapterContext = preservedChapter
+        // A new session consumes any pending chapter advance: the
+        // caller is starting the chapter it chose (next chapter,
+        // reopen, or a different document).
+        pendingChapterAdvance = nil
         errorMessage = nil
         isOfflinePlayback = false
         self.engine = engine
+        generationInputSnapshot = currentGenerationInputSnapshot()
         self.sessionText = text
         self.title = title
         self.settings = settings
@@ -834,11 +924,13 @@ final class LiveReaderPlayer {
         persistenceIdentity: String? = nil
     ) {
         let preservedChapter = chapterContext
-        stop(deactivateSession: false)
+        stop(deactivateSession: false, releaseBackgroundCPUHold: false)
         suppressResumePersist = true
         defer { suppressResumePersist = false }
         chapterContext = preservedChapter
+        pendingChapterAdvance = nil
         self.engine = engine
+        generationInputSnapshot = currentGenerationInputSnapshot()
         self.sessionText = text
         self.title = title
         self.settings = settings
@@ -872,7 +964,7 @@ final class LiveReaderPlayer {
         }
     }
 
-    func stop(deactivateSession: Bool = true) {
+    func stop(deactivateSession: Bool = true, releaseBackgroundCPUHold: Bool = true) {
         // Snapshot before teardown clears the session, so stopping
         // (or a fresh session replacing this one) never loses the
         // last played sentence/voice. The record is kept, not
@@ -882,6 +974,24 @@ final class LiveReaderPlayer {
         defer { suppressResumePersist = false }
         pausedAt = nil
         playIntentVersion += 1
+        pendingChapterAdvance = nil
+        generationInputSnapshot = nil
+        // Release the reader's CPU-refill hold: a stopped session
+        // must not pin the CPU-only manager (previously nothing
+        // released it, stranding CPU mode until a later foreground
+        // resume of some other session). Superseding the refill
+        // generation also makes an in-flight acquire release on
+        // completion instead of re-pinning it.
+        if releaseBackgroundCPUHold {
+            backgroundRefillGeneration += 1
+        }
+        if releaseBackgroundCPUHold, holdsBackgroundCPUMode, let engine {
+            holdsBackgroundCPUMode = false
+            Task { @MainActor in
+                await engine.releaseBackgroundCPUMode(
+                    owner: Self.backgroundCPUModeOwner)
+            }
+        }
         flushListeningClock(keepRunning: false)
         let wasGenerating = generationTask != nil
         sessionToken += 1
@@ -961,6 +1071,12 @@ final class LiveReaderPlayer {
     // MARK: - Transport
 
     func togglePlayPause() {
+        // Chapter gap / OCR wait: toggle pauses or resumes the
+        // pending advance, never restarts the finished chapter.
+        if pendingChapterAdvance != nil {
+            if wantsPlayback { pause() } else { resume() }
+            return
+        }
         if isFinished {
             // Empty-text offline has no sentence to seek to;
             // resume() restarts the file itself.
@@ -989,6 +1105,28 @@ final class LiveReaderPlayer {
     private func pause(clearingInterruptionResume: Bool) {
         if clearingInterruptionResume {
             wasPlayingBeforeInterruption = false
+        }
+        // Explicit pause during the chapter gap / lazy-OCR load:
+        // cancel autoplay for the pending advance (the next
+        // chapter still loads, paused). Previously play intent had
+        // already been cleared at chapter finish, so this pause
+        // hit the idempotent guard below, was ignored, and the
+        // next chapter auto-played anyway.
+        if pendingChapterAdvance != nil {
+            // Idempotent: already paused pending advance.
+            guard wantsPlayback || pendingChapterAdvance?.autoplay == true else { return }
+            playIntentVersion += 1
+            pendingChapterAdvance?.autoplay = false
+            if let ends = sleepTimerEndsAt, sleepRemainingWhenPaused == nil {
+                sleepRemainingWhenPaused = max(0, ends.timeIntervalSinceNow)
+            }
+            pausedAt = Date()
+            wantsPlayback = false
+            isPlaying = false
+            isBuffering = false
+            updateNowPlaying()
+            persistResumeState()
+            return
         }
         // No session / already finished: pausing must not resurrect
         // generation intent or stamp pausedAt (which would trigger
@@ -1042,9 +1180,33 @@ final class LiveReaderPlayer {
         persistResumeState()
     }
 
+    /// Preview-end restore for a paused reader session: reclaim
+    /// ownership and republish Now Playing (the preview overwrote
+    /// it) without changing play intent.
+    func refreshNowPlayingForRestore() {
+        guard hasTransportSession else { return }
+        AudioOwnership.shared.claim(.liveReader)
+        updateNowPlaying()
+    }
+
     func resume() {
+        // A preview owns playback until it ends and restores this
+        // session; resuming over it would double-play.
+        guard AudioOwnership.shared.activeOwner != .preview else { return }
         guard hasTransportSession else { return }
         playIntentVersion += 1
+        // Resume during the chapter gap / OCR wait re-arms autoplay
+        // for the pending advance; it must not replay the finished
+        // chapter's last sentence.
+        if pendingChapterAdvance != nil {
+            pendingChapterAdvance?.autoplay = true
+            wantsPlayback = true
+            isBuffering = true
+            pausedAt = nil
+            updateNowPlaying()
+            persistResumeState()
+            return
+        }
         if isFinished {
             if sentences.isEmpty, isOfflinePlayback, offlinePlayer != nil {
                 seekOffline(toTime: 0, autoplay: true)
@@ -1128,6 +1290,10 @@ final class LiveReaderPlayer {
     func seek(toSentence index: Int, offset: Double, autoplay: Bool) {
         guard sentences.indices.contains(index) else { return }
         playIntentVersion += 1
+        // Seeking back into this chapter supersedes the pending
+        // advance; the view's gap/OCR completion checks the pending
+        // state and will not yank playback into the next chapter.
+        pendingChapterAdvance = nil
         let clampedOffset = offset.isFinite
             ? min(max(0, offset), max(0, duration(of: index) - 0.05))
             : 0
@@ -1353,6 +1519,10 @@ final class LiveReaderPlayer {
     /// here by `AudioPlayer` (the single owner of the remote-command
     /// targets). Returns true when the reader consumed the command.
     func handleRemoteCommand(_ action: AudioPlayer.ReaderRemoteAction) -> Bool {
+        // While a preview owns playback, remote commands belong to
+        // the preview (AudioPlayer routes them there first); never
+        // let them pause/skip the reader behind the preview.
+        guard AudioOwnership.shared.activeOwner != .preview else { return false }
         guard hasTransportSession else { return false }
         switch action {
         case .play:
@@ -1365,12 +1535,15 @@ final class LiveReaderPlayer {
             togglePlayPause()
         case .nextTrack:
             if chapterContext != nil, let onRemoteNextChapter {
-                onRemoteNextChapter(wantsPlayback)
+                // During a pending advance, next means the pending
+                // chapter now, with its current autoplay intent.
+                onRemoteNextChapter(pendingChapterAdvance?.autoplay ?? wantsPlayback)
             } else {
                 next()
             }
         case .previousTrack:
             if chapterContext != nil, let onRemotePreviousChapter {
+                pendingChapterAdvance = nil
                 onRemotePreviousChapter(wantsPlayback)
             } else {
                 previous()
@@ -1417,7 +1590,10 @@ final class LiveReaderPlayer {
             && words.contains {
                 ReaderPronunciation.sentence(sentences[currentIndex].text, containsWord: $0)
             }
-        guard !affected.isEmpty || currentAffected else { return [] }
+        guard !affected.isEmpty || currentAffected else {
+            generationInputSnapshot = currentGenerationInputSnapshot()
+            return []
+        }
         if currentAffected {
             sentenceGenerationTokens[currentIndex, default: 0] += 1
             discardMidGeneratedCurrentSentenceIfBuffering()
@@ -1441,6 +1617,7 @@ final class LiveReaderPlayer {
             // A sentence generating right now keeps its .generating state;
             // its token mismatch discards the stale result on completion.
         }
+        generationInputSnapshot = currentGenerationInputSnapshot()
         kickGeneration()
         return settingsApplyFromCurrentSentence && currentAffected
             ? [currentIndex] + affected : affected
@@ -1544,6 +1721,41 @@ final class LiveReaderPlayer {
         persistResumeState()
     }
 
+    /// External pronunciation / per-voice pronunciation / language
+    /// change made outside this reader (Settings, Voices, another
+    /// tab, while minimised): if the live inputs no longer match
+    /// the session snapshot, invalidate every unplayed sentence so
+    /// the change applies consistently from the next unplayed
+    /// sentence — ready lookahead and mid-generated sentences
+    /// included — instead of only to sentences generated later.
+    /// Played sentences and a ready/audible current sentence finish
+    /// under the old snapshot, exactly like a voice change.
+    /// Called at every generation/playback boundary, so no caller
+    /// has to remember to notify the reader. Returns true when a
+    /// change was reconciled.
+    @discardableResult
+    func reconcileExternalGenerationInputsIfNeeded() -> Bool {
+        guard !sentences.isEmpty, settings != nil else { return false }
+        let live = currentGenerationInputSnapshot()
+        guard let snapshot = generationInputSnapshot else {
+            generationInputSnapshot = live
+            return false
+        }
+        guard live != snapshot else { return false }
+        // Offline saved audio cannot be regenerated without an
+        // engine; keep the old snapshot so reconciliation retries
+        // once live generation is possible instead of silently
+        // adopting inputs the saved audio does not reflect.
+        if isOfflinePlayback, engine == nil { return false }
+        generationInputSnapshot = live
+        _ = invalidateAllUnplayedSentences()
+        // invalidateAll refreshes the snapshot again; keep `live`
+        // (identical unless inputs changed again mid-invalidation,
+        // in which case the next boundary reconciles once more).
+        generationInputSnapshot = live
+        return true
+    }
+
     /// A generation input that lives outside `LiveReaderSettings`
     /// changed (speech language, skip-URLs/page-noise): regenerate
     /// every unplayed sentence so it applies from the next sentence,
@@ -1551,6 +1763,7 @@ final class LiveReaderPlayer {
     /// Returns the invalidated sentence indices.
     @discardableResult
     func invalidateAllUnplayedSentences() -> [Int] {
+        generationInputSnapshot = currentGenerationInputSnapshot()
         if isOfflinePlayback, let current = settings, engine != nil {
             _ = transitionOfflineToLive(newSettings: current, startHardware: true)
         }
@@ -1768,7 +1981,16 @@ final class LiveReaderPlayer {
             states[generatingIndex] = .pending
         }
         generatingIndex = nil
-        if wantsPlayback, isBuffering, !isPlaying, !isFinished {
+        if pendingChapterAdvance != nil, wantsPlayback {
+            // Cancelling generation during the chapter gap/OCR wait
+            // pauses the pending advance like an explicit pause.
+            pendingChapterAdvance?.autoplay = false
+            wantsPlayback = false
+            isBuffering = false
+            pausedAt = Date()
+            updateNowPlaying()
+            persistResumeState()
+        } else if wantsPlayback, isBuffering, !isPlaying, !isFinished {
             // Buffering with generation explicitly stopped can never
             // auto-resume: no generation completion remains to call
             // playCurrentIfReady, whatever the current sentence's
@@ -1871,27 +2093,55 @@ final class LiveReaderPlayer {
         // !isBackgroundCPUMode, so that pause stranded refill until
         // foreground even though no GPU work was involved.
         if engine.isBackgroundCPUMode {
-            if !holdsBackgroundCPUMode, !backgroundRefillSwapInFlight {
-                // CPU mode is another owner's (BG queue drain):
-                // take our own hold so its release cannot swap the
-                // GPU manager back under background refill.
-                backgroundRefillSwapInFlight = true
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    defer { self.backgroundRefillSwapInFlight = false }
-                    _ = await engine.acquireBackgroundCPUMode(
-                        owner: Self.backgroundCPUModeOwner)
-                    self.holdsBackgroundCPUMode = engine.backgroundCPUModeIsHeld(
-                        by: Self.backgroundCPUModeOwner)
+            if holdsBackgroundCPUMode {
+                isGenerationPausedForBackground = false
+                if errorMessage == Self.backgroundPauseNotice {
+                    errorMessage = nil
                 }
+                kickGeneration()
+                if wantsPlayback && !isPlaying && !isFinished {
+                    playCurrentIfReady()
+                }
+                return
             }
-            isGenerationPausedForBackground = false
-            if errorMessage == Self.backgroundPauseNotice {
-                errorMessage = nil
-            }
-            kickGeneration()
-            if wantsPlayback && !isPlaying && !isFinished {
-                playCurrentIfReady()
+            // CPU mode is another owner's (BG queue drain): take
+            // our own hold BEFORE kicking generation. Kicking first
+            // let that owner's release swap the GPU manager back
+            // under refill generation already submitted.
+            guard !backgroundRefillSwapInFlight else { return }
+            backgroundRefillSwapInFlight = true
+            let refillGeneration = backgroundRefillGeneration
+            let token = sessionToken
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer { self.backgroundRefillSwapInFlight = false }
+                let acquired = await engine.acquireBackgroundCPUMode(
+                    owner: Self.backgroundCPUModeOwner)
+                self.holdsBackgroundCPUMode = engine.backgroundCPUModeIsHeld(
+                    by: Self.backgroundCPUModeOwner)
+                guard acquired, engine.isBackgroundCPUMode,
+                      self.backgroundRefillGeneration == refillGeneration,
+                      self.sessionToken == token,
+                      UIApplication.shared.applicationState != .active else {
+                    // Superseded (stop/foreground/new session) or
+                    // swap failed: never pin CPU mode for a refill
+                    // that will not run.
+                    if self.holdsBackgroundCPUMode {
+                        await engine.releaseBackgroundCPUMode(
+                            owner: Self.backgroundCPUModeOwner)
+                        self.holdsBackgroundCPUMode = engine.backgroundCPUModeIsHeld(
+                            by: Self.backgroundCPUModeOwner)
+                    }
+                    return
+                }
+                self.isGenerationPausedForBackground = false
+                if self.errorMessage == Self.backgroundPauseNotice {
+                    self.errorMessage = nil
+                }
+                self.kickGeneration()
+                if self.wantsPlayback && !self.isPlaying && !self.isFinished {
+                    self.playCurrentIfReady()
+                }
             }
             return
         }
@@ -1902,10 +2152,12 @@ final class LiveReaderPlayer {
         guard !backgroundRefillSwapInFlight else { return }
         backgroundRefillSwapInFlight = true
         let token = sessionToken
+        let refillGeneration = backgroundRefillGeneration
         Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.backgroundRefillSwapInFlight = false }
             guard self.sessionToken == token,
+                  self.backgroundRefillGeneration == refillGeneration,
                   UIApplication.shared.applicationState != .active
             else { return }
             let acquired = await engine.acquireBackgroundCPUMode(
@@ -1926,7 +2178,20 @@ final class LiveReaderPlayer {
                 return
             }
             guard self.sessionToken == token,
+                  self.backgroundRefillGeneration == refillGeneration,
                   UIApplication.shared.applicationState != .active else {
+                // Superseded while swapping (stop/foreground): the
+                // superseding path owns the hold only if it saw it;
+                // if it ran before the acquire landed, release here
+                // so CPU mode is never pinned ownerless.
+                if self.backgroundRefillGeneration != refillGeneration,
+                   self.holdsBackgroundCPUMode {
+                    await engine.releaseBackgroundCPUMode(
+                        owner: Self.backgroundCPUModeOwner)
+                    self.holdsBackgroundCPUMode = engine.backgroundCPUModeIsHeld(
+                        by: Self.backgroundCPUModeOwner)
+                    return
+                }
                 // Foregrounded / session replaced during the swap:
                 // foreground resume owns releasing the hold; if the
                 // app is active it has already run or will run on
@@ -1979,6 +2244,10 @@ final class LiveReaderPlayer {
     /// then resume generation. Also plain resume when generation was
     /// simply paused with enough buffer banked.
     func resumeGenerationIfNeeded() {
+        // Foreground supersedes any in-flight refill acquire: when
+        // it lands it releases its hold instead of pinning CPU mode
+        // into the foreground session.
+        backgroundRefillGeneration += 1
         if let engine, holdsBackgroundCPUMode {
             pauseGenerationForBackground()
             let token = sessionToken
@@ -2027,6 +2296,9 @@ final class LiveReaderPlayer {
     var currentGenerationIDForTesting: Int { generationID }
 
     private func kickGeneration() {
+        // External pronunciation/language edits reconcile before
+        // any new sentence is generated under mixed inputs.
+        _ = reconcileExternalGenerationInputsIfNeeded()
         guard !isOfflinePlayback, !isGenerationPausedForBackground,
               wantsGeneration, generationTask == nil, settings != nil, engine != nil else { return }
         let token = sessionToken
@@ -2069,6 +2341,7 @@ final class LiveReaderPlayer {
         guard let settings, let engine, sentences.indices.contains(index) else { return }
         generatingIndex = index
         states[index] = .generating
+        let snapshotAtStart = generationInputSnapshot
         let versionAtStart = settingsVersion
         let tokenAtStart = sentenceGenerationTokens[index, default: 0]
         let sentence = sentences[index]
@@ -2109,6 +2382,16 @@ final class LiveReaderPlayer {
                 if versionAtStart != settingsVersion,
                    index > currentIndex || (index == currentIndex && (!isPlaying || isInSentenceGap)) {
                     states[index] = .pending
+                    return
+                }
+                // External pronunciation/language changed while this
+                // unplayed sentence was generating: its audio mixes
+                // snapshots, so discard and let reconciliation
+                // regenerate it (and the lookahead) consistently.
+                if snapshotAtStart != currentGenerationInputSnapshot(),
+                   index > currentIndex || (index == currentIndex && (!isPlaying || isInSentenceGap)) {
+                    states[index] = .pending
+                    _ = reconcileExternalGenerationInputsIfNeeded()
                     return
                 }
                 // Pronunciation edit invalidated this sentence mid-generation.
@@ -2153,6 +2436,12 @@ final class LiveReaderPlayer {
             if versionAtStart != settingsVersion,
                index > currentIndex || (index == currentIndex && (!isPlaying || isInSentenceGap)) {
                 states[index] = .pending
+                return
+            }
+            if snapshotAtStart != currentGenerationInputSnapshot(),
+               index > currentIndex || (index == currentIndex && (!isPlaying || isInSentenceGap)) {
+                states[index] = .pending
+                _ = reconcileExternalGenerationInputsIfNeeded()
                 return
             }
             if tokenAtStart != sentenceGenerationTokens[index, default: 0],
@@ -2204,6 +2493,7 @@ final class LiveReaderPlayer {
             // it is not audible (PR #105), matching the pre-save
             // rechecks above.
             if (versionAtStart != settingsVersion
+                    || snapshotAtStart != currentGenerationInputSnapshot()
                     || tokenAtStart != sentenceGenerationTokens[index, default: 0]),
                index > currentIndex || (index == currentIndex && (!isPlaying || isInSentenceGap)) {
                 diskStore.removeSentence(identity: identity, index: index)
@@ -2238,10 +2528,12 @@ final class LiveReaderPlayer {
             // That is staleness, not failure: regenerate with the
             // new settings instead of marking the sentence failed.
             if versionAtStart != settingsVersion
+                || snapshotAtStart != currentGenerationInputSnapshot()
                 || tokenAtStart != sentenceGenerationTokens[index, default: 0] {
                 if case .generating = states[index] {
                     states[index] = .pending
                 }
+                _ = reconcileExternalGenerationInputsIfNeeded()
                 return
             }
             if BackgroundSynthesisPolicy.isBackgroundGPUError(error) {
@@ -2615,6 +2907,14 @@ final class LiveReaderPlayer {
 
     private func playCurrentIfReady(startingAt: TimeInterval? = nil) {
         guard wantsPlayback, !sentences.isEmpty else { return }
+        // Never start a sentence generated under a stale external
+        // snapshot when the change can still apply to it: reconcile
+        // invalidates unplayed lookahead (and a mid-generated
+        // current); a ready current sentence is the documented
+        // finish-under-old-inputs case and plays as-is.
+        if pendingChapterAdvance == nil {
+            _ = reconcileExternalGenerationInputsIfNeeded()
+        }
         // Failed current sentence (main circuit breaker + PR #105
         // terminal intent): one auto-retry, then skip it, and only
         // at the end clear play intent — never sit in buffering
@@ -2756,8 +3056,14 @@ final class LiveReaderPlayer {
                 positionInSentence = 0
                 pendingStartOffset = 0
             } else {
-                let hasMoreChapters = chapterContext.map { $0.chapterIndex + 1 < $0.chapterCount } ?? false
-                isFinished = !hasMoreChapters
+                // Park a paused pending advance so resume continues
+                // into the next chapter instead of replaying this
+                // chapter's last sentence.
+                if beginPendingChapterAdvance() {
+                    pendingChapterAdvance?.autoplay = false
+                } else {
+                    isFinished = true
+                }
                 positionInSentence = duration(of: index)
             }
             wantsPlayback = false
@@ -2785,9 +3091,12 @@ final class LiveReaderPlayer {
         } else if let ctx = chapterContext,
                   ctx.chapterIndex + 1 < ctx.chapterCount,
                   let onChapterFinished {
-            isPlaying = false
-            isBuffering = false
-            wantsPlayback = false
+            // Preserve play intent across the chapter gap / OCR
+            // load as a pending advance (buffering). Clearing
+            // wantsPlayback here made explicit pause a no-op and
+            // toggle/remote-play replay the last sentence, and
+            // minimising during the wait stranded the reader.
+            _ = beginPendingChapterAdvance()
             positionInSentence = duration(of: index)
             positionTimer?.invalidate()
             positionTimer = nil
@@ -2874,6 +3183,7 @@ final class LiveReaderPlayer {
             Sentence(id: idx, text: text, paragraphIndex: idx, estimatedDuration: 1.0)
         }
         self.chapterContext = chapterContext
+        pendingChapterAdvance = nil
         currentIndex = 0
         positionInSentence = 0
         isFinished = false
@@ -3008,6 +3318,7 @@ final class LiveReaderPlayer {
                 : SentenceState.pending)
         })
         isOfflinePlayback = false
+        generationInputSnapshot = currentGenerationInputSnapshot()
         self.currentIndex = min(max(0, currentIndex), max(0, sentences.count - 1))
         positionInSentence = 0
         pendingStartOffset = 0
@@ -3247,15 +3558,22 @@ final class LiveReaderPlayer {
         }
         if !player.isPlaying, wantsPlayback, player.currentTime >= player.duration - 0.08 {
             isPlaying = false
-            isFinished = true
-            wantsPlayback = false
             offlineTimer?.invalidate()
             offlineTimer = nil
-            persistResumeState()
-            updateNowPlaying()
             // Only a book chapter advances; a finished saved clip
-            // must not fire the chapter-advance callback.
-            if chapterContext != nil { onChapterFinished?() }
+            // must not fire the chapter-advance callback. A book
+            // chapter parks a pending advance (intent preserved,
+            // pause during gap/OCR honoured) instead of finishing.
+            if chapterContext != nil, beginPendingChapterAdvance() {
+                persistResumeState()
+                updateNowPlaying()
+                onChapterFinished?()
+            } else {
+                isFinished = true
+                wantsPlayback = false
+                persistResumeState()
+                updateNowPlaying()
+            }
         }
         updateNowPlaying(throttled: true)
     }

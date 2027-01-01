@@ -116,7 +116,9 @@ struct ImportHostModifier: ViewModifier {
 
     private func feedImportSheet(initialURL: String?) -> some View {
         FeedImportSheet(initialURL: initialURL) { imported in
-            appState.importCoordinator.accept(imported)
+            Task { @MainActor in
+                _ = await appState.importCoordinator.accept(imported)
+            }
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
@@ -134,7 +136,9 @@ struct ImportHostModifier: ViewModifier {
                 appState.importCoordinator.isScanProcessing = false
                 appState.importCoordinator.isImportingDocument = false
                 appState.importCoordinator.progressMessage = nil
-                appState.importCoordinator.accept(imported)
+                Task { @MainActor in
+                    _ = await appState.importCoordinator.accept(imported)
+                }
             },
             onCancel: {
                 appState.importCoordinator.activeSheet = nil

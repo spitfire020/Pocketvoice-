@@ -3,6 +3,38 @@ import Observation
 import UIKit
 import UserNotifications
 
+/// Truthful notification-permission state for Settings/onboarding.
+/// The system prompt can only be shown from `.notDetermined`;
+/// `.denied` can only be changed in iOS Settings, so UI must offer
+/// that route instead of a dead "Notify me" button. Provisional and
+/// ephemeral authorisation do deliver notifications and count as on.
+enum NotificationPermissionState: Equatable {
+    case notDetermined
+    case enabled
+    case denied
+
+    init(_ status: UNAuthorizationStatus) {
+        switch status {
+        case .authorized, .provisional, .ephemeral:
+            self = .enabled
+        case .denied:
+            self = .denied
+        case .notDetermined:
+            self = .notDetermined
+        @unknown default:
+            self = .notDetermined
+        }
+    }
+
+    var settingsValue: String {
+        switch self {
+        case .enabled: return "On"
+        case .denied: return "Off"
+        case .notDetermined: return "Not set"
+        }
+    }
+}
+
 /// Keeps speech generation alive briefly after backgrounding using
 /// `UIApplication.shared.beginBackgroundTask` (iOS grants ~30s+, enough to
 /// finish in-flight sentences or short clips; very long articles resume on
@@ -123,6 +155,23 @@ final class BackgroundGeneration {
     /// Explicit ask (onboarding): only prompts when undetermined.
     func requestNotificationPermission() {
         requestNotificationPermissionIfNeeded()
+    }
+
+    func notificationPermissionState() async -> NotificationPermissionState {
+        let settings = await UNUserNotificationCenter.current()
+            .notificationSettings()
+        return NotificationPermissionState(settings.authorizationStatus)
+    }
+
+    /// Prompts only from `.notDetermined` and returns the actual
+    /// resulting state (never an optimistic "enabled").
+    func requestNotificationPermissionAndReport() async -> NotificationPermissionState {
+        let center = UNUserNotificationCenter.current()
+        let before = await center.notificationSettings().authorizationStatus
+        if before == .notDetermined {
+            _ = try? await center.requestAuthorization(options: [.alert, .sound])
+        }
+        return await notificationPermissionState()
     }
 
     private func postCompletionNotificationIfBackgrounded(title: String, success: Bool) {
@@ -1064,7 +1113,11 @@ final class OfflineGenerationQueue {
         performMutation { jobs.removeAll { $0.status == .completed } }
     }
 
-    func removeJobs(forClipID clipID: UUID) {
+    /// Returns false when the removal could not be persisted (and
+    /// was rolled back): delete callers must keep their tombstone
+    /// and retry rather than believe the jobs are gone.
+    @discardableResult
+    func removeJobs(forClipID clipID: UUID) -> Bool {
         performMutation { jobs.removeAll { $0.clipID == clipID } }
     }
 
@@ -1105,7 +1158,8 @@ final class OfflineGenerationQueue {
         return ok ? removed : 0
     }
 
-    func removeJob(id: UUID) {
+    @discardableResult
+    func removeJob(id: UUID) -> Bool {
         performMutation { jobs.removeAll { $0.id == id } }
     }
 

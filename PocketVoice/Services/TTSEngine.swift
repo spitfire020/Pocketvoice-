@@ -133,6 +133,21 @@ final class TTSEngine {
     /// finishing must not swap the GPU manager back under the other
     /// owner's in-flight background generation.
     @ObservationIgnored private var backgroundCPUModeOwners = BackgroundCPUModeOwners()
+    /// FIFO chain serialising every CPU-mode acquire/release.
+    /// Main-actor isolation does not prevent re-entrancy at the
+    /// swap's suspension points: without this chain, a release
+    /// landing during another owner's acquire saw CPU mode still
+    /// off and returned, stranding CPU mode with zero owners; an
+    /// acquire landing during a release saw CPU mode still on and
+    /// returned true, then the release swapped the GPU manager
+    /// back under background generation; and a second acquire
+    /// during the first swap returned false for a mode that was
+    /// about to turn on. Each operation now runs to completion
+    /// (hold bookkeeping + manager swap) before the next starts,
+    /// so owners and `isBackgroundCPUMode` can never disagree.
+    @ObservationIgnored private var backgroundCPUModeTail: Task<Void, Never>?
+    /// Number of queued/running CPU-mode operations (tests).
+    @ObservationIgnored private(set) var backgroundCPUModeOperationsInFlight = 0
 
     @ObservationIgnored private var manager: PocketTtsManager?
     @ObservationIgnored private var prepareTask: Task<Void, Never>?
@@ -357,6 +372,39 @@ final class TTSEngine {
     /// false — the caller must not submit inference in background).
     @discardableResult
     func acquireBackgroundCPUMode(owner: String) async -> Bool {
+        await enqueueBackgroundCPUModeOperation {
+            await self.performAcquireBackgroundCPUMode(owner: owner)
+        }
+    }
+
+    func releaseBackgroundCPUMode(owner: String) async {
+        _ = await enqueueBackgroundCPUModeOperation {
+            await self.performReleaseBackgroundCPUMode(owner: owner)
+            return true
+        }
+    }
+
+    /// Runs `operation` after every previously queued CPU-mode
+    /// operation completes. The chain itself is never cancelled by
+    /// a caller's cancellation: abandoning a queued release would
+    /// pin CPU mode, and abandoning a queued acquire after its
+    /// hold was recorded would strand it ownerless.
+    private func enqueueBackgroundCPUModeOperation(
+        _ operation: @escaping @MainActor () async -> Bool
+    ) async -> Bool {
+        backgroundCPUModeOperationsInFlight += 1
+        defer { backgroundCPUModeOperationsInFlight -= 1 }
+        let previous = backgroundCPUModeTail
+        let task = Task { @MainActor in
+            await previous?.value
+            return await operation()
+        }
+        backgroundCPUModeTail = Task { _ = await task.value }
+        return await task.value
+    }
+
+    @discardableResult
+    private func performAcquireBackgroundCPUMode(owner: String) async -> Bool {
         #if canImport(UIKit)
         // Inactive is not background: the live-reader refill must
         // not swap to the CPU-only manager during a transient
@@ -385,7 +433,7 @@ final class TTSEngine {
     /// Releases only this owner's hold; swaps back to the fast
     /// manager only when the last hold overall is dropped. A
     /// release without a matching acquire is a no-op.
-    func releaseBackgroundCPUMode(owner: String) async {
+    private func performReleaseBackgroundCPUMode(owner: String) async {
         guard backgroundCPUModeOwners.holds(owner: owner) else { return }
         let wasLastHold = backgroundCPUModeOwners.release(owner: owner)
         guard wasLastHold, isBackgroundCPUMode else { return }

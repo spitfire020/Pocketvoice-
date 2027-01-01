@@ -2121,4 +2121,139 @@ final class AuditImprovementsTests: XCTestCase {
         XCTAssertEqual(DailyGoalLogic.fraction(todayMinutes: .nan, goalMinutes: 30), 0)
         XCTAssertEqual(DailyGoalLogic.fraction(todayMinutes: 15, goalMinutes: 30), 0.5)
     }
+
+    // MARK: - Preview restore coordinator + duplicate voice names
+
+    func testPreviewKeyClassificationCoversEveryPreviewSurface() {
+        for key in [
+            "voice-preview-alba-en", "voice-preview-quick-\(UUID().uuidString)",
+            "designed-audition-rowan", "studio-preview-a", "studio-preview-b",
+            "pronunciation-preview-\(UUID().uuidString)",
+            "phrase-\(UUID().uuidString)", "onboarding-voice-alba",
+            "onboarding-sample-alba", "clone-preview", "clone-ready-test",
+        ] {
+            XCTAssertTrue(AudioPlayer.isPreviewKey(key), key)
+        }
+        for key in [UUID().uuidString, "speak-preview", "live-reader"] {
+            XCTAssertFalse(AudioPlayer.isPreviewKey(key), key)
+        }
+        XCTAssertFalse(AudioPlayer.isPreviewKey(nil))
+    }
+
+    @MainActor
+    func testPreviewRestoresInterruptedClipQueueAndRate() throws {
+        let dir = try makeTempDir(prefix: "PreviewRestore")
+        func wav(_ name: String) throws -> URL {
+            let url = dir.appendingPathComponent(name)
+            try VoiceAudioProcessor.encodeWAV(
+                samples: [Float](repeating: 0.05, count: 24_000 * 3),
+                sampleRate: 24_000
+            ).write(to: url)
+            return url
+        }
+        let clipURL = try wav("clip.wav")
+        let queuedURL = try wav("queued.wav")
+        let previewURL = try wav("preview.wav")
+        let clipKey = UUID().uuidString
+        let queuedKey = UUID().uuidString
+
+        AudioOwnership.shared.resetForTesting()
+        let player = AudioPlayer()
+        var willStartCount = 0
+        var didEndRestoredClip: Bool?
+        player.onPreviewWillStart = { willStartCount += 1 }
+        player.onPreviewDidEnd = { didEndRestoredClip = $0 }
+        defer {
+            player.stop(supersedingPreview: true)
+            AudioOwnership.shared.resetForTesting()
+        }
+
+        player.play(url: clipURL, key: clipKey, title: "Clip", preferredRate: 1.5)
+        XCTAssertEqual(player.playingKey, clipKey)
+        XCTAssertTrue(player.isPlaying)
+        XCTAssertTrue(player.enqueue(
+            AudioPlayer.QueueItem(url: queuedURL, key: queuedKey, title: "Queued")))
+
+        // Preview must not clear the queue or stop the clip session.
+        player.play(url: previewURL, key: "voice-preview-test", title: "Preview")
+        XCTAssertTrue(player.isPreviewActive)
+        XCTAssertEqual(player.playingKey, "voice-preview-test")
+        XCTAssertEqual(player.queue.map(\.key), [queuedKey])
+        XCTAssertEqual(AudioOwnership.shared.activeOwner, .preview)
+        XCTAssertEqual(willStartCount, 1)
+
+        // A second preview replaces the first without re-snapshotting.
+        player.play(url: previewURL, key: "studio-preview-a", title: "Preview 2")
+        XCTAssertEqual(willStartCount, 1)
+        XCTAssertEqual(player.queue.map(\.key), [queuedKey])
+
+        // Remote next during preview ends it and restores, never
+        // advancing the clip queue or reaching the reader.
+        XCTAssertTrue(player.handlePreviewRemote(.nextTrack))
+        XCTAssertFalse(player.isPreviewActive)
+        XCTAssertEqual(didEndRestoredClip, true)
+        XCTAssertEqual(player.playingKey, clipKey)
+        XCTAssertTrue(player.isPlaying, "clip was playing before preview")
+        XCTAssertEqual(player.queue.map(\.key), [queuedKey])
+        XCTAssertEqual(player.playbackRate, 1.5, accuracy: 0.001)
+        XCTAssertEqual(AudioOwnership.shared.activeOwner, .audioPlayer)
+
+        // Paused clip restores paused.
+        player.pause()
+        player.play(url: previewURL, key: "phrase-test", title: "Phrase")
+        XCTAssertTrue(player.isPreviewActive)
+        player.stop()
+        XCTAssertEqual(player.playingKey, clipKey)
+        XCTAssertFalse(player.isPlaying)
+        XCTAssertEqual(player.queue.map(\.key), [queuedKey])
+
+        // A deliberate non-preview play supersedes the snapshot:
+        // stopping afterwards must not resurrect the old clip.
+        var discarded = false
+        player.onPreviewDiscarded = { discarded = true }
+        player.play(url: previewURL, key: "voice-preview-test", title: "Preview")
+        player.play(url: queuedURL, key: queuedKey, title: "Queued")
+        XCTAssertTrue(discarded)
+        XCTAssertFalse(player.isPreviewActive)
+        XCTAssertEqual(player.playingKey, queuedKey)
+        player.stop()
+        XCTAssertNil(player.playingKey)
+    }
+
+    @MainActor
+    func testDuplicateVoiceNamesAreDisambiguated() throws {
+        let dir = try makeTempDir(prefix: "DuplicateVoiceNames")
+        let store = VoiceStore(voicesDirectory: dir)
+        func clone(_ name: String) -> VoiceProfile {
+            VoiceProfile(
+                id: UUID(), name: name, kind: .cloned, presetID: nil,
+                referenceFilename: "ref.wav", voiceDataFilename: "voice.bin",
+                createdAt: Date())
+        }
+        // Preset collision, exact duplicate, and folded duplicate.
+        store.add(clone(PresetVoices.defaultVoice.name))
+        store.add(clone("My Voice"))
+        store.add(clone("my  voice"))
+        store.add(clone("MY VOICE 2"))
+        XCTAssertEqual(
+            store.clonedVoices.map(\.name),
+            ["\(PresetVoices.defaultVoice.name) 2", "My Voice",
+             "my  voice 2", "MY VOICE 2 2"])
+        // Rename into a collision suffixes; renaming to own name is stable.
+        let mine = try XCTUnwrap(store.clonedVoices.first { $0.name == "My Voice" })
+        store.rename(mine, to: PresetVoices.defaultVoice.name)
+        XCTAssertEqual(
+            store.clonedVoices.first { $0.id == mine.id }?.name,
+            "\(PresetVoices.defaultVoice.name) 3")
+        let renamed = try XCTUnwrap(store.clonedVoices.first { $0.id == mine.id })
+        XCTAssertEqual(
+            store.uniqueVoiceName(renamed.name, excludingID: mine.id),
+            renamed.name)
+        // Static core: suffix skips taken variants.
+        XCTAssertEqual(
+            VoiceStore.uniqueVoiceName(
+                "Alba", takenFoldedNames: ["alba", "alba 2", "alba 3"]),
+            "Alba 4")
+        XCTAssertEqual(VoiceStore.foldedVoiceName("  ÁLBÀ   Voice "), "alba voice")
+    }
 }

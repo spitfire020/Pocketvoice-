@@ -16,6 +16,10 @@ final class AudioOwnership {
         case liveReader
         case liveStream
         case recorder
+        /// A short voice/pronunciation/phrase preview. Distinct from
+        /// `.audioPlayer` so preview-end can restore the interrupted
+        /// owner instead of clearing its Now Playing/session.
+        case preview
     }
 
     static let shared = AudioOwnership()
@@ -209,6 +213,209 @@ final class AudioPlayer: NSObject {
         didSet { updateRemoteCommandAvailability() }
     }
 
+    // MARK: - Preview restore coordinator
+    //
+    // Every short preview (voice picker, Voices, Studio, designed
+    // audition, clone window/test, pronunciation, phrase board,
+    // onboarding, reader quick-preview) plays through this player.
+    // Before this coordinator a preview was an ordinary direct play:
+    // it cleared the clip queue, replaced the loaded clip, and (via
+    // `onWillStartPlayback`) stopped the live reader/stream outright;
+    // preview-end then cleared Now Playing with nothing restored.
+    // Now the first preview snapshots the interrupted clip + queue +
+    // position + rate + sleep timer, AppState pauses (never stops)
+    // the reader/stream via `onPreviewWillStart`, and preview
+    // finish/stop/error restores the snapshot and lets AppState
+    // resume/republish the reader/stream via `onPreviewDidEnd`.
+    // A deliberate non-preview play discards the snapshot instead
+    // (`onPreviewDiscarded`): the new playback is the user's intent,
+    // so the interrupted state must not resurrect afterwards.
+
+    /// Called once, before the first preview of a run starts, so the
+    /// host can snapshot + pause the reader/stream. Not called when
+    /// one preview replaces another.
+    @ObservationIgnored var onPreviewWillStart: (() -> Void)?
+    /// Called after a preview ends and any clip snapshot has been
+    /// restored. `restoredClip` is true when a clip item is loaded
+    /// again (playing or paused exactly as it was).
+    @ObservationIgnored var onPreviewDidEnd: ((_ restoredClip: Bool) -> Void)?
+    /// Called when a non-preview playback supersedes a preview, so
+    /// the host drops its reader/stream restore snapshot.
+    @ObservationIgnored var onPreviewDiscarded: (() -> Void)?
+
+    private struct PreviewSnapshot {
+        var item: QueueItem?
+        var queue: [QueueItem]
+        var position: TimeInterval
+        var wasPlaying: Bool
+        var rate: Float
+        var sleepEndsAt: Date?
+        var sleepAtEndOfClip: Bool
+    }
+
+    @ObservationIgnored private var previewSnapshot: PreviewSnapshot?
+    /// True while `endPreview` restarts the interrupted clip: that
+    /// restart is a restore, not a new clip play, so it must not
+    /// fire `onWillStartPlayback` (which stops reader/stream).
+    @ObservationIgnored private var isRestoringPreviewSnapshot = false
+    /// True from the first preview of a run until it ends or is
+    /// superseded, including while a replacement preview is being
+    /// synthesised between two preview plays.
+    private(set) var isPreviewActive = false
+
+    /// Preview identity is by key prefix: every preview surface
+    /// already keys its playback distinctly from library clips
+    /// (UUID keys) and Speak (`speak-preview`, a main playback).
+    nonisolated static func isPreviewKey(_ key: String?) -> Bool {
+        guard let key else { return false }
+        let prefixes = [
+            "voice-preview-", "designed-audition-", "studio-preview-",
+            "pronunciation-preview-", "phrase-", "onboarding-voice-",
+            "onboarding-sample",
+        ]
+        if prefixes.contains(where: { key.hasPrefix($0) }) { return true }
+        return key == "clone-preview" || key == "clone-ready-test"
+    }
+
+    var isPreviewPlaying: Bool {
+        isPreviewActive && Self.isPreviewKey(playingKey)
+    }
+
+    private func beginPreviewIfNeeded() {
+        guard !isPreviewActive else { return }
+        let interruptedItem = Self.isPreviewKey(currentItem?.key) ? nil : currentItem
+        previewSnapshot = PreviewSnapshot(
+            item: interruptedItem,
+            queue: queue,
+            position: interruptedItem == nil ? 0 : currentPlaybackTime,
+            wasPlaying: interruptedItem != nil && isPlaying,
+            rate: playbackRate,
+            sleepEndsAt: sleepTimerEndsAt,
+            sleepAtEndOfClip: sleepAtEndOfClip
+        )
+        isPreviewActive = true
+        if interruptedItem != nil {
+            reportPosition(force: true)
+        }
+        onPreviewWillStart?()
+    }
+
+    /// Drops the restore snapshot without restoring (a deliberate
+    /// non-preview playback superseded the preview).
+    func discardPreviewRestore() {
+        guard isPreviewActive else { return }
+        isPreviewActive = false
+        previewSnapshot = nil
+        onPreviewDiscarded?()
+    }
+
+    /// A clip deleted/converted while its restore snapshot is held
+    /// must not be resurrected at preview-end.
+    func discardPreviewRestoreItem(key: String) {
+        guard var snapshot = previewSnapshot else { return }
+        if snapshot.item?.key == key {
+            snapshot.item = nil
+            snapshot.wasPlaying = false
+            snapshot.position = 0
+        }
+        snapshot.queue.removeAll { $0.key == key }
+        previewSnapshot = snapshot
+        queue.removeAll { $0.key == key }
+    }
+
+    /// Ends the preview run: stops preview audio, restores the
+    /// interrupted clip/queue/position/rate/sleep exactly as they
+    /// were, then hands reader/stream restore to the host. When
+    /// nothing was interrupted this is a plain stop that clears
+    /// Now Playing. Idempotent.
+    func endPreview() {
+        guard isPreviewActive else { return }
+        let snapshot = previewSnapshot
+        isPreviewActive = false
+        previewSnapshot = nil
+        flushListeningClock(keepRunning: false)
+        player?.stop(); player = nil
+        stopEngine()
+        stopProgressTimer()
+        pendingEngineFinish = false
+        pausedAt = nil
+        wasPlayingBeforeInterruption = false
+        // Release preview ownership without clearing Now Playing or
+        // deactivating the session yet: the restored owner (clip,
+        // reader, or stream) republishes/claims below, and only a
+        // restore-to-nothing clears.
+        _ = AudioOwnership.shared.release(
+            .preview, deactivateSession: false, clearNowPlaying: false)
+
+        var restoredClip = false
+        if let snapshot {
+            queue = snapshot.queue
+            // Restore rate/sleep before starting the clip so the
+            // restored playback uses them from the first frame.
+            suppressRateRestart = true
+            playbackRate = snapshot.rate
+            suppressRateRestart = false
+            if let ends = snapshot.sleepEndsAt {
+                let remaining = ends.timeIntervalSinceNow
+                if remaining > 0 {
+                    setSleepTimer(minutes: max(1, Int((remaining / 60).rounded(.up))))
+                    sleepTimerEndsAt = ends
+                }
+            }
+            // After setSleepTimer, which clears this flag.
+            sleepAtEndOfClip = snapshot.sleepAtEndOfClip
+            isRestoringPreviewSnapshot = true
+            if let item = snapshot.item {
+                if !snapshot.wasPlaying {
+                    // Paused restore does not activate the session,
+                    // but ownership/Now Playing return to the clip.
+                    AudioOwnership.shared.claim(.audioPlayer)
+                }
+                pendingText = item.text
+                pendingParagraphTimings = item.paragraphTimings
+                if start(item, startAt: snapshot.position,
+                         autoPlay: snapshot.wasPlaying) {
+                    restoredClip = true
+                } else if snapshot.wasPlaying, !queue.isEmpty {
+                    // Interrupted clip vanished during the preview
+                    // (deleted/download removed): advance to the
+                    // queued clip instead of dead-ending.
+                    let next = queue.removeFirst()
+                    pendingText = next.text
+                    pendingParagraphTimings = next.paragraphTimings
+                    restoredClip = start(next, startAt: 0, autoPlay: true)
+                }
+            }
+            isRestoringPreviewSnapshot = false
+            if !restoredClip {
+                currentItem = nil
+                pendingText = nil
+                pendingParagraphTimings = nil
+                activeText = nil
+                activeParagraphTimings = nil
+                isPlaying = false
+                playingKey = nil
+                nowPlayingTitle = nil
+                nowPlayingSubtitle = nil
+                currentTime = 0
+                duration = 0
+                sentenceStartTimes = []
+            }
+        }
+        onPreviewDidEnd?(restoredClip)
+        if !restoredClip,
+           AudioOwnership.shared.activeOwner == .none {
+            // Nothing restored and the host did not reclaim Now
+            // Playing for a reader/stream: clear the preview's
+            // metadata and deactivate, as a plain stop would.
+            _ = AudioOwnership.shared.release(
+                .audioPlayer, deactivateSession: true, clearNowPlaying: true)
+            AudioOwnership.shared.clearNowPlayingHandler()
+            AudioOwnership.shared.deactivateSessionHandler()
+        }
+        updateRemoteCommandAvailability()
+    }
+
     @ObservationIgnored private var player: AVAudioPlayer?
     @ObservationIgnored private var engine: AVAudioEngine?
     @ObservationIgnored private var engineNode: AVAudioPlayerNode?
@@ -297,6 +504,30 @@ final class AudioPlayer: NSObject {
             preferredRate: preferredRate,
             paragraphTimings: paragraphTimings
         )
+        if Self.isPreviewKey(item.key) {
+            // Preview: snapshot + pause the interrupted owner, keep
+            // the clip queue intact for restore, and never let a
+            // failed preview start leave the snapshot orphaned.
+            guard Self.isPlayableFile(item.url) else {
+                errorMessage = "\u{201C}\(item.title)\u{201D} could not be played — the audio file is missing or unreadable."
+                return
+            }
+            beginPreviewIfNeeded()
+            pendingText = text
+            pendingParagraphTimings = paragraphTimings
+            if let preferredRate {
+                suppressRateRestart = true
+                playbackRate = preferredRate
+                suppressRateRestart = false
+            }
+            if !start(item, startAt: startAt, autoPlay: true) {
+                endPreview()
+            }
+            return
+        }
+        // A deliberate non-preview play supersedes any preview: its
+        // restore snapshot must not resurrect afterwards.
+        discardPreviewRestore()
         // A direct play replaces the play-next queue; stale queued items
         // must not resurrect via remote-next after stop/sleep-at-end.
         clearQueue()
@@ -317,6 +548,7 @@ final class AudioPlayer: NSObject {
     /// - Returns: whether playback started, and how many items were skipped.
     @discardableResult
     func playQueue(_ items: [QueueItem]) -> (started: Bool, skipped: Int) {
+        discardPreviewRestore()
         let valid = items.filter { Self.isPlayableFile($0.url) }
         var skipped = items.count - valid.count
         guard let first = valid.first else {
@@ -422,7 +654,7 @@ final class AudioPlayer: NSObject {
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playback, mode: .spokenAudio)
         try session.setActive(true)
-        AudioOwnership.shared.claim(.audioPlayer)
+        AudioOwnership.shared.claim(isPreviewActive ? .preview : .audioPlayer)
     }
 
     @discardableResult
@@ -437,7 +669,10 @@ final class AudioPlayer: NSObject {
             reportPosition(force: true)
         }
         pendingEngineFinish = false
-        if autoPlay { onWillStartPlayback?() }
+        // Preview starts pause the reader/stream via the restore
+        // coordinator; the ordinary clip-start hook stops them.
+        if autoPlay, !Self.isPreviewKey(item.key),
+           !isRestoringPreviewSnapshot { onWillStartPlayback?() }
         stopEngine()
         player?.stop(); player = nil
         if playbackRate > 2 {
@@ -589,7 +824,13 @@ final class AudioPlayer: NSObject {
         duration = 0
         sentenceStartTimes = []
         stopProgressTimer()
-        _ = AudioOwnership.shared.release(.audioPlayer, deactivateSession: true, clearNowPlaying: true)
+        if isPreviewActive {
+            // Preview start/resume failed: restore the interrupted
+            // owner instead of clearing its Now Playing.
+            endPreview()
+        } else {
+            _ = AudioOwnership.shared.release(.audioPlayer, deactivateSession: true, clearNowPlaying: true)
+        }
     }
 
     private func stopEngine() {
@@ -599,6 +840,13 @@ final class AudioPlayer: NSObject {
     }
 
     private func finishPlayback() {
+        if isPreviewActive {
+            // Preview-end restores the interrupted clip/reader/
+            // stream; it must not advance the clip queue, consume
+            // sleep-at-end-of-clip, or clear Now Playing.
+            endPreview()
+            return
+        }
         flushListeningClock(keepRunning: false)
         if let key = playingKey {
             onPositionUpdate?(key, 0, true)
@@ -630,7 +878,7 @@ final class AudioPlayer: NSObject {
             seek(to: target)
         }
         if engine != nil, let node = engineNode {
-            onWillStartPlayback?()
+            if !isPreviewActive { onWillStartPlayback?() }
             do {
                 try activatePlaybackSession()
                 if engine?.isRunning != true { try engine?.start() }
@@ -650,7 +898,7 @@ final class AudioPlayer: NSObject {
             }
             return
         }
-        onWillStartPlayback?()
+        if !isPreviewActive { onWillStartPlayback?() }
         do {
             try activatePlaybackSession()
             player.rate = min(playbackRate, 2.0)
@@ -685,7 +933,19 @@ final class AudioPlayer: NSObject {
         updateNowPlayingInfo()
     }
 
-    func stop(persistPosition: Bool = true) {
+    /// `supersedingPreview` is for a new owner taking over (fresh
+    /// reader session, recorder, play-all): the preview and its
+    /// restore snapshot are discarded instead of restored into the
+    /// new owner's playback.
+    func stop(persistPosition: Bool = true, supersedingPreview: Bool = false) {
+        if isPreviewActive {
+            if supersedingPreview {
+                discardPreviewRestore()
+            } else {
+                endPreview()
+                return
+            }
+        }
         clearQueue()
         pendingEngineFinish = false
         pausedAt = nil
@@ -790,6 +1050,7 @@ final class AudioPlayer: NSObject {
             return false
         }
         queue.insert(item, at: 0)
+        previewSnapshot?.queue = queue
         return true
     }
 
@@ -800,19 +1061,23 @@ final class AudioPlayer: NSObject {
             return false
         }
         queue.append(item)
+        previewSnapshot?.queue = queue
         return true
     }
 
     func removeFromQueue(_ item: QueueItem) {
         queue.removeAll { $0.id == item.id }
+        previewSnapshot?.queue.removeAll { $0.id == item.id }
     }
 
     func removeFromQueue(key: String) {
         queue.removeAll { $0.key == key }
+        previewSnapshot?.queue.removeAll { $0.key == key }
     }
 
     func clearQueue() {
         queue.removeAll()
+        previewSnapshot?.queue.removeAll()
     }
 
     func moveQueueItem(fromOffsets source: IndexSet, toOffset destination: Int) {
@@ -827,9 +1092,12 @@ final class AudioPlayer: NSObject {
             queue.remove(at: index)
         }
         queue.insert(contentsOf: moved, at: adjustedDestination)
+        previewSnapshot?.queue = queue
     }
 
     func jumpToQueueItem(_ item: QueueItem) {
+        // Jumping to a queued clip is a deliberate non-preview play.
+        discardPreviewRestore()
         guard let index = queue.firstIndex(where: { $0.id == item.id }) else { return }
         let target = queue.remove(at: index)
         pendingText = target.text
@@ -843,6 +1111,10 @@ final class AudioPlayer: NSObject {
     }
 
     func playNextInQueue() {
+        if isPreviewActive {
+            endPreview()
+            return
+        }
         guard !queue.isEmpty else {
             stop()
             return
@@ -880,6 +1152,9 @@ final class AudioPlayer: NSObject {
                     self.sleepTimerEndsAt = Date().addingTimeInterval(1)
                     return
                 }
+                // Expiry during a preview pauses the preview and
+                // consumes the timer; restore must not resurrect it.
+                self.previewSnapshot?.sleepEndsAt = nil
                 self.pause()
                 self.setSleepTimer(minutes: nil)
             }
@@ -1010,7 +1285,9 @@ final class AudioPlayer: NSObject {
                 switch type {
                 case .began:
                     let wasPlaying = self.isPlaying
-                    AudioOwnership.shared.beginInterruption(for: .audioPlayer, wasPlaying: wasPlaying)
+                    AudioOwnership.shared.beginInterruption(
+                        for: self.isPreviewActive ? .preview : .audioPlayer,
+                        wasPlaying: wasPlaying)
                     if !self.wasPlayingBeforeInterruption {
                         self.wasPlayingBeforeInterruption = wasPlaying
                     }
@@ -1020,7 +1297,7 @@ final class AudioPlayer: NSObject {
                 case .ended:
                     let options = AVAudioSession.InterruptionOptions(rawValue: rawOptions)
                     let allowed = AudioOwnership.shared.consumeResumePermission(
-                        for: .audioPlayer,
+                        for: self.isPreviewActive ? .preview : .audioPlayer,
                         shouldResume: options.contains(.shouldResume)
                     )
                     if allowed && self.wasPlayingBeforeInterruption {
@@ -1086,8 +1363,8 @@ final class AudioPlayer: NSObject {
         center.playCommand.isEnabled = true
         center.pauseCommand.isEnabled = true
         center.togglePlayPauseCommand.isEnabled = true
-        center.nextTrackCommand.isEnabled = readerActive || !queue.isEmpty
-        center.previousTrackCommand.isEnabled = readerActive || player != nil || engine != nil
+        center.nextTrackCommand.isEnabled = isPreviewActive || readerActive || !queue.isEmpty
+        center.previousTrackCommand.isEnabled = isPreviewActive || readerActive || player != nil || engine != nil
         center.skipForwardCommand.isEnabled = readerActive || player != nil || engine != nil
         center.skipBackwardCommand.isEnabled = readerActive || player != nil || engine != nil
         center.changePlaybackPositionCommand.isEnabled =
@@ -1100,7 +1377,9 @@ final class AudioPlayer: NSObject {
 
     private func updateNowPlayingInfo() {
         updateRemoteCommandAvailability()
-        guard AudioOwnership.shared.activeOwner == .audioPlayer || AudioOwnership.shared.activeOwner == .none else {
+        guard AudioOwnership.shared.activeOwner == .audioPlayer
+                || AudioOwnership.shared.activeOwner == .preview
+                || AudioOwnership.shared.activeOwner == .none else {
             return
         }
         let currentChapterTitle: String?
@@ -1143,11 +1422,39 @@ final class AudioPlayer: NSObject {
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 
+    /// Lock-screen/headset routing while a preview owns playback:
+    /// commands act on the preview (the Now Playing item), never on
+    /// the paused reader behind it. Next/previous end the preview
+    /// and restore the interrupted owner. Returns true when handled.
+    func handlePreviewRemote(_ action: ReaderRemoteAction) -> Bool {
+        guard isPreviewActive else { return false }
+        switch action {
+        case .play:
+            if player != nil || engine != nil { resume() }
+        case .pause:
+            if isPlaying { pause() }
+        case .togglePlayPause:
+            if isPlaying { pause() } else if player != nil || engine != nil { resume() }
+        case .nextTrack, .previousTrack:
+            endPreview()
+        case .skipForward(let seconds):
+            skip(by: seconds)
+        case .skipBackward(let seconds):
+            skip(by: -seconds)
+        case .changePosition(let seconds):
+            seek(to: seconds)
+        case .changeRate(let rate):
+            playbackRate = rate
+        }
+        return true
+    }
+
     private func configureRemoteCommands() {
         let center = MPRemoteCommandCenter.shared()
         remoteTargets.append((center.playCommand, center.playCommand.addTarget { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
+                if self.handlePreviewRemote(.play) { return }
                 if self.readerRemoteHandler?(.play) == true {
                     return
                 }
@@ -1162,6 +1469,7 @@ final class AudioPlayer: NSObject {
         remoteTargets.append((center.pauseCommand, center.pauseCommand.addTarget { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
+                if self.handlePreviewRemote(.pause) { return }
                 if self.readerRemoteHandler?(.pause) == true {
                     return
                 }
@@ -1176,6 +1484,7 @@ final class AudioPlayer: NSObject {
         remoteTargets.append((center.togglePlayPauseCommand, center.togglePlayPauseCommand.addTarget { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
+                if self.handlePreviewRemote(.togglePlayPause) { return }
                 if self.readerRemoteHandler?(.togglePlayPause) == true {
                     return
                 }
@@ -1194,6 +1503,7 @@ final class AudioPlayer: NSObject {
             let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 15
             Task { @MainActor in
                 guard let self else { return }
+                if self.handlePreviewRemote(.skipForward(seconds: interval)) { return }
                 if self.readerRemoteHandler?(.skipForward(seconds: interval)) == true {
                     return
                 }
@@ -1206,6 +1516,7 @@ final class AudioPlayer: NSObject {
             let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 15
             Task { @MainActor in
                 guard let self else { return }
+                if self.handlePreviewRemote(.skipBackward(seconds: interval)) { return }
                 if self.readerRemoteHandler?(.skipBackward(seconds: interval)) == true {
                     return
                 }
@@ -1218,6 +1529,7 @@ final class AudioPlayer: NSObject {
             let position = event.positionTime
             Task { @MainActor in
                 guard let self else { return }
+                if self.handlePreviewRemote(.changePosition(seconds: position)) { return }
                 if self.readerRemoteHandler?(.changePosition(seconds: position)) == true {
                     return
                 }
@@ -1228,6 +1540,7 @@ final class AudioPlayer: NSObject {
         remoteTargets.append((center.nextTrackCommand, center.nextTrackCommand.addTarget { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
+                if self.handlePreviewRemote(.nextTrack) { return }
                 if self.readerRemoteHandler?(.nextTrack) == true {
                     return
                 }
@@ -1243,6 +1556,7 @@ final class AudioPlayer: NSObject {
         remoteTargets.append((center.previousTrackCommand, center.previousTrackCommand.addTarget { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
+                if self.handlePreviewRemote(.previousTrack) { return }
                 if self.readerRemoteHandler?(.previousTrack) == true {
                     return
                 }
@@ -1255,6 +1569,7 @@ final class AudioPlayer: NSObject {
             let rate = event.playbackRate
             Task { @MainActor in
                 guard let self else { return }
+                if self.handlePreviewRemote(.changeRate(rate)) { return }
                 if self.readerRemoteHandler?(.changeRate(rate)) == true {
                     return
                 }
@@ -1270,6 +1585,11 @@ extension AudioPlayer: AVAudioPlayerDelegate {
         let finishedID = ObjectIdentifier(player)
         Task { @MainActor in
             guard let current = self.player, ObjectIdentifier(current) == finishedID else { return }
+            if self.isPreviewActive {
+                if !flag { self.errorMessage = "Playback stopped unexpectedly." }
+                self.endPreview()
+                return
+            }
             guard flag else {
                 self.errorMessage = "Playback stopped unexpectedly."
                 if self.queue.isEmpty {
@@ -1300,7 +1620,9 @@ extension AudioPlayer: AVAudioPlayerDelegate {
         Task { @MainActor in
             guard let current = self.player, ObjectIdentifier(current) == failedID else { return }
             self.errorMessage = "This audio file could not be played."
-            if self.queue.isEmpty {
+            if self.isPreviewActive {
+                self.endPreview()
+            } else if self.queue.isEmpty {
                 self.stop(persistPosition: false)
             } else {
                 self.playNextInQueue()

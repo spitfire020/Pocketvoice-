@@ -181,12 +181,16 @@ enum CoverArt {
         return filename
     }
 
-    static func deleteCover(filename: String?, under libraryRoot: URL = AppDirectories.library) {
-        guard let filename, !filename.isEmpty else { return }
+    /// Returns true when no cover file remains; delete callers
+    /// keep their tombstone and retry on false.
+    @discardableResult
+    static func deleteCover(filename: String?, under libraryRoot: URL = AppDirectories.library) -> Bool {
+        guard let filename, !filename.isEmpty else { return true }
         let url = coverURL(filename: filename, under: libraryRoot)
         clearMissing(url.path)
         imageCache.removeObject(forKey: url.path as NSString)
         try? FileManager.default.removeItem(at: url)
+        return !FileManager.default.fileExists(atPath: url.path)
     }
 
     static func imageExtension(for data: Data) -> String {

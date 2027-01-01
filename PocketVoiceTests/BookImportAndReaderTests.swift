@@ -1487,4 +1487,133 @@ final class BookImportAndReaderTests: XCTestCase {
         pron.pause()
     }
 
+    // MARK: - Matrix exceptions B: chapter-gap/OCR pending advance
+
+    /// Chapter finish parks a pending advance with intent preserved
+    /// (buffering): explicit pause during gap/OCR cancels autoplay,
+    /// toggle/resume re-arm it, and neither replays the last sentence.
+    @MainActor
+    func testChapterGapPendingAdvancePauseToggleResume() {
+        let player = LiveReaderPlayer()
+        let bookID = UUID()
+        var advanced = false
+        player.onChapterFinished = { advanced = true }
+        player.loadSentencesForTesting(
+            ["Only sentence in chapter 1."],
+            chapterContext: .init(clipID: bookID, chapterIndex: 0, chapterCount: 3))
+        player.advanceAfterSentence(0)
+        XCTAssertTrue(advanced)
+        XCTAssertFalse(player.isFinished)
+        XCTAssertEqual(player.pendingChapterAdvance?.toChapterIndex, 1)
+        XCTAssertEqual(player.pendingChapterAdvance?.autoplay, true)
+        XCTAssertTrue(player.isPlaybackRequested, "intent preserved across gap/OCR")
+        XCTAssertEqual(player.playbackState, .buffering)
+        XCTAssertTrue(player.showsPauseAffordance)
+
+        // Explicit pause during the wait wins over autoplay.
+        player.pause()
+        XCTAssertEqual(player.pendingChapterAdvance?.autoplay, false)
+        XCTAssertFalse(player.isPlaybackRequested)
+        XCTAssertEqual(player.playbackState, .paused)
+        XCTAssertEqual(player.currentIndex, 0, "pause must not restart the chapter")
+
+        // Toggle re-arms autoplay for the pending chapter.
+        player.togglePlayPause()
+        XCTAssertEqual(player.pendingChapterAdvance?.autoplay, true)
+        XCTAssertTrue(player.isPlaybackRequested)
+        XCTAssertEqual(player.playbackState, .buffering)
+
+        // Toggle again pauses the pending advance (not replay).
+        player.togglePlayPause()
+        XCTAssertEqual(player.pendingChapterAdvance?.autoplay, false)
+        XCTAssertFalse(player.isFinished)
+
+        // Remote pause/play follow the same pending state.
+        player.resume()
+        XCTAssertEqual(player.pendingChapterAdvance?.autoplay, true)
+        XCTAssertTrue(player.handleRemoteCommand(.pause))
+        XCTAssertEqual(player.pendingChapterAdvance?.autoplay, false)
+        XCTAssertTrue(player.handleRemoteCommand(.play))
+        XCTAssertEqual(player.pendingChapterAdvance?.autoplay, true)
+        XCTAssertEqual(player.currentIndex, 0)
+    }
+
+    /// Seeking back into the finished chapter supersedes the pending
+    /// advance; sleep-at-chapter-end parks it paused.
+    @MainActor
+    func testChapterGapSeekSupersedesAndSleepParksPaused() {
+        let player = LiveReaderPlayer()
+        let bookID = UUID()
+        player.onChapterFinished = {}
+        player.loadSentencesForTesting(
+            ["One.", "Two."],
+            chapterContext: .init(clipID: bookID, chapterIndex: 0, chapterCount: 2))
+        player.advanceAfterSentence(1)
+        XCTAssertNotNil(player.pendingChapterAdvance)
+        player.seek(toSentence: 0, autoplay: false)
+        XCTAssertNil(player.pendingChapterAdvance, "seek back wins over auto-advance")
+        XCTAssertFalse(player.isPlaybackRequested)
+
+        player.loadSentencesForTesting(
+            ["Final sentence."],
+            chapterContext: .init(clipID: bookID, chapterIndex: 0, chapterCount: 2))
+        player.setSleepTimer(stopAtSentence: 1)
+        player.advanceAfterSentence(0)
+        XCTAssertEqual(player.pendingChapterAdvance?.toChapterIndex, 1)
+        XCTAssertEqual(player.pendingChapterAdvance?.autoplay, false,
+                       "sleep boundary parks the advance paused")
+        XCTAssertFalse(player.isPlaybackRequested)
+        player.resume()
+        XCTAssertEqual(player.pendingChapterAdvance?.autoplay, true,
+                       "resume continues into next chapter, not a replay")
+    }
+
+    // MARK: - Matrix exceptions B: pronunciation/language snapshot
+
+    /// External pronunciation/language change mid-session reconciles
+    /// at the next boundary: ready lookahead + mid-generated current
+    /// regenerate, played/ready current finish under the old snapshot,
+    /// and reconciliation is idempotent under the new snapshot.
+    @MainActor
+    func testExternalPronunciationLanguageChangeReconcilesUnplayedOnly() {
+        let player = LiveReaderPlayer()
+        player.generationInputSnapshotOverrideForTesting =
+            .init(languageRaw: "en", spokenTextTag: "pron-v1")
+        player.configureLiveSessionForTesting(
+            text: "First sentence. Second sentence. Third sentence. Fourth sentence.",
+            settings: area3Settings(), currentIndex: 1, readyIndices: [0, 1, 2, 3])
+        XCTAssertEqual(player.generationInputSnapshotForTesting?.spokenTextTag, "pron-v1")
+        XCTAssertFalse(player.reconcileExternalGenerationInputsIfNeeded(),
+                       "unchanged inputs reconcile to nothing")
+
+        // External edit (Settings/Voices) + language switch.
+        player.generationInputSnapshotOverrideForTesting =
+            .init(languageRaw: "hi", spokenTextTag: "pron-v2")
+        XCTAssertTrue(player.reconcileExternalGenerationInputsIfNeeded())
+        XCTAssertEqual(player.states[0], .ready(duration: 1.0), "played untouched")
+        XCTAssertEqual(player.states[1], .ready(duration: 1.0),
+                       "ready current finishes under old snapshot")
+        XCTAssertEqual(player.states[2], .pending, "ready lookahead regenerates")
+        XCTAssertEqual(player.states[3], .pending)
+        XCTAssertEqual(player.generationInputSnapshotForTesting?.languageRaw, "hi")
+        XCTAssertFalse(player.reconcileExternalGenerationInputsIfNeeded(),
+                       "new snapshot is stable; no repeated invalidation")
+
+        // Mid-generated (buffering, unplayed) current is discarded.
+        let buffering = LiveReaderPlayer()
+        buffering.generationInputSnapshotOverrideForTesting =
+            .init(languageRaw: "en", spokenTextTag: "pron-v1")
+        buffering.configureLiveSessionForTesting(
+            text: "First sentence. Second sentence. Third sentence.",
+            settings: area3Settings(), currentIndex: 1, readyIndices: [0, 2])
+        buffering.simulateGeneratingForTesting(index: 1)
+        buffering.generationInputSnapshotOverrideForTesting =
+            .init(languageRaw: "en", spokenTextTag: "pron-v2")
+        XCTAssertTrue(buffering.reconcileExternalGenerationInputsIfNeeded())
+        XCTAssertEqual(buffering.states[1], .pending,
+                       "mid-generated current regenerates under new snapshot")
+        XCTAssertEqual(buffering.states[2], .pending)
+        XCTAssertTrue(buffering.isPlaybackRequested, "buffering intent preserved")
+        buffering.pause()
+    }
 }

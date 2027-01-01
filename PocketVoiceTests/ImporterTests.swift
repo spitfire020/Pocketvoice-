@@ -1,4 +1,5 @@
 import Compression
+import UserNotifications
 import XCTest
 @testable import PocketVoice
 
@@ -884,6 +885,200 @@ final class ImporterTests: XCTestCase {
         XCTAssertEqual(coordinator.pendingExternalImports.count, 10)
         XCTAssertTrue(droppedTerminal)
         XCTAssertNotNil(coordinator.notice)
+        while !coordinator.pendingExternalImports.isEmpty {
+            coordinator.cancelPendingExternalImport()
+        }
+    }
+
+    // MARK: - DOCX comments / true numbering / multi-section parts
+
+    func testDOCXCommentsIncludedWithAuthorAndAnchor() throws {
+        let body = """
+        <w:p><w:commentRangeStart w:id="7"/><w:r><w:t>Anchored phrase</w:t></w:r><w:commentRangeEnd w:id="7"/><w:r><w:commentReference w:id="7"/></w:r></w:p>
+        \(paragraph("Body text."))
+        """
+        let comments = """
+        <?xml version="1.0"?><w:comments xmlns:w="urn:x">
+        <w:comment w:id="7" w:author="Ada"><w:p><w:r><w:t>Check this claim.</w:t></w:r></w:p></w:comment>
+        </w:comments>
+        """
+        let docx = makeDOCX(entries: [
+            (name: "word/document.xml", contents: documentXML(body: body)),
+            (name: "word/comments.xml", contents: comments),
+        ])
+        let imported = try AdvancedImporter.docxImportedText(from: docx, title: nil)
+        XCTAssertTrue(imported.text.contains("Comments:"), imported.text)
+        XCTAssertTrue(imported.text.contains("Ada:"), imported.text)
+        XCTAssertTrue(imported.text.contains("Anchored phrase"), imported.text)
+        XCTAssertTrue(imported.text.contains("Check this claim."), imported.text)
+        XCTAssertTrue(imported.warnings.contains { $0.contains("comment") })
+    }
+
+    func testDOCXTrueNumberingDecimalRestartAndStartOverride() throws {
+        func item(_ text: String, numID: Int, level: Int = 0) -> String {
+            "<w:p><w:pPr><w:numPr><w:ilvl w:val=\"\(level)\"/><w:numId w:val=\"\(numID)\"/></w:numPr></w:pPr><w:r><w:t>\(text)</w:t></w:r></w:p>"
+        }
+        let numbering = """
+        <?xml version="1.0"?><w:numbering xmlns:w="urn:x">
+        <w:abstractNum w:abstractNumId="1">
+          <w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl>
+          <w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="lowerLetter"/><w:lvlText w:val="%2)"/></w:lvl>
+        </w:abstractNum>
+        <w:num w:numId="5"><w:abstractNumId w:val="1"/></w:num>
+        <w:num w:numId="6"><w:abstractNumId w:val="1"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="10"/></w:lvlOverride></w:num>
+        </w:numbering>
+        """
+        let body = item("First", numID: 5) + item("Sub one", numID: 5, level: 1)
+            + item("Sub two", numID: 5, level: 1) + item("Second", numID: 5)
+            + item("Sub again", numID: 5, level: 1)
+            + item("Tenth", numID: 6) + item("Eleventh", numID: 6)
+        let docx = makeDOCX(entries: [
+            (name: "word/document.xml", contents: documentXML(body: body)),
+            (name: "word/numbering.xml", contents: numbering),
+        ])
+        let imported = try AdvancedImporter.docxImportedText(from: docx, title: nil)
+        XCTAssertTrue(imported.text.contains("1. First"), imported.text)
+        XCTAssertTrue(imported.text.contains("a) Sub one"), imported.text)
+        XCTAssertTrue(imported.text.contains("b) Sub two"), imported.text)
+        XCTAssertTrue(imported.text.contains("2. Second"), imported.text)
+        // Sub-level restarts after the parent advances.
+        XCTAssertTrue(imported.text.contains("a) Sub again"), imported.text)
+        // Separate numbering instance with startOverride.
+        XCTAssertTrue(imported.text.contains("10. Tenth"), imported.text)
+        XCTAssertTrue(imported.text.contains("11. Eleventh"), imported.text)
+        XCTAssertFalse(imported.text.contains("• First"), imported.text)
+    }
+
+    func testDOCXStyleLinkedNumberingAndNumIDZeroSuppression() throws {
+        let numbering = """
+        <?xml version="1.0"?><w:numbering xmlns:w="urn:x">
+        <w:abstractNum w:abstractNumId="1">
+          <w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="upperRoman"/><w:lvlText w:val="%1."/></w:lvl>
+        </w:abstractNum>
+        <w:num w:numId="3"><w:abstractNumId w:val="1"/></w:num>
+        </w:numbering>
+        """
+        let styles = """
+        <?xml version="1.0"?><w:styles xmlns:w="urn:x">
+        <w:style w:styleId="ListNumber"><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="3"/></w:numPr></w:pPr></w:style>
+        </w:styles>
+        """
+        let body = """
+        <w:p><w:pPr><w:pStyle w:val="ListNumber"/></w:pPr><w:r><w:t>Alpha</w:t></w:r></w:p>
+        <w:p><w:pPr><w:pStyle w:val="ListNumber"/></w:pPr><w:r><w:t>Beta</w:t></w:r></w:p>
+        <w:p><w:pPr><w:pStyle w:val="ListNumber"/><w:numPr><w:numId w:val="0"/></w:numPr></w:pPr><w:r><w:t>Plain</w:t></w:r></w:p>
+        """
+        let docx = makeDOCX(entries: [
+            (name: "word/document.xml", contents: documentXML(body: body)),
+            (name: "word/numbering.xml", contents: numbering),
+            (name: "word/styles.xml", contents: styles),
+        ])
+        let imported = try AdvancedImporter.docxImportedText(from: docx, title: nil)
+        XCTAssertTrue(imported.text.contains("I. Alpha"), imported.text)
+        XCTAssertTrue(imported.text.contains("II. Beta"), imported.text)
+        XCTAssertFalse(imported.text.contains("III. Plain"), imported.text)
+    }
+
+    func testDOCXMultipleHeadersDeduped() throws {
+        let header = documentXML(body: paragraph("Running head"))
+        let docx = makeDOCX(entries: [
+            (name: "word/document.xml", contents: documentXML(body: paragraph("Body."))),
+            (name: "word/header1.xml", contents: header),
+            (name: "word/header2.xml", contents: header),
+            (name: "word/footer1.xml", contents: documentXML(body: paragraph("Page footer"))),
+        ])
+        let imported = try AdvancedImporter.docxImportedText(from: docx, title: nil)
+        XCTAssertEqual(
+            imported.text.components(separatedBy: "Running head").count - 1, 1,
+            imported.text)
+        XCTAssertTrue(imported.text.contains("Page footer"), imported.text)
+    }
+
+    // MARK: - OCR reading order beyond two columns
+
+    func testOCRThreeColumnReadingOrder() {
+        var lines: [OCRLineObservation] = []
+        for (column, x) in [(0, 0.03), (1, 0.36), (2, 0.69)] {
+            for row in 0..<3 {
+                lines.append(line(
+                    "C\(column)R\(row)", x: x,
+                    y: 0.80 - Double(row) * 0.06, width: 0.28))
+            }
+        }
+        let result = OCRTextProcessor.process(lines: lines.shuffled())
+        XCTAssertEqual(
+            result.text,
+            "C0R0\nC0R1\nC0R2\n\nC1R0\nC1R1\nC1R2\n\nC2R0\nC2R1\nC2R2")
+    }
+
+    func testOCRMidPageHeadingBetweenColumnBlocks() {
+        let lines = [
+            line("L1", x: 0.05, y: 0.88, width: 0.40),
+            line("R1", x: 0.55, y: 0.88, width: 0.40),
+            line("L2", x: 0.05, y: 0.82, width: 0.40),
+            line("R2", x: 0.55, y: 0.82, width: 0.40),
+            line("Section heading", x: 0.05, y: 0.74, width: 0.90),
+            line("L3", x: 0.05, y: 0.66, width: 0.40),
+            line("R3", x: 0.55, y: 0.66, width: 0.40),
+            line("L4", x: 0.05, y: 0.60, width: 0.40),
+            line("R4", x: 0.55, y: 0.60, width: 0.40),
+        ]
+        let result = OCRTextProcessor.process(lines: lines)
+        XCTAssertEqual(
+            result.text,
+            "L1\nL2\n\nR1\nR2\n\nSection heading\n\nL3\nL4\n\nR3\nR4")
+    }
+
+    func testOCRRightToLeftColumnOrder() {
+        let lines = [
+            line("يمين واحد", x: 0.55, y: 0.80, width: 0.40),
+            line("يسار واحد", x: 0.05, y: 0.80, width: 0.40),
+            line("يمين اثنان", x: 0.55, y: 0.74, width: 0.40),
+            line("يسار اثنان", x: 0.05, y: 0.74, width: 0.40),
+        ]
+        let result = OCRTextProcessor.process(lines: lines)
+        XCTAssertTrue(
+            result.text.hasPrefix("يمين واحد\nيمين اثنان"),
+            result.text)
+    }
+
+    // MARK: - Notifications state + external-import FIFO
+
+    func testNotificationPermissionStateMapping() {
+        XCTAssertEqual(NotificationPermissionState(.authorized), .enabled)
+        XCTAssertEqual(NotificationPermissionState(.provisional), .enabled)
+        XCTAssertEqual(NotificationPermissionState(.ephemeral), .enabled)
+        XCTAssertEqual(NotificationPermissionState(.denied), .denied)
+        XCTAssertEqual(NotificationPermissionState(.notDetermined), .notDetermined)
+        XCTAssertEqual(NotificationPermissionState.denied.settingsValue, "Off")
+    }
+
+    @MainActor
+    func testExternalImportFIFOOrderAndTitleDistinctDedupe() {
+        ExternalImportConfirmationGate.resetForTesting()
+        defer { ExternalImportConfirmationGate.resetForTesting() }
+        let coordinator = ImportCoordinator()
+        coordinator.pendingExternalImports = []
+        coordinator.stageExternalImport(
+            url: nil, text: "Same body", title: "First",
+            sourceURL: "https://example.com/a")
+        coordinator.stageExternalImport(
+            url: "https://example.com/b", text: nil, title: nil, sourceURL: nil)
+        // Same body, different title/source: a distinct queued
+        // import, not a duplicate to drop.
+        coordinator.stageExternalImport(
+            url: nil, text: "Same body", title: "Second",
+            sourceURL: "https://example.com/c")
+        XCTAssertEqual(coordinator.pendingExternalImports.count, 3)
+        XCTAssertEqual(coordinator.pendingExternalImports[0].title, "First")
+        XCTAssertEqual(
+            coordinator.pendingExternalImports[1].url, "https://example.com/b")
+        XCTAssertEqual(coordinator.pendingExternalImports[2].title, "Second")
+        // Exact duplicate still dedupes.
+        coordinator.stageExternalImport(
+            url: nil, text: "Same body", title: "First",
+            sourceURL: "https://example.com/a")
+        XCTAssertEqual(coordinator.pendingExternalImports.count, 3)
         while !coordinator.pendingExternalImports.isEmpty {
             coordinator.cancelPendingExternalImport()
         }

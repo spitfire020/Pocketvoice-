@@ -47,6 +47,11 @@ struct VoicePickerGrid: View {
     /// The only player key this picker instance started; stopPreview
     /// must never stop another surface's preview by prefix.
     @State private var ownPreviewKey: String?
+    /// Key of this picker's preview actually audible, which lags
+    /// `ownPreviewKey` while a replacement preview synthesises:
+    /// stopping then must still stop the audible preview (and
+    /// restore the interrupted owner), not orphan it.
+    @State private var audiblePreviewKey: String?
     @State private var errorMessage: String?
 
     private enum ToneFilter: String, CaseIterable, Identifiable {
@@ -1067,10 +1072,12 @@ struct VoicePickerGrid: View {
         armedExpiryTask = nil
         // Only stop playback this picker started — never another
         // surface's preview that happens to share a key prefix.
-        if let ownPreviewKey, appState.player.playingKey == ownPreviewKey {
+        if let playingKey = appState.player.playingKey,
+           playingKey == ownPreviewKey || playingKey == audiblePreviewKey {
             appState.player.stop(persistPosition: false)
         }
         ownPreviewKey = nil
+        audiblePreviewKey = nil
         synthesizingKey = nil
         armedKey = nil
         armedAt = nil
@@ -1157,6 +1164,7 @@ struct VoicePickerGrid: View {
         if bundledMatchesSettings, let bundledURL = PresetVoices.bundledPreviewURL(for: voice) {
             appState.player.play(url: bundledURL, key: key, title: "\(voice.name) preview", text: previewSentence)
             if appState.player.playingKey == key && appState.player.isPlaying {
+                audiblePreviewKey = key
                 return
             }
         }
@@ -1164,6 +1172,7 @@ struct VoicePickerGrid: View {
         if FileManager.default.fileExists(atPath: cachedURL.path) {
             appState.player.play(url: cachedURL, key: key, title: "\(voice.name) preview", text: previewSentence)
             if appState.player.playingKey == key && appState.player.isPlaying {
+                audiblePreviewKey = key
                 return
             }
             // Cached file unreadable/silent: regenerate instead of
@@ -1192,6 +1201,9 @@ struct VoicePickerGrid: View {
             }
             try wavData.write(to: cacheURL, options: .atomic)
             appState.player.play(url: cacheURL, key: key, title: "\(voice.name) preview", text: previewSentence)
+            if appState.player.playingKey == key {
+                audiblePreviewKey = key
+            }
         } catch is CancellationError {
             return
         } catch {

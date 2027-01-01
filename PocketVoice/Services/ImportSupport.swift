@@ -154,21 +154,99 @@ enum OCRTextProcessor {
 
     // MARK: - Reading order
 
-    /// Splits lines into reading-order sections. A clear vertical
-    /// gutter with text on both sides is treated as a two-column
-    /// layout: full-width header lines first, then the left column,
-    /// then the right column, then full-width footer lines. Without a
-    /// gutter everything is a single top-to-bottom section.
+    /// Splits lines into reading-order sections via recursive
+    /// XY-cut. A clear vertical gutter splits columns (recursing,
+    /// so three-or-more-column pages order column by column, not
+    /// row-interleaved); full-width header/footer lines around the
+    /// columns come first/last. A full-width line crossing the
+    /// gutter mid-page (section heading between column blocks)
+    /// previously defeated the column split for the whole page;
+    /// now it partitions the page into bands that are each
+    /// column-split independently. Majority-RTL pages read columns
+    /// and rows right-to-left. Without a gutter everything is a
+    /// single top-to-bottom section.
     static func orderedSections(_ lines: [OCRLineObservation]) -> [[OCRLineObservation]] {
-        guard lines.count >= 4, let split = columnSplit(lines) else {
-            return lines.isEmpty ? [] : [sortedTopToBottom(lines)]
+        orderedSections(lines, rightToLeft: isMajorityRightToLeft(lines), depth: 0)
+    }
+
+    private static func orderedSections(
+        _ lines: [OCRLineObservation], rightToLeft: Bool, depth: Int
+    ) -> [[OCRLineObservation]] {
+        guard lines.count >= 4, depth < 8 else {
+            return lines.isEmpty
+                ? [] : [sortedTopToBottom(lines, rightToLeft: rightToLeft)]
         }
-        var sections: [[OCRLineObservation]] = []
-        if !split.header.isEmpty { sections.append(sortedTopToBottom(split.header)) }
-        sections.append(sortedTopToBottom(split.left))
-        sections.append(sortedTopToBottom(split.right))
-        if !split.footer.isEmpty { sections.append(sortedTopToBottom(split.footer)) }
-        return sections
+        if let split = columnSplit(lines) {
+            var sections: [[OCRLineObservation]] = []
+            if !split.header.isEmpty {
+                sections.append(sortedTopToBottom(split.header, rightToLeft: rightToLeft))
+            }
+            let first = rightToLeft ? split.right : split.left
+            let second = rightToLeft ? split.left : split.right
+            sections += orderedSections(first, rightToLeft: rightToLeft, depth: depth + 1)
+            sections += orderedSections(second, rightToLeft: rightToLeft, depth: depth + 1)
+            if !split.footer.isEmpty {
+                sections.append(sortedTopToBottom(split.footer, rightToLeft: rightToLeft))
+            }
+            return sections
+        }
+        if let band = horizontalBandSplit(lines) {
+            return orderedSections(band.above, rightToLeft: rightToLeft, depth: depth + 1)
+                + [[band.separator]]
+                + orderedSections(band.below, rightToLeft: rightToLeft, depth: depth + 1)
+        }
+        return [sortedTopToBottom(lines, rightToLeft: rightToLeft)]
+    }
+
+    /// A full-width line with text strictly above and below it and
+    /// no other line overlapping its vertical span: a band
+    /// separator (heading/rule between column blocks).
+    private static func horizontalBandSplit(
+        _ lines: [OCRLineObservation]
+    ) -> (above: [OCRLineObservation], separator: OCRLineObservation, below: [OCRLineObservation])? {
+        let candidates = lines
+            .filter { $0.boundingBox.width >= 0.55 }
+            .sorted { $0.boundingBox.midY > $1.boundingBox.midY }
+        for separator in candidates {
+            var above: [OCRLineObservation] = []
+            var below: [OCRLineObservation] = []
+            var overlaps = false
+            for line in lines where line != separator {
+                if line.boundingBox.minY >= separator.boundingBox.maxY - 0.005 {
+                    above.append(line)
+                } else if line.boundingBox.maxY <= separator.boundingBox.minY + 0.005 {
+                    below.append(line)
+                } else {
+                    overlaps = true
+                    break
+                }
+            }
+            // Only partition when it rescues a column layout in
+            // at least one band; otherwise this is ordinary
+            // single-column text and splitting would insert
+            // spurious section breaks between its lines.
+            if !overlaps, above.count >= 2, below.count >= 2,
+               columnSplit(above) != nil || columnSplit(below) != nil {
+                return (above, separator, below)
+            }
+        }
+        return nil
+    }
+
+    static func isMajorityRightToLeft(_ lines: [OCRLineObservation]) -> Bool {
+        var rtl = 0
+        var ltr = 0
+        for line in lines {
+            for scalar in line.text.unicodeScalars {
+                switch scalar.value {
+                case 0x0590...0x08FF, 0xFB1D...0xFDFF, 0xFE70...0xFEFF:
+                    rtl += 1
+                default:
+                    if CharacterSet.letters.contains(scalar) { ltr += 1 }
+                }
+            }
+        }
+        return rtl > 0 && rtl > ltr
     }
 
     private struct ColumnSplit {
@@ -184,7 +262,7 @@ enum OCRTextProcessor {
         var candidates = Set<Double>()
         for line in lines {
             for edge in [line.boundingBox.minX, line.boundingBox.maxX]
-            where edge > 0.25 && edge < 0.75 {
+            where edge > 0.08 && edge < 0.92 {
                 candidates.insert((edge * 200).rounded() / 200)
             }
         }
@@ -254,12 +332,16 @@ enum OCRTextProcessor {
 
     /// Top-to-bottom, grouping lines that share a row (overlapping
     /// vertical centres) left-to-right.
-    static func sortedTopToBottom(_ lines: [OCRLineObservation]) -> [OCRLineObservation] {
+    static func sortedTopToBottom(
+        _ lines: [OCRLineObservation], rightToLeft: Bool = false
+    ) -> [OCRLineObservation] {
         let byTop = lines.sorted {
             if $0.boundingBox.midY != $1.boundingBox.midY {
                 return $0.boundingBox.midY > $1.boundingBox.midY
             }
-            return $0.boundingBox.minX < $1.boundingBox.minX
+            return rightToLeft
+                ? $0.boundingBox.minX > $1.boundingBox.minX
+                : $0.boundingBox.minX < $1.boundingBox.minX
         }
         var rows: [[OCRLineObservation]] = []
         for line in byTop {
@@ -273,7 +355,13 @@ enum OCRTextProcessor {
                 rows.append([line])
             }
         }
-        return rows.flatMap { $0.sorted { $0.boundingBox.minX < $1.boundingBox.minX } }
+        return rows.flatMap {
+            $0.sorted {
+                rightToLeft
+                    ? $0.boundingBox.minX > $1.boundingBox.minX
+                    : $0.boundingBox.minX < $1.boundingBox.minX
+            }
+        }
     }
 
     // MARK: - Joining / de-hyphenation

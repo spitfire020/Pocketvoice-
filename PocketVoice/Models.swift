@@ -794,6 +794,21 @@ enum AppDirectories {
             .appendingPathComponent("\(index).timings.json")
     }
 
+    /// Fingerprint sidecar for one saved chapter audio file. Lives
+    /// beside the audio (`<index>.fingerprint.json`) so book backup /
+    /// restore copies it with the chapter it describes.
+    static func chapterAudioFingerprintURL(clipID: UUID, index: Int, under libraryRoot: URL = library) -> URL {
+        bookAudioDirectory(for: clipID, under: libraryRoot)
+            .appendingPathComponent("\(index).fingerprint.json")
+    }
+
+    /// Fingerprint sidecar for a non-book clip's saved audio. Keyed by
+    /// clip UUID (not audio filename) so WAV->M4A conversion, which
+    /// renames the audio, does not orphan the fingerprint.
+    static func clipAudioFingerprintURL(clipID: UUID, under libraryRoot: URL = library) -> URL {
+        libraryRoot.appendingPathComponent("\(clipID.uuidString).audio-fingerprint.json")
+    }
+
     static func bookSourcePDFURL(for clipID: UUID, under libraryRoot: URL = library) -> URL {
         bookDirectory(for: clipID, under: libraryRoot)
             .appendingPathComponent("source.pdf")

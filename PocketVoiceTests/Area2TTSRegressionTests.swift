@@ -1028,4 +1028,54 @@ final class MatrixFix2QueueTests: XCTestCase {
         XCTAssertFalse(GenerationQueuePolicy.canStartForegroundDrain(
             appIsActive: false))
     }
+
+    /// Concurrent acquire/release are serialised FIFO: no stranded
+    /// CPU mode with zero owners, no GPU swap-back under a holder,
+    /// and a second acquire during the first swap reports the mode
+    /// it will actually get.
+    @MainActor
+    func testBackgroundCPUModeConcurrentAcquireReleaseSerialised() async {
+        let engine = TTSEngine()
+        // Two owners acquire concurrently; both must observe CPU on.
+        async let first = engine.acquireBackgroundCPUMode(owner: "live-reader-refill")
+        async let second = engine.acquireBackgroundCPUMode(owner: "offline-queue")
+        let results = await [first, second]
+        XCTAssertEqual(results, [true, true])
+        XCTAssertTrue(engine.isBackgroundCPUMode)
+        XCTAssertTrue(engine.backgroundCPUModeIsHeld(by: "live-reader-refill"))
+        XCTAssertTrue(engine.backgroundCPUModeIsHeld(by: "offline-queue"))
+
+        // Release one concurrently with a third acquire: mode stays
+        // on throughout for the remaining holders.
+        async let release: Void = engine.releaseBackgroundCPUMode(owner: "offline-queue")
+        async let third = engine.acquireBackgroundCPUMode(owner: "legacy")
+        _ = await release
+        let thirdResult = await third
+        XCTAssertTrue(thirdResult)
+        XCTAssertTrue(engine.isBackgroundCPUMode)
+        XCTAssertFalse(engine.backgroundCPUModeIsHeld(by: "offline-queue"))
+
+        // Release all concurrently: final state is off, no owners.
+        async let r1: Void = engine.releaseBackgroundCPUMode(owner: "live-reader-refill")
+        async let r2: Void = engine.releaseBackgroundCPUMode(owner: "legacy")
+        _ = await [r1, r2]
+        XCTAssertFalse(engine.isBackgroundCPUMode,
+                       "last release swaps back; CPU mode never stranded ownerless")
+        XCTAssertFalse(engine.backgroundCPUModeIsHeld(by: "live-reader-refill"))
+        XCTAssertFalse(engine.backgroundCPUModeIsHeld(by: "legacy"))
+        XCTAssertEqual(engine.backgroundCPUModeOperationsInFlight, 0)
+
+        // Acquire racing its own release: whichever order the two
+        // operations enqueue in, owners and mode must agree at the
+        // end (never CPU on with no owner, never a hold with the
+        // GPU manager swapped back under it).
+        async let acq = engine.acquireBackgroundCPUMode(owner: "offline-queue")
+        async let rel: Void = engine.releaseBackgroundCPUMode(owner: "offline-queue")
+        _ = await acq
+        _ = await rel
+        XCTAssertEqual(engine.isBackgroundCPUMode,
+                       engine.backgroundCPUModeIsHeld(by: "offline-queue"))
+        await engine.releaseBackgroundCPUMode(owner: "offline-queue")
+        XCTAssertFalse(engine.isBackgroundCPUMode)
+    }
 }

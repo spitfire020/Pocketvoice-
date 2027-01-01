@@ -1620,7 +1620,10 @@ struct CloneView: View {
                 appState.liveReader.pause()
             }
             if appState.player.isPlaying {
-                appState.player.stop()
+                // Recording supersedes a preview; restoring the
+                // interrupted clip/reader into the recording would
+                // reintroduce the overlap this stop prevents.
+                appState.player.stop(supersedingPreview: true)
             }
             if appState.liveStream.isActive {
                 appState.liveStream.stop()
@@ -1693,8 +1696,13 @@ struct CloneView: View {
     private func saveClone() async {
         guard !isCloning, canSave else { return }
         guard let clonedSampleURL = sampleURL else { return }
-        let trimmedName = CloneWizardLogic.normalizedVoiceName(voiceName)
-        guard !trimmedName.isEmpty else { return }
+        let normalizedName = CloneWizardLogic.normalizedVoiceName(voiceName)
+        guard !normalizedName.isEmpty else { return }
+        // Duplicate names are disambiguated ("Name 2") before saving
+        // so the stored-name verification below compares the exact
+        // name that will be stored.
+        let trimmedName = appState.voiceStore.uniqueVoiceName(
+            normalizedName, excludingID: replacingVoice?.id)
         errorMessage = nil
         lastCreatedVoice = nil
         stopWindowPreview()
