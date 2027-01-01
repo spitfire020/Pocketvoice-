@@ -38,13 +38,12 @@ CC BY voices require attribution to the source dataset/speaker, given below.
 
 Estelle, Giovanni, and Lola are the French, Italian, and Spanish default
 narrators in their language packs; they are included in the English pack and
-speak English text with their native accent. Their bundled previews are not
-yet rendered — the voice picker synthesises the preview on first tap
-(`PresetVoices.bundledPreviewIDs` tracks which presets have bundled previews).
-Area 6: the Codemagic `generate-voice-previews` workflow now renders all
-22 presets (estelle/giovanni/lola added); the debt closes only when that
-run's M4As are committed and `bundledPreviewIDs` grows — a unit test pins
-the missing set to exactly {estelle, giovanni, lola} until then.
+speak English text with their native accent. Their previews of the
+standard preview sentence are rendered with Pocket TTS and embedded in
+the app binary base64 (`DesignedVoicePreviews`), like the designed
+voices, so every one of the 30 presets has a preloaded preview and
+none is synthesised on first tap. A unit test pins the
+missing-preview set to empty.
 
 ## Excluded upstream voices (never ship)
 

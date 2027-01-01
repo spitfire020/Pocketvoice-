@@ -203,12 +203,14 @@ enum PresetVoices {
     /// licence not stated by Kyutai. Never add these to `all`.
     static let excludedIDs: Set<String> = ["cosette", "jean", "daan", "juergen", "rafael"]
 
-    /// Presets with a pre-rendered preview in `VoicePreviews/`. The rest
-    /// synthesise their preview on first tap (VoicePickerGrid fallback)
-    /// until bundled previews are rendered for them.
+    /// Every preset ships a pre-rendered preview: upstream voices as
+    /// `VoicePreviews/` files (estelle/giovanni/lola embedded in the
+    /// binary like the designed voices), so no preview is ever
+    /// synthesised on first tap.
     static let bundledPreviewIDs: Set<String> = [
         "alba", "anna", "azelma", "bill_boerst", "caro_davy", "charles",
-        "eponine", "eve", "fantine", "george", "jane", "javert", "marius",
+        "eponine", "estelle", "eve", "fantine", "george", "giovanni",
+        "jane", "javert", "lola", "marius",
         "mary", "michael", "paul", "peter_yearsley", "stuart_bell", "vera",
         // Designed voices: preview doubles as the bundled reference
         // recording the engine conditions on — no in-app generation.

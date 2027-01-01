@@ -1607,13 +1607,11 @@ final class AuditImprovementsTests: XCTestCase {
                           "Preset \(id) has no clear commercial licence: \(licence ?? "missing")")
         }
         XCTAssertTrue(PresetVoices.bundledPreviewIDs.isSubset(of: ids))
-        // Preview debt is pinned exactly (Area 6 P2-2/P2-3): a new preset
-        // without a bundled preview fails here instead of silently
-        // joining the debt. Shrink this set as previews are rendered
-        // (codemagic generate-voice-previews renders the upstream set).
-        XCTAssertEqual(ids.subtracting(PresetVoices.bundledPreviewIDs),
-                       ["estelle", "giovanni", "lola"],
-                       "Bundled-preview debt changed: render previews or update this pin deliberately")
+        // Every preset has a bundled preview (estelle/giovanni/lola
+        // embedded like the designed voices): a new preset without
+        // one fails here instead of synthesising on first tap.
+        XCTAssertEqual(ids.subtracting(PresetVoices.bundledPreviewIDs), [],
+                       "Preset without a bundled preview: render and bundle it")
         for voice in PresetVoices.all where PresetVoices.bundledPreviewIDs.contains(voice.presetID ?? "") {
             let url = PresetVoices.bundledPreviewURL(for: voice)
             XCTAssertNotNil(url, "Missing bundled preview for preset voice \(voice.name)")

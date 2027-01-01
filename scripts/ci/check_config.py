@@ -69,6 +69,14 @@ check("TEST_RUNNER_POCKETVOICE_HEADLESS_CODEC_SKIP" in codemagic,
       "codemagic sets the headless-codec quarantine env var")
 for voice in ["estelle", "giovanni", "lola"]:
     check(f'"{voice}"' in codemagic, f"voice-preview generator renders {voice} (22 presets)")
+    # Their previews ship embedded in the binary (like the designed
+    # voices) so no preset synthesises a preview on first tap.
+    embedded = read("PocketVoice/DesignedVoicePreviews.swift")
+    models = read("PocketVoice/Models.swift")
+    check(f'"{voice}": "' in embedded,
+          f"{voice} preview embedded in DesignedVoicePreviews")
+    check(f'"{voice}"' in models.split("bundledPreviewIDs")[1].split("]")[0],
+          f"{voice} listed in bundledPreviewIDs")
 
 # .gitignore covers CI outputs + signing material (P2-10).
 for entry in ["build-tests/", "build-screenshots/", "Payload/", "screenshots/",
