@@ -400,10 +400,15 @@ enum AudioProcessing {
         containerMeta.append(titleItem)
 
         if let author = author?.trimmingCharacters(in: .whitespacesAndNewlines), !author.isEmpty {
+            // iTunes key space, not common: with the .mp4 staging
+            // container the writer silently drops a
+            // commonIdentifierArtist item (title/description survive,
+            // author does not — CI main c3f0e98, commonMetadata read
+            // back "Test Audiobook Synthetic speech..." with no
+            // author). iTunesMetadataArtist writes ilst ©ART, which
+            // commonMetadata maps back to the common artist.
             let artistItem = AVMutableMetadataItem()
-            artistItem.locale = metadataLocale
-            artistItem.extendedLanguageTag = "en"
-            artistItem.identifier = .commonIdentifierArtist
+            artistItem.identifier = .iTunesMetadataArtist
             artistItem.value = author as NSString
             artistItem.dataType = kCMMetadataBaseDataType_UTF8 as String
             containerMeta.append(artistItem)
@@ -613,7 +618,7 @@ enum AudioProcessing {
                     userInfo: [NSLocalizedDescriptionKey: "Audiobook export produced no file."]
                 )
             }
-            // Atom-inject the chapter track (tx3g text trak +
+            // Atom-inject the chapter track (QuickTime text trak +
             // tref/chap from the audio track + Nero chpl) into the
             // finished audio-only staging file, preserving the
             // writer's ilst metadata (title/author/disclosure).
@@ -674,7 +679,7 @@ enum AudioProcessing {
     /// from the finished file (readback `chapters == []`). So the
     /// chapter track is muxed in afterwards at the atom level,
     /// mirroring Apple-authored ("golden") chapter files:
-    /// a `tx3g` text trak (1000 Hz, language eng/elng en) referenced
+    /// a QuickTime `text` trak (1000 Hz, language eng/elng en) referenced
     /// from the audio trak via `tref/chap`, plus a Nero `chpl` list
     /// for non-Apple players. The writer's `moov` (including `ilst`
     /// title/author/disclosure/artwork) is preserved; only chunk
@@ -789,9 +794,14 @@ enum AudioProcessing {
         var moov = [UInt8](moovData)
 
         // -- chapter samples + rebuilt layout -----------------------------
+        // QuickTime text sample: 16-bit length + UTF-8 title + `encd`
+        // atom (value 0x100 = UTF-8), the form Apple's own chapter
+        // tracks and ffmpeg's muxer write. Without `encd` plain
+        // QuickTime text is Mac Roman.
         let samples: [[UInt8]] = chapters.map { chapter in
             let title = truncatedUTF8(chapter.title, maxBytes: 65_535)
             return be16(UInt16(title.count)) + title
+                + be32(12) + Array("encd".utf8) + be32(0x100)
         }
         let samplesSize = samples.reduce(0) { $0 + $1.count }
         let mdatPayloadSize = mdat.size - mdat.headerSize
@@ -871,14 +881,21 @@ enum AudioProcessing {
         moov.replaceSubrange(nextTrackIDOffset..<(nextTrackIDOffset + 4),
                              with: be32(max(currentNext, chapterTrackID + 1)))
 
-        // Chapter trak, Apple-golden tx3g layout (1000 Hz).
+        // Chapter trak, QuickTime text layout (1000 Hz), mirroring
+        // the atom structure ffmpeg/Apple chapter tracks carry.
+        // NOT tx3g: a tx3g sample entry made AVFoundation report
+        // the chapter groups and locale correctly but with no title
+        // items (CI main c3f0e98: groups 2/1, titles []), because
+        // chapter titles are read from a QuickTime `text` track.
         let durationMovie = UInt32(min(
             Int64(UInt32.max),
             (Int64(totalMs) * Int64(max(movieTimescale, 1)) + 500) / 1000))
-        let tkhd = fullBox("tkhd", 0, 1,
+        // tkhd flags 2 = in-movie, not enabled: chapter tracks are
+        // disabled tracks (ffmpeg/Apple golden files).
+        let tkhd = fullBox("tkhd", 0, 2,
             be32(0) + be32(0) + be32(chapterTrackID) + be32(0) + be32(durationMovie)
             + [UInt8](repeating: 0, count: 8)
-            + be16(0) + be16(1) + be16(0) + be16(0) // layer, alternateGroup, volume, reserved
+            + be16(0) + be16(0) + be16(0) + be16(0) // layer, alternateGroup, volume, reserved
             + be32(0x0001_0000) + be32(0) + be32(0) + be32(0) + be32(0x0001_0000)
             + be32(0) + be32(0) + be32(0) + be32(0x4000_0000)
             + be32(0) + be32(0)) // width, height
@@ -893,20 +910,35 @@ enum AudioProcessing {
             be32(0) + Array("text".utf8) + [UInt8](repeating: 0, count: 12)
             + Array("Chapter Titles".utf8) + [0])
         let elng = fullBox("elng", 0, 0, Array("en".utf8) + [0])
-        let nmhd = fullBox("nmhd", 0, 0, [])
+        // gmhd (gmin + text media info), the minf header a
+        // QuickTime text track carries — not nmhd. Payload mirrors
+        // ffmpeg's chapter-track gmhd byte for byte.
+        let gmhd = box("gmhd",
+            box("gmin", be32(0) + be16(0x40) + be16(0x8000) + be16(0x8000) + be16(0x8000)
+                + be16(0) + be16(0))
+            + box("text",
+                  // identity matrix
+                  be32(0x0001_0000) + be32(0) + be32(0)
+                  + be32(0) + be32(0x0001_0000) + be32(0)
+                  + be32(0) + be32(0) + be32(0x4000_0000)))
         let dinf = box("dinf", fullBox("dref", 0, 0,
             be32(1) + fullBox("url ", 0, 1, [])))
-        let ftab = box("ftab", be16(1) + be16(1) + [10] + Array("Sans-Serif".utf8))
-        let tx3g = box("tx3g",
+        // QuickTime `text` sample description, mirroring ffmpeg's
+        // chapter track: reserved + dataReferenceIndex,
+        // displayFlags 1 (dfDontDisplay — chapter titles are not
+        // rendered), justification, background colour, default
+        // text box, font number 1, then an ftab naming font 1.
+        let ftab = box("ftab", be16(1) + be16(1) + [0])
+        let textEntry = box("text",
             [UInt8](repeating: 0, count: 6) + be16(1) // reserved, dataReferenceIndex
-            + be32(0) // displayFlags
-            + [1, 0xFF] // horizontal centre, vertical baseline
-            + [0x1F, 0x1F, 0x1F, 0x00] // background RGBA (transparent)
+            + be32(1) // displayFlags: dfDontDisplay
+            + be32(0) // textJustification
+            + [UInt8](repeating: 0, count: 6) // background colour
             + [UInt8](repeating: 0, count: 8) // default text box
-            + be16(0) + be16(0) + be16(1) + [1, 0x12] // style: start, end, fontID, face, size
-            + [0, 0, 0, 0xFF] // text RGBA
+            + be16(1) + be16(0) // font number, font face
+            + [UInt8](repeating: 0, count: 4) // reserved
             + ftab)
-        let stsd = fullBox("stsd", 0, 0, be32(1) + tx3g)
+        let stsd = fullBox("stsd", 0, 0, be32(1) + textEntry)
         var sttsPayload = be32(UInt32(chapters.count))
         for index in chapters.indices {
             let end = index + 1 < chapters.count ? chapters[index + 1].startMs : chapters[index].endMs
@@ -929,7 +961,7 @@ enum AudioProcessing {
         }
         let stbl = box("stbl", stsd + stts + stsc + stsz + chunkTable)
         let chapterTrak = box("trak",
-            tkhd + box("mdia", mdhd + hdlr + elng + box("minf", nmhd + dinf + stbl)))
+            tkhd + box("mdia", mdhd + hdlr + elng + box("minf", gmhd + dinf + stbl)))
 
         // Nero chpl for non-Apple players (AVFoundation ignores it).
         var chplPayload = be32(0) + [UInt8(min(chapters.count, 255))]

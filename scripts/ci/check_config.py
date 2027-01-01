@@ -226,12 +226,20 @@ check('appendingPathComponent("staging.mp4")' in audio_processing
 check("if writer.status == .writing { writer.cancelWriting() }" in audio_processing,
       "M4B cleanup cancels only a live writer (no double-remove)")
 check("injectChapterTrack" in audio_processing
-      and '"tx3g"' in audio_processing
+      and 'box("text"' in audio_processing
+      and '"encd"' in audio_processing
+      and '"gmhd"' in audio_processing
       and '"chap"' in audio_processing
       and '"chpl"' in audio_processing
+      and '"tx3g"' not in audio_processing
       and "AVAssetWriterInput(mediaType: .text" not in audio_processing,
-      "M4B chapters are atom-injected tx3g+tref/chap (AVFoundation "
-      "reads but cannot author chapters; text writer input drops them)")
+      "M4B chapters are atom-injected QuickTime text+tref/chap "
+      "(AVFoundation reads but cannot author chapters; a tx3g entry "
+      "yields chapter groups with no title items, CI main c3f0e98)")
+check(".iTunesMetadataArtist" in audio_processing
+      and ".commonIdentifierArtist" not in audio_processing,
+      "M4B author uses iTunes artist identifier (writer drops the "
+      "common artist item in the .mp4 container, CI main c3f0e98)")
 check("attributesOfItem(atPath: url.path)" in tts
       and "url.resourceValues(forKeys: [.fileSizeKey])" not in tts,
       "TTSEngine.fileSize stats afresh (no NSURL-cached fileSize)")
