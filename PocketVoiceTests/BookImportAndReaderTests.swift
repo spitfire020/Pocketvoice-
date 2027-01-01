@@ -1381,6 +1381,7 @@ final class BookImportAndReaderTests: XCTestCase {
     /// offline player, not the (empty) sentence list.
     @MainActor
     func testEmptyTextOfflineTransportPauseResumeRemote() throws {
+        try XCTSkipIf(ProcessInfo.processInfo.environment["POCKETVOICE_HEADLESS_CODEC_SKIP"] == "1", "headless HAL hang on Codemagic (#39 restart); still runs on GitHub CI")
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("empty-offline-\(UUID().uuidString).wav")
         defer { try? FileManager.default.removeItem(at: url) }
