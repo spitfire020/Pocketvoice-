@@ -28,6 +28,7 @@ struct ContentView: View {
     }
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotionPhone
+    @Environment(\.scenePhase) private var scenePhase
     @State private var isKeyboardVisible = false
     @State private var visitedTabs: Set<AppTab> = [.home]
     @Namespace private var playbackZoom
@@ -46,9 +47,27 @@ struct ContentView: View {
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
                 isKeyboardVisible = false
             }
+            // Keyboard must never persist across navigation: switching
+            // tab/reader or leaving the app resigns first responder,
+            // and the visible flag resets even if the hide
+            // notification is swallowed by a cover presentation.
             .onChange(of: appState.selectedTab) { _, tab in
                 visitedTabs.insert(tab)
+                dismissKeyboard()
             }
+            .onChange(of: appState.presentLiveReader) { _, _ in
+                dismissKeyboard()
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase != .active {
+                    dismissKeyboard()
+                    isKeyboardVisible = false
+                }
+            }
+            // Every text field gets a Done key: bottom chrome hides
+            // while the keyboard is up, so without this there was no
+            // visible way to dismiss it (Limrun QA 2027-01-01).
+            .keyboardDoneToolbar()
             .onChange(of: appState.pendingLibraryFilter) { _, filter in
                 if filter != nil {
                     visitedTabs.insert(.library)
@@ -268,68 +287,72 @@ struct ContentView: View {
     }
 
     private var phoneTabs: some View {
-        ZStack(alignment: .bottom) {
-            ZStack {
-                AppBackground()
-                tabPages
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            // Screenshot review 2026-12-31: floating chrome is an overlay,
-            // so scroll views ran underneath the mini-player/tab bar and
-            // rows (Voices Save, Settings Listening stats/Pacing) were
-            // half-hidden. Reserve the chrome height in the safe area;
-            // pages now scroll clear of it on every tab, light and dark.
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                Color.clear.frame(height: BottomChromeLayout.contentInset(
-                    hasActiveAudio: hasActiveAudio && !appState.presentLiveReader,
-                    keyboardVisible: isKeyboardVisible))
-            }
-
-            if showsBottomChrome {
-                VStack(spacing: 10) {
-                    if hasActiveAudio && !appState.presentLiveReader {
-                        NowPlayingBar(onOpen: openNowPlaying)
-                            .matchedTransitionSource(id: "playback", in: playbackZoom)
-                            .transition(reduceMotionPhone ? .opacity : .move(edge: .bottom).combined(with: .opacity))
-                    }
-                    HStack(spacing: 10) {
-                        FloatingTabBar()
-                        Button {
-                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                            appState.importCoordinator.request(.addPicker)
-                        } label: {
-                            Image(systemName: "plus")
-                                .font(.system(size: 24, weight: .medium))
-                                .foregroundStyle(Theme.onAccent)
-                                .frame(width: 60, height: 60)
-                                .background(
-                                    LinearGradient(
-                                        colors: [
-                                            Color(red: 0.90, green: 0.52, blue: 0.14),
-                                            Color(red: 0.80, green: 0.39, blue: 0.08)
-                                        ],
-                                        startPoint: .topLeading,
-                                        endPoint: .bottomTrailing
-                                    ),
-                                    in: Circle()
-                                )
-                                .overlay(
-                                    Circle().strokeBorder(Color.white.opacity(0.32), lineWidth: 1.0)
-                                )
-                                .shadow(color: Color(red: 0.82, green: 0.42, blue: 0.08).opacity(0.38), radius: 14, x: 0, y: 6)
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(PressableButtonStyle())
-                        .accessibilityLabel("Add to Library")
-                        .accessibilityHint("Import a book, article, link, scan, or text")
+        ZStack {
+            AppBackground()
+            tabPages
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                // Limrun QA 2027-01-01: mini-player overlapped page
+                // content. Chrome is now real layout in the bottom
+                // safe-area inset, not an overlay with a clear spacer:
+                // scroll content ends above the mini-player/tab bar
+                // and can never run underneath either. Keyboard hides
+                // chrome and collapses the inset to zero.
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    if showsBottomChrome {
+                        bottomChrome
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 8)
-                .animation(reduceMotionPhone ? nil : .spring(response: 0.35, dampingFraction: 0.85), value: hasActiveAudio)
-            }
         }
         .background(Theme.backgroundColor)
+    }
+
+    private var bottomChrome: some View {
+        VStack(spacing: 10) {
+            if hasActiveAudio && !appState.presentLiveReader {
+                NowPlayingBar(onOpen: openNowPlaying)
+                    .matchedTransitionSource(id: "playback", in: playbackZoom)
+                    .transition(reduceMotionPhone ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+            }
+            HStack(spacing: 10) {
+                FloatingTabBar()
+                Button {
+                    dismissKeyboard()
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    appState.importCoordinator.request(.addPicker)
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 24, weight: .medium))
+                        .foregroundStyle(Theme.onAccent)
+                        .frame(width: 60, height: 60)
+                        .background(
+                            LinearGradient(
+                                colors: [
+                                    Color(red: 0.90, green: 0.52, blue: 0.14),
+                                    Color(red: 0.80, green: 0.39, blue: 0.08)
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            in: Circle()
+                        )
+                        .overlay(
+                            Circle().strokeBorder(Color.white.opacity(0.32), lineWidth: 1.0)
+                        )
+                        .shadow(color: Color(red: 0.82, green: 0.42, blue: 0.08).opacity(0.38), radius: 14, x: 0, y: 6)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(PressableButtonStyle())
+                .accessibilityLabel("Add to Library")
+                .accessibilityHint("Import a book, article, link, scan, or text")
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 8)
+        .animation(reduceMotionPhone ? nil : .spring(response: 0.35, dampingFraction: 0.85), value: hasActiveAudio)
+    }
+
+    private func dismissKeyboard() {
+        KeyboardDismissal.dismiss()
     }
 
     private func openNowPlaying() {
@@ -337,10 +360,10 @@ struct ContentView: View {
     }
 }
 
-/// Single bottom-chrome skeleton for phone tabs (screenshot review
-/// 2026-12-31). Tab bar + Add button ≈ 76pt incl. padding; mini-player
-/// adds ≈ 70pt. Content insets by exactly this so no row sits under
-/// floating chrome; keyboard hides chrome, so inset collapses.
+/// Bottom-chrome heights for phone tabs. Chrome lives in the layout
+/// safe-area inset (Limrun QA 2027-01-01), so these document the
+/// reserved space, kept honest by the unit test: tab bar + padding
+/// ≈ 86pt, mini-player adds ≈ 70pt, keyboard collapses to 0.
 enum BottomChromeLayout {
     static func contentInset(hasActiveAudio: Bool, keyboardVisible: Bool) -> CGFloat {
         if keyboardVisible { return 0 }
@@ -2672,6 +2695,28 @@ struct ModelStatusView: View {
                         .frame(minHeight: Theme.minTouchTarget)
                         .background(Theme.accentColor.opacity(0.14), in: Capsule())
                 }
+            }
+        }
+    }
+}
+
+/// Single keyboard-dismissal route (Limrun QA 2027-01-01): every
+/// text-entry surface gets a Done key, and navigation resigns first
+/// responder, so the keyboard can never persist with no way out.
+enum KeyboardDismissal {
+    static func dismiss() {
+        UIApplication.shared.sendAction(
+            #selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
+}
+
+extension View {
+    func keyboardDoneToolbar() -> some View {
+        toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("Done") { KeyboardDismissal.dismiss() }
+                    .accessibilityLabel("Dismiss keyboard")
             }
         }
     }

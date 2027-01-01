@@ -270,6 +270,20 @@ check("attributesOfItem(atPath: url.path)" in tts
       and "url.resourceValues(forKeys: [.fileSizeKey])" not in tts,
       "TTSEngine.fileSize stats afresh (no NSURL-cached fileSize)")
 
+# Limrun QA 2027-01-01: mini-player overlapped page content and the
+# keyboard persisted with no dismissal route. Chrome must stay real
+# layout in the safe-area inset (never an overlay + clear spacer),
+# and keyboard dismissal must stay wired at the shell.
+content_view = read("PocketVoice/ContentView.swift")
+check(".safeAreaInset(edge: .bottom, spacing: 0)" in content_view
+      and "bottomChrome" in content_view
+      and "Color.clear.frame(height: BottomChromeLayout" not in content_view,
+      "bottom chrome is layout in the safe-area inset, not an overlay")
+check("keyboardDoneToolbar" in content_view
+      and "resignFirstResponder" in content_view
+      and "onChange(of: appState.selectedTab)" in content_view,
+      "keyboard Done toolbar + dismissal on tab change present")
+
 
 if failures:
     print(f"\n{len(failures)} config check(s) FAILED")

@@ -14,6 +14,8 @@ struct ImportHostModifier: ViewModifier {
             }
             .sheet(item: activeSheetBinding) { sheet in
                 sheetContent(for: sheet)
+                    .keyboardDoneToolbar()
+                    .onDisappear { KeyboardDismissal.dismiss() }
             }
             .fileImporter(
                 isPresented: fileImporterBinding,
