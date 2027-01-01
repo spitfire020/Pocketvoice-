@@ -281,6 +281,7 @@ final class PerformanceInstrumentationTests: XCTestCase {
             appendU16(0, to: &central)
             appendU16(0, to: &central)
             appendU16(0, to: &central)
+            appendU16(0, to: &central)
             appendU32(0, to: &central)
             appendU32(localOffset, to: &central)
             central.append(name)
