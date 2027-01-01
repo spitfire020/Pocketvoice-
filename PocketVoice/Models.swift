@@ -228,7 +228,10 @@ enum PresetVoices {
         // Designed presets ship their recording embedded in the
         // binary (DesignedVoicePreviews); upstream presets ship
         // preview files in VoicePreviews/.
-        if voice.designedRecipe != nil {
+        // Route by embedded presence, not recipe: Estelle/Giovanni/
+        // Lola ship embedded like the designed voices but have no
+        // recipe, and no VoicePreviews/ file exists for them.
+        if DesignedVoicePreviews.base64ByPresetID[id] != nil {
             return DesignedVoicePreviews.url(forPresetID: id)
         }
         return bundle.url(forResource: "preview_\(id)", withExtension: "m4a", subdirectory: "VoicePreviews")

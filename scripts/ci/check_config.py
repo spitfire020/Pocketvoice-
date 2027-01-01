@@ -77,6 +77,11 @@ for voice in ["estelle", "giovanni", "lola"]:
           f"{voice} preview embedded in DesignedVoicePreviews")
     check(f'"{voice}"' in models.split("bundledPreviewIDs")[1].split("]")[0],
           f"{voice} listed in bundledPreviewIDs")
+# Embedded previews must actually resolve: bundledPreviewURL routes
+# by embedded presence, not designedRecipe (estelle/giovanni/lola
+# have no recipe and no VoicePreviews/ file).
+check("DesignedVoicePreviews.base64ByPresetID[id] != nil" in models,
+      "bundledPreviewURL routes embedded previews by presence")
 
 # .gitignore covers CI outputs + signing material (P2-10).
 for entry in ["build-tests/", "build-screenshots/", "Payload/", "screenshots/",

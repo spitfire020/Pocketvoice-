@@ -1172,8 +1172,12 @@ final class MatrixFix2StorageTests: XCTestCase {
             at: audioDir, withIntermediateDirectories: true)
         let audioFile = audioDir.appendingPathComponent("0.m4a")
         try Data("audio".utf8).write(to: audioFile)
+        // Immutable flag, not 0o555: Darwin removeItem force-removes
+        // an owner-owned read-only tree, so permissions do not
+        // obstruct cleanup; the immutable flag must be cleared
+        // explicitly and recursive removal cannot override it.
         try FileManager.default.setAttributes(
-            [.posixPermissions: 0o555], ofItemAtPath: audioDir.path)
+            [.immutable: true], ofItemAtPath: audioDir.path)
 
         let removed = store.deleteDownload(clip)
         let stillExists = FileManager.default.fileExists(atPath: audioFile.path)
@@ -1182,7 +1186,7 @@ final class MatrixFix2StorageTests: XCTestCase {
             clipID: clip.id, chapterIndex: 0) != nil
         let pending = store.pendingDeletions()
         try FileManager.default.setAttributes(
-            [.posixPermissions: 0o755], ofItemAtPath: audioDir.path)
+            [.immutable: false], ofItemAtPath: audioDir.path)
 
         XCTAssertTrue(removed, "download deletion committed via tombstone")
         XCTAssertTrue(stillExists, "obstructed file remains for retry")
@@ -1205,14 +1209,16 @@ final class MatrixFix2StorageTests: XCTestCase {
         let (store, clip) = try makeBookStore(in: dir)
         let chaptersDir = AppDirectories.chapterTextURL(
             clipID: clip.id, index: 0, under: dir).deletingLastPathComponent()
+        // Immutable flag: see deleteDownload partial-removal test —
+        // 0o555 does not obstruct owner recursive removal on Darwin.
         try FileManager.default.setAttributes(
-            [.posixPermissions: 0o555], ofItemAtPath: chaptersDir.path)
+            [.immutable: true], ofItemAtPath: chaptersDir.path)
 
         let deleted = store.delete(clip)
         let message = store.errorMessage
         let pending = store.pendingDeletions()
         try FileManager.default.setAttributes(
-            [.posixPermissions: 0o755], ofItemAtPath: chaptersDir.path)
+            [.immutable: false], ofItemAtPath: chaptersDir.path)
 
         XCTAssertTrue(deleted, "metadata commit stands")
         XCTAssertNil(store.clip(withID: clip.id))

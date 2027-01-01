@@ -148,6 +148,11 @@ final class TTSEngine {
     @ObservationIgnored private var backgroundCPUModeTail: Task<Void, Never>?
     /// Number of queued/running CPU-mode operations (tests).
     @ObservationIgnored private(set) var backgroundCPUModeOperationsInFlight = 0
+    /// Injectable for tests: the inactive-refill gate must not
+    /// depend on the test host's live application state.
+    @ObservationIgnored var applicationStateForBackgroundCPUMode: () -> UIApplication.State = {
+        UIApplication.shared.applicationState
+    }
 
     @ObservationIgnored private var manager: PocketTtsManager?
     @ObservationIgnored private var prepareTask: Task<Void, Never>?
@@ -414,8 +419,8 @@ final class TTSEngine {
         // queue's BGProcessingTask hold is unaffected.
         if owner.contains("refill"),
            !BackgroundSynthesisPolicy.canStartBackgroundRefill(
-               appState: UIApplication.shared.applicationState),
-           UIApplication.shared.applicationState == .inactive {
+               appState: applicationStateForBackgroundCPUMode()),
+           applicationStateForBackgroundCPUMode() == .inactive {
             return false
         }
         #endif

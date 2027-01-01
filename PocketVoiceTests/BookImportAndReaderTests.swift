@@ -1545,10 +1545,13 @@ final class BookImportAndReaderTests: XCTestCase {
         let player = LiveReaderPlayer()
         let bookID = UUID()
         player.onChapterFinished = {}
+        // Single-sentence chapter: loadSentencesForTesting sets
+        // currentIndex = 0, so advancing after index 1 would be a
+        // stale-index no-op and never park a pending advance.
         player.loadSentencesForTesting(
-            ["One.", "Two."],
+            ["One."],
             chapterContext: .init(clipID: bookID, chapterIndex: 0, chapterCount: 2))
-        player.advanceAfterSentence(1)
+        player.advanceAfterSentence(0)
         XCTAssertNotNil(player.pendingChapterAdvance)
         player.seek(toSentence: 0, autoplay: false)
         XCTAssertNil(player.pendingChapterAdvance, "seek back wins over auto-advance")

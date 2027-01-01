@@ -644,6 +644,7 @@ final class Area2TTSRegressionTests: XCTestCase {
     @MainActor
     func testBackgroundCPUModeIsRefcountedAcrossOwners() async {
         let engine = TTSEngine()
+        engine.applicationStateForBackgroundCPUMode = { .background }
         XCTAssertFalse(engine.isBackgroundCPUMode)
         await engine.acquireBackgroundCPUMode(owner: "live-reader-refill")
         await engine.acquireBackgroundCPUMode(owner: "offline-queue")
@@ -659,6 +660,15 @@ final class Area2TTSRegressionTests: XCTestCase {
         await engine.releaseBackgroundCPUMode(owner: "live-reader-refill")
         XCTAssertFalse(engine.isBackgroundCPUMode)
         await engine.releaseBackgroundCPUMode(owner: "live-reader-refill")
+        XCTAssertFalse(engine.isBackgroundCPUMode)
+
+        // Inactive is not background: a refill acquire is refused
+        // and records no hold (transient interruption gate).
+        engine.applicationStateForBackgroundCPUMode = { .inactive }
+        let refused = await engine.acquireBackgroundCPUMode(
+            owner: "live-reader-refill")
+        XCTAssertFalse(refused)
+        XCTAssertFalse(engine.backgroundCPUModeIsHeld(by: "live-reader-refill"))
         XCTAssertFalse(engine.isBackgroundCPUMode)
     }
 
@@ -1106,6 +1116,7 @@ final class MatrixFix2QueueTests: XCTestCase {
     @MainActor
     func testBackgroundCPUModeConcurrentAcquireReleaseSerialised() async {
         let engine = TTSEngine()
+        engine.applicationStateForBackgroundCPUMode = { .background }
         // Two owners acquire concurrently; both must observe CPU on.
         async let first = engine.acquireBackgroundCPUMode(owner: "live-reader-refill")
         async let second = engine.acquireBackgroundCPUMode(owner: "offline-queue")
