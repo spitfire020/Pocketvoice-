@@ -195,6 +195,7 @@ final class Area2TTSRegressionTests: XCTestCase {
     // MARK: - P1-7 / P1-16 M4B disclosure + fail-fast
 
     func testExportM4BFailsOnMissingChapterAndDiscloses() async throws {
+        try XCTSkipIf(ProcessInfo.processInfo.environment["POCKETVOICE_HEADLESS_CODEC_SKIP"] == "1", "headless HAL hang on Codemagic (#39 restart); still runs on GitHub CI")
         let dir = try makeTempDir("M4B")
         let rate = 24_000
         let tone = (0..<rate).map { idx -> Int16 in
