@@ -357,6 +357,20 @@ final class TTSEngine {
     /// false — the caller must not submit inference in background).
     @discardableResult
     func acquireBackgroundCPUMode(owner: String) async -> Bool {
+        #if canImport(UIKit)
+        // Inactive is not background: the live-reader refill must
+        // not swap to the CPU-only manager during a transient
+        // interruption. Generation stays paused (ensureInference
+        // Allowed) and saved audio keeps playing; the refill may
+        // start once the app is actually backgrounded. The offline
+        // queue's BGProcessingTask hold is unaffected.
+        if owner.contains("refill"),
+           !BackgroundSynthesisPolicy.canStartBackgroundRefill(
+               appState: UIApplication.shared.applicationState),
+           UIApplication.shared.applicationState == .inactive {
+            return false
+        }
+        #endif
         let isFirstHold = backgroundCPUModeOwners.acquire(owner: owner)
         guard isFirstHold, !isBackgroundCPUMode else {
             return isBackgroundCPUMode

@@ -177,12 +177,40 @@ final class ImportCoordinator {
         url: String?, text: String?, title: String?, sourceURL: String?,
         onTerminal: (() -> Void)? = nil
     ) -> Bool {
+        let cleanText = text.map {
+            String($0.prefix(ArticleExtractor.maxArticleCharacters))
+        }
+        let hasText = !(cleanText?.trimmingCharacters(
+            in: .whitespacesAndNewlines).isEmpty ?? true)
+        let cleanURL = url.flatMap {
+            ClipboardSharePayload.sanitizedStoredURLString($0)
+        }
         // Single confirmation gate (104x108 reconciliation): the
         // app-level alert in PR #108 already confirmed this exact
-        // payload, so execute now instead of staging a second
-        // confirmation. One-shot and short-lived; anything else
-        // stages below as before.
-        if ExternalImportConfirmationGate.consume(url: url, text: text) {
+        // payload (url, text, title and sourceURL), so execute now
+        // instead of staging a second confirmation. One-shot and
+        // short-lived; anything else stages below as before.
+        if ExternalImportConfirmationGate.consume(
+            url: url, text: text, title: title, sourceURL: sourceURL) {
+            // The same share may already be staged (queue + legacy
+            // keys + clipboard arrivals): executing the confirmed
+            // copy must remove the staged duplicate, or the user is
+            // asked to confirm/import it a second time.
+            let duplicateKey = (hasText ? "" : (cleanURL ?? ""))
+                + "\u{1}" + (hasText ? (cleanText ?? "") : "")
+            let duplicates = pendingExternalImports.filter {
+                $0.dedupeKey == duplicateKey
+            }
+            if !duplicates.isEmpty {
+                pendingExternalImports.removeAll {
+                    $0.dedupeKey == duplicateKey
+                }
+                persistPendingExternal()
+                for duplicate in duplicates {
+                    pendingTerminalCallbacks.removeValue(
+                        forKey: duplicate.id)?()
+                }
+            }
             if let url, text == nil {
                 extractURL(url, shared: false, onTerminal: onTerminal)
             } else if let text {
@@ -201,14 +229,6 @@ final class ImportCoordinator {
                 onTerminal?()
             }
             return true
-        }
-        let cleanText = text.map {
-            String($0.prefix(ArticleExtractor.maxArticleCharacters))
-        }
-        let hasText = !(cleanText?.trimmingCharacters(
-            in: .whitespacesAndNewlines).isEmpty ?? true)
-        let cleanURL = url.flatMap {
-            ClipboardSharePayload.sanitizedStoredURLString($0)
         }
         guard hasText || cleanURL != nil else {
             onTerminal?()

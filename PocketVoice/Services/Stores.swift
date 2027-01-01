@@ -1291,8 +1291,19 @@ final class LibraryStore {
         let dir = AppDirectories.bookChaptersDirectory(for: clipID, under: libraryRoot)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let url = AppDirectories.chapterTextURL(clipID: clipID, index: chapterIndex, under: libraryRoot)
+        let previousText = try? chapterText(clipID: clipID, chapterIndex: chapterIndex)
         try Data(text.utf8).write(to: url, options: .atomic)
         chapterSearchCache.removeValue(forKey: "\(clipID.uuidString)|\(chapterIndex)")
+        if let previousText, previousText != text {
+            // Text changed (edit / re-OCR): saved audio, timings and
+            // the generation checkpoint for the old text must not be
+            // served or resumed as if they were the new text. Same
+            // invalidation updateText applies to non-book clips.
+            removeChapterAudio(clipID: clipID, chapterIndex: chapterIndex)
+            GenerationCheckpointStore().remove(
+                identity: GenerationStorage.checkpointIdentity(
+                    clipID: clipID, chapterIndex: chapterIndex, text: previousText))
+        }
         if var chapters = clips[idx].chapters,
            let position = chapters.firstIndex(where: { $0.index == chapterIndex }) {
             chapters[position].characterCount = text.count
@@ -1496,6 +1507,7 @@ final class LibraryStore {
         try? FileManager.default.removeItem(
             at: AppDirectories.chapterTimingsURL(clipID: clipID, index: chapterIndex, under: libraryRoot)
         )
+        chapterAudioRevision &+= 1
         refreshBookAudioBytes(for: clipID)
         recomputeDownloadedBytes()
     }
@@ -1692,6 +1704,19 @@ final class LibraryStore {
         Self.removeContainedFile(filename: removed.filename, under: libraryRoot)
         try? FileManager.default.removeItem(at: AppDirectories.clipTextURL(for: removed.id, under: libraryRoot))
         try? FileManager.default.removeItem(at: AppDirectories.bookDirectory(for: removed.id, under: libraryRoot))
+        // Metadata is already committed, so this still returns true
+        // (callers must prune playback/queue), but leftover files
+        // must be surfaced, not silently orphaned on disk.
+        let leftoverPaths = [
+            Self.containedFileURL(filename: removed.filename, under: libraryRoot)?.path,
+            AppDirectories.clipTextURL(for: removed.id, under: libraryRoot).path,
+            AppDirectories.bookDirectory(for: removed.id, under: libraryRoot).path,
+        ].compactMap { $0 }.filter { FileManager.default.fileExists(atPath: $0) }
+        if !leftoverPaths.isEmpty {
+            NSLog("LibraryStore.delete: %d file(s) could not be removed for clip %@",
+                  leftoverPaths.count, removed.id.uuidString)
+            errorMessage = "That item was deleted, but some of its files could not be removed."
+        }
         GenerationCheckpointStore().removeAll(clipID: removed.id)
         LiveReaderDiskStore().removeAll(clipID: removed.id)
         if libraryRoot == AppDirectories.library {
@@ -1719,9 +1744,20 @@ final class LibraryStore {
     func deleteDownload(_ clip: LibraryClip) -> Bool {
         guard let stored = clips.first(where: { $0.id == clip.id }) else { return false }
         if stored.isBook {
-            try? FileManager.default.removeItem(
-                at: AppDirectories.bookAudioDirectory(for: stored.id, under: libraryRoot)
-            )
+            let audioDirectory = AppDirectories.bookAudioDirectory(
+                for: stored.id, under: libraryRoot)
+            try? FileManager.default.removeItem(at: audioDirectory)
+            // Verify: a partial removal (locked/readonly file) must
+            // report false so callers do not stop playback, cancel
+            // queue jobs, or claim the download is gone while chapter
+            // audio still exists on disk.
+            if FileManager.default.fileExists(atPath: audioDirectory.path) {
+                chapterAudioRevision &+= 1
+                refreshBookAudioBytes(for: stored.id)
+                recomputeDownloadedBytes()
+                errorMessage = "That download could not be fully deleted, so nothing was changed."
+                return false
+            }
             GenerationCheckpointStore().removeAll(clipID: stored.id)
             LiveReaderDiskStore().removeAll(clipID: stored.id)
             bookAudioBytes.removeValue(forKey: stored.id)

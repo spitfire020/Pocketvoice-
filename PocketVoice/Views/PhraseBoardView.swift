@@ -70,6 +70,13 @@ final class PhraseStore {
 
     var categories: [String] { Array(Set(phrases.map(\.category))).sorted() }
     func add(text: String, category: String) {
+        // Block before mutating: save() refuses while loadFailed,
+        // so mutating first left memory showing a phrase disk
+        // never stored (and recovery later saved it silently).
+        guard !loadFailed else {
+            errorMessage = "Could not load saved phrases; existing data was preserved and changes were not saved."
+            return
+        }
         let t = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(Self.maxCharacters))
         let c = String(category.trimmingCharacters(in: .whitespacesAndNewlines).prefix(Self.maxCategoryCharacters))
         guard !t.isEmpty else { return }
@@ -81,10 +88,19 @@ final class PhraseStore {
         } else {
             resolvedCategory = c
         }
+        let previous = phrases
         phrases.append(SavedPhrase(text: t, category: resolvedCategory))
-        save()
+        if !save() { phrases = previous }
     }
-    func delete(_ phrase: SavedPhrase) { phrases.removeAll { $0.id == phrase.id }; save() }
+    func delete(_ phrase: SavedPhrase) {
+        guard !loadFailed else {
+            errorMessage = "Could not load saved phrases; existing data was preserved and changes were not saved."
+            return
+        }
+        let previous = phrases
+        phrases.removeAll { $0.id == phrase.id }
+        if !save() { phrases = previous }
+    }
 
     /// Explicit recovery from corrupt saved data: the corrupt payload
     /// stays under the backup key, current (default/edited) phrases
@@ -93,24 +109,31 @@ final class PhraseStore {
         guard loadFailed else { return }
         loadFailed = false
         errorMessage = nil
-        save()
+        if !save() {
+            // Recovery did not persist; stay in the blocked state
+            // rather than pretending saving works again.
+            loadFailed = true
+        }
     }
 
     var corruptBackupText: String? {
         guard loadFailed, let data = defaults.data(forKey: backupKey) else { return nil }
         return String(data: data, encoding: .utf8)
     }
-    private func save() {
+    @discardableResult
+    private func save() -> Bool {
         guard !loadFailed else {
             errorMessage = "Could not load saved phrases; existing data was preserved and changes were not saved."
-            return
+            return false
         }
         do {
             let data = try JSONEncoder().encode(phrases)
             defaults.set(data, forKey: key)
             errorMessage = nil
+            return true
         } catch {
             errorMessage = "Saved phrases could not be saved: \(error.localizedDescription)"
+            return false
         }
     }
 }
@@ -396,6 +419,12 @@ struct PhraseBoardView: View {
                         systemImage: "plus.circle.fill",
                         isEnabled: trimmedCount > 0 && trimmedCount <= PhraseStore.maxCharacters
                     ) {
+                        // Blocked store (loadFailed): keep the sheet
+                        // and the typed text instead of discarding it.
+                        guard !store.loadFailed else {
+                            store.add(text: newText, category: newCategory)
+                            return
+                        }
                         store.add(text: newText, category: newCategory)
                         selectedCategory = nil
                         newText = ""
@@ -418,6 +447,13 @@ struct PhraseBoardView: View {
     }
 
     private func deletePhrase(_ phrase: SavedPhrase) {
+        // Blocked store: do not stop playback/remove files for a
+        // delete that will be refused.
+        guard !store.loadFailed else {
+            store.delete(phrase)
+            errorMessage = store.errorMessage
+            return
+        }
         let key = "phrase-\(phrase.id.uuidString)"
         if speakingID == phrase.id {
             speakGeneration += 1

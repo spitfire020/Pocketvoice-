@@ -277,6 +277,29 @@ enum ScreenshotSeed {
     static func libraryState(libraryRoot: URL) -> LibraryState {
         let clipsURL = libraryRoot.appendingPathComponent("clips.json")
         guard let data = try? Data(contentsOf: clipsURL), !data.isEmpty else {
+            // Missing/empty primary is not proof of a fresh install:
+            // a .bak/schema sidecar, collections, or text/book
+            // sidecars mean a real library exists (or existed) and
+            // the resilient store may recover it. Seeding over that
+            // would destroy the recovery path and clear real stats.
+            let fm = FileManager.default
+            let sidecars = [
+                "clips.json.bak", "clips.json.schema.json",
+                "collections.json", "collections.json.bak",
+                "collections.json.schema.json",
+            ]
+            if sidecars.contains(where: {
+                fm.fileExists(atPath: libraryRoot.appendingPathComponent($0).path)
+            }) {
+                return .realOrCorrupt
+            }
+            for subdir in ["texts", "books"] {
+                let dir = libraryRoot.appendingPathComponent(subdir, isDirectory: true)
+                if let contents = try? fm.contentsOfDirectory(atPath: dir.path),
+                   !contents.isEmpty {
+                    return .realOrCorrupt
+                }
+            }
             return .missingOrEmpty
         }
         let decoder = JSONDecoder()
@@ -286,7 +309,16 @@ enum ScreenshotSeed {
             // or recover this file; the seed must not overwrite it.
             return .realOrCorrupt
         }
-        if existing.isEmpty { return .missingOrEmpty }
+        if existing.isEmpty {
+            let fm = FileManager.default
+            let hasSidecar = ["clips.json.bak", "clips.json.schema.json",
+                              "collections.json", "collections.json.bak"]
+                .contains {
+                    fm.fileExists(
+                        atPath: libraryRoot.appendingPathComponent($0).path)
+                }
+            return hasSidecar ? .realOrCorrupt : .missingOrEmpty
+        }
         let seedIDs: Set<UUID> = [bookClipID, articleClipID, noteClipID]
         return existing.allSatisfy { seedIDs.contains($0.id) } ? .seeded : .realOrCorrupt
     }
@@ -487,8 +519,15 @@ final class AppState {
     func openLibraryBook(_ clip: LibraryClip, chapter: Int? = nil, sentence: Int? = nil, autoplay: Bool = true) {
         pendingOpenTask?.cancel()
         pendingOpenTask = nil
+        // Stale snapshot (deleted/edited since the caller captured
+        // it): open the stored clip or nothing, never resurrect a
+        // deleted book from the caller's copy.
+        guard let clip = libraryStore.clip(withID: clip.id) else {
+            importCoordinator.errorMessage = "That item is no longer in your library."
+            return
+        }
         guard let chapters = clip.chapters, !chapters.isEmpty else {
-            openLibraryClip(clip, sentence: sentence)
+            openLibraryClip(clip, sentence: sentence, autoplay: autoplay)
             return
         }
         // Per-book durable state (survives force-close even when the
@@ -519,7 +558,7 @@ final class AppState {
         let savedPositionMatches = useSavedPosition
             && bookState?.chapterIndex == targetIndex
         let performOpen = { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.libraryStore.clip(withID: clip.id) != nil else { return }
             self.openLiveReader(
                 text: loadedText,
                 title: clip.displayTitle,
@@ -1121,6 +1160,10 @@ final class AppState {
     /// Home taps, Play all, CarPlay, and ImportCoordinator.
     func openLibraryClip(_ clip: LibraryClip, sentence: Int? = nil, autoplay: Bool = true) {
         guard !libraryStore.convertingIDs.contains(clip.id) else { return }
+        guard let clip = libraryStore.clip(withID: clip.id) else {
+            importCoordinator.errorMessage = "That item is no longer in your library."
+            return
+        }
         if clip.isBook {
             openLibraryBook(clip, sentence: sentence, autoplay: autoplay)
             return
@@ -1149,7 +1192,7 @@ final class AppState {
             )
         }()
         let performOpen = { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.libraryStore.clip(withID: clip.id) != nil else { return }
             self.openLiveReader(
                 text: clip.text,
                 title: clip.displayTitle,
@@ -1233,6 +1276,9 @@ final class AppState {
     /// instead of silently parking the clip in `readerQueue`.
     @discardableResult
     func queueLibraryClip(_ clip: LibraryClip, placement: LibraryQueuePlacement) -> LibraryQueueOutcome {
+        guard let clip = libraryStore.clip(withID: clip.id) else {
+            return .failed("That item is no longer in your library.")
+        }
         if (hasLiveReaderSession && liveReaderClipID == clip.id)
             || (!hasLiveReaderSession && player.playingKey == clip.id.uuidString) {
             return .alreadyPlaying
@@ -1257,6 +1303,17 @@ final class AppState {
                 return placement == .next ? .queuedNext : .addedToEnd
             }
             return .failed(player.errorMessage)
+        }
+        if !hasLiveReaderSession && player.playingKey != nil {
+            // A clip is playing in the offline player and this item
+            // cannot join its queue (book, or no downloaded audio):
+            // parking it in readerQueue is a dead end — nothing
+            // advances readerQueue when a player clip finishes, so
+            // it would silently never play. Fail honestly instead
+            // of reporting queued success.
+            return .failed(clip.isBook
+                ? "Books can't be queued after a downloaded clip. Open the book to listen, or queue it while reading."
+                : "That item has no downloaded audio to queue after this clip. Download it first, or open it to listen now.")
         }
         switch placement {
         case .next:
@@ -1745,7 +1802,8 @@ final class AppState {
             ExternalImportConfirmationGate.markConfirmed(url: url, text: nil)
             importCoordinator.extractURL(url, shared: true)
         case .speak(let text, let title, let sourceURL):
-            ExternalImportConfirmationGate.markConfirmed(url: nil, text: text)
+            ExternalImportConfirmationGate.markConfirmed(
+                url: nil, text: text, title: title, sourceURL: sourceURL)
             importCoordinator.acceptSharedText(text, title: title, sourceURL: sourceURL)
         }
     }
@@ -2275,6 +2333,34 @@ final class AppState {
         if selectedVoiceKey == voiceID.uuidString {
             select(PresetVoices.defaultVoice)
         }
+        // A live reader session using the deleted voice (primary or
+        // dialogue second voice) must fall back now, invalidating
+        // unplayed sentences, instead of generating the rest of the
+        // book with deleted voice data / a silent engine fallback.
+        if let settings = activeReaderSettings,
+           settings.voice.id == voiceID || settings.secondVoice.id == voiceID {
+            let fallback = selectedVoice.id == voiceID
+                ? PresetVoices.defaultVoice : selectedVoice
+            let secondFallback = settings.secondVoice.id == voiceID
+                ? (PresetVoices.all.first { $0.presetID != fallback.presetID }
+                    ?? PresetVoices.defaultVoice)
+                : settings.secondVoice
+            let updated = LiveReaderSettings(
+                voice: settings.voice.id == voiceID ? fallback : settings.voice,
+                secondVoice: secondFallback,
+                controls: settings.controls,
+                expressiveness: settings.expressiveness,
+                dialogue: settings.dialogue
+            )
+            liveReaderSettings = updated
+            if hasLiveReaderSession {
+                // Applies from the next unplayed sentence; already
+                // played audio is untouched.
+                liveReader.applySettings(updated)
+                importCoordinator.notice =
+                    "That voice was deleted, so reading continues with \(updated.voice.name)."
+            }
+        }
         scheduleBackgroundGenerationIfNeeded()
     }
 
@@ -2567,6 +2653,17 @@ final class AppState {
 
     func startOfflineQueueIfNeeded() {
         guard !offlineQueue.isPaused, offlineQueue.nextPendingJob() != nil else { return }
+        // Foreground drain only while active. Inactive/background
+        // starts submit GPU-eligible work the system denies and can
+        // race the BGProcessingTask drain; that task (CPU mode
+        // acquired first) is the only background entry. Hand off to
+        // it instead of starting here.
+        guard GenerationQueuePolicy.canStartForegroundDrain(
+            appIsActive: UIApplication.shared.applicationState == .active
+        ) else {
+            scheduleBackgroundGenerationIfNeeded()
+            return
+        }
         if isForegroundSynthesisBusy {
             queueDeferredForForeground = true
             return
@@ -2744,6 +2841,15 @@ final class AppState {
     /// replaces the old behaviour where one poisoned manager failed every
     /// queued chapter three times ("90 failed", 2026-12-30).
     private func handleOfflineJobError(_ error: Error, job: GenerationQueueJob) async -> Bool {
+        // The job may have been deleted, cancelled, completed, or
+        // paused (user/breaker) while synthesis was in flight. A
+        // stale error must not trip the breaker, change precision,
+        // or overwrite the pause reason for a job that is no longer
+        // running. Stop draining only if the queue is paused.
+        guard !offlineQueue.isPaused,
+              offlineQueue.runningJob?.id == job.id else {
+            return offlineQueue.isPaused
+        }
         if BackgroundSynthesisPolicy.isBackgroundGPUError(error) {
             // App backgrounded mid-job: yield without consuming an
             // attempt and stop draining; foreground resume (or the
@@ -2851,6 +2957,10 @@ final class AppState {
                     job.id,
                     error: "Text kept changing while generating; will retry shortly.",
                     retryable: true,
+                    // Editing is not a generation failure: preserve
+                    // the attempt so this can never terminally fail
+                    // a chapter the user is actively editing.
+                    preserveAttempt: true,
                     backoffSeconds: 60)
             } else {
                 offlineQueue.yieldRunningJobToPending(job.id)
@@ -2913,12 +3023,16 @@ final class AppState {
                let targetLang = SpeechLanguage(rawValue: rawLang),
                targetLang != engine.language {
                 guard engine.isLanguageCached(targetLang) else {
-                    offlineQueue.markFailedOrRetry(
-                        job.id,
-                        error: "Download the \(targetLang.displayName) pack in Settings first.",
-                        retryable: false
-                    )
-                    continue
+                    // A missing language pack is a queue-level
+                    // blocker, not a per-job failure: failing every
+                    // queued chapter terminally for one missing pack
+                    // destroys the queue. Pause with the reason;
+                    // Resume after downloading the pack continues
+                    // exactly where it stopped, attempts untouched.
+                    offlineQueue.pauseAll(
+                        reason: "Download the \(targetLang.displayName) pack in Settings first, then Resume.")
+                    interrupted = true
+                    break
                 }
                 queueSwitchedLanguageTo = targetLang
                 await engine.setLanguage(targetLang, autoPrepare: false)
@@ -3358,17 +3472,16 @@ struct PocketVoiceApp: App {
                         } else if phase == .background {
                             appState.player.setUIUpdatesPaused(true)
                             appState.player.persistCurrentPosition()
-                            // Synchronous durable resume snapshot before
-                            // suspension: a force-close from the app
-                            // switcher must reopen at this sentence with
-                            // this voice/settings.
-                            if appState.hasLiveReaderSession {
-                                appState.persistLastDocument(
-                                    sentence: appState.liveReader.currentIndex,
-                                    offsetSeconds: appState.liveReaderResumeOffsetSeconds,
-                                    characterOffset: appState.liveReaderResumeCharacterOffset
-                                )
-                            }
+                            // No resume snapshot here: the live reader
+                            // is the single writer of its durable
+                            // resume state (sentence + intra-sentence
+                            // offset + character offset, persisted as
+                            // it plays). Re-persisting from here with
+                            // the open-time liveReaderResume* offsets
+                            // clobbered the reader's fresher offset
+                            // with a stale one, so a force-close from
+                            // the app switcher resumed mid-sentence
+                            // at the wrong place.
                             appState.libraryStore.flushPendingSave()
                             appState.liveReader.pauseGenerationIfNotPlaying()
                             appState.pauseOfflineQueue(forBackground: true)

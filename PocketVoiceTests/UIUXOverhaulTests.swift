@@ -633,6 +633,89 @@ final class ScreenshotSeedTests: XCTestCase {
     /// with the mini-player showing, Voices/Settings rows were half
     /// hidden under it; without audio the tab bar alone still needs
     /// clearance; keyboard hides chrome so inset collapses to zero.
+    // Matrix fix: a partially downloaded book is not offline-ready.
+    func testPartialBookIsNotOfflineReady() {
+        XCTAssertFalse(LibraryView.isOfflineReady(
+            isBook: true, isDownloaded: false,
+            relevantChapters: 10, missingChapters: 3, savedChapters: 7),
+            "partial book passed the Offline filter")
+        XCTAssertTrue(LibraryView.isOfflineReady(
+            isBook: true, isDownloaded: false,
+            relevantChapters: 10, missingChapters: 0, savedChapters: 10))
+        XCTAssertFalse(LibraryView.isOfflineReady(
+            isBook: true, isDownloaded: true,
+            relevantChapters: 0, missingChapters: 0, savedChapters: 0),
+            "book with no speakable chapters is not offline-ready")
+        XCTAssertTrue(LibraryView.isOfflineReady(
+            isBook: false, isDownloaded: true,
+            relevantChapters: 0, missingChapters: 0, savedChapters: 0))
+        XCTAssertFalse(LibraryView.isOfflineReady(
+            isBook: false, isDownloaded: false,
+            relevantChapters: 0, missingChapters: 0, savedChapters: 0))
+    }
+
+    // Matrix fix: PhraseStore mutations are blocked (not merely
+    // unsaved) while loadFailed, so memory never diverges from disk.
+    @MainActor
+    func testPhraseStoreLoadFailedBlocksMutations() throws {
+        let suite = "PhraseStoreMatrix-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(Data("not json".utf8), forKey: "savedPhrases")
+        let store = PhraseStore(defaults: defaults, key: "savedPhrases")
+        XCTAssertTrue(store.loadFailed)
+        let before = store.phrases
+        store.add(text: "Should not appear", category: "Test")
+        XCTAssertEqual(store.phrases, before,
+                       "add mutated phrases while loadFailed")
+        if let first = before.first {
+            store.delete(first)
+            XCTAssertEqual(store.phrases, before,
+                           "delete mutated phrases while loadFailed")
+        }
+        XCTAssertEqual(defaults.data(forKey: "savedPhrases"),
+                       Data("not json".utf8),
+                       "corrupt payload was overwritten")
+        // Explicit recovery re-enables saving.
+        store.recoverFromCorruptData()
+        XCTAssertFalse(store.loadFailed)
+        store.add(text: "Now it saves", category: "Test")
+        XCTAssertTrue(store.phrases.contains { $0.text == "Now it saves" })
+    }
+
+    // Matrix fix: iCloud restore of books/texts/covers is
+    // missing-only and never replaces existing on-device files.
+    func testRestoreMissingTreeKeepsExistingFiles() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("RestoreMissing-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let remote = root.appendingPathComponent("remote", isDirectory: true)
+        let local = root.appendingPathComponent("local", isDirectory: true)
+        let remoteChapter = remote.appendingPathComponent("book1/ch1.txt")
+        let remoteCover = remote.appendingPathComponent("cover.jpg")
+        try FileManager.default.createDirectory(
+            at: remoteChapter.deletingLastPathComponent(),
+            withIntermediateDirectories: true)
+        try Data("backup chapter".utf8).write(to: remoteChapter)
+        try Data("backup cover".utf8).write(to: remoteCover)
+        let localChapter = local.appendingPathComponent("book1/ch1.txt")
+        try FileManager.default.createDirectory(
+            at: localChapter.deletingLastPathComponent(),
+            withIntermediateDirectories: true)
+        try Data("on-device chapter".utf8).write(to: localChapter)
+
+        let restored = try AboutView.restoreMissingTree(from: remote, to: local)
+        XCTAssertEqual(restored, 1, "only the missing cover should restore")
+        XCTAssertEqual(try Data(contentsOf: localChapter),
+                       Data("on-device chapter".utf8),
+                       "existing file was replaced by restore")
+        XCTAssertEqual(
+            try Data(contentsOf: local.appendingPathComponent("cover.jpg")),
+            Data("backup cover".utf8))
+        // Second run restores nothing.
+        XCTAssertEqual(try AboutView.restoreMissingTree(from: remote, to: local), 0)
+    }
+
     func testBottomChromeInsetReservesMiniPlayerAndTabBar() {
         XCTAssertEqual(BottomChromeLayout.contentInset(hasActiveAudio: true, keyboardVisible: false), 156)
         XCTAssertEqual(BottomChromeLayout.contentInset(hasActiveAudio: false, keyboardVisible: false), 86)

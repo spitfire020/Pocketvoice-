@@ -201,20 +201,52 @@ struct LibraryView: View {
     @State private var offlineFileCache = OfflineFileCache()
 
     private func offlineFileInfo(for clip: LibraryClip) -> (ready: Bool, bytes: Int64) {
-        let key = "\(appState.libraryStore.chapterAudioRevision)|\(clip.isDownloaded)|\(clip.filename)"
+        let key = "\(appState.libraryStore.chapterAudioRevision)|\(clip.isDownloaded)|\(skipFrontMatter)|\(clip.filename)"
         if let hit = offlineFileCache.entries[clip.id], hit.key == key {
             return (hit.ready, hit.bytes)
         }
         let bytes = appState.libraryStore.fileSize(of: clip) ?? 0
-        let ready = clip.isDownloaded || (clip.isBook && bytes > 0)
+        // A partially downloaded book (some chapter audio on disk,
+        // bytes > 0) is not offline-ready: every relevant chapter
+        // must be saved (missing == 0).
+        let stats = clip.isBook
+            ? chapterAudioStats(for: clip, skipFrontMatter: skipFrontMatter)
+            : nil
+        let ready = Self.isOfflineReady(
+            isBook: clip.isBook,
+            isDownloaded: clip.isDownloaded,
+            relevantChapters: stats?.relevant ?? 0,
+            missingChapters: stats?.missing ?? 0,
+            savedChapters: stats?.saved ?? 0)
         offlineFileCache.entries[clip.id] = (key, ready, bytes)
         return (ready, bytes)
     }
 
+    /// Offline-ready means the whole item can play offline. For a
+    /// book that is every relevant chapter saved (missing == 0 and
+    /// at least one relevant/saved chapter); a partial book must
+    /// not pass the Offline filter. Pure, unit-tested.
+    static func isOfflineReady(
+        isBook: Bool, isDownloaded: Bool,
+        relevantChapters: Int, missingChapters: Int, savedChapters: Int
+    ) -> Bool {
+        if isBook {
+            return relevantChapters > 0
+                && missingChapters == 0
+                && savedChapters > 0
+        }
+        return isDownloaded
+    }
+
     private func isClipOfflineReady(_ clip: LibraryClip) -> Bool {
-        if clip.isDownloaded { return true }
-        guard clip.isBook else { return false }
-        return offlineFileInfo(for: clip).ready
+        guard clip.isBook else { return clip.isDownloaded }
+        let stats = chapterAudioStats(for: clip, skipFrontMatter: skipFrontMatter)
+        return Self.isOfflineReady(
+            isBook: true,
+            isDownloaded: clip.isDownloaded,
+            relevantChapters: stats.relevant,
+            missingChapters: stats.missing,
+            savedChapters: stats.saved)
     }
 
     /// Per-book offline-chapter tallies. Computing these stats every
@@ -799,8 +831,20 @@ struct LibraryView: View {
                 Button("Delete downloaded copy", role: .destructive) {
                     if let clipDownloadToDelete {
                         appState.deleteClipDownload(clipDownloadToDelete)
-                        if !clipDownloadToDelete.isBook,
-                           appState.libraryStore.clip(withID: clipDownloadToDelete.id)?.isDownloaded == true {
+                        // Verify books too, not only clips: a book's
+                        // downloaded copy is its saved chapter audio,
+                        // checked directly on disk (all chapters, not
+                        // only queueable ones) so a stale stats cache
+                        // cannot mask a failed delete.
+                        let stillDownloaded = appState.libraryStore
+                            .clip(withID: clipDownloadToDelete.id)?.isDownloaded == true
+                        let savedChaptersRemain = clipDownloadToDelete.isBook
+                            && (clipDownloadToDelete.chapters ?? []).contains {
+                                appState.libraryStore.savedChapterAudioURL(
+                                    clipID: clipDownloadToDelete.id,
+                                    chapterIndex: $0.index) != nil
+                            }
+                        if stillDownloaded || savedChaptersRemain {
                             errorMessage = "Downloaded copy of \"\(clipDownloadToDelete.displayTitle)\" could not be deleted. Try again."
                         }
                     }
@@ -2892,7 +2936,13 @@ struct LibraryView: View {
         } label: {
             Label("Rename", systemImage: "pencil")
         }
-        if clip.isDownloaded {
+        // Books store their downloaded copy as saved chapter audio
+        // and may have isDownloaded == false with chapters on disk;
+        // the delete action must still be reachable whenever any
+        // chapter is saved.
+        if clip.isDownloaded
+            || (clip.isBook
+                && chapterAudioStats(for: clip, skipFrontMatter: skipFrontMatter).saved > 0) {
             Button(role: .destructive) {
                 clipDownloadToDelete = clip
             } label: {

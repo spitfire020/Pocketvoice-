@@ -1257,4 +1257,234 @@ final class BookImportAndReaderTests: XCTestCase {
         XCTAssertEqual(legacyRecord.settings.secondVoiceKey, "alba")
         XCTAssertEqual(legacyRecord.settings.playbackRate, 1)
     }
+
+    // MARK: - Matrix fixes (2027-01-01): transport/generation/sleep/share
+
+    /// Pause keeps already-requested generation but never
+    /// resurrects it after cancelGeneration; resume, seek and
+    /// voice change are the re-request paths.
+    @MainActor
+    func testPauseDoesNotResurrectCancelledGeneration() {
+        let player = LiveReaderPlayer()
+        player.configureLiveSessionForTesting(
+            text: "First sentence. Second sentence. Third sentence.",
+            settings: area3Settings(), currentIndex: 0, readyIndices: [0, 1, 2])
+        player.simulateBufferingForTesting()
+        player.pause()
+        XCTAssertTrue(player.isGenerationRequested,
+                      "pause keeps already-requested generation")
+        player.cancelGeneration()
+        XCTAssertFalse(player.isGenerationRequested)
+
+        player.resume()
+        XCTAssertTrue(player.isGenerationRequested, "resume re-requests generation")
+        player.cancelGeneration()
+        XCTAssertFalse(player.isGenerationRequested)
+        XCTAssertFalse(player.isPlaybackRequested,
+                       "cancel while buffering converts to a real pause")
+
+        player.seekPreservingPlayState(toSentence: 2)
+        XCTAssertTrue(player.isGenerationRequested, "seek re-requests generation")
+        XCTAssertFalse(player.isPlaybackRequested)
+        player.cancelGeneration()
+        XCTAssertFalse(player.isGenerationRequested)
+
+        var updated = area3Settings()
+        updated.voice = PresetVoices.all[2]
+        player.applySettings(updated)
+        XCTAssertTrue(player.isGenerationRequested, "voice change re-requests generation")
+
+        // Audible playback, generation cancelled, then pause:
+        // pause alone must not restart generation.
+        let audible = LiveReaderPlayer()
+        audible.loadSentencesForTesting(["One.", "Two."])
+        audible.cancelGeneration()
+        XCTAssertTrue(audible.isPlaying, "cancel does not cut audible playback")
+        audible.pause()
+        XCTAssertFalse(audible.isPlaybackRequested)
+        XCTAssertFalse(audible.isGenerationRequested,
+                       "pause after cancel must not resurrect generation")
+    }
+
+    /// An explicit pause during an interruption wins over
+    /// auto-resume; without it, interruption-end still resumes.
+    @MainActor
+    func testExplicitPauseDuringInterruptionClearsResumeFlag() {
+        AudioOwnership.shared.resetForTesting()
+        defer { AudioOwnership.shared.resetForTesting() }
+        AudioOwnership.shared.claim(.liveReader)
+        let player = LiveReaderPlayer()
+        player.configureLiveSessionForTesting(
+            text: "First sentence. Second sentence.",
+            settings: area3Settings(), currentIndex: 0, readyIndices: [0, 1])
+        player.simulateBufferingForTesting()
+        player.handleAudioInterruptionBegan()
+        XCTAssertTrue(player.wasPlayingBeforeInterruptionForTesting)
+        XCTAssertFalse(player.isPlaybackRequested)
+
+        player.pause()
+        XCTAssertFalse(player.wasPlayingBeforeInterruptionForTesting,
+                       "explicit pause clears interruption resume")
+        player.handleAudioInterruptionEnded(shouldResume: true)
+        XCTAssertFalse(player.isPlaybackRequested,
+                       "no auto-resume after explicit pause")
+
+        player.simulateBufferingForTesting()
+        player.handleAudioInterruptionBegan()
+        XCTAssertTrue(player.wasPlayingBeforeInterruptionForTesting)
+        player.handleAudioInterruptionEnded(shouldResume: true)
+        XCTAssertTrue(player.isPlaybackRequested,
+                      "interruption-end resumes when user did not pause")
+        player.pause()
+    }
+
+    /// Sleep time counts while buffering (play intent on), not
+    /// only while audible; paused banking is covered by
+    /// testSleepTimerPauseAware.
+    @MainActor
+    func testSleepTimerExpiresWhileBuffering() async {
+        let player = LiveReaderPlayer()
+        player.configureLiveSessionForTesting(
+            text: "First sentence. Second sentence.",
+            settings: area3Settings(), currentIndex: 0)
+        player.simulateBufferingForTesting()
+        player.setSleepTimer(remainingSeconds: 0.2)
+        let expired = expectation(description: "sleep expiry while buffering")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
+            expired.fulfill()
+        }
+        await fulfillment(of: [expired], timeout: 2)
+        XCTAssertFalse(player.isPlaybackRequested,
+                       "sleep timer expires while buffering")
+        XCTAssertFalse(player.isBuffering)
+        XCTAssertNil(player.sleepRemainingSeconds)
+        XCTAssertFalse(player.isSleepTimerActive)
+    }
+
+    /// Remote rate above the offline cap clamps the stored rate.
+    @MainActor
+    func testRemoteRateClampsStoredRateOffline() {
+        let player = LiveReaderPlayer()
+        player.configureOfflineSessionForTesting(
+            text: "First sentence. Second sentence.",
+            settings: area3Settings(), currentIndex: 0)
+        XCTAssertTrue(player.handleRemoteCommand(.changeRate(3.5)))
+        XCTAssertEqual(player.playbackRate, 2.0, accuracy: 0.001,
+                       "offline stored rate clamps to 2x")
+        XCTAssertTrue(player.handleRemoteCommand(.changeRate(1.25)))
+        XCTAssertEqual(player.playbackRate, 1.25, accuracy: 0.001)
+        XCTAssertTrue(player.handleRemoteCommand(.changeRate(.nan)))
+        XCTAssertEqual(player.playbackRate, 1.0, accuracy: 0.001)
+    }
+
+    /// Empty-text saved audio: pause/resume/remote key off the
+    /// offline player, not the (empty) sentence list.
+    @MainActor
+    func testEmptyTextOfflineTransportPauseResumeRemote() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("empty-offline-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: url) }
+        func le32(_ value: UInt32) -> Data {
+            var little = value.littleEndian
+            return Data(bytes: &little, count: 4)
+        }
+        func le16(_ value: UInt16) -> Data {
+            var little = value.littleEndian
+            return Data(bytes: &little, count: 2)
+        }
+        let dataBytes = 8_000 * 2 * 2
+        var wav = Data("RIFF".utf8)
+        wav.append(le32(UInt32(36 + dataBytes)))
+        wav.append(Data("WAVEfmt ".utf8))
+        wav.append(le32(16))
+        wav.append(le16(1))
+        wav.append(le16(1))
+        wav.append(le32(8_000))
+        wav.append(le32(16_000))
+        wav.append(le16(2))
+        wav.append(le16(16))
+        wav.append(Data("data".utf8))
+        wav.append(le32(UInt32(dataBytes)))
+        wav.append(Data(count: dataBytes))
+        try wav.write(to: url)
+
+        let player = LiveReaderPlayer()
+        try player.configureEmptyOfflineSessionForTesting(
+            url: url, settings: area3Settings())
+        XCTAssertTrue(player.sentences.isEmpty)
+        XCTAssertTrue(player.isPlaybackRequested)
+
+        player.pause()
+        XCTAssertFalse(player.isPlaybackRequested,
+                       "pause works with no sentences")
+        XCTAssertFalse(player.isPlaying)
+
+        XCTAssertTrue(player.handleRemoteCommand(.play))
+        XCTAssertTrue(player.isPlaybackRequested,
+                      "remote play resumes empty-text offline")
+        XCTAssertTrue(player.handleRemoteCommand(.pause))
+        XCTAssertFalse(player.isPlaybackRequested)
+
+        player.resume()
+        XCTAssertTrue(player.isPlaybackRequested,
+                      "resume works with no sentences")
+        player.pause()
+        player.stop()
+    }
+
+    /// Sentence gap: the current sentence has not started, so a
+    /// voice or pronunciation change discards its mid-generated
+    /// audio, and share never offers the stale file.
+    @MainActor
+    func testSentenceGapMidGeneratedCurrentDiscardedAndShareGuard() {
+        let stale = FileManager.default.temporaryDirectory
+            .appendingPathComponent("stale-sentence.wav")
+
+        let ready = LiveReaderPlayer()
+        ready.configureLiveSessionForTesting(
+            text: "First sentence. Second sentence. Third sentence.",
+            settings: area3Settings(), currentIndex: 1)
+        ready.setSentenceFileForTesting(index: 1, url: stale)
+        XCTAssertEqual(ready.currentSentenceAudioURL(), stale,
+                       "ready current sentence is shareable")
+
+        let player = LiveReaderPlayer()
+        player.configureLiveSessionForTesting(
+            text: "First sentence. Second sentence. Third sentence.",
+            settings: area3Settings(), currentIndex: 1, readyIndices: [0, 2])
+        player.setSentenceFileForTesting(index: 1, url: stale)
+        player.simulateGeneratingForTesting(index: 1)
+        XCTAssertNil(player.currentSentenceAudioURL(),
+                     "generating current sentence is not shareable")
+        player.simulateSentenceGapForTesting()
+        XCTAssertTrue(player.isPlaying, "gap keeps isPlaying true")
+        var updated = area3Settings()
+        updated.voice = PresetVoices.all[2]
+        player.applySettings(updated)
+        XCTAssertEqual(player.states[1], .pending,
+                       "gap mid-generated current discarded on voice change")
+        XCTAssertEqual(player.states[2], .pending)
+        XCTAssertEqual(player.appliesFromIndex, 1)
+        XCTAssertFalse(player.isPlaying)
+        XCTAssertEqual(player.playbackState, .buffering)
+        XCTAssertNil(player.currentSentenceAudioURL(),
+                     "discarded sentence file cleared from share")
+        player.pause()
+
+        let pron = LiveReaderPlayer()
+        pron.configureLiveSessionForTesting(
+            text: "First sentence. The zebra sleeps. Third sentence.",
+            settings: area3Settings(), currentIndex: 1, readyIndices: [0, 2])
+        pron.setSentenceFileForTesting(index: 1, url: stale)
+        pron.simulateGeneratingForTesting(index: 1)
+        pron.simulateSentenceGapForTesting()
+        let invalidated = pron.invalidateUnplayedSentences(containingWords: ["zebra"])
+        XCTAssertEqual(invalidated, [1],
+                       "gap mid-generated current discarded on pronunciation change")
+        XCTAssertEqual(pron.states[1], .pending)
+        XCTAssertFalse(pron.isPlaying)
+        XCTAssertNil(pron.currentSentenceAudioURL())
+        pron.pause()
+    }
+
 }

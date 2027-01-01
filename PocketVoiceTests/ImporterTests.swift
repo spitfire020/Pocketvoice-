@@ -824,6 +824,49 @@ final class ImporterTests: XCTestCase {
         ExternalImportConfirmationGate.resetForTesting()
     }
 
+    // Matrix fix: the confirmation gate keys on title+sourceURL
+    // too, so same-body/different-metadata does not inherit a
+    // confirmation; and gate-consume removes a staged duplicate.
+    @MainActor
+    func testGateKeyIncludesTitleAndSourceAndConsumeRemovesStagedDuplicate() {
+        ExternalImportConfirmationGate.resetForTesting()
+        defer { ExternalImportConfirmationGate.resetForTesting() }
+        // Title mismatch must not consume.
+        ExternalImportConfirmationGate.markConfirmed(
+            url: nil, text: "Gate body", title: "Real title",
+            sourceURL: "https://example.com/story")
+        XCTAssertFalse(ExternalImportConfirmationGate.consume(
+            url: nil, text: "Gate body", title: "Forged title",
+            sourceURL: "https://example.com/story"))
+        // Source mismatch must not consume (re-mark: consume above
+        // was a different key, so the original mark remains).
+        XCTAssertFalse(ExternalImportConfirmationGate.consume(
+            url: nil, text: "Gate body", title: "Real title",
+            sourceURL: "https://evil.example/story"))
+        XCTAssertTrue(ExternalImportConfirmationGate.consume(
+            url: nil, text: "Gate body", title: "Real title",
+            sourceURL: "https://example.com/story"))
+
+        // Staged duplicate is removed when the gate executes.
+        let coordinator = ImportCoordinator()
+        coordinator.pendingExternalImports = []
+        var stagedTerminal = 0
+        XCTAssertTrue(coordinator.stageExternalImport(
+            url: nil, text: "Duplicate body", title: "T",
+            sourceURL: "https://example.com/a") { stagedTerminal += 1 })
+        XCTAssertEqual(coordinator.pendingExternalImports.count, 1)
+        ExternalImportConfirmationGate.markConfirmed(
+            url: nil, text: "Duplicate body", title: "T",
+            sourceURL: "https://example.com/a")
+        XCTAssertTrue(coordinator.stageExternalImport(
+            url: nil, text: "Duplicate body", title: "T",
+            sourceURL: "https://example.com/a"))
+        XCTAssertTrue(coordinator.pendingExternalImports.isEmpty,
+                      "staged duplicate survived gate-consume")
+        XCTAssertEqual(stagedTerminal, 1,
+                       "staged duplicate terminal callback must fire once")
+    }
+
     // Bounded staging queue drops oldest with a notice, never
     // silently, and fires the dropped item's terminal callback.
     @MainActor

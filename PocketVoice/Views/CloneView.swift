@@ -873,7 +873,7 @@ struct CloneView: View {
                               systemImage: isPreviewPlaying ? "stop.fill" : "play.fill")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(Theme.textPrimary)
-                            .frame(maxWidth: .infinity, minHeight: 42)
+                            .frame(maxWidth: .infinity, minHeight: 44)
                             .background(Theme.elevatedColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.75))
                             .contentShape(Rectangle())
@@ -1612,7 +1612,11 @@ struct CloneView: View {
                 replaceSample(url: result.url, duration: result.duration, name: "Recorded sample", isImported: false)
             }
         } else {
-            if appState.liveReader.isPlaying {
+            // Buffering/intent counts, not only audible playback:
+            // a buffering reader would otherwise auto-resume into
+            // the recording when its next sentence is ready.
+            if appState.liveReader.isPlaybackRequested
+                || appState.liveReader.isPlaying {
                 appState.liveReader.pause()
             }
             if appState.player.isPlaying {

@@ -1,4 +1,5 @@
 import AVFoundation
+import UIKit
 import XCTest
 @testable import PocketVoice
 
@@ -902,5 +903,129 @@ final class Area2TTSRegressionTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: keptTimings.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: dropped.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: droppedTimings.path))
+    }
+}
+
+// MARK: - Matrix fix batch 2 (queue / background)
+
+@MainActor
+final class MatrixFix2QueueTests: XCTestCase {
+
+    private func makeTempDir(_ prefix: String) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        return dir
+    }
+
+    private func makeQueue(in dir: URL) -> OfflineGenerationQueue {
+        OfflineGenerationQueue(
+            queueURL: dir.appendingPathComponent("generation-queue.json"))
+    }
+
+    // markRunning itself refuses a job still in backoff.
+    func testMatrixFix2MarkRunningRespectsBackoff() throws {
+        let dir = try makeTempDir("MatrixBackoff")
+        let queue = makeQueue(in: dir)
+        XCTAssertTrue(queue.enqueue(
+            clipID: UUID(), chapterIndex: nil, title: "A",
+            voice: PresetVoices.defaultVoice))
+        let id = try XCTUnwrap(queue.jobs.first?.id)
+        queue.markFailedOrRetry(id, error: "transient", retryable: true,
+                                backoffSeconds: 600)
+        XCTAssertEqual(queue.jobs.first?.status, .pending)
+        XCTAssertFalse(queue.markRunning(id),
+                       "backoff job must not run early via a stale caller")
+        XCTAssertEqual(queue.jobs.first?.status, .pending)
+        XCTAssertEqual(queue.jobs.first?.attempts, 0)
+        // Once the backoff instant has passed it may run.
+        XCTAssertTrue(queue.markRunning(
+            id, now: Date().addingTimeInterval(601)))
+    }
+
+    // preserveAttempt (text-edit yield) never terminally fails, even
+    // at/over the attempt cap.
+    func testMatrixFix2PreserveAttemptNeverTerminallyFails() throws {
+        let dir = try makeTempDir("MatrixPreserve")
+        let url = dir.appendingPathComponent("generation-queue.json")
+        let job = GenerationQueueJob(
+            id: UUID(), clipID: UUID(), chapterIndex: 0, title: "Ch",
+            voicePresetID: "alba", voiceID: nil, voiceName: "Alba",
+            languageRaw: nil, status: .pending,
+            attempts: GenerationQueuePolicy.maxAttempts)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode([job]).write(to: url)
+        let queue = OfflineGenerationQueue(queueURL: url)
+        XCTAssertTrue(queue.markRunning(job.id))
+        queue.markFailedOrRetry(
+            job.id, error: "Text kept changing while generating; will retry shortly.",
+            retryable: true, preserveAttempt: true, backoffSeconds: 60)
+        XCTAssertEqual(queue.jobs.first?.status, .pending,
+                       "text-edit yield must not terminally fail the job")
+        XCTAssertNotNil(queue.jobs.first?.nextAttemptAt)
+    }
+
+    // First pause reason wins; later pauses never overwrite it.
+    func testMatrixFix2PauseAllNeverOverwritesReason() throws {
+        let dir = try makeTempDir("MatrixPauseReason")
+        let queue = makeQueue(in: dir)
+        XCTAssertTrue(queue.enqueue(
+            clipID: UUID(), chapterIndex: nil, title: "A",
+            voice: PresetVoices.defaultVoice))
+        queue.pauseAll(reason: "Download the French pack in Settings first, then Resume.")
+        queue.pauseAll(reason: "Speech model keeps failing on-device.")
+        queue.pauseAll()
+        XCTAssertTrue(queue.isPaused)
+        XCTAssertEqual(queue.pauseReason,
+                       "Download the French pack in Settings first, then Resume.")
+        queue.resumeAll()
+        XCTAssertNil(queue.pauseReason)
+    }
+
+    // A future-envelope queue file is preserved, never recovered
+    // over from .bak or overwritten by enqueue.
+    func testMatrixFix2FutureEnvelopeQueuePreserved() throws {
+        let dir = try makeTempDir("MatrixFutureQueue")
+        let url = dir.appendingPathComponent("generation-queue.json")
+        let envelope = Data(#"{"schemaVersion":99,"jobs":[]}"#.utf8)
+        try envelope.write(to: url)
+        let bakJob = GenerationQueueJob(
+            id: UUID(), clipID: UUID(), chapterIndex: 0, title: "Old",
+            voicePresetID: "alba", voiceID: nil, voiceName: "Alba",
+            languageRaw: nil, status: .pending)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode([bakJob]).write(
+            to: URL(fileURLWithPath: url.path + ".bak"))
+
+        let queue = OfflineGenerationQueue(queueURL: url)
+        XCTAssertTrue(queue.jobs.isEmpty,
+                      "older .bak must not be recovered over a future envelope")
+        XCTAssertFalse(queue.enqueue(
+            clipID: UUID(), chapterIndex: nil, title: "New",
+            voice: PresetVoices.defaultVoice))
+        XCTAssertEqual(try Data(contentsOf: url), envelope,
+                       "future envelope must be preserved byte-for-byte")
+    }
+
+    // Inactive pauses generation; only background may refill. The
+    // foreground queue drain likewise starts only while active.
+    func testMatrixFix2InactiveIsNotBackgroundRefill() {
+        XCTAssertFalse(BackgroundSynthesisPolicy.canStartBackgroundRefill(
+            appState: .inactive))
+        XCTAssertFalse(BackgroundSynthesisPolicy.canStartBackgroundRefill(
+            appState: .active))
+        XCTAssertTrue(BackgroundSynthesisPolicy.canStartBackgroundRefill(
+            appState: .background))
+        XCTAssertFalse(BackgroundSynthesisPolicy.shouldRefillInBackground(
+            bufferedAheadSeconds: 0, wantsPlayback: true,
+            thermalState: .nominal, lowPowerMode: false,
+            appIsBackground: false))
+        XCTAssertTrue(GenerationQueuePolicy.canStartForegroundDrain(
+            appIsActive: true))
+        XCTAssertFalse(GenerationQueuePolicy.canStartForegroundDrain(
+            appIsActive: false))
     }
 }

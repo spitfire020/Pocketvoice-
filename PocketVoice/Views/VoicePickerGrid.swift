@@ -242,8 +242,14 @@ struct VoicePickerGrid: View {
         }
         .onChange(of: appState.voiceStore.clonedVoices) { _, voices in
             let validIDs = Set(voices.map(\.id))
-            if let a = compareA, a.isCloned, !validIDs.contains(a.id) { compareA = nil }
-            if let b = compareB, b.isCloned, !validIDs.contains(b.id) { compareB = nil }
+            if let a = compareA, a.isCloned, !validIDs.contains(a.id) {
+                stopPreviewIfPreviewing(a)
+                compareA = nil
+            }
+            if let b = compareB, b.isCloned, !validIDs.contains(b.id) {
+                stopPreviewIfPreviewing(b)
+                compareB = nil
+            }
             if let armed = armedKey,
                armed.hasPrefix("voice-preview-"),
                !allVoices.contains(where: { previewKey(for: $0) == armed }) {
@@ -880,9 +886,13 @@ struct VoicePickerGrid: View {
     private func handleSelect(_ voice: VoiceProfile) {
         if compareMode {
             if compareA?.id == voice.id {
+                // Clearing the slot that is previewing must not
+                // leave orphan preview audio playing.
+                stopPreviewIfPreviewing(voice)
                 compareA = nil
                 AccessibilityAnnouncer.announce("Voice A cleared.")
             } else if compareB?.id == voice.id {
+                stopPreviewIfPreviewing(voice)
                 compareB = nil
                 AccessibilityAnnouncer.announce("Voice B cleared.")
             } else if compareA == nil {
@@ -892,6 +902,9 @@ struct VoicePickerGrid: View {
                 compareB = voice
                 AccessibilityAnnouncer.announce("Voice B: \(voice.name). Play A and B to compare.")
             } else {
+                // Replacing B orphans the old B voice; stop its
+                // preview if that is what is playing/synthesising.
+                stopPreviewIfPreviewing(compareB)
                 compareA = compareB
                 compareB = voice
                 AccessibilityAnnouncer.announce("Voice B: \(voice.name).")
@@ -1037,6 +1050,13 @@ struct VoicePickerGrid: View {
         }
         armedKey = nil
         startPreview(voice, key: key)
+    }
+
+    /// Stops this picker's preview only when it belongs to `voice`
+    /// (compare clear/replace/delete of that slot).
+    private func stopPreviewIfPreviewing(_ voice: VoiceProfile?) {
+        guard let voice, ownPreviewKey == previewKey(for: voice) else { return }
+        stopPreview()
     }
 
     private func stopPreview() {

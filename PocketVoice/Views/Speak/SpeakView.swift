@@ -1391,6 +1391,14 @@ struct SpeakView: View {
                     onStreamStart: wantsStream ? {
                         guard activeGenerationID == runID else { return false }
                         appState.player.stop()
+                        // Exactly one audio owner: a playing or
+                        // buffering reader must not keep playing (or
+                        // auto-resume) under the live stream. Pause
+                        // (not stop) preserves its place/session.
+                        if appState.liveReader.isPlaybackRequested
+                            || appState.liveReader.isPlaying {
+                            appState.liveReader.pause()
+                        }
                         didStartStream = appState.liveStream.start(
                             title: streamTitle,
                             subtitle: voice.name,

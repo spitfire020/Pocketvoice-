@@ -538,7 +538,12 @@ struct VoicesView: View {
                 if let saved {
                     appState.select(saved)
                 } else {
-                    Task { await saveDesigned(recipe) }
+                    // Claim busy synchronously, before spawning the
+                    // task: busy was previously inserted inside the
+                    // async save, so a double-tap before the task ran
+                    // (or the view re-rendered disabled) saved twice.
+                    guard designedBusyIDs.insert(recipe.id).inserted else { return }
+                    Task { await saveDesigned(recipe, busyAlreadyHeld: true) }
                 }
             }
             .font(.caption.weight(.bold))
@@ -602,10 +607,19 @@ struct VoicesView: View {
         }
     }
 
-    private func saveDesigned(_ recipe: DesignedVoiceRecipe) async {
-        designedError = nil
-        designedBusyIDs.insert(recipe.id)
+    private func saveDesigned(
+        _ recipe: DesignedVoiceRecipe, busyAlreadyHeld: Bool = false
+    ) async {
+        // Guard even for non-button callers: a second concurrent
+        // save of the same recipe is a no-op, and an already-saved
+        // recipe is never duplicated.
+        if !busyAlreadyHeld {
+            guard designedBusyIDs.insert(recipe.id).inserted else { return }
+        }
         defer { designedBusyIDs.remove(recipe.id) }
+        guard !appState.voiceStore.clonedVoices.contains(
+            where: { $0.designedRecipe?.id == recipe.id }) else { return }
+        designedError = nil
         let id = UUID()
         let referenceFilename = "\(id.uuidString)-reference.wav"
         let voiceDataFilename = "\(id.uuidString)-voice.bin"
@@ -681,28 +695,31 @@ struct VoicesView: View {
     private func deleteVoice() -> Bool {
         var deleted = false
         if let voiceToDelete {
-            // Picker/active-strip keys are suffixed with language,
-            // expressiveness and tuning — stop by voice prefix, and a
-            // designed audition for the same recipe.
-            let prefix = "voice-preview-\(voiceToDelete.id.uuidString)"
-            if let playingKey = appState.player.playingKey,
-               playingKey == prefix || playingKey.hasPrefix(prefix + "-")
-                || (voiceToDelete.designedRecipe.map { playingKey == "designed-audition-\($0.id)" } ?? false) {
-                appState.player.stop(persistPosition: false)
-            }
-            let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            let previewsDir = caches.appendingPathComponent("VoicePreviews", isDirectory: true)
-            if let files = try? FileManager.default.contentsOfDirectory(
-                at: previewsDir, includingPropertiesForKeys: nil) {
-                for file in files where file.lastPathComponent.hasPrefix(prefix) {
-                    try? FileManager.default.removeItem(at: file)
-                }
-            }
             appState.voiceStore.delete(voiceToDelete)
             deleted = !appState.voiceStore.clonedVoices.contains(where: { $0.id == voiceToDelete.id })
             if deleted {
-                // Only now reset selection / cancel queue work: a
-                // rolled-back delete must leave the voice fully usable.
+                // Prune previews only after the delete is verified:
+                // a rolled-back delete must leave the voice fully
+                // usable, including its cached previews and any
+                // preview currently playing.
+                // Picker/active-strip keys are suffixed with language,
+                // expressiveness and tuning — stop by voice prefix, and a
+                // designed audition for the same recipe.
+                let prefix = "voice-preview-\(voiceToDelete.id.uuidString)"
+                if let playingKey = appState.player.playingKey,
+                   playingKey == prefix || playingKey.hasPrefix(prefix + "-")
+                    || (voiceToDelete.designedRecipe.map { playingKey == "designed-audition-\($0.id)" } ?? false) {
+                    appState.player.stop(persistPosition: false)
+                }
+                let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+                let previewsDir = caches.appendingPathComponent("VoicePreviews", isDirectory: true)
+                if let files = try? FileManager.default.contentsOfDirectory(
+                    at: previewsDir, includingPropertiesForKeys: nil) {
+                    for file in files where file.lastPathComponent.hasPrefix(prefix) {
+                        try? FileManager.default.removeItem(at: file)
+                    }
+                }
+                // Only now reset selection / cancel queue work.
                 if appState.isSelected(voiceToDelete) { appState.select(PresetVoices.defaultVoice) }
                 appState.handleDeletedClonedVoice(voiceToDelete.id)
             } else {
@@ -988,6 +1005,14 @@ private struct VoiceStudioSheet: View {
                     Menu {
                         ForEach(compareCandidates) { candidate in
                             Button {
+                                // Replacing B while its preview is
+                                // playing/synthesising would orphan
+                                // that audio under the new B label.
+                                if VoiceStore.favouriteKey(for: candidate)
+                                    != VoiceStore.favouriteKey(for: compareVoice),
+                                   isPlayingB || isPreviewingB {
+                                    stopStudioPreview()
+                                }
                                 compareVoice = candidate
                             } label: {
                                 if VoiceStore.favouriteKey(for: candidate) == VoiceStore.favouriteKey(for: compareVoice) {
@@ -1022,7 +1047,7 @@ private struct VoiceStudioSheet: View {
                         ZStack {
                             Circle()
                                 .fill(isPlayingB ? Theme.accentColor : Theme.elevatedColor)
-                                .frame(width: 40, height: 40)
+                                .frame(width: 44, height: 44)
                                 .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 0.75))
                             if isPreviewingB {
                                 ProgressView().controlSize(.small).tint(Theme.accentText)

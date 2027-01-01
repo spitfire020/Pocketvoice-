@@ -41,6 +41,10 @@ struct AboutView: View {
     @State private var prosodyVersion = 0
     @State private var showLanguagePacks = false
     @State private var showICloudBackupConfirm = false
+    /// True only when the backup confirmation was raised by turning
+    /// the iCloud toggle on; cancelling then reverts the preference.
+    /// "Back up now" (already enabled) must not revert on cancel.
+    @State private var iCloudEnablePendingConfirmation = false
     @State private var showICloudRestoreConfirm = false
     @State private var pendingPrecision: TTSEngine.ModelPrecision?
     @State private var pendingLanguageDownload: SpeechLanguage?
@@ -170,10 +174,25 @@ struct AboutView: View {
         content
             .confirmationDialog(
                 "Back up to iCloud?",
-                isPresented: $showICloudBackupConfirm,
+                isPresented: Binding(
+                    get: { showICloudBackupConfirm },
+                    set: { presented in
+                        showICloudBackupConfirm = presented
+                        if !presented, iCloudEnablePendingConfirmation {
+                            // Dismissed without confirming (Cancel or
+                            // swipe): the toggle-on was never agreed,
+                            // so revert the stored preference.
+                            iCloudEnablePendingConfirmation = false
+                            iCloudSyncEnabled = false
+                        }
+                    }
+                ),
                 titleVisibility: .visible
             ) {
-                Button("Back up now") { Task { await runICloudSync() } }
+                Button("Back up now") {
+                    iCloudEnablePendingConfirmation = false
+                    Task { await runICloudSync() }
+                }
                 Button("Cancel", role: .cancel) {}
             } message: {
                 Text("This is a one-way backup, not merge sync: backed-up metadata replaces the previous backup, and updated audio/voice files replace older copies. Deletions on this iPhone are not propagated.")
@@ -303,19 +322,26 @@ struct AboutView: View {
     }
 
     /// Deletes preview-cache files except protected ones (playing /
-    /// queued / active synthesis). Enumerated on the main actor so a
-    /// preview that starts during the clear writes a new file that is
-    /// not in the deletion list and survives.
+    /// queued / active synthesis). Enumerated up front so a preview
+    /// that starts during the clear writes a new file that is not in
+    /// the deletion list and survives; the protected set is re-read
+    /// for every file, immediately before deleting it, so a preview
+    /// that becomes protected during the clear is kept (a single
+    /// snapshot taken before a detached loop deleted it).
     private func clearVoicePreviewsCache() {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         let dir = caches.appendingPathComponent("VoicePreviews", isDirectory: true)
-        let protectedPaths = appState.protectedTempURLs.map { $0.standardizedFileURL.path }
         let files = (try? FileManager.default.contentsOfDirectory(
             at: dir, includingPropertiesForKeys: nil)) ?? []
-        let deletable = files.filter { !Self.isProtected($0, protectedPaths: protectedPaths) }
-        Task.detached(priority: .utility) {
-            for file in deletable {
-                try? FileManager.default.removeItem(at: file)
+        Task { @MainActor in
+            for file in files {
+                let protectedPaths = appState.protectedTempURLs
+                    .map { $0.standardizedFileURL.path }
+                guard !Self.isProtected(file, protectedPaths: protectedPaths)
+                else { continue }
+                await Task.detached(priority: .utility) {
+                    try? FileManager.default.removeItem(at: file)
+                }.value
             }
         }
     }
@@ -602,9 +628,23 @@ struct AboutView: View {
                         }
                     }
                 }
-                restored += try ICloudBookSync.restoreBooks(from: remote, to: libraryDir)
-                restored += try ICloudBookSync.restoreTexts(from: remote, to: libraryDir)
-                restored += try ICloudBookSync.restoreCovers(from: remote, to: libraryDir)
+                // Missing-only restore for books/texts/covers.
+                // ICloudBookSync.restore* reuse the backup copyTree,
+                // which replaces existing destination files; restore
+                // promises existing on-device items are kept, so use
+                // the missing-only tree copy below instead.
+                restored += try Self.restoreMissingTree(
+                    from: remote.appendingPathComponent(
+                        "LibraryBooks", isDirectory: true),
+                    to: libraryDir.appendingPathComponent("books", isDirectory: true))
+                restored += try Self.restoreMissingTree(
+                    from: remote.appendingPathComponent(
+                        "LibraryTexts", isDirectory: true),
+                    to: libraryDir.appendingPathComponent("texts", isDirectory: true))
+                restored += try Self.restoreMissingTree(
+                    from: remote.appendingPathComponent(
+                        "LibraryCovers", isDirectory: true),
+                    to: libraryDir.appendingPathComponent("covers", isDirectory: true))
                 for item in files {
                     let src = remote.appendingPathComponent(item.remoteName)
                     guard fm.fileExists(atPath: src.path),
@@ -630,6 +670,56 @@ struct AboutView: View {
         case .failure(let error):
             iCloudStatus = "Restore failed: \(error.localizedDescription)"
         }
+    }
+
+    /// Copies a backup tree into place only where the destination
+    /// file is missing (or a zero-byte placeholder, matching the
+    /// metadata restore). Existing non-empty files, symlinks and
+    /// directories are never replaced; source symlinks and hidden
+    /// files are skipped. Returns the number of files restored.
+    /// Pure file work, unit-tested.
+    nonisolated static func restoreMissingTree(from sourceRoot: URL, to destRoot: URL) throws -> Int {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: sourceRoot.path) else { return 0 }
+        try fm.createDirectory(at: destRoot, withIntermediateDirectories: true)
+        let sourcePath = sourceRoot.standardizedFileURL.path
+        guard let enumerator = fm.enumerator(
+            at: sourceRoot,
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles]
+        ) else { return 0 }
+        var restored = 0
+        for case let file as URL in enumerator {
+            let values = try? file.resourceValues(
+                forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard values?.isRegularFile == true,
+                  values?.isSymbolicLink != true else { continue }
+            let filePath = file.standardizedFileURL.path
+            guard filePath.hasPrefix(sourcePath + "/") else { continue }
+            let relative = String(filePath.dropFirst(sourcePath.count + 1))
+            guard !relative.isEmpty,
+                  !relative.split(separator: "/").contains("..") else { continue }
+            let dest = destRoot.appendingPathComponent(relative)
+            // Broken symlink: fileExists is false but copyItem would
+            // fail on the existing link; treat it as existing.
+            let destIsSymlink = (try? dest.resourceValues(
+                forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == true
+            if fm.fileExists(atPath: dest.path) || destIsSymlink {
+                let destValues = try? dest.resourceValues(
+                    forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+                let isEmptyPlaceholder = destValues?.isRegularFile == true
+                    && destValues?.isSymbolicLink != true
+                    && (destValues?.fileSize ?? 0) == 0
+                guard isEmptyPlaceholder else { continue }
+                try fm.removeItem(at: dest)
+            }
+            try fm.createDirectory(
+                at: dest.deletingLastPathComponent(),
+                withIntermediateDirectories: true)
+            try fm.copyItem(at: file, to: dest)
+            restored += 1
+        }
+        return restored
     }
 
     private nonisolated static func hasNonEmptyBookmarksJSON(at url: URL) -> Bool {
@@ -1322,7 +1412,10 @@ struct AboutView: View {
                 .disabled(!iCloudChecked || iCloudContainerURL == nil)
                 .tint(Theme.accentColor)
                 .onChange(of: iCloudSyncEnabled) { _, enabled in
-                    if enabled { showICloudBackupConfirm = true }
+                    if enabled {
+                        iCloudEnablePendingConfirmation = true
+                        showICloudBackupConfirm = true
+                    }
                 }
             if !iCloudChecked {
                 Label("Checking iCloud availability…", systemImage: "icloud")
@@ -1629,25 +1722,30 @@ struct AboutView: View {
                 }.value
             }
         }
-        let cacheDir = TTSEngine.synthesisCacheDirectory.standardizedFileURL.path
-        let protectedNow = appState.protectedTempURLs.map { $0.standardizedFileURL.path }
-        let cacheProtected = protectedNow.contains {
-            $0 == cacheDir || $0.hasPrefix(cacheDir + "/") || cacheDir.hasPrefix($0 + "/")
-        }
+        // Synthesis cache via AppState, which excludes the current
+        // protected set (playing/generating/referenced files incl.
+        // timings). The previous all-or-nothing snapshot either
+        // cleared nothing while any file was protected, or called
+        // the unprotected TTSEngine clear in a detached task after
+        // new work could have started.
+        appState.clearSynthesisCache()
         let previewCaches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("VoicePreviews", isDirectory: true)
         let previewFiles = (try? FileManager.default.contentsOfDirectory(
             at: previewCaches, includingPropertiesForKeys: nil)) ?? []
-        let deletablePreviews = previewFiles.filter {
-            !Self.isProtected($0, protectedPaths: protectedNow)
-        }
-        await Task.detached(priority: .utility) {
-            if !cacheProtected {
-                TTSEngine.clearSynthesisCache()
-            }
-            for file in deletablePreviews {
+        // Re-read protected paths for every preview file, immediately
+        // before deleting it (same rule as the temp loop above).
+        for file in previewFiles {
+            let protectedPaths = appState.protectedTempURLs
+                .map { $0.standardizedFileURL.path }
+            guard !Self.isProtected(file, protectedPaths: protectedPaths)
+            else { continue }
+            await Task.detached(priority: .utility) {
                 try? FileManager.default.removeItem(at: file)
-            }
+            }.value
+        }
+        let protectedNow = appState.protectedTempURLs.map { $0.standardizedFileURL.path }
+        await Task.detached(priority: .utility) {
             LiveReaderDiskStore().pruneAdHocCaches(
                 maxAgeDays: 0,
                 maxTotalBytes: 0,

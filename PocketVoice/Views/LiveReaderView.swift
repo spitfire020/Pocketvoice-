@@ -3769,6 +3769,20 @@ struct LiveReaderView: View {
         // Adding an existing word replaces its spoken form (store
         // behaviour), so the changed word is the same either way.
         appState.pronunciationStore.add(word: word, spoken: spoken)
+        // Verify the stored state (as Settings does): a failed
+        // save rolls the entry back, and regenerating sentences
+        // for a pronunciation that was never stored would churn
+        // audio for nothing. On rollback keep the fields so the
+        // user can retry, and do not invalidate anything.
+        let stored = appState.pronunciationStore.entries.contains {
+            $0.word.caseInsensitiveCompare(word) == .orderedSame
+                && $0.spoken == spoken
+        }
+        guard stored else {
+            pronunciationNotice = "Couldn't save \u{201C}\(word)\u{201D}. Your entry is still here — try again."
+            AccessibilityAnnouncer.announce(pronunciationNotice ?? "")
+            return
+        }
         let wasOffline = reader.isOfflinePlayback
         let affected = reader.invalidateUnplayedSentences(containingWords: [word])
         if wasOffline && !reader.isOfflinePlayback {
@@ -3784,6 +3798,16 @@ struct LiveReaderView: View {
 
     private func deletePronunciation(_ entry: PronunciationEntry) {
         appState.pronunciationStore.delete(entry)
+        // Verify the stored state (as Settings does): if the
+        // delete rolled back, the entry is still stored, so
+        // regenerating sentences would churn audio for a
+        // pronunciation that still applies. Report and keep the
+        // current audio untouched.
+        guard !appState.pronunciationStore.entries.contains(where: { $0.id == entry.id }) else {
+            pronunciationNotice = "Couldn't remove \u{201C}\(entry.word)\u{201D}. It is still saved — try again."
+            AccessibilityAnnouncer.announce(pronunciationNotice ?? "")
+            return
+        }
         let wasOffline = reader.isOfflinePlayback
         let affected = reader.invalidateUnplayedSentences(containingWords: [entry.word])
         if wasOffline && !reader.isOfflinePlayback {

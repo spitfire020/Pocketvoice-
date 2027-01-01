@@ -1076,3 +1076,132 @@ final class StorageImportTrustVerifyTests: XCTestCase {
                 "LibraryBooks/book1/chapters/link.txt").path))
     }
 }
+
+// MARK: - Matrix fix batch 2 (storage)
+
+@MainActor
+final class MatrixFix2StorageTests: XCTestCase {
+
+    private func makeTempDir(_ prefix: String) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        return dir
+    }
+
+    private func makeBookStore(in dir: URL) throws -> (LibraryStore, LibraryClip) {
+        let clipID = UUID()
+        let clip = LibraryClip(
+            id: clipID, text: "Preview", voiceName: "Alba",
+            filename: "\(clipID.uuidString).wav", createdAt: Date(),
+            isDownloaded: false,
+            chapters: [BookChapter(index: 0, title: "One", characterCount: 12)],
+            bookSourceKind: .epub, currentChapterIndex: 0)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode([clip]).write(to: dir.appendingPathComponent("clips.json"))
+        let textURL = AppDirectories.chapterTextURL(clipID: clipID, index: 0, under: dir)
+        try FileManager.default.createDirectory(
+            at: textURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("Chapter text.".utf8).write(to: textURL)
+        return (LibraryStore(libraryRoot: dir), clip)
+    }
+
+    // Seed must not overwrite a library recoverable from .bak or a
+    // schema/collections sidecar when the primary is missing/empty.
+    func testMatrixFix2SeedRefusesWhenBackupOrSidecarExists() throws {
+        for sidecar in ["clips.json.bak", "clips.json.schema.json",
+                        "collections.json", "collections.json.bak"] {
+            let dir = try makeTempDir("MatrixSeedSidecar")
+            try Data("[]".utf8).write(to: dir.appendingPathComponent(sidecar))
+            let suite = "MatrixSeed.\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suite)!
+            defer { defaults.removePersistentDomain(forName: suite) }
+            defaults.set(["2020-01-01"], forKey: "listeningDays")
+            XCTAssertFalse(ScreenshotSeed.applyIfRequested(
+                enabled: true, defaults: defaults, libraryRoot: dir), sidecar)
+            XCTAssertFalse(FileManager.default.fileExists(
+                atPath: dir.appendingPathComponent("clips.json").path), sidecar)
+            XCTAssertEqual(defaults.stringArray(forKey: "listeningDays"),
+                           ["2020-01-01"], sidecar)
+        }
+        // Empty-array primary plus a backup holding the real library.
+        let dir = try makeTempDir("MatrixSeedEmptyPrimary")
+        try Data("[]".utf8).write(to: dir.appendingPathComponent("clips.json"))
+        try Data("[]".utf8).write(to: dir.appendingPathComponent("clips.json.bak"))
+        let suite = "MatrixSeed.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertFalse(ScreenshotSeed.applyIfRequested(
+            enabled: true, defaults: defaults, libraryRoot: dir))
+    }
+
+    // Changing chapter text invalidates saved audio for the old
+    // text; re-saving identical text keeps it.
+    func testMatrixFix2SaveChapterTextInvalidatesSavedAudioOnChange() throws {
+        let dir = try makeTempDir("MatrixChapterText")
+        let (store, clip) = try makeBookStore(in: dir)
+        let audioURL = AppDirectories.chapterAudioURL(
+            clipID: clip.id, index: 0, ext: "m4a", under: dir)
+        try FileManager.default.createDirectory(
+            at: audioURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("audio".utf8).write(to: audioURL)
+        XCTAssertNotNil(store.savedChapterAudioURL(clipID: clip.id, chapterIndex: 0))
+
+        try store.saveChapterText("Chapter text.", clipID: clip.id, chapterIndex: 0)
+        XCTAssertNotNil(store.savedChapterAudioURL(clipID: clip.id, chapterIndex: 0),
+                        "identical text must keep saved audio")
+
+        try store.saveChapterText("Edited chapter text.", clipID: clip.id, chapterIndex: 0)
+        XCTAssertNil(store.savedChapterAudioURL(clipID: clip.id, chapterIndex: 0),
+                     "stale audio must not be served for edited text")
+        XCTAssertEqual(try store.chapterText(clipID: clip.id, chapterIndex: 0),
+                       "Edited chapter text.")
+    }
+
+    // Book deleteDownload verifies removal and reports partial
+    // failure instead of claiming the download is gone.
+    func testMatrixFix2BookDeleteDownloadReportsPartialRemoval() throws {
+        let dir = try makeTempDir("MatrixDeleteDownload")
+        let (store, clip) = try makeBookStore(in: dir)
+        let audioDir = AppDirectories.bookAudioDirectory(for: clip.id, under: dir)
+        try FileManager.default.createDirectory(
+            at: audioDir, withIntermediateDirectories: true)
+        let audioFile = audioDir.appendingPathComponent("0.m4a")
+        try Data("audio".utf8).write(to: audioFile)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o555], ofItemAtPath: audioDir.path)
+
+        let removed = store.deleteDownload(clip)
+        let stillExists = FileManager.default.fileExists(atPath: audioFile.path)
+        let message = store.errorMessage
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o755], ofItemAtPath: audioDir.path)
+
+        XCTAssertFalse(removed, "partial removal must not report success")
+        XCTAssertTrue(stillExists)
+        XCTAssertNotNil(message)
+        XCTAssertNotNil(store.clip(withID: clip.id), "clip itself is kept")
+    }
+
+    // delete() commits metadata but surfaces leftover files instead
+    // of silently orphaning them.
+    func testMatrixFix2DeleteSurfacesPruneFailure() throws {
+        let dir = try makeTempDir("MatrixDeletePrune")
+        let (store, clip) = try makeBookStore(in: dir)
+        let chaptersDir = AppDirectories.chapterTextURL(
+            clipID: clip.id, index: 0, under: dir).deletingLastPathComponent()
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o555], ofItemAtPath: chaptersDir.path)
+
+        let deleted = store.delete(clip)
+        let message = store.errorMessage
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o755], ofItemAtPath: chaptersDir.path)
+
+        XCTAssertTrue(deleted, "metadata commit stands")
+        XCTAssertNil(store.clip(withID: clip.id))
+        XCTAssertNotNil(message, "leftover files must be surfaced")
+    }
+}
