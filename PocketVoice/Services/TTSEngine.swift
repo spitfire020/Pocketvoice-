@@ -115,7 +115,7 @@ struct FileStatSignature: Equatable, Sendable {
 
     static func of(_ url: URL) -> FileStatSignature? {
         var info = stat()
-        guard Darwin.stat(url.path, &info) == 0 else { return nil }
+        let fd = Darwin.open(url.path, O_RDONLY); guard fd >= 0 else { return nil }; defer { Darwin.close(fd) }; guard Darwin.fstat(fd, &info) == 0 else { return nil }
         return FileStatSignature(
             device: Int64(info.st_dev),
             inode: info.st_ino,
