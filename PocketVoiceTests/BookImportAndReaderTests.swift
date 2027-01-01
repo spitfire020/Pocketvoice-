@@ -1438,7 +1438,10 @@ final class BookImportAndReaderTests: XCTestCase {
     @MainActor
     func testSentenceGapMidGeneratedCurrentDiscardedAndShareGuard() {
         let stale = FileManager.default.temporaryDirectory
-            .appendingPathComponent("stale-sentence.wav")
+            .appendingPathComponent("stale-sentence-\(UUID().uuidString).wav")
+        // Share guard requires the ready file to exist on disk.
+        try? Data([0]).write(to: stale)
+        defer { try? FileManager.default.removeItem(at: stale) }
 
         let ready = LiveReaderPlayer()
         ready.configureLiveSessionForTesting(
@@ -1717,6 +1720,8 @@ final class Matrix116ReaderTests: XCTestCase {
     /// a new preview stays pending for that preview's restore.
     @MainActor
     func testPreviewRestoreReaderBufferingAndStreamBoth() {
+        AudioOwnership.shared.resetForTesting()
+        defer { AudioOwnership.shared.resetForTesting() }
         var policy = DeferredReaderResumePolicy()
         // Nothing armed: stream events are inert.
         XCTAssertEqual(

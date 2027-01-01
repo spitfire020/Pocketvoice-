@@ -1440,6 +1440,22 @@ final class OfflineGenerationQueue {
                         && self.jobs[$0].chapterIndex == chapterIndex
                         && (self.jobs[$0].status == .pending || jobs[$0].status == .paused)
                 }) {
+                    // Identical follow-up snapshot dedupes, matching
+                    // the pending-job semantics: compare against the
+                    // follow-up, not the running job.
+                    let followUpChanged = jobs[followIdx].voicePresetID != voice.presetID
+                        || jobs[followIdx].voiceID != voiceID
+                        || jobs[followIdx].languageRaw != languageRaw
+                        || jobs[followIdx].expressivenessRaw != expressiveness
+                    guard followUpChanged else {
+                        if jobs[followIdx].title != title || jobs[followIdx].voiceName != voice.name {
+                            jobs[followIdx].title = title
+                            jobs[followIdx].voiceName = voice.name
+                            jobs[followIdx].updatedAt = now
+                            save()
+                        }
+                        return false
+                    }
                     jobs[followIdx].title = title
                     jobs[followIdx].voicePresetID = voice.presetID
                     jobs[followIdx].voiceID = voiceID
