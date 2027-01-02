@@ -575,9 +575,9 @@ final class AudioProcessingTests: XCTestCase {
         for i in 0..<24_000 * 6 {
             let t = Double(i) / 24_000
             let inBurst = (i / 12_000) % 2 == 0
-            samples.append(inBurst
-                ? Float(0.3 * sin(2 * Double.pi * 220 * t))
-                : Float(0.03 * sin(2 * Double.pi * 90 * t)))
+            let amplitude: Double = inBurst ? 0.3 : 0.03
+            let frequency: Double = inBurst ? 220 : 90
+            samples.append(Float(amplitude * sin(2 * Double.pi * frequency * t)))
         }
         let conditioned = CloneSafety.conditionReferenceSamples(samples, sampleRate: 24_000)
         func rms(_ range: Range<Int>) -> Float {
@@ -617,9 +617,12 @@ final class AudioProcessingTests: XCTestCase {
             for i in 0..<24_000 * 6 {
                 let t = Double(i) / 24_000
                 let inBurst = (i / 12_000) % 2 == 0
-                samples.append(inBurst
-                    ? Float(0.3 * sin(2 * Double.pi * 220 * t))
-                    : Float(noiseAmp * sin(2 * Double.pi * 90 * t)))
+                // Explicit Double math: noiseAmp is Float, sin is Double;
+                // Float * Double has no operator and fails typechecking.
+                let amplitude: Double = inBurst ? 0.3 : Double(noiseAmp)
+                let frequency: Double = inBurst ? 220 : 90
+                let phase: Double = 2 * Double.pi * frequency * t
+                samples.append(Float(amplitude * sin(phase)))
             }
             return CloneSafety.analyseSamples(samples, sampleRate: 24_000)
         }
