@@ -75,7 +75,22 @@ final class AudioProcessingTests: XCTestCase {
         XCTAssertEqual(rawDuration, 1.5, accuracy: 0.01)
         // Trimmed 0.5s tone + 80 ms head + 80 ms tail ≈ 0.66s
         XCTAssertEqual(processedDuration, 0.66, accuracy: 0.03)
-        XCTAssertEqual(peakAmplitude(of: processed), 0.891, accuracy: 0.02)
+        // Gain is capped at +6 dB (2x) so a quiet take's hiss is not
+        // amplified with the speech: this 10_000/32_767 ≈ 0.305-peak
+        // tone lands at ≈0.61, not the -1 dBFS (0.891) target, which
+        // would need ≈2.9x gain.
+        XCTAssertEqual(peakAmplitude(of: processed), 0.61, accuracy: 0.02)
+
+        // A louder take that reaches the target within the cap still
+        // peak-normalises to -1 dBFS: 20_000/32_767 ≈ 0.61 peak needs
+        // only ≈1.46x gain.
+        let loudTone = (0..<(rate / 2)).map { idx -> Int16 in
+            let s = sin(2.0 * Double.pi * 440.0 * Double(idx) / Double(rate))
+            return Int16(s * 20_000.0)
+        }
+        let loudRaw = makePCM16WAV(samples: silence + loudTone + silence, sampleRate: rate)
+        let loudProcessed = AudioProcessing.processedWAV(loudRaw, polish: .off)
+        XCTAssertEqual(peakAmplitude(of: loudProcessed), 0.891, accuracy: 0.02)
     }
 
     func testProcessedWAVPassesThroughInvalidAndSilentData() {
@@ -551,5 +566,91 @@ final class AudioProcessingTests: XCTestCase {
         let b = TTSEngine.synthesisCacheURL(text: "hello", voice: voice("b-reference.wav"),
                                             precision: .full, expressiveness: .natural, normalized: true)
         XCTAssertNotEqual(a, b, "Replacing a clone sample must bust cached synthesis audio")
+    }
+
+    // MARK: - Clone clarity (noisy/unclear clone, 2027-01-01)
+
+    func testConditioningExpanderAttenuatesPauseNoiseNotSpeech() {
+        var samples: [Float] = []
+        for i in 0..<24_000 * 6 {
+            let t = Double(i) / 24_000
+            let inBurst = (i / 12_000) % 2 == 0
+            let amplitude: Double = inBurst ? 0.3 : 0.03
+            let frequency: Double = inBurst ? 220 : 90
+            samples.append(Float(amplitude * sin(2 * Double.pi * frequency * t)))
+        }
+        let conditioned = CloneSafety.conditionReferenceSamples(samples, sampleRate: 24_000)
+        func rms(_ range: Range<Int>) -> Float {
+            let slice = conditioned[range]
+            return Float((slice.reduce(0.0) { $0 + Double($1 * $1) }
+                          / Double(slice.count)).squareRoot())
+        }
+        // Pause block (0.6-0.9 s in) vs speech block (0.1-0.4 s).
+        let pause = rms(14_400..<21_600)
+        let speech = rms(2_400..<9_600)
+        XCTAssertLessThan(pause, 0.03 * 0.45,
+                          "Pause noise must be expanded down, got RMS \(pause)")
+        XCTAssertGreaterThan(speech, 0.08, "Speech level must survive, got \(speech)")
+    }
+
+    func testConditioningRMSNormalisesHighCrestSpeech() {
+        // Peak 0.9 transient, speech RMS ~0.035: peak-only gain left
+        // this at -30 dBFS RMS at the encoder.
+        var samples: [Float] = []
+        for i in 0..<24_000 * 6 {
+            let t = Double(i) / 24_000
+            samples.append(Float(0.05 * sin(2 * Double.pi * 220 * t)))
+        }
+        samples[24_000] = 0.9
+        let conditioned = CloneSafety.conditionReferenceSamples(samples, sampleRate: 24_000)
+        let peak = conditioned.reduce(Float(0)) { max($0, abs($1)) }
+        XCTAssertLessThanOrEqual(peak, 0.708 + 0.001)
+        let body = conditioned[48_000..<72_000]
+        let rms = Float((body.reduce(0.0) { $0 + Double($1 * $1) }
+                         / Double(body.count)).squareRoot())
+        XCTAssertGreaterThan(rms, 0.02, "Speech RMS too low after conditioning: \(rms)")
+    }
+
+    func testQualityWarnsAndBlocksOnSNR() {
+        func report(noiseAmp: Float) -> CloneSafety.QualityReport? {
+            var samples: [Float] = []
+            for i in 0..<24_000 * 6 {
+                let t = Double(i) / 24_000
+                let inBurst = (i / 12_000) % 2 == 0
+                // Explicit Double math: noiseAmp is Float, sin is Double;
+                // Float * Double has no operator and fails typechecking.
+                let amplitude: Double = inBurst ? 0.3 : Double(noiseAmp)
+                let frequency: Double = inBurst ? 220 : 90
+                let phase: Double = 2 * Double.pi * frequency * t
+                samples.append(Float(amplitude * sin(phase)))
+            }
+            return CloneSafety.analyseSamples(samples, sampleRate: 24_000)
+        }
+        // ~10 dB SNR: blocked (was passed under the 9.5 dB floor).
+        // Speech/noise amplitude ratio 0.3/0.09 ≈ 3.3 (10.4 dB),
+        // below the 12 dB (4.0x) floor. (0.07 is 12.6 dB — warned,
+        // not blocked.)
+        XCTAssertEqual(report(noiseAmp: 0.09)?.isUsable, false)
+        // ~15 dB SNR: usable but warned, never silently clean.
+        // Ratio 0.3/0.05 = 6.0 (15.5 dB), below the 18 dB (8.0x)
+        // warning line. (0.035 is 18.6 dB — no warning at all.)
+        let warned = report(noiseAmp: 0.05)
+        XCTAssertEqual(warned?.isUsable, true)
+        XCTAssertTrue(warned?.issues.contains { $0.contains("Background noise") } ?? false)
+    }
+
+    func testDeEssAttenuatesHighFrequenciesOnly() {
+        func tone(_ hz: Double) -> [Float] {
+            (0..<24_000).map { Float(0.5 * sin(2 * Double.pi * hz * Double($0) / 24_000)) }
+        }
+        func rms(_ a: [Float]) -> Float {
+            Float((a.dropFirst(2_400).reduce(0.0) { $0 + Double($1 * $1) }
+                   / Double(a.count - 2_400)).squareRoot())
+        }
+        let hfIn = tone(9_000), lfIn = tone(300)
+        let hfOut = AudioProcessing.deEssAndRumble(hfIn)
+        let lfOut = AudioProcessing.deEssAndRumble(lfIn)
+        XCTAssertLessThan(rms(hfOut), rms(hfIn) * 0.8, "9 kHz must be de-essed")
+        XCTAssertGreaterThan(rms(lfOut), rms(lfIn) * 0.9, "300 Hz voice must pass")
     }
 }

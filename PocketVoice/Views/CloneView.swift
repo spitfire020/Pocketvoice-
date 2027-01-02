@@ -708,8 +708,11 @@ struct CloneView: View {
         if recorder.level > 0.88 {
             return ("TOO LOUD", Theme.danger)
         }
-        if recorder.level < 0.08 {
-            return ("SPEAK UP", Theme.textSecondary)
+        // level maps -50...0 dBFS average power to 0...1: below
+        // 0.44 (-28 dBFS) capture is room-dominated and clones noisy,
+        // however clean it sounds. Good is roughly -24...-12 dBFS.
+        if recorder.level < 0.44 {
+            return ("MOVE CLOSER", Theme.textSecondary)
         }
         return ("GOOD LEVEL", Theme.success(for: colorScheme))
     }

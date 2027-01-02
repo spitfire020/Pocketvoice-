@@ -95,8 +95,12 @@ enum CloneSafety {
             let pauseBlocks = blockRMS.filter { $0 < speech * 0.5 }.sorted()
             if speech > 0, pauseBlocks.count >= max(5, blockRMS.count / 20) {
                 let noise = pauseBlocks[pauseBlocks.count / 2]
-                if noise > 0.002, speech / noise < 3.0 {
+                // 12 dB SNR floor (was 9.5 dB): a 12-15 dB room passed
+                // as clean and cloned hissy/unclear. Warn below 18 dB.
+                if noise > 0.002, speech / noise < 4.0 {
                     issues.append("✕ Too much background noise — record in a quieter room, phone 20–30 cm away.")
+                } else if noise > 0.002, speech / noise < 8.0 {
+                    issues.append("⚠ Background noise may make the clone unclear — a quieter room clones better.")
                 }
             }
         }
@@ -302,11 +306,15 @@ enum CloneSafety {
                 }.sorted()
                 if windowBlockRMS.count >= 20 {
                     let speech = windowBlockRMS[min(windowBlockRMS.count - 1, windowBlockRMS.count * 9 / 10)]
-                    let pauseBlocks = windowBlockRMS.filter { $0 < speech * 0.5 }
+                    // Sorted: the median must be a level, not whichever
+                    // block happened to sit mid-window in time order.
+                    let pauseBlocks = windowBlockRMS.filter { $0 < speech * 0.5 }.sorted()
                     if speech > 0, pauseBlocks.count >= max(5, windowBlockRMS.count / 20) {
                         let noise = pauseBlocks[pauseBlocks.count / 2]
-                        if noise > 0.002, speech / noise < 3.0 {
+                        if noise > 0.002, speech / noise < 4.0 {
                             issues.append("✕ Too much background noise — record in a quieter room, phone 20–30 cm away.")
+                        } else if noise > 0.002, speech / noise < 8.0 {
+                            issues.append("⚠ Background noise may make the clone unclear — a quieter room clones better.")
                         }
                     }
                 }
@@ -620,17 +628,68 @@ enum CloneSafety {
             compacted = Array(compacted[0..<maxSamples])
         }
 
-        // 7. Peak-normalise to -3 dBFS (0.708), gain capped at 4x so a quiet,
-        // noisy capture is not amplified into the encoder.
-        let peak = compacted.reduce(Float(0)) { max($0, abs($1)) }
-        if peak > 1e-4 {
-            let gain = min(4.0, 0.708 / peak)
-            for i in compacted.indices {
-                compacted[i] = max(-0.99, min(0.99, compacted[i] * gain))
+        // 7. Downward-expander on pause noise (no splicing): blocks at
+        // the measured noise floor are attenuated ~14 dB with smoothed
+        // per-block gain, speech blocks untouched. Internal pauses
+        // full of room noise were fed to the encoder verbatim and the
+        // clone reproduced that noise in every sentence.
+        do {
+            let sortedRMS = blockRMS.sorted()
+            let speechRMS = sortedRMS[min(sortedRMS.count - 1, sortedRMS.count * 9 / 10)]
+            let pauseRMS = blockRMS.filter { $0 < speechRMS * 0.5 }.sorted()
+            if speechRMS > 0, pauseRMS.count >= 5 {
+                let noiseRMS = pauseRMS[pauseRMS.count / 2]
+                if noiseRMS > 0.0015 {
+                    var gains = [Float](repeating: 1, count: blockCount)
+                    for b in 0..<blockCount {
+                        // Full gain at >= 4x floor, 0.2 at/below floor,
+                        // smoothstep between (no hard gate chatter).
+                        let ratio = blockRMS[b] / noiseRMS
+                        let t = max(0, min(1, (ratio - 1) / 3))
+                        gains[b] = 0.2 + 0.8 * t * t * (3 - 2 * t)
+                    }
+                    // Smooth gain across neighbouring blocks (attack/
+                    // release) so transitions cannot click.
+                    for _ in 0..<2 {
+                        var smoothed = gains
+                        for b in 0..<blockCount {
+                            let prev = gains[max(0, b - 1)]
+                            let next = gains[min(blockCount - 1, b + 1)]
+                            smoothed[b] = (prev + 2 * gains[b] + next) / 4
+                        }
+                        gains = smoothed
+                    }
+                    for i in compacted.indices {
+                        let b = min(blockCount - 1, (trimStartIdx + i) / blockSize)
+                        compacted[i] *= gains[b]
+                    }
+                }
             }
         }
 
-        // 8. 15 ms raised-cosine boundary fades to prevent onset/offset clicks.
+        // 8. Active-speech RMS normalise to -20 dBFS (0.10), gain
+        // capped at 3x, peak ceiling -3 dBFS. Peak-only gain let one
+        // transient set the level (speech RMS as low as -30 dBFS at
+        // the encoder) and amplified quiet noisy captures up to 12 dB.
+        do {
+            let sortedRMS = blockRMS.sorted()
+            let speechRMS = sortedRMS[min(sortedRMS.count - 1, sortedRMS.count * 9 / 10)]
+            let activeBlocks = blockRMS.filter { $0 >= speechRMS * 0.5 }
+            let activeRMS: Float = activeBlocks.isEmpty ? overallRMS
+                : Float((activeBlocks.reduce(0.0) { $0 + Double($1 * $1) }
+                         / Double(activeBlocks.count)).squareRoot())
+            let peak = compacted.reduce(Float(0)) { max($0, abs($1)) }
+            if activeRMS > 1e-4, peak > 1e-4 {
+                let gain = min(3.0, min(0.10 / activeRMS, 0.708 / peak))
+                if gain > 0 {
+                    for i in compacted.indices {
+                        compacted[i] = max(-0.99, min(0.99, compacted[i] * gain))
+                    }
+                }
+            }
+        }
+
+        // 9. 15 ms raised-cosine boundary fades to prevent onset/offset clicks.
         let boundaryFade = min(compacted.count / 4, max(1, Int(sampleRate * 0.015)))
         for i in 0..<boundaryFade {
             let g = Float(0.5 - 0.5 * cos(Double.pi * Double(i) / Double(boundaryFade)))

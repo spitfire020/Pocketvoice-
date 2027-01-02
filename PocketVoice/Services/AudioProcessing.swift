@@ -97,7 +97,9 @@ enum AudioProcessing {
             if mag > peak { peak = mag }
         }
         let target: Float = 0.891 // -1 dBFS
-        let gain: Float = peak > 0 ? min(target / peak, 4.0) : 1.0
+        // Cap +6 dB (was +12 dB): peak-normalising a quiet take
+        // amplified its hiss/artefacts with the speech.
+        let gain: Float = peak > 0 ? min(target / peak, 2.0) : 1.0
 
         var samples = [Int16](repeating: 0, count: floats.count)
         for i in floats.indices {
@@ -105,6 +107,33 @@ enum AudioProcessing {
             samples[i] = Int16(max(-32_768, min(32_767, (v * 32_767.0).rounded())))
         }
         return makeWAV(samples: samples, sampleRate: parsed.sampleRate, channels: parsed.channels)
+    }
+
+    /// Parity with FluidAudio's short-path post-processing (80 Hz
+    /// rumble high-pass + -3 dB high shelf at 6 kHz de-ess). The
+    /// streaming/long path has no upstream de-ess, so paragraph
+    /// samples were raw Mimi output: harsh/noisy vs the preview.
+    static func deEssAndRumble(_ samples: [Float], sampleRate: Float = 24_000) -> [Float] {
+        guard sampleRate > 0, !samples.isEmpty else { return samples }
+        var x = samples.map { $0.isFinite ? $0 : 0 }
+        applyHighPass(&x, sampleRate: sampleRate, cutoffHz: 80)
+        applyHighShelf(&x, sampleRate: sampleRate, freqHz: 6_000, gainDB: -3)
+        return x
+    }
+
+    private static func applyHighShelf(_ x: inout [Float], sampleRate: Float, freqHz: Float, gainDB: Float) {
+        let a = powf(10, gainDB / 40)
+        let w0 = 2 * Float.pi * freqHz / sampleRate
+        let cosW = cosf(w0)
+        let alpha = sinf(w0) / 2 * sqrtf(2)
+        let twoSqrtAAlpha = 2 * sqrtf(a) * alpha
+        let b0 = a * ((a + 1) + (a - 1) * cosW + twoSqrtAAlpha)
+        let b1 = -2 * a * ((a - 1) + (a + 1) * cosW)
+        let b2 = a * ((a + 1) + (a - 1) * cosW - twoSqrtAAlpha)
+        let a0 = (a + 1) - (a - 1) * cosW + twoSqrtAAlpha
+        let a1 = 2 * ((a - 1) - (a + 1) * cosW)
+        let a2 = (a + 1) - (a - 1) * cosW - twoSqrtAAlpha
+        applyBiquad(&x, b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0)
     }
 
     private static func applyHighPass(_ x: inout [Float], sampleRate: Float, cutoffHz: Float) {
