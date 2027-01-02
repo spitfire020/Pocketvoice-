@@ -75,7 +75,22 @@ final class AudioProcessingTests: XCTestCase {
         XCTAssertEqual(rawDuration, 1.5, accuracy: 0.01)
         // Trimmed 0.5s tone + 80 ms head + 80 ms tail ≈ 0.66s
         XCTAssertEqual(processedDuration, 0.66, accuracy: 0.03)
-        XCTAssertEqual(peakAmplitude(of: processed), 0.891, accuracy: 0.02)
+        // Gain is capped at +6 dB (2x) so a quiet take's hiss is not
+        // amplified with the speech: this 10_000/32_767 ≈ 0.305-peak
+        // tone lands at ≈0.61, not the -1 dBFS (0.891) target, which
+        // would need ≈2.9x gain.
+        XCTAssertEqual(peakAmplitude(of: processed), 0.61, accuracy: 0.02)
+
+        // A louder take that reaches the target within the cap still
+        // peak-normalises to -1 dBFS: 20_000/32_767 ≈ 0.61 peak needs
+        // only ≈1.46x gain.
+        let loudTone = (0..<(rate / 2)).map { idx -> Int16 in
+            let s = sin(2.0 * Double.pi * 440.0 * Double(idx) / Double(rate))
+            return Int16(s * 20_000.0)
+        }
+        let loudRaw = makePCM16WAV(samples: silence + loudTone + silence, sampleRate: rate)
+        let loudProcessed = AudioProcessing.processedWAV(loudRaw, polish: .off)
+        XCTAssertEqual(peakAmplitude(of: loudProcessed), 0.891, accuracy: 0.02)
     }
 
     func testProcessedWAVPassesThroughInvalidAndSilentData() {
@@ -609,9 +624,14 @@ final class AudioProcessingTests: XCTestCase {
             return CloneSafety.analyseSamples(samples, sampleRate: 24_000)
         }
         // ~10 dB SNR: blocked (was passed under the 9.5 dB floor).
-        XCTAssertEqual(report(noiseAmp: 0.07)?.isUsable, false)
+        // Speech/noise amplitude ratio 0.3/0.09 ≈ 3.3 (10.4 dB),
+        // below the 12 dB (4.0x) floor. (0.07 is 12.6 dB — warned,
+        // not blocked.)
+        XCTAssertEqual(report(noiseAmp: 0.09)?.isUsable, false)
         // ~15 dB SNR: usable but warned, never silently clean.
-        let warned = report(noiseAmp: 0.035)
+        // Ratio 0.3/0.05 = 6.0 (15.5 dB), below the 18 dB (8.0x)
+        // warning line. (0.035 is 18.6 dB — no warning at all.)
+        let warned = report(noiseAmp: 0.05)
         XCTAssertEqual(warned?.isUsable, true)
         XCTAssertTrue(warned?.issues.contains { $0.contains("Background noise") } ?? false)
     }
